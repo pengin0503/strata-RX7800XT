@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cuda_ffn_sm86.hpp"
+#include "ampere_ffn_experiments.hpp"
 
 #include <algorithm>
 #include <cstring>

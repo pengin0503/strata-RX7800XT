@@ -15,6 +15,7 @@
 #include "strata/kernels/swift_q6_pack.hpp"
 #include "strata/core/hip_wave32_primitives.cuh"
 #include "strata/common/rdna3_wave32_primitives.hpp"
+#include "strata/gfx1101/rdna_fast_mmvq_rows.hpp"
 #include "mmvq_env.hpp"
 #include "../mmvq_fused_plan.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"

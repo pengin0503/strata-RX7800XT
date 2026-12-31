@@ -73,6 +73,9 @@ int strata_ple_cuda_gather_raw(
     char* err_buf,
     size_t err_cap);
 
+// Optional capability symbol; old libraries may not provide it.
+int strata_ple_cuda_host_locked(const void* handle);
+
 void strata_ple_cuda_get_stats(const void* handle, struct StrataPleCudaStats* out);
 void strata_ple_cuda_close(void* handle);
 

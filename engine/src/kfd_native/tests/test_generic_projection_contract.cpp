@@ -1,5 +1,6 @@
 // No GPU/weights: compare actual command geometry against the historical five kernel ABIs.
 #include "strata/common/gfx1101_projection.hpp"
+#include "strata/gfx1101/rdna_fast_mmvq_rows.hpp"
 #include <cassert>
 #include <climits>
 #include <initializer_list>
@@ -95,7 +96,37 @@ static void test_wmma_wire_args() {
    assert(!emit_wmma_arguments(*p,100,200,300,400,0,emit) && calls==1);
  }
 }
+static void test_rdna_cu_tail() {
+    constexpr WmmaPrefillBank<int> b{1,2,3,4};
+    const auto old=prefill_projection(12,WeightLayout::Tile16,InputPrecision::F16,16384,2048,128,b);
+    assert(old && old->kernel==3);
+    const auto a=tune_prefill_cu_tail(*old,b,60,true,true);
+    assert(a.kernel==2 && a.threads==128 && a.gx==256 && a.gy==1);
+    // One-wave-per-CU model shows 24 -> 20 wave work, never a speed claim.
+    assert(cu_tail_wave_work(*old,60)==24 && cu_tail_wave_work(a,60)==20);
+    assert(tune_prefill_cu_tail(*old,b,0,true,true).kernel==3);
+    assert(tune_prefill_cu_tail(*old,b,60,false,true).kernel==3);
+    assert(tune_prefill_cu_tail(*old,b,60,true,false).kernel==3);
+    for(int n=256;n<=32768;n+=256)for(unsigned m:{64u,128u,256u,384u,512u}){
+        const auto base=prefill_projection(21,WeightLayout::Tile16,InputPrecision::F16,n,2048,m,b);
+        assert(base);
+        auto p=tune_prefill_cu_tail(*base,b,60,true,true);
+        assert(cu_tail_wave_work(p,60)<=cu_tail_wave_work(*base,60)&&p.gy==base->gy&&p.abi==base->abi);
+        if(p.kernel!=base->kernel)assert(p.kernel==2||p.kernel==3);
+    }
+}
+static void test_external_mmvq_rows() {
+    for(int type=0;type<32;type++) for(int cols=1;cols<=16;cols++) {
+        const bool expected=(type==8 && cols>=2 && cols<=4)||
+            ((type==2||type==6||type==20||type==23) && cols>=2 && cols<=3);
+        assert(rdna_fast_trial_rows1(true,true,type,cols)==expected);
+        assert(!rdna_fast_trial_rows1(false,true,type,cols));
+        assert(!rdna_fast_trial_rows1(true,false,type,cols));
+    }
+}
 int main() {
+ test_external_mmvq_rows();
+ test_rdna_cu_tail();
  test_wmma();
  test_wmma_wire_args();
  constexpr KernelBank<int> handles{1,2,3,4,5,6};

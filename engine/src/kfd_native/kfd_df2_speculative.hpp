@@ -578,6 +578,17 @@ public:
         const auto* k_topk_p13  = reg.find("27df2_topk16_part_vec4_kernelILi13EEEv");
         const auto* k_topk_p16  = reg.find("27df2_topk16_part_vec4_kernelILi16EEEv");
         const auto* k_topk_mrg  = reg.find("df2_topk16_merge_tiles_kernel");
+        const auto* k_topk_sorted=reg.find("df2_topk16_sorted_head_wave_kernel");
+        const char* sorted_flag=std::getenv("STRATA_GLIMMER_DF2_SORTED_MERGE");
+        const bool sorted_requested=sorted_flag && std::strcmp(sorted_flag,"1")==0;
+        const bool sorted_merge=sorted_requested && k_topk_sorted && k_topk_sorted->wave32 &&
+            !k_topk_sorted->private_segment_fixed_size && !k_topk_sorted->group_segment_fixed_size &&
+            k_topk_sorted->kernarg_size==sizeof(Df2TopK16MergeArgs);
+        if(sorted_requested && !sorted_merge) {
+            std::cerr << "[WARN] Sorted-head top16 needs the spill-free gfx1101 HSACO; using legacy merge\n";
+        } else if(sorted_merge) {
+            std::cout << "[KFD DF2] sorted-head wave top16 merge active\n";
+        }
         const auto* k_sel_w32   = reg.find("33df2_selector_walk_w32_vec8_kernelEPKfPKiS3_PKtS7_iiiiPiS5_.kd");
         const auto* k_adapt_t16 = reg.find("df2_adaptive_tree16_suffix_kernel");
         if (tree_commit && (!k_adapt_t16 || k_adapt_t16->private_segment_fixed_size != 0u)) {
@@ -1056,7 +1067,8 @@ public:
                 Df2TopK16PartArgs{d_logits, V_draft, 0, d_part_v, d_part_i})) return false;
             ib_draft_.emit_intra_chain_barrier();
             if (!HsacoRegistry::emit_kernel(
-                ib_draft_, arena, drv, *k_topk_mrg, kMSlots, 1u, 1u, 256u, 1u, 1u,
+                ib_draft_, arena, drv, *(sorted_merge ? k_topk_sorted : k_topk_mrg), kMSlots, 1u, 1u,
+                sorted_merge ? 32u : 256u, 1u, 1u,
                 Df2TopK16MergeArgs{d_part_v, d_part_i, d_top16_v, d_top16_i, d_tiles})) return false;
             ib_draft_.emit_intra_chain_barrier();
             { uint32_t t1 = dp_mark(); dp_rec("topk_part+merge", dp_cur, t1); dp_cur = t1; }

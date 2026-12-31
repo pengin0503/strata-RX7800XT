@@ -118,6 +118,33 @@ template<class T> [[nodiscard]] constexpr std::optional<WmmaPlan<T>> prefill_pro
     return WmmaPlan<T>{handle,abi,(static_cast<uint32_t>(n)+nn-1)/nn,(m+mm-1)/mm,1,
                        nn==128?256u:128u,0,static_cast<int32_t>(m),n,k};
 }
+// Static CU-tail proxy, not a measured occupancy or timing model. Compare
+// equal-work PF128 variants with 64- or 128-column tiles on the actual card,
+// including the incomplete final CU wave. The old choice wins ties.
+template<class T> [[nodiscard]] constexpr uint64_t cu_tail_wave_work(
+        const WmmaPlan<T>& plan,uint32_t cus) noexcept {
+    if(!cus)return UINT64_MAX;
+    const uint64_t groups=static_cast<uint64_t>(plan.gx)*plan.gy;
+    return (groups/cus+(groups%cus!=0))*(plan.threads/32u);
+}
+
+template<class T> [[nodiscard]] constexpr WmmaPlan<T> tune_prefill_cu_tail(
+        WmmaPlan<T> plan,const WmmaPrefillBank<T>& bank,uint32_t cus,
+        bool narrow_available,bool wide_available) noexcept {
+    if(!cus || !narrow_available || !wide_available || !bank.pf128_narrow || !bank.pf128_wide ||
+        plan.abi!=WmmaAbi::F16 || plan.gz!=1 || plan.dynamic_lds ||
+        plan.n<=0 || plan.n%128 || plan.m<128 || plan.m%128 ||
+        (plan.kernel!=bank.pf128_narrow && plan.kernel!=bank.pf128_wide)) return plan;
+    auto candidate=plan;
+    const bool was_wide=plan.kernel==bank.pf128_wide;
+    candidate.kernel=was_wide?bank.pf128_narrow:bank.pf128_wide;
+    candidate.gx=static_cast<uint32_t>(plan.n)/(was_wide?64u:128u);
+    candidate.threads=was_wide?128u:256u;
+    // Equal total wave work is essential; don't rank a padding or a different
+    // tile family against another based on block count alone.
+    if(static_cast<uint64_t>(plan.gx)*plan.threads!=static_cast<uint64_t>(candidate.gx)*candidate.threads)return plan;
+    return cu_tail_wave_work(candidate,cus)<cu_tail_wave_work(plan,cus)?candidate:plan;
+}
 template<class T> [[nodiscard]] constexpr std::optional<WmmaPlan<T>> verify_projection(
         uint32_t wire, WeightLayout layout, InputPrecision input,
         int32_t n, int32_t k, uint32_t m, uint32_t split, const KernelBank<T>& kernels) noexcept {

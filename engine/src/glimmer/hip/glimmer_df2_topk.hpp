@@ -47,5 +47,32 @@ struct MergeLane {
     }
 };
 
+// A sorted disjoint list can contribute only its head to the global maximum.
+// The first 32 lists use head0, and the next 32 use head1. Keeping two
+// explicit cursors avoids dynamically indexing a lane-private array.
+template<uint32_t ListLength> struct SortedHeadPair {
+    uint32_t lane{}, rank0{}, rank1{};
+    Candidate head0{-INFINITY,-1}, head1{-INFINITY,-1};
+
+    template<class Load> DF2_TOPK_INLINE void initialize(uint32_t lane_id, Load&& load) {
+        lane=lane_id; rank0=rank1=0;
+        head0=load(lane,0); head1=load(lane+32,0);
+    }
+    DF2_TOPK_INLINE Candidate best() const {
+        Candidate v{-INFINITY,-1};
+        if(better(head0,v))v=head0;
+        if(better(head1,v))v=head1;
+        return v;
+    }
+    template<class Load> DF2_TOPK_INLINE void advance(Candidate winner, Load&& load) {
+        if(winner.index<0)return;
+        if(head0.index==winner.index) {
+            ++rank0; head0=rank0<ListLength?load(lane,rank0):Candidate{-INFINITY,-1};
+        } else if(head1.index==winner.index) {
+            ++rank1; head1=rank1<ListLength?load(lane+32,rank1):Candidate{-INFINITY,-1};
+        }
+    }
+};
+
 #undef DF2_TOPK_INLINE
 } // namespace strata::glimmer::draft_topk

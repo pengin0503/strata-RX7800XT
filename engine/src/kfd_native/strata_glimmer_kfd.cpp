@@ -2995,9 +2995,22 @@ int main(int argc, char** argv) {
             {k_wmma_xxs_pf64,k_wmma_xxs_xor128_128,k_wmma_xxs_xor128_256,nullptr},
             {k_wmma_iq3s_pf64,k_wmma_iq3s_pf128_128,k_wmma_iq3s_pf128_256,nullptr},
             {}};
+        const auto& topo=drv.topology();
+        const uint32_t cu_count=topo.simd_per_cu && topo.simd_count%topo.simd_per_cu==0 ?
+            topo.simd_count/topo.simd_per_cu : 0;
+        const char* tune_cu=std::getenv("STRATA_KFD_PF_CU_TAIL");
+        const bool tune_tail=tune_cu && std::strcmp(tune_cu,"1")==0 && cu_count==60;
+        const auto eligible_pf128=[](Handle h) {
+            return h && h->wave32 && !h->private_segment_fixed_size &&
+                   h->group_segment_fixed_size<=abi::kGfx1101LdsMaxBytes;
+        };
         auto emit_wmma_proj = [&](uint64_t w_va, uint32_t qt, uint64_t x_f16_va, uint64_t y_f32_va, int32_t N, int32_t K) -> bool {
-            const auto plan=prefill_projection(qt,WeightLayout::Tile16,InputPrecision::F16,N,K,rows,
-                                               pf_kernels.get(quant_op(qt).slot));
+            const auto bank=pf_kernels.get(quant_op(qt).slot);
+            auto plan=prefill_projection(qt,WeightLayout::Tile16,InputPrecision::F16,N,K,rows,bank);
+            if(tune_tail && plan) {
+                *plan=tune_prefill_cu_tail(*plan,bank,cu_count,
+                    eligible_pf128(bank.pf128_narrow),eligible_pf128(bank.pf128_wide));
+            }
             if(!plan || !plan->kernel->wave32) {
                 std::cerr << "[FAIL] Unsupported WMMA prefill qtype=" << qt << " M=" << rows
                           << " N=" << N << " K=" << K << "\n"; return false;

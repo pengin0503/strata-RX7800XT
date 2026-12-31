@@ -7,11 +7,13 @@
 //   - Pre-captured CUDA Graphs for decode windows T=1..6 (16..96 rows)
 //   - Exact bit-for-bit FP32 dequant parity with engine/include/strata/artifact/dequant.hpp
 #include "strata/ngram/cuda_ple_sm86.h"
+#include "strata/ngram/cuda_ple_compact.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <limits>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -322,6 +324,9 @@ struct CudaPleEngine {
 
     uint8_t* d_table{nullptr};
     uint8_t* host_tail{nullptr}; // mmap anonymous (MADV_HUGEPAGE), 0 when 100% VRAM
+    bool compact_resident_rows{false};
+    bool host_tail_locked{false};
+    uint32_t compact_positions[kMaxChunkRows]{};
 
     // Double-buffered streams and staging (strictly cudaHostAlloc, ZERO cudaHostRegisterMapped!)
     cudaStream_t streams[2]{nullptr, nullptr};
@@ -392,6 +397,67 @@ int graph_index_for_count(size_t n) noexcept {
     return -1;
 }
 
+// Reuse the same raw and FP32 kernels, compacting request IDs only.
+template<bool Raw>
+cudaError_t gather_compact_chunk(CudaPleEngine& eng, const uint32_t* ids,
+                                size_t count, void* output) {
+    const size_t row_size = Raw ? eng.row_bytes : eng.head_dim*sizeof(float);
+    auto* out = static_cast<uint8_t*>(output);
+    auto* gpu_out = Raw ? eng.d_out_raw[0] : reinterpret_cast<uint8_t*>(eng.d_out_f32[0]);
+    auto* host_out = Raw ? eng.h_out_raw[0] : reinterpret_cast<uint8_t*>(eng.h_out_f32[0]);
+    const size_t selected = strata::ngram::compact_cuda_ple_rows(
+        ids, count, eng.vram_rows, eng.h_ids[0], eng.compact_positions);
+    cudaError_t ce = cudaSuccess;
+    if (selected) {
+        const int graph = graph_index_for_count(selected);
+        const auto exec = graph >= 0 ? (Raw ? eng.raw_graphs[graph] : eng.f32_graphs[graph]) : nullptr;
+        if (exec) ce = cudaGraphLaunch(exec, eng.streams[0]);
+        else {
+            ce = cudaMemcpyAsync(eng.d_ids[0], eng.h_ids[0], selected*sizeof(uint32_t),
+                                 cudaMemcpyHostToDevice, eng.streams[0]);
+            if (ce == cudaSuccess) {
+                if constexpr (Raw) {
+                    ple_gather_raw_kernel<<<static_cast<uint32_t>(selected), eng.row_bytes, 0, eng.streams[0]>>>(
+                        eng.d_table, eng.d_ids[0], eng.d_out_raw[0], eng.vram_rows, eng.row_bytes, eng.format);
+                } else {
+                    launch_dequant_f32(eng.format, static_cast<uint32_t>(selected), eng.head_dim,
+                        eng.row_bytes, eng.d_table, eng.d_ids[0], eng.d_out_f32[0], eng.vram_rows, eng.streams[0]);
+                }
+                ce = cudaGetLastError();
+                if (ce == cudaSuccess)
+                    ce = cudaMemcpyAsync(host_out, gpu_out, selected*row_size,
+                                         cudaMemcpyDeviceToHost, eng.streams[0]);
+            }
+        }
+        if (ce != cudaSuccess) {
+            (void)cudaStreamSynchronize(eng.streams[0]);
+            return ce;
+        }
+    }
+    for (size_t i=0; i<count; ++i) {
+        const uint64_t id = ids[i];
+        if (id < eng.vram_rows) continue;
+        auto* dst = out + i*row_size;
+        if (id >= eng.total_rows) {
+            if constexpr (Raw) strata::ngram::cuda_ple_zero_raw(dst, eng.row_bytes, eng.format);
+            else std::memset(dst, 0, row_size);
+        } else {
+            const auto* row = eng.host_tail + (id-eng.vram_rows)*eng.row_bytes;
+            if constexpr (Raw) std::memcpy(dst, row, row_size);
+            else host_dequant_row(eng.format, row, eng.head_dim, reinterpret_cast<float*>(dst));
+        }
+    }
+    if (selected) {
+        ce = cudaStreamSynchronize(eng.streams[0]);
+        if (ce != cudaSuccess) return ce;
+        strata::ngram::scatter_cuda_ple_runs(eng.compact_positions, selected,
+            [&](size_t src, size_t dst, size_t len) {
+                std::memcpy(out + dst*row_size, host_out + src*row_size, len*row_size);
+            });
+    }
+    return cudaSuccess;
+}
+
 } // namespace
 
 extern "C" {
@@ -417,6 +483,16 @@ void* strata_ple_cuda_open(
         return nullptr;
     }
 
+    if (n_rows > uint64_t{UINT32_MAX} + 1 ||
+        table_offset > uint64_t{INT64_MAX} ||
+        n_rows > (uint64_t{INT64_MAX} - table_offset)/row_bytes ||
+        reserve_vram_bytes > UINT64_MAX - (320ull << 20)) {
+        set_err(err_buf, err_cap, "cuda_ple_sm86: PLE size/reservation overflow");
+        return nullptr;
+    }
+    const char* compact = std::getenv("STRATA_CUDA_SM86_PLE_COMPACT");
+    const char* strict = std::getenv("STRATA_STRICT_ZERO_SSD");
+    const bool require_locked_host = strict && std::strcmp(strict, "1") == 0;
     int dev_count = 0;
     cudaError_t ce = cudaGetDeviceCount(&dev_count);
     if (ce != cudaSuccess || dev_count <= 0 || device_index < 0 || device_index >= dev_count) {
@@ -431,6 +507,10 @@ void* strata_ple_cuda_open(
     cudaDeviceProp prop{};
     if ((ce = cudaGetDeviceProperties(&prop, device_index)) != cudaSuccess) {
         set_cuda_err(err_buf, err_cap, "cudaGetDeviceProperties", ce);
+        return nullptr;
+    }
+    if (prop.major != 8 || prop.minor != 6) {
+        set_err(err_buf, err_cap, "cuda_ple_sm86: PLE requires an sm_86 device");
         return nullptr;
     }
     size_t free_b = 0, total_b = 0;
@@ -458,6 +538,7 @@ void* strata_ple_cuda_open(
     auto* eng = new (std::nothrow) CudaPleEngine();
     if (!eng) { set_err(err_buf, err_cap, "cuda_ple_sm86: OOM engine"); return nullptr; }
     eng->device_index = device_index;
+    eng->compact_resident_rows = compact && std::strcmp(compact, "1") == 0;
     eng->format       = format;
     eng->head_dim     = head_dim;
     eng->row_bytes    = row_bytes;
@@ -562,7 +643,12 @@ void* strata_ple_cuda_open(
         } else {
             (void)::madvise(p, host_bytes, MADV_HUGEPAGE);
             eng->host_tail = static_cast<uint8_t*>(p);
-            for (uint64_t off = 0; off < host_bytes; ) {
+            if (require_locked_host && ::mlock(p, host_bytes) != 0) {
+                std::snprintf(err_buf, err_cap, "cuda_ple_sm86: strict host tail lock failed: %s", std::strerror(errno));
+                ok = false;
+            }
+            if (require_locked_host && ok) eng->host_tail_locked = true;
+            for (uint64_t off = 0; ok && off < host_bytes; ) {
                 const size_t cnt = static_cast<size_t>(std::min<uint64_t>(kUploadChunkB, host_bytes - off));
                 if (!pread_exact(fd, eng->host_tail + off, cnt, table_offset + vram_bytes + off, err_buf, err_cap)) {
                     ok = false;
@@ -644,7 +730,10 @@ int strata_ple_cuda_gather_f32(
     const bool fully_vram = (eng->host_rows == 0);
 
     // Fast path: single chunk (covers all decode/verify windows and <= 256-token prefills)
-    if (n_rows_req <= kMaxChunkRows) {
+    if (n_rows_req <= kMaxChunkRows && eng->compact_resident_rows && !fully_vram) {
+        ce = gather_compact_chunk<false>(*eng, row_ids, n_rows_req, out_f32);
+        if (ce != cudaSuccess) { set_cuda_err(err_buf, err_cap, "compact gather_f32", ce); return 0; }
+    } else if (n_rows_req <= kMaxChunkRows) {
         const int gidx = graph_index_for_count(n_rows_req);
         std::memcpy(eng->h_ids[0], row_ids, n_rows_req * sizeof(uint32_t));
         if (gidx >= 0 && eng->f32_graphs[gidx]) {
@@ -786,6 +875,11 @@ int strata_ple_cuda_gather_raw(
 
     for (size_t off = 0; off < n_rows_req; off += kMaxChunkRows) {
         const size_t cnt = std::min(kMaxChunkRows, n_rows_req - off);
+        if (eng->compact_resident_rows && !fully_vram) {
+            ce = gather_compact_chunk<true>(*eng, row_ids+off, cnt, out_raw+off*rb);
+            if (ce != cudaSuccess) { set_cuda_err(err_buf, err_cap, "compact gather_raw", ce); return 0; }
+            continue;
+        }
         const int gidx = (off == 0 && cnt == n_rows_req) ? graph_index_for_count(cnt) : -1;
         std::memcpy(eng->h_ids[0], row_ids + off, cnt * sizeof(uint32_t));
         if (gidx >= 0 && eng->raw_graphs[gidx]) {
@@ -828,6 +922,11 @@ int strata_ple_cuda_gather_raw(
     eng->gather_calls += 1;
     eng->gather_rows  += n_rows_req;
     return 1;
+}
+
+int strata_ple_cuda_host_locked(const void* handle) {
+    const auto* eng = static_cast<const CudaPleEngine*>(handle);
+    return eng && (!eng->host_rows || eng->host_tail_locked);
 }
 
 void strata_ple_cuda_get_stats(const void* handle, StrataPleCudaStats* out) {

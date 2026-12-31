@@ -8501,6 +8501,44 @@ __global__ void __launch_bounds__(256) df2_topk16_merge_tiles_kernel(
   }
 }
 
+// Opt-in on gfx1101: pass 1 already produces sorted, disjoint lists with
+// invalid IDs at the end. Merge only the 64 heads, advancing the winning
+// list in its own lane. Single wave, no shared-memory rounds.
+__global__ void __launch_bounds__(32) df2_topk16_sorted_head_wave_kernel(
+    const float* __restrict__ part_val,
+    const int32_t* __restrict__ part_idx,
+    float* __restrict__ top16_val,
+    int32_t* __restrict__ top16_idx,
+    const int32_t* __restrict__ tiles) {
+    static_assert(kTopKParts==64);
+    const uint32_t lane=threadIdx.x;
+    const size_t base=static_cast<size_t>(blockIdx.x)*64u*16u;
+    const auto read=[&](uint32_t part,uint32_t rank) {
+        const auto offset=base+part*16u+rank;
+        return draft_topk::Candidate{part_val[offset],part_idx[offset]};
+    };
+    draft_topk::SortedHeadPair<16> lists;
+    lists.initialize(lane,read);
+    draft_topk::Candidate selected{-INFINITY,-1};
+#pragma unroll 1
+    for(uint32_t rank=0;rank<16;rank++){
+        auto best=lists.best();
+#pragma unroll
+        for(int d=16;d>0;d>>=1){
+            const draft_topk::Candidate other{__shfl_xor(best.value,d,32),__shfl_xor(best.index,d,32)};
+            if(draft_topk::better(other,best))best=other;
+        }
+        if(lane==rank)selected=best;
+        if(rank!=15)lists.advance(best,read);
+    }
+    if(lane<16){
+        const auto dest=static_cast<size_t>(blockIdx.x)*16u+lane;
+        const auto id=selected.index;
+        top16_val[dest]=selected.value;
+        top16_idx[dest]=id<0||!tiles?id:tiles[id>>4]*16+(id&15);
+    }
+}
+
 // Single-block (256 threads = 8 Wave32s) Candidate Selector Markov Walk (Lean Thm 76)
 __global__ void __launch_bounds__(256) df2_selector_walk_kernel(
     const float* __restrict__ top16_val,
@@ -11447,8 +11485,14 @@ void launch_df2_topk16_and_select(
       df2_topk16_part_kernel<16><<<part_grid, 256, 0, stream>>>(d_logits, V, d_part_val, d_part_idx);
     }
   }
-  df2_topk16_merge_tiles_kernel<<<M_slots, 256, 0, stream>>>(
-      d_part_val, d_part_idx, d_top16_val, d_top16_idx, nullptr);
+  static const bool s_sorted_merge = read_env_bool("STRATA_GLIMMER_DF2_SORTED_MERGE", false);
+  if(s_sorted_merge) {
+    df2_topk16_sorted_head_wave_kernel<<<M_slots, 32, 0, stream>>>(
+        d_part_val, d_part_idx, d_top16_val, d_top16_idx, nullptr);
+  } else {
+    df2_topk16_merge_tiles_kernel<<<M_slots, 256, 0, stream>>>(
+        d_part_val, d_part_idx, d_top16_val, d_top16_idx, nullptr);
+  }
   if (df2_draft_fuse_enabled()) {
     launch_df2_selector_walk_w32_vec8(
         d_top16_val, d_top16_idx, d_gate_f32, d_pred_cb_bf16, d_succ_cb_bf16,

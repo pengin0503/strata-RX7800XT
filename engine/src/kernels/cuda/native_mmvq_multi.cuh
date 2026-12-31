@@ -808,6 +808,23 @@ inline bool mmvq_force_rows1() {
 }
 
 template<typename F, int NCOLS>
+bool rdna_fast_rows1_trial() {
+#if defined(__HIPCC__)
+    using Type=::strata::quant::Type;
+    constexpr int fmt = std::is_same_v<F,SmallTraits<Q40Block,4>> ? int(Type::Q4_0) :
+                        std::is_same_v<F,SmallTraits<Q50Block,4>> ? int(Type::Q5_0) :
+                        std::is_same_v<F,SmallTraits<Q80Block,8>> ? int(Type::Q8_0) :
+                        std::is_same_v<F,SmallTraits<IQ4NLBlock,4>> ? int(Type::IQ4_NL) :
+                        std::is_same_v<F,IQ4XSTraits> ? int(Type::IQ4_XS) : -1;
+    if constexpr (fmt>=0 && NCOLS<=4) {
+        static const bool enabled=mmvq_env_flag("STRATA_RDNA_FAST_MMVQ_ROWS1",false);
+        return enabled && ::strata::gfx1101::rdna_fast_trial_rows1(true,dev_class()==4,fmt,NCOLS);
+    }
+#endif
+    return false;
+}
+
+template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
@@ -840,7 +857,8 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
             else        launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, R, false, false, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
         }
     };
-    if ((mmvq_force_rows1() || q8_0_rows1<F>(n_in, n_out)) && n_in / F::DIV >= F::BPI) {
+    if ((mmvq_force_rows1() || q8_0_rows1<F>(n_in, n_out) || rdna_fast_rows1_trial<F,NCOLS>()) &&
+        n_in / F::DIV >= F::BPI) {
         dispatch_rows(std::integral_constant<int, 1>{}, unsigned(n_out));
         return;
     }

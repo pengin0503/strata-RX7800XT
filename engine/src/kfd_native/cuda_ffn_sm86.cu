@@ -29,8 +29,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <string>
 #include <utility>
+#include <type_traits>
 #include <vector>
 
 #ifndef GGML_COMMON_DECL_CUDA
@@ -804,7 +806,8 @@ ffn_down_m1_q6k_kernel(
     if (k4 == 0) Y[row] = acc;
 }
 
-// Fused M=1 Q4_K Gate + Up + SiLU -> out_f16 (single X load, 0 intermediate global writes!)
+// M=1 fused Gate + Up + SiLU (Q4_K and Q5_K tile-compatible pairs).
+template<bool GateQ5 = false, bool UpQ5 = false>
 __global__ void __launch_bounds__(128, 4)
 ffn_gu_silu_m1_q4k_kernel(
     const uint8_t* __restrict__ Wg,
@@ -825,14 +828,16 @@ ffn_gu_silu_m1_q4k_kernel(
     const bool valid = (row < N);
     const int nb = K >> 8;
 
-    const uint8_t* wg_base = valid ? (Wg + static_cast<size_t>(grp8) * nb * 1152ull) : nullptr;
-    const uint8_t* wu_base = valid ? (Wu + static_cast<size_t>(grp8) * nb * 1152ull) : nullptr;
+    constexpr size_t gate_tile = GateQ5 ? 1408ull : 1152ull;
+    constexpr size_t up_tile = UpQ5 ? 1408ull : 1152ull;
+    const uint8_t* wg_base = valid ? (Wg + static_cast<size_t>(grp8) * nb * gate_tile) : nullptr;
+    const uint8_t* wu_base = valid ? (Wu + static_cast<size_t>(grp8) * nb * up_tile) : nullptr;
     float ag = 0.0f, au = 0.0f;
 
     if (valid) {
         for (int kb = 0; kb < nb; ++kb) {
-            const uint8_t* tg = wg_base + static_cast<size_t>(kb) * 1152ull;
-            const uint8_t* tu = wu_base + static_cast<size_t>(kb) * 1152ull;
+            const uint8_t* tg = wg_base + static_cast<size_t>(kb) * gate_tile;
+            const uint8_t* tu = wu_base + static_cast<size_t>(kb) * up_tile;
             const uint32_t dmg_u = reinterpret_cast<const uint32_t*>(tg)[g];
             const uint32_t dmu_u = reinterpret_cast<const uint32_t*>(tu)[g];
             const __half2  dmg_h = *reinterpret_cast<const __half2*>(&dmg_u);
@@ -848,6 +853,16 @@ ffn_gu_silu_m1_q4k_kernel(
             const uint8_t* scu_p = reinterpret_cast<const uint8_t*>(scu_u);
             const uint32_t* qsg_arr = reinterpret_cast<const uint32_t*>(tg + 128);
             const uint32_t* qsu_arr = reinterpret_cast<const uint32_t*>(tu + 128);
+            uint32_t qhg0=0, qhg1=0, qhu0=0, qhu1=0;
+            if constexpr (GateQ5) {
+                const auto* qh = reinterpret_cast<const uint32_t*>(tg + 1152);
+                qhg0=qh[lane]; qhg1=qh[32+lane];
+            }
+            if constexpr (UpQ5) {
+                const auto* qh = reinterpret_cast<const uint32_t*>(tu + 1152);
+                qhu0=qh[lane]; qhu1=qh[32+lane];
+            }
+
 
 #pragma unroll
             for (int j64 = 0; j64 < 4; ++j64) {
@@ -875,23 +890,43 @@ ffn_gu_silu_m1_q4k_kernel(
                     const float xh2 = __half2float(__ushort_as_half(__ldg(&Xf16[k_hi + off1 + 0])));
                     const float xh3 = __half2float(__ushort_as_half(__ldg(&Xf16[k_hi + off1 + 1])));
 
-                    ag = fmaf(fmaf(dsg0, static_cast<float>(qwg & 0x0Fu), -dmg0), xl0, ag);
-                    ag = fmaf(fmaf(dsg0, static_cast<float>((qwg >> 8) & 0x0Fu), -dmg0), xl1, ag);
-                    ag = fmaf(fmaf(dsg0, static_cast<float>((qwg >> 16) & 0x0Fu), -dmg0), xl2, ag);
-                    ag = fmaf(fmaf(dsg0, static_cast<float>((qwg >> 24) & 0x0Fu), -dmg0), xl3, ag);
-                    ag = fmaf(fmaf(dsg1, static_cast<float>((qwg >> 4) & 0x0Fu), -dmg1), xh0, ag);
-                    ag = fmaf(fmaf(dsg1, static_cast<float>((qwg >> 12) & 0x0Fu), -dmg1), xh1, ag);
-                    ag = fmaf(fmaf(dsg1, static_cast<float>((qwg >> 20) & 0x0Fu), -dmg1), xh2, ag);
-                    ag = fmaf(fmaf(dsg1, static_cast<float>((qwg >> 28) & 0x0Fu), -dmg1), xh3, ag);
+                    if constexpr (GateQ5) {
+                        const uint32_t hw = h16 == 0 ? qhg0 : qhg1;
+                        const auto lo = decode_q45k<true>(qwg, hw, 2*j64, dsg0, dmg0);
+                        const auto hi = decode_q45k<true>(qwg, hw, 2*j64+1, dsg1, dmg1);
+                        ag = fmaf(lo.x, xl0, ag); ag = fmaf(lo.y, xl1, ag);
+                        ag = fmaf(lo.z, xl2, ag); ag = fmaf(lo.w, xl3, ag);
+                        ag = fmaf(hi.x, xh0, ag); ag = fmaf(hi.y, xh1, ag);
+                        ag = fmaf(hi.z, xh2, ag); ag = fmaf(hi.w, xh3, ag);
+                    } else {
+                        ag = fmaf(fmaf(dsg0, static_cast<float>(qwg & 0x0Fu), -dmg0), xl0, ag);
+                        ag = fmaf(fmaf(dsg0, static_cast<float>((qwg >> 8) & 0x0Fu), -dmg0), xl1, ag);
+                        ag = fmaf(fmaf(dsg0, static_cast<float>((qwg >> 16) & 0x0Fu), -dmg0), xl2, ag);
+                        ag = fmaf(fmaf(dsg0, static_cast<float>((qwg >> 24) & 0x0Fu), -dmg0), xl3, ag);
+                        ag = fmaf(fmaf(dsg1, static_cast<float>((qwg >> 4) & 0x0Fu), -dmg1), xh0, ag);
+                        ag = fmaf(fmaf(dsg1, static_cast<float>((qwg >> 12) & 0x0Fu), -dmg1), xh1, ag);
+                        ag = fmaf(fmaf(dsg1, static_cast<float>((qwg >> 20) & 0x0Fu), -dmg1), xh2, ag);
+                        ag = fmaf(fmaf(dsg1, static_cast<float>((qwg >> 28) & 0x0Fu), -dmg1), xh3, ag);
+                    }
 
-                    au = fmaf(fmaf(dsu0, static_cast<float>(qwu & 0x0Fu), -dmu0), xl0, au);
-                    au = fmaf(fmaf(dsu0, static_cast<float>((qwu >> 8) & 0x0Fu), -dmu0), xl1, au);
-                    au = fmaf(fmaf(dsu0, static_cast<float>((qwu >> 16) & 0x0Fu), -dmu0), xl2, au);
-                    au = fmaf(fmaf(dsu0, static_cast<float>((qwu >> 24) & 0x0Fu), -dmu0), xl3, au);
-                    au = fmaf(fmaf(dsu1, static_cast<float>((qwu >> 4) & 0x0Fu), -dmu1), xh0, au);
-                    au = fmaf(fmaf(dsu1, static_cast<float>((qwu >> 12) & 0x0Fu), -dmu1), xh1, au);
-                    au = fmaf(fmaf(dsu1, static_cast<float>((qwu >> 20) & 0x0Fu), -dmu1), xh2, au);
-                    au = fmaf(fmaf(dsu1, static_cast<float>((qwu >> 28) & 0x0Fu), -dmu1), xh3, au);
+                    if constexpr (UpQ5) {
+                        const uint32_t hw = h16 == 0 ? qhu0 : qhu1;
+                        const auto lo = decode_q45k<true>(qwu, hw, 2*j64, dsu0, dmu0);
+                        const auto hi = decode_q45k<true>(qwu, hw, 2*j64+1, dsu1, dmu1);
+                        au = fmaf(lo.x, xl0, au); au = fmaf(lo.y, xl1, au);
+                        au = fmaf(lo.z, xl2, au); au = fmaf(lo.w, xl3, au);
+                        au = fmaf(hi.x, xh0, au); au = fmaf(hi.y, xh1, au);
+                        au = fmaf(hi.z, xh2, au); au = fmaf(hi.w, xh3, au);
+                    } else {
+                        au = fmaf(fmaf(dsu0, static_cast<float>(qwu & 0x0Fu), -dmu0), xl0, au);
+                        au = fmaf(fmaf(dsu0, static_cast<float>((qwu >> 8) & 0x0Fu), -dmu0), xl1, au);
+                        au = fmaf(fmaf(dsu0, static_cast<float>((qwu >> 16) & 0x0Fu), -dmu0), xl2, au);
+                        au = fmaf(fmaf(dsu0, static_cast<float>((qwu >> 24) & 0x0Fu), -dmu0), xl3, au);
+                        au = fmaf(fmaf(dsu1, static_cast<float>((qwu >> 4) & 0x0Fu), -dmu1), xh0, au);
+                        au = fmaf(fmaf(dsu1, static_cast<float>((qwu >> 12) & 0x0Fu), -dmu1), xh1, au);
+                        au = fmaf(fmaf(dsu1, static_cast<float>((qwu >> 20) & 0x0Fu), -dmu1), xh2, au);
+                        au = fmaf(fmaf(dsu1, static_cast<float>((qwu >> 28) & 0x0Fu), -dmu1), xh3, au);
+                    }
                 }
             }
         }
@@ -1240,8 +1275,31 @@ ffn_down_mma_iq3_xor_kernel(
     store_projection(acc, Y, Y_f16, M, N, m_tile_base);
 }
 
+// Async dual-buffer activation staging for MT=1.
+template<int MT>
+__device__ __forceinline__ void stage_half_x_async(uint16_t (&x)[MT][16][256],
+    const uint16_t* src, int tid, int M, int m_base, int K, int kb) {
+    static_assert(MT == 1, "Do not double shared memory for MT=2/4");
+#pragma unroll
+    for (int i=0; i<4; ++i) {
+        const AmpereStageAddress a(tid, i);
+        const int bytes = a.live_bytes(M-m_base);
+        const uint16_t* from = bytes
+            ? src + static_cast<size_t>(m_base+a.row)*K + kb*256 + a.column*8
+            : src;
+        const auto dst = static_cast<uint32_t>(__cvta_generic_to_shared(&x[0][a.row][a.shared_column*8]));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
+                     "r"(dst), "l"(from), "r"(bytes) : "memory");
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+__device__ __forceinline__ void wait_half_x_async() {
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+}
+
 // Q4_K / Q5_K Bank-Conflict-Free XOR Shared Memory + MT=1/2/4 FP16 MMA!
-template <bool IsQ5K, int MT>
+template <bool IsQ5K, int MT, bool AsyncStage = false>
 __global__ void __launch_bounds__(128, MT >= 4 ? 2 : 3)
 ffn_down_mma_q45k_xor_kernel(
     const uint8_t* __restrict__ W,
@@ -1249,7 +1307,7 @@ ffn_down_mma_q45k_xor_kernel(
     float* __restrict__ Y,
     uint16_t* __restrict__ Y_f16,
     int M, int N, int K) {
-    __shared__ __align__(16) uint16_t s_X[MT][16][256];
+    __shared__ __align__(16) uint16_t x_store[AsyncStage ? 2 : 1][MT][16][256];
 
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
@@ -1269,25 +1327,37 @@ ffn_down_mma_q45k_xor_kernel(
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) acc[mt][0] = acc[mt][1] = acc[mt][2] = acc[mt][3] = 0.0f;
 
+    if constexpr (AsyncStage) {
+        if (nb > 0) stage_half_x_async(x_store[0], Xf16, tid, M, m_tile_base, K, 0);
+    }
     for (int kb = 0; kb < nb; ++kb) {
-        const int k_base = kb * 256;
+        const AmperePingPong stage(kb, nb);
+        auto& s_X = x_store[AsyncStage ? stage.current : 0];
+        if constexpr (AsyncStage) {
+            // Wait + CTA barrier before recycling the previous K tile.
+            wait_half_x_async();
+            if (stage.has_next)
+                stage_half_x_async(x_store[stage.next], Xf16, tid, M, m_tile_base, K, kb+1);
+        } else {
+            const int k_base = kb * 256;
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-            const int m_base = m_tile_base + mt * 16;
-            const int m_rem  = (M > m_base) ? ((M - m_base < 16) ? (M - m_base) : 16) : 0;
+            for (int mt = 0; mt < MT; ++mt) {
+                const int m_base = m_tile_base + mt * 16;
+                const int m_rem  = (M > m_base) ? ((M - m_base < 16) ? (M - m_base) : 16) : 0;
 #pragma unroll
-            for (int it = 0; it < 4; ++it) {
-                const int idx = tid + it * 128;
-                const int r   = idx >> 5;
-                const int c8  = idx & 31;
-                uint4 v = {0u, 0u, 0u, 0u};
-                if (r < m_rem) {
-                    v = *reinterpret_cast<const uint4*>(Xf16 + static_cast<size_t>(m_base + r) * K + k_base + (c8 << 3));
+                for (int it = 0; it < 4; ++it) {
+                    const int idx = tid + it * 128;
+                    const int r   = idx >> 5;
+                    const int c8  = idx & 31;
+                    uint4 v = {0u, 0u, 0u, 0u};
+                    if (r < m_rem) {
+                        v = *reinterpret_cast<const uint4*>(Xf16 + static_cast<size_t>(m_base + r) * K + k_base + (c8 << 3));
+                    }
+                    *reinterpret_cast<uint4*>(&s_X[mt][r][(c8 ^ (r & 7)) << 3]) = v;
                 }
-                *reinterpret_cast<uint4*>(&s_X[mt][r][(c8 ^ (r & 7)) << 3]) = v;
             }
+            __syncthreads();
         }
-        __syncthreads();
 
         if (valid) {
             const uint8_t* tile = w_base + static_cast<size_t>(kb) * kTileBytes;
@@ -1358,7 +1428,7 @@ ffn_down_mma_q45k_xor_kernel(
                 }
             }
         }
-        if (kb + 1 < nb) __syncthreads();
+        if constexpr (!AsyncStage) { if (kb + 1 < nb) __syncthreads(); }
     }
 
     store_projection(acc, Y, Y_f16, M, N, m_tile_base);
@@ -1367,7 +1437,7 @@ ffn_down_mma_q45k_xor_kernel(
 // Q6_K Bank-Conflict-Free XOR Shared Memory + MT=1/2/4 Ampere FP16 MMA!
 // Replaces scalar ffn_gemm_q6k_raw_kernel for 25-50x faster M=16..64 Q6_K ffn_down on RTX 3060!
 // MT=1 can fit five blocks per SM on SM86. Bound the extra unpack temporaries.
-template <int MT>
+template <int MT, bool AsyncStage = false>
 __global__ void __launch_bounds__(128, MT == 1 ? 5 : (MT >= 4 ? 2 : 3))
 ffn_down_mma_q6k_xor_kernel(
     const uint8_t* __restrict__ W,
@@ -1375,7 +1445,7 @@ ffn_down_mma_q6k_xor_kernel(
     float* __restrict__ Y,
     uint16_t* __restrict__ Y_f16,
     int M, int N, int K) {
-    __shared__ __align__(16) uint16_t s_X[MT][16][256];
+    __shared__ __align__(16) uint16_t x_store[AsyncStage ? 2 : 1][MT][16][256];
 
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
@@ -1394,25 +1464,37 @@ ffn_down_mma_q6k_xor_kernel(
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) acc[mt][0] = acc[mt][1] = acc[mt][2] = acc[mt][3] = 0.0f;
 
+    if constexpr (AsyncStage) {
+        if (nb > 0) stage_half_x_async(x_store[0], Xf16, tid, M, m_tile_base, K, 0);
+    }
     for (int kb = 0; kb < nb; ++kb) {
-        const int k_base = kb * 256;
+        const AmperePingPong stage(kb, nb);
+        auto& s_X = x_store[AsyncStage ? stage.current : 0];
+        if constexpr (AsyncStage) {
+            // Wait + CTA barrier before recycling the previous K tile.
+            wait_half_x_async();
+            if (stage.has_next)
+                stage_half_x_async(x_store[stage.next], Xf16, tid, M, m_tile_base, K, kb+1);
+        } else {
+            const int k_base = kb * 256;
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-            const int m_base = m_tile_base + mt * 16;
-            const int m_rem  = (M > m_base) ? ((M - m_base < 16) ? (M - m_base) : 16) : 0;
+            for (int mt = 0; mt < MT; ++mt) {
+                const int m_base = m_tile_base + mt * 16;
+                const int m_rem  = (M > m_base) ? ((M - m_base < 16) ? (M - m_base) : 16) : 0;
 #pragma unroll
-            for (int it = 0; it < 4; ++it) {
-                const int idx = tid + it * 128;
-                const int r   = idx >> 5;
-                const int c8  = idx & 31;
-                uint4 v = {0u, 0u, 0u, 0u};
-                if (r < m_rem) {
-                    v = *reinterpret_cast<const uint4*>(Xf16 + static_cast<size_t>(m_base + r) * K + k_base + (c8 << 3));
+                for (int it = 0; it < 4; ++it) {
+                    const int idx = tid + it * 128;
+                    const int r   = idx >> 5;
+                    const int c8  = idx & 31;
+                    uint4 v = {0u, 0u, 0u, 0u};
+                    if (r < m_rem) {
+                        v = *reinterpret_cast<const uint4*>(Xf16 + static_cast<size_t>(m_base + r) * K + k_base + (c8 << 3));
+                    }
+                    *reinterpret_cast<uint4*>(&s_X[mt][r][(c8 ^ (r & 7)) << 3]) = v;
                 }
-                *reinterpret_cast<uint4*>(&s_X[mt][r][(c8 ^ (r & 7)) << 3]) = v;
             }
+            __syncthreads();
         }
-        __syncthreads();
 
         if (valid) {
             const uint8_t* tile = w_base + static_cast<size_t>(kb) * 1680ull;
@@ -1459,7 +1541,7 @@ ffn_down_mma_q6k_xor_kernel(
                 }
             }
         }
-        if (kb + 1 < nb) __syncthreads();
+        if constexpr (!AsyncStage) { if (kb + 1 < nb) __syncthreads(); }
     }
 
     store_projection(acc, Y, Y_f16, M, N, m_tile_base);
@@ -1762,7 +1844,7 @@ lm_head_reduce_argmax_kernel(
 // Single X staging shared by Gate and Up, zero d_g_f32/d_u_f32 global writes across all Q4_K/Q5_K combos!
 // The 32-row Q4/Q5 pair needs a five-block target to stay at 96 registers.
 // Applying that bound to Q5/Q5 instead spills both loads and stores on SM86.
-template <bool GateQ5, bool UpQ5, int MT>
+template <bool GateQ5, bool UpQ5, int MT, bool AsyncStage = false>
 __global__ void __launch_bounds__(128, MT >= 4 ? 2 : (MT == 2 && !GateQ5 && UpQ5 ? 5 : 4))
 ffn_gu_silu_mma_q45k_xor_kernel(
     const uint8_t* __restrict__ Wg,
@@ -1773,7 +1855,7 @@ ffn_gu_silu_mma_q45k_xor_kernel(
     float* __restrict__ out_sc,
     int M, int N, int K) {
     __shared__ __align__(16) union {
-        uint16_t X[MT][16][256];
+        uint16_t X[AsyncStage ? 2 : 1][MT][16][256];
         float out[MT][16][32];
     } sm;
 
@@ -1800,25 +1882,37 @@ ffn_gu_silu_mma_q45k_xor_kernel(
         au[mt][0] = au[mt][1] = au[mt][2] = au[mt][3] = 0.0f;
     }
 
+    if constexpr (AsyncStage) {
+        if (nb > 0) stage_half_x_async(sm.X[0], Xf16, tid, M, m_tile_base, K, 0);
+    }
     for (int kb = 0; kb < nb; ++kb) {
-        const int k_base = kb * 256;
+        const AmperePingPong stage(kb, nb);
+        auto& s_X = sm.X[AsyncStage ? stage.current : 0];
+        if constexpr (AsyncStage) {
+            // Wait + CTA barrier before recycling the previous K tile.
+            wait_half_x_async();
+            if (stage.has_next)
+                stage_half_x_async(sm.X[stage.next], Xf16, tid, M, m_tile_base, K, kb+1);
+        } else {
+            const int k_base = kb * 256;
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-            const int m_base = m_tile_base + mt * 16;
-            const int m_rem  = (M > m_base) ? ((M - m_base < 16) ? (M - m_base) : 16) : 0;
+            for (int mt = 0; mt < MT; ++mt) {
+                const int m_base = m_tile_base + mt * 16;
+                const int m_rem  = (M > m_base) ? ((M - m_base < 16) ? (M - m_base) : 16) : 0;
 #pragma unroll
-            for (int it = 0; it < 4; ++it) {
-                const int idx = tid + it * 128;
-                const int r   = idx >> 5;
-                const int c8  = idx & 31;
-                uint4 v = {0u, 0u, 0u, 0u};
-                if (r < m_rem) {
-                    v = *reinterpret_cast<const uint4*>(Xf16 + static_cast<size_t>(m_base + r) * K + k_base + (c8 << 3));
+                for (int it = 0; it < 4; ++it) {
+                    const int idx = tid + it * 128;
+                    const int r   = idx >> 5;
+                    const int c8  = idx & 31;
+                    uint4 v = {0u, 0u, 0u, 0u};
+                    if (r < m_rem) {
+                        v = *reinterpret_cast<const uint4*>(Xf16 + static_cast<size_t>(m_base + r) * K + k_base + (c8 << 3));
+                    }
+                    *reinterpret_cast<uint4*>(&s_X[mt][r][(c8 ^ (r & 7)) << 3]) = v;
                 }
-                *reinterpret_cast<uint4*>(&sm.X[mt][r][(c8 ^ (r & 7)) << 3]) = v;
             }
+            __syncthreads();
         }
-        __syncthreads();
 
         if (valid) {
             const uint8_t* tg = wg_base + static_cast<size_t>(kb) * kTileBytesG;
@@ -1875,10 +1969,10 @@ ffn_gu_silu_mma_q45k_xor_kernel(
                         const auto bu = mma_q45k<UpQ5>(qwu, hwu, pl0, dsu0, dmu0);
 #pragma unroll
                         for (int mt = 0; mt < MT; ++mt) {
-                            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sm.X[mt][g][((c8_0 ^ g) << 3) + k4 * 2]);
-                            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sm.X[mt][g + 8][((c8_0 ^ g) << 3) + k4 * 2]);
-                            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sm.X[mt][g][((c8_1 ^ g) << 3) + k4 * 2]);
-                            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sm.X[mt][g + 8][((c8_1 ^ g) << 3) + k4 * 2]);
+                            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_X[mt][g][((c8_0 ^ g) << 3) + k4 * 2]);
+                            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_X[mt][g + 8][((c8_0 ^ g) << 3) + k4 * 2]);
+                            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_X[mt][g][((c8_1 ^ g) << 3) + k4 * 2]);
+                            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_X[mt][g + 8][((c8_1 ^ g) << 3) + k4 * 2]);
                             mma_m16n8k16_f16(ag[mt][0], ag[mt][1], ag[mt][2], ag[mt][3], a0, a1, a2, a3, bg.x, bg.y, ag[mt][0], ag[mt][1], ag[mt][2], ag[mt][3]);
                             mma_m16n8k16_f16(au[mt][0], au[mt][1], au[mt][2], au[mt][3], a0, a1, a2, a3, bu.x, bu.y, au[mt][0], au[mt][1], au[mt][2], au[mt][3]);
                         }
@@ -1890,10 +1984,10 @@ ffn_gu_silu_mma_q45k_xor_kernel(
                         const auto bu = mma_q45k<UpQ5>(qwu, hwu, pl1, dsu1, dmu1);
 #pragma unroll
                         for (int mt = 0; mt < MT; ++mt) {
-                            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sm.X[mt][g][((c8_0 ^ g) << 3) + k4 * 2]);
-                            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sm.X[mt][g + 8][((c8_0 ^ g) << 3) + k4 * 2]);
-                            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sm.X[mt][g][((c8_1 ^ g) << 3) + k4 * 2]);
-                            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sm.X[mt][g + 8][((c8_1 ^ g) << 3) + k4 * 2]);
+                            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_X[mt][g][((c8_0 ^ g) << 3) + k4 * 2]);
+                            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_X[mt][g + 8][((c8_0 ^ g) << 3) + k4 * 2]);
+                            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_X[mt][g][((c8_1 ^ g) << 3) + k4 * 2]);
+                            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_X[mt][g + 8][((c8_1 ^ g) << 3) + k4 * 2]);
                             mma_m16n8k16_f16(ag[mt][0], ag[mt][1], ag[mt][2], ag[mt][3], a0, a1, a2, a3, bg.x, bg.y, ag[mt][0], ag[mt][1], ag[mt][2], ag[mt][3]);
                             mma_m16n8k16_f16(au[mt][0], au[mt][1], au[mt][2], au[mt][3], a0, a1, a2, a3, bu.x, bu.y, au[mt][0], au[mt][1], au[mt][2], au[mt][3]);
                         }
@@ -1901,7 +1995,7 @@ ffn_gu_silu_mma_q45k_xor_kernel(
                 }
             }
         }
-        if (kb + 1 < nb) __syncthreads();
+        if constexpr (!AsyncStage) { if (kb + 1 < nb) __syncthreads(); }
     }
 
     store_silu_product(ag, au, sm.out, out_f16, out_i8, out_sc, M, N, m_tile_base);
@@ -1961,6 +2055,8 @@ struct CudaFfnEngine::Impl {
     int32_t  max_batch{64};
     bool     use_fp16_d2h{false};
     bool     initialized{false};
+    bool     fuse_mixed_m1{false};
+    bool     cp_async_mt1{false};
 
     uint64_t vram_used{0};
     double   repack_ms{0.0};
@@ -2032,14 +2128,35 @@ struct CudaFfnEngine::Impl {
                 lv.d_down, d_h_i8, d_h_sc, dy, dy16, M, H, I_nv);
         } else if (lv.qt_down == kGgmlQ4K) {
             const dim3 grid(static_cast<uint32_t>(H / 32), gy);
+            if constexpr (MT == 1) {
+                if (cp_async_mt1) {
+                ffn_down_mma_q45k_xor_kernel<false, MT, true><<<grid, 128, 0, st>>>(
+                lv.d_down, d_h_f16, dy, dy16, M, H, I_nv);
+                    return;
+                }
+            }
             ffn_down_mma_q45k_xor_kernel<false, MT><<<grid, 128, 0, st>>>(
                 lv.d_down, d_h_f16, dy, dy16, M, H, I_nv);
         } else if (lv.qt_down == kGgmlQ5K) {
             const dim3 grid(static_cast<uint32_t>(H / 32), gy);
+            if constexpr (MT == 1) {
+                if (cp_async_mt1) {
+                ffn_down_mma_q45k_xor_kernel<true, MT, true><<<grid, 128, 0, st>>>(
+                lv.d_down, d_h_f16, dy, dy16, M, H, I_nv);
+                    return;
+                }
+            }
             ffn_down_mma_q45k_xor_kernel<true, MT><<<grid, 128, 0, st>>>(
                 lv.d_down, d_h_f16, dy, dy16, M, H, I_nv);
         } else {
             const dim3 grid(static_cast<uint32_t>(H / 32), gy);
+            if constexpr (MT == 1) {
+                if (cp_async_mt1) {
+                ffn_down_mma_q6k_xor_kernel<MT, true><<<grid, 128, 0, st>>>(
+                lv.d_down, d_h_f16, dy, dy16, M, H, I_nv);
+                    return;
+                }
+            }
             ffn_down_mma_q6k_xor_kernel<MT><<<grid, 128, 0, st>>>(
                 lv.d_down, d_h_f16, dy, dy16, M, H, I_nv);
         }
@@ -2109,25 +2226,44 @@ struct CudaFfnEngine::Impl {
         const uint32_t gy = static_cast<uint32_t>((M + 16 * MT - 1) / (16 * MT));
         const dim3 grid(gx, gy);
         const uint16_t* xf16 = d_x_f16[slot];
-        if (lv.qt_gate == kGgmlQ4K && lv.qt_up == kGgmlQ4K) {
-            ffn_gu_silu_mma_q45k_xor_kernel<false, false, MT><<<grid, 128, 0, st>>>(
+        auto launch = [&](auto gate, auto up) {
+            constexpr bool G = decltype(gate)::value, U = decltype(up)::value;
+            if constexpr (MT == 1) {
+                if (cp_async_mt1) {
+                    ffn_gu_silu_mma_q45k_xor_kernel<G, U, MT, true><<<grid, 128, 0, st>>>(
+                        lv.d_gate, lv.d_up, xf16, h_f16_out, h_i8_out, h_sc_out, M, I_nv, H);
+                    return;
+                }
+            }
+            ffn_gu_silu_mma_q45k_xor_kernel<G, U, MT><<<grid, 128, 0, st>>>(
                 lv.d_gate, lv.d_up, xf16, h_f16_out, h_i8_out, h_sc_out, M, I_nv, H);
-        } else if (lv.qt_gate == kGgmlQ5K && lv.qt_up == kGgmlQ5K) {
-            ffn_gu_silu_mma_q45k_xor_kernel<true, true, MT><<<grid, 128, 0, st>>>(
-                lv.d_gate, lv.d_up, xf16, h_f16_out, h_i8_out, h_sc_out, M, I_nv, H);
-        } else if (lv.qt_gate == kGgmlQ4K && lv.qt_up == kGgmlQ5K) {
-            ffn_gu_silu_mma_q45k_xor_kernel<false, true, MT><<<grid, 128, 0, st>>>(
-                lv.d_gate, lv.d_up, xf16, h_f16_out, h_i8_out, h_sc_out, M, I_nv, H);
-        } else {
-            ffn_gu_silu_mma_q45k_xor_kernel<true, false, MT><<<grid, 128, 0, st>>>(
-                lv.d_gate, lv.d_up, xf16, h_f16_out, h_i8_out, h_sc_out, M, I_nv, H);
-        }
+        };
+        if (lv.qt_gate == kGgmlQ4K && lv.qt_up == kGgmlQ4K) launch(std::false_type{}, std::false_type{});
+        else if (lv.qt_gate == kGgmlQ5K && lv.qt_up == kGgmlQ5K) launch(std::true_type{}, std::true_type{});
+        else if (lv.qt_gate == kGgmlQ4K && lv.qt_up == kGgmlQ5K) launch(std::false_type{}, std::true_type{});
+        else launch(std::true_type{}, std::false_type{});
     }
 
     template <int MT>
     void launch_proj_mt(uint8_t* w, uint32_t qt, float* y, int32_t M, int slot, cudaStream_t st) {
         const uint32_t gy = static_cast<uint32_t>((M + 16 * MT - 1) / (16 * MT));
         const dim3 grid(static_cast<uint32_t>((I_nv + 31) / 32), gy);
+        if constexpr (MT == 1) {
+            if (cp_async_mt1) {
+                if (qt == kGgmlQ4K) {
+                    ffn_down_mma_q45k_xor_kernel<false, MT, true><<<grid, 128, 0, st>>>(w, d_x_f16[slot], y, nullptr, M, I_nv, H);
+                    return;
+                }
+                if (qt == kGgmlQ5K) {
+                    ffn_down_mma_q45k_xor_kernel<true, MT, true><<<grid, 128, 0, st>>>(w, d_x_f16[slot], y, nullptr, M, I_nv, H);
+                    return;
+                }
+                if (qt == kGgmlQ6K) {
+                    ffn_down_mma_q6k_xor_kernel<MT, true><<<grid, 128, 0, st>>>(w, d_x_f16[slot], y, nullptr, M, I_nv, H);
+                    return;
+                }
+            }
+        }
         if (qt == kGgmlIq3Xxs) ffn_down_mma_iq3_xor_kernel<kGgmlIq3Xxs, MT><<<grid, 128, 0, st>>>(w, d_x_i8[slot], device_scales(slot, M), y, nullptr, M, I_nv, H);
         else if (qt == kGgmlIq3S) ffn_down_mma_iq3_xor_kernel<kGgmlIq3S, MT><<<grid, 128, 0, st>>>(w, d_x_i8[slot], device_scales(slot, M), y, nullptr, M, I_nv, H);
         else if (qt == kGgmlQ4K) ffn_down_mma_q45k_xor_kernel<false, MT><<<grid, 128, 0, st>>>(w, d_x_f16[slot], y, nullptr, M, I_nv, H);
@@ -2186,8 +2322,21 @@ struct CudaFfnEngine::Impl {
         if (gate.family == ffn_quant::Family::q45 && up.family == ffn_quant::Family::q45) {
             if (M == 1 && lv.qt_gate == kGgmlQ4K && lv.qt_up == kGgmlQ4K) {
                 const uint32_t gx = static_cast<uint32_t>((I_nv + 31) / 32);
-                ffn_gu_silu_m1_q4k_kernel<<<gx, 128, 0, st>>>(
+                ffn_gu_silu_m1_q4k_kernel<false, false><<<gx, 128, 0, st>>>(
                     lv.d_gate, lv.d_up, d_x_f16[slot], h_f16_out, h_i8_out, h_sc_out, I_nv, H);
+                return;
+            }
+            if (ampere_fuse_mixed_m1(fuse_mixed_m1, M, lv.qt_gate, lv.qt_up)) {
+                const uint32_t gx = static_cast<uint32_t>((I_nv + 31) / 32);
+                if (lv.qt_gate == kGgmlQ5K && lv.qt_up == kGgmlQ5K)
+                    ffn_gu_silu_m1_q4k_kernel<true, true><<<gx, 128, 0, st>>>(
+                        lv.d_gate, lv.d_up, d_x_f16[slot], h_f16_out, h_i8_out, h_sc_out, I_nv, H);
+                else if (lv.qt_gate == kGgmlQ5K)
+                    ffn_gu_silu_m1_q4k_kernel<true, false><<<gx, 128, 0, st>>>(
+                        lv.d_gate, lv.d_up, d_x_f16[slot], h_f16_out, h_i8_out, h_sc_out, I_nv, H);
+                else
+                    ffn_gu_silu_m1_q4k_kernel<false, true><<<gx, 128, 0, st>>>(
+                        lv.d_gate, lv.d_up, d_x_f16[slot], h_f16_out, h_i8_out, h_sc_out, I_nv, H);
                 return;
             }
             if (M > 1) {
@@ -2390,6 +2539,8 @@ bool CudaFfnEngine::init(int device_index, uint32_t num_layers, int32_t H, int32
     d.I_nv         = I_nv;
     d.max_batch    = max_batch;
     d.use_fp16_d2h = use_fp16_d2h;
+    d.fuse_mixed_m1 = ampere_opt_in(std::getenv("STRATA_CUDA_SM86_FUSE_Q45_M1"));
+    d.cp_async_mt1 = ampere_opt_in(std::getenv("STRATA_CUDA_SM86_CP_ASYNC_MT1"));
     d.layers.assign(num_layers, Impl::LayerDev{});
 
     auto check = [&](cudaError_t e, const char* what) -> bool {

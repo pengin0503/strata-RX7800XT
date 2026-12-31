@@ -11,6 +11,8 @@
 #include "kfd_model_contract.hpp"
 #include "kfd_hetero_2gpu.hpp"
 #include "cuda_ffn_relay.hpp"
+#include "strata/ngram/cuda_ple_compact.hpp"
+#include "strata/core/cuda_dflash2_packet.hpp"
 #include "kfd_sdma_pipeline.hpp"
 #include "pm4_ib_engine.hpp"
 #include "sdma_v6_engine.hpp"
@@ -783,6 +785,83 @@ static void test_mma_outputs() {
             KFD_CHECK(tile[r][MmaOutput::shared_column(r, c)] == r * 32 + c + 1);
 }
 
+static void test_ampere_stage_contract() {
+    using namespace cuda_ffn;
+    KFD_CHECK(!ampere_opt_in(nullptr) && !ampere_opt_in("0") && !ampere_opt_in("10"));
+    KFD_CHECK(ampere_opt_in("1"));
+    for (int M=1; M<=16; ++M) {
+        int visited[16][32]{};
+        for (int tid=0; tid<128; ++tid) for (int it=0; it<4; ++it) {
+            const AmpereStageAddress a(tid,it);
+            KFD_CHECK(a.row<16 && a.column<32 && a.shared_column<32);
+            KFD_CHECK(a.live_bytes(M)==(a.row<M ? 16 : 0));
+            KFD_CHECK((a.shared_column^(a.row&7))==a.column);
+            ++visited[a.row][a.shared_column];
+        }
+        for (auto& row:visited) for (auto c:row) KFD_CHECK(c==1);
+    }
+    for (int blocks=1; blocks<=128; ++blocks) {
+        int occupied[2]{0,-1};
+        for (int k=0; k<blocks; ++k) {
+            const auto st=AmperePingPong(k,blocks);
+            KFD_CHECK(occupied[st.current]==k);
+            if (st.has_next) { KFD_CHECK(st.next!=st.current); occupied[st.next]=k+1; }
+        }
+    }
+    KFD_CHECK(!ampere_fuse_mixed_m1(false,1,kGgmlQ4K,kGgmlQ5K));
+    KFD_CHECK(!ampere_fuse_mixed_m1(true,2,kGgmlQ4K,kGgmlQ5K));
+    KFD_CHECK(!ampere_fuse_mixed_m1(true,1,kGgmlIq3S,kGgmlQ5K));
+    KFD_CHECK(ampere_fuse_mixed_m1(true,1,kGgmlQ4K,kGgmlQ5K));
+    KFD_CHECK(ampere_fuse_mixed_m1(true,1,kGgmlQ5K,kGgmlQ4K));
+    KFD_CHECK(ampere_fuse_mixed_m1(true,1,kGgmlQ5K,kGgmlQ5K));
+}
+static void test_cuda_ple_compact() {
+    using namespace strata::ngram;
+    constexpr size_t n = 128;
+    uint32_t ids[n]{}, selected[n]{}, positions[n]{}, output[n]{};
+    for (uint32_t limit=0; limit<=66; ++limit) {
+        for (size_t i=0; i<n; ++i) { ids[i]=static_cast<uint32_t>((i*37)%67); output[i]=UINT32_MAX; }
+        const auto count=compact_cuda_ple_rows(ids,n,limit,selected,positions);
+        size_t expect=0;
+        for (size_t i=0; i<n; ++i) if (ids[i]<limit) {
+            KFD_CHECK(selected[expect]==ids[i] && positions[expect]==i);
+            ++expect;
+        }
+        KFD_CHECK(count==expect);
+        scatter_cuda_ple_runs(positions,count,[&](size_t src,size_t dst,size_t len) {
+            for (size_t j=0;j<len;++j) output[dst+j]=selected[src+j];
+        });
+        for (size_t i=0;i<n;++i) KFD_CHECK(output[i]==(ids[i]<limit?ids[i]:UINT32_MAX));
+    }
+    uint8_t zero[90]{};
+    cuda_ple_zero_raw(zero,90,STRATA_PLE_CUDA_FMT_IQ4_NL);
+    for (size_t i=0;i<90;++i) KFD_CHECK(zero[i]==(i%18<2?0:0x88));
+    cuda_ple_zero_raw(zero,90,STRATA_PLE_CUDA_FMT_Q8_0);
+    for (auto b:zero) KFD_CHECK(b==0);
+}
+
+static void test_df2_relay_packet() {
+    using strata::core::Df2RelayPacket;
+    constexpr auto p = Df2RelayPacket::compute(2048,5,8);
+    static_assert(p.anchor_offset==128 && p.taps_offset==8320 && p.row_bytes==40960);
+    static_assert(p.live_bytes(1)==49280 && p.live_bytes(8)==p.capacity);
+    static_assert(!p.live_bytes(0) && !p.live_bytes(9));
+    static_assert(!Df2RelayPacket::compute(SIZE_MAX,5,8).capacity);
+    for (size_t hidden: {128u,2048u,4096u,6656u})
+        for (size_t taps=1;taps<=16;++taps) {
+            const auto shape=Df2RelayPacket::compute(hidden,taps,8);
+            std::vector<uint8_t> host(shape.capacity), gpu(shape.capacity,0xFF);
+            for (size_t i=0;i<host.size();++i) host[i]=static_cast<uint8_t>(i*13);
+            for (size_t rows=1;rows<=8;++rows) {
+                std::fill(gpu.begin(),gpu.end(),0xFF);
+                std::memcpy(gpu.data(),host.data(),shape.live_bytes(rows));
+                KFD_CHECK(std::memcmp(gpu.data()+shape.anchor_offset,host.data()+shape.anchor_offset,hidden*4)==0);
+                KFD_CHECK(std::memcmp(gpu.data()+shape.taps_offset,host.data()+shape.taps_offset,rows*shape.row_bytes)==0);
+                for(size_t i=shape.live_bytes(rows);i<gpu.size();++i) KFD_CHECK(gpu[i]==0xFF);
+            }
+        }
+}
+
 static void test_hetero_repack_budget() {
     using namespace cuda_ffn;
     DeviceInfo small{}, large{}, incompatible{};
@@ -1011,6 +1090,9 @@ int main() {
     test_static_kernargs();
     test_mma_outputs();
     test_split_upload();
+    test_ampere_stage_contract();
+    test_cuda_ple_compact();
+    test_df2_relay_packet();
     test_hetero_repack_budget();
     test_hetero_relay();
     test_board_vram_budget();

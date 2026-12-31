@@ -11,6 +11,7 @@
 // + Tensor Core attention + coalesced sm_86 Q6_K draft LM-head.
 
 #include "strata/core/cuda_dflash2_sm86.h"
+#include "strata/core/cuda_dflash2_packet.hpp"
 #include "strata/kernels/dflash2.hpp"
 
 #include <cuda_bf16.h>
@@ -867,6 +868,14 @@ struct CudaDf2Engine {
     cudaEvent_t ev_ctx[kMaxLayers] = {};
     cudaEvent_t ev_hs[2] = {};
 
+    // Owning bases for optional exact coalesced DMA.
+    strata::core::Df2RelayPacket relay_layout{};
+    uint8_t* d_relay_in = nullptr;
+    uint8_t* h_relay_in = nullptr;
+    uint8_t* d_relay_out = nullptr;
+    uint8_t* h_relay_out = nullptr;
+    bool packed_relay = false;
+
     // Device workspaces
     int32_t* d_meta = nullptr;
     float* d_taps = nullptr;          // [kRows][n_taps * N]
@@ -1061,14 +1070,30 @@ struct CudaDf2Engine {
         strata::kernels::df2_gemm(dm, 3, xq_p, xd_p, a.cols, ncols, s);
     }
 
+    bool copy_draft_inputs(int n_new) const {
+        if (packed_relay) {
+            const size_t bytes = relay_layout.live_bytes(n_new);
+            return bytes && cudaMemcpyAsync(d_relay_in, h_relay_in, bytes,
+                cudaMemcpyHostToDevice, cs) == cudaSuccess;
+        }
+        return cudaMemcpyAsync(d_meta, h_meta_pin, 32*sizeof(int32_t), cudaMemcpyHostToDevice, cs) == cudaSuccess &&
+               cudaMemcpyAsync(d_taps, h_taps_pin, (size_t)n_new*taps.size()*N*sizeof(float), cudaMemcpyHostToDevice, cs) == cudaSuccess &&
+               cudaMemcpyAsync(d_anchor_emb, h_emb_pin, (size_t)N*sizeof(float), cudaMemcpyHostToDevice, cs) == cudaSuccess;
+    }
+    bool copy_draft_outputs() const {
+        if (packed_relay)
+            return cudaMemcpyAsync(h_relay_out, d_relay_out, kDrafts*(sizeof(int32_t)+sizeof(float)),
+                cudaMemcpyDeviceToHost, cs) == cudaSuccess;
+        return cudaMemcpyAsync(h_out_tok_pin, d_out_tok, (size_t)kDrafts*sizeof(int32_t), cudaMemcpyDeviceToHost, cs) == cudaSuccess &&
+               cudaMemcpyAsync(h_out_prob_pin, d_out_prob, (size_t)kDrafts*sizeof(float), cudaMemcpyDeviceToHost, cs) == cudaSuccess;
+    }
+
     bool record_draft_pipeline(int n_new, bool use_fork, std::string& err) {
         using namespace strata::kernels;
         const size_t tap_n = taps.size() * (size_t)N;
 
         // 1. DMA metadata + taps + anchor embedding into device memory
-        if (cudaMemcpyAsync(d_meta, h_meta_pin, 32 * sizeof(int32_t), cudaMemcpyHostToDevice, cs) != cudaSuccess ||
-            cudaMemcpyAsync(d_taps, h_taps_pin, (size_t)n_new * tap_n * sizeof(float), cudaMemcpyHostToDevice, cs) != cudaSuccess ||
-            cudaMemcpyAsync(d_anchor_emb, h_emb_pin, (size_t)N * sizeof(float), cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+        if (!copy_draft_inputs(n_new)) {
             err = "cuda_df2: H2D staging DMA failed";
             return false;
         }
@@ -1170,8 +1195,7 @@ struct CudaDf2Engine {
         }
 
         // 6. D2H small outputs (ndraft ints + ndraft floats)
-        if (cudaMemcpyAsync(h_out_tok_pin, d_out_tok, (size_t)kDrafts * sizeof(int32_t), cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
-            cudaMemcpyAsync(h_out_prob_pin, d_out_prob, (size_t)kDrafts * sizeof(float), cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
+        if (!copy_draft_outputs()) {
             err = "cuda_df2: D2H output DMA failed";
             return false;
         }
@@ -1263,9 +1287,12 @@ void cleanup_engine(CudaDf2Engine* eng) {
     eng->destroy_graphs();
 
     dev_free(eng->blob);
-    dev_free(eng->d_meta);
-    dev_free(eng->d_taps);
-    dev_free(eng->d_anchor_emb);
+    if (eng->packed_relay) dev_free(eng->d_relay_in);
+    else {
+        dev_free(eng->d_meta);
+        dev_free(eng->d_taps);
+        dev_free(eng->d_anchor_emb);
+    }
     dev_free(eng->d_mask_emb);
     dev_free(eng->xq);
     dev_free(eng->xqp);
@@ -1295,8 +1322,8 @@ void cleanup_engine(CudaDf2Engine* eng) {
     dev_free(eng->toptok);
     dev_free(eng->hsel);
     dev_free(eng->topscratch);
-    dev_free(eng->d_out_tok);
-    dev_free(eng->d_out_prob);
+    if (eng->packed_relay) dev_free(eng->d_relay_out);
+    else { dev_free(eng->d_out_tok); dev_free(eng->d_out_prob); }
     dev_free(eng->tag);
     for (int l = 0; l < kMaxLayers; ++l) {
         dev_free(eng->kring[l]);
@@ -1324,11 +1351,16 @@ void cleanup_engine(CudaDf2Engine* eng) {
     dev_free(eng->d_hs2_top_ids);
     dev_free(eng->d_hs2_top_scores);
 
-    host_free(eng->h_meta_pin);
-    host_free(eng->h_taps_pin);
-    host_free(eng->h_emb_pin);
-    host_free(eng->h_out_tok_pin);
-    host_free(eng->h_out_prob_pin);
+    if (eng->packed_relay) {
+        host_free(eng->h_relay_in);
+        host_free(eng->h_relay_out);
+    } else {
+        host_free(eng->h_meta_pin);
+        host_free(eng->h_taps_pin);
+        host_free(eng->h_emb_pin);
+        host_free(eng->h_out_tok_pin);
+        host_free(eng->h_out_prob_pin);
+    }
 
     if (eng->ev_fork) (void)cudaEventDestroy(eng->ev_fork);
     if (eng->ev_join) (void)cudaEventDestroy(eng->ev_join);
@@ -1579,10 +1611,30 @@ void* strata_df2_cuda_open(
     const size_t xp_bytes = (size_t)5 * N * 8 + 4096;
     const size_t xd_elems = (size_t)5 * (N / 32) * 8 + 64;
 
-    bool ok_alloc =
-        dev_alloc(&eng->d_meta, 32, eng->vram_bytes) &&
-        dev_alloc(&eng->d_taps, (size_t)kRows * tap_n, eng->vram_bytes) &&
-        dev_alloc(&eng->d_anchor_emb, N, eng->vram_bytes) &&
+    const char* packet_flag = std::getenv("STRATA_CUDA_SM86_DF2_PACKET");
+    eng->packed_relay = packet_flag && std::strcmp(packet_flag, "1") == 0;
+    bool relay_device_ok = false;
+    if (eng->packed_relay) {
+        eng->relay_layout = strata::core::Df2RelayPacket::compute(N, eng->taps.size(), kRows);
+        relay_device_ok = eng->relay_layout.capacity &&
+            dev_alloc(&eng->d_relay_in, eng->relay_layout.capacity, eng->vram_bytes) &&
+            dev_alloc(&eng->d_relay_out, kDrafts*(sizeof(int32_t)+sizeof(float)), eng->vram_bytes);
+        if (relay_device_ok) {
+            eng->d_meta = reinterpret_cast<int32_t*>(eng->d_relay_in);
+            eng->d_anchor_emb = reinterpret_cast<float*>(eng->d_relay_in + eng->relay_layout.anchor_offset);
+            eng->d_taps = reinterpret_cast<float*>(eng->d_relay_in + eng->relay_layout.taps_offset);
+            eng->d_out_tok = reinterpret_cast<int32_t*>(eng->d_relay_out);
+            eng->d_out_prob = reinterpret_cast<float*>(eng->d_relay_out + kDrafts*sizeof(int32_t));
+        }
+    } else {
+        relay_device_ok =
+            dev_alloc(&eng->d_meta, 32, eng->vram_bytes) &&
+            dev_alloc(&eng->d_taps, (size_t)kRows * tap_n, eng->vram_bytes) &&
+            dev_alloc(&eng->d_anchor_emb, N, eng->vram_bytes) &&
+            dev_alloc(&eng->d_out_tok, 16, eng->vram_bytes) &&
+            dev_alloc(&eng->d_out_prob, 16, eng->vram_bytes);
+    }
+    bool ok_alloc = relay_device_ok &&
         dev_alloc(&eng->d_mask_emb, N, eng->vram_bytes) &&
         dev_alloc(&eng->xq, (size_t)kDrafts * (N / 32) + 64, eng->vram_bytes) &&
         dev_alloc(&eng->xqp, xp_bytes, eng->vram_bytes) &&
@@ -1612,8 +1664,6 @@ void* strata_df2_cuda_open(
         dev_alloc(&eng->toptok, (size_t)kDrafts * 16, eng->vram_bytes) &&
         dev_alloc(&eng->hsel, (size_t)kDrafts * (size_t)eng->rank, eng->vram_bytes) &&
         dev_alloc(&eng->topscratch, (size_t)kDrafts * strata::kernels::kDf2TopBlocks * strata::kernels::kDf2TopK * 2, eng->vram_bytes) &&
-        dev_alloc(&eng->d_out_tok, 16, eng->vram_bytes) &&
-        dev_alloc(&eng->d_out_prob, 16, eng->vram_bytes) &&
         dev_alloc(&eng->tag, (size_t)kRing, eng->vram_bytes);
 
     for (int l = 0; l < eng->L && ok_alloc; ++l) {
@@ -1635,12 +1685,27 @@ void* strata_df2_cuda_open(
         dev_alloc(&eng->d_ctx_rt, (size_t)kCtxBatchRows * 128, eng->vram_bytes);
 
     // Strictly cudaHostAlloc pinned staging (ZERO cudaHostRegisterMapped!)
-    const bool ok_pin =
-        cudaHostAlloc((void**)&eng->h_meta_pin, 32 * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess &&
-        cudaHostAlloc((void**)&eng->h_taps_pin, (size_t)kRows * tap_n * sizeof(float), cudaHostAllocDefault) == cudaSuccess &&
-        cudaHostAlloc((void**)&eng->h_emb_pin, N * sizeof(float), cudaHostAllocDefault) == cudaSuccess &&
-        cudaHostAlloc((void**)&eng->h_out_tok_pin, 16 * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess &&
-        cudaHostAlloc((void**)&eng->h_out_prob_pin, 16 * sizeof(float), cudaHostAllocDefault) == cudaSuccess &&
+    bool relay_host_ok = false;
+    if (eng->packed_relay) {
+        relay_host_ok = ok_alloc &&
+            cudaHostAlloc((void**)&eng->h_relay_in, eng->relay_layout.capacity, cudaHostAllocDefault) == cudaSuccess &&
+            cudaHostAlloc((void**)&eng->h_relay_out, kDrafts*(sizeof(int32_t)+sizeof(float)), cudaHostAllocDefault) == cudaSuccess;
+        if (relay_host_ok) {
+            std::memset(eng->h_relay_in, 0, eng->relay_layout.capacity);
+            eng->h_meta_pin = reinterpret_cast<int32_t*>(eng->h_relay_in);
+            eng->h_emb_pin = reinterpret_cast<float*>(eng->h_relay_in + eng->relay_layout.anchor_offset);
+            eng->h_taps_pin = reinterpret_cast<float*>(eng->h_relay_in + eng->relay_layout.taps_offset);
+            eng->h_out_tok_pin = reinterpret_cast<int32_t*>(eng->h_relay_out);
+            eng->h_out_prob_pin = reinterpret_cast<float*>(eng->h_relay_out + kDrafts*sizeof(int32_t));
+        }
+    } else {
+        relay_host_ok = cudaHostAlloc((void**)&eng->h_meta_pin, 32 * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess &&
+            cudaHostAlloc((void**)&eng->h_taps_pin, (size_t)kRows * tap_n * sizeof(float), cudaHostAllocDefault) == cudaSuccess &&
+            cudaHostAlloc((void**)&eng->h_emb_pin, N * sizeof(float), cudaHostAllocDefault) == cudaSuccess &&
+            cudaHostAlloc((void**)&eng->h_out_tok_pin, 16 * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess &&
+            cudaHostAlloc((void**)&eng->h_out_prob_pin, 16 * sizeof(float), cudaHostAllocDefault) == cudaSuccess;
+    }
+    const bool ok_pin = relay_host_ok &&
         cudaHostAlloc((void**)&eng->h_ctx_taps_pin[0], ctx_tap_elems * sizeof(float), cudaHostAllocDefault) == cudaSuccess &&
         cudaHostAlloc((void**)&eng->h_ctx_taps_pin[1], ctx_tap_elems * sizeof(float), cudaHostAllocDefault) == cudaSuccess;
 
@@ -2307,9 +2372,11 @@ int strata_df2_cuda_profile_breakdown(
         std::memcpy(eng->h_emb_pin, anchor_emb_f32, (size_t)eng->N * sizeof(float));
 
         cudaEventRecord(ev[0], eng->cs);
-        cudaMemcpyAsync(eng->d_meta, eng->h_meta_pin, 32 * sizeof(int32_t), cudaMemcpyHostToDevice, eng->cs);
-        cudaMemcpyAsync(eng->d_taps, eng->h_taps_pin, (size_t)n_new * tap_n * sizeof(float), cudaMemcpyHostToDevice, eng->cs);
-        cudaMemcpyAsync(eng->d_anchor_emb, eng->h_emb_pin, (size_t)eng->N * sizeof(float), cudaMemcpyHostToDevice, eng->cs);
+        if (!eng->copy_draft_inputs(n_new)) {
+            (void)cudaStreamSynchronize(eng->cs);
+            for (int j=0; j<9; ++j) cudaEventDestroy(ev[j]);
+            return 0;
+        }
         cudaEventRecord(ev[1], eng->cs);
 
         df2_rope_table_inv(eng->d_meta, 16, eng->rope_inv, eng->rt_ctx, eng->cs);
@@ -2373,8 +2440,11 @@ int strata_df2_cuda_profile_breakdown(
                    eng->d_meta + 16, eng->d_out_tok, eng->d_out_prob, eng->cs, eng->pred_q4);
         cudaEventRecord(ev[7], eng->cs);
 
-        cudaMemcpyAsync(eng->h_out_tok_pin, eng->d_out_tok, (size_t)kDrafts * sizeof(int32_t), cudaMemcpyDeviceToHost, eng->cs);
-        cudaMemcpyAsync(eng->h_out_prob_pin, eng->d_out_prob, (size_t)kDrafts * sizeof(float), cudaMemcpyDeviceToHost, eng->cs);
+        if (!eng->copy_draft_outputs()) {
+            (void)cudaStreamSynchronize(eng->cs);
+            for (int j=0; j<9; ++j) cudaEventDestroy(ev[j]);
+            return 0;
+        }
         cudaEventRecord(ev[8], eng->cs);
         cudaStreamSynchronize(eng->cs);
 

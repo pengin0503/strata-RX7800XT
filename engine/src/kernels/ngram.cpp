@@ -1046,11 +1046,18 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         const uint64_t n_rows = impl_->n_rows;
         impl_->path = gguf_path;
         impl_->table_offset = table_offset;
+        impl_->diagnostic_source_fd = impl_->file->duplicate_readonly_fd();
+        if (impl_->diagnostic_source_fd < 0) {
+            err = "PLE: could not retain validated CUDA source descriptor";
+            close();
+            return false;
+        }
+        const std::string cuda_source = "/proc/self/fd/" + std::to_string(impl_->diagnostic_source_fd);
         delete impl_->file;
         impl_->file = nullptr;
 
         char cerr[256] = {};
-        impl_->cuda_handle = fn_open(static_cast<int32_t>(dev_idx), gguf_path.c_str(), table_offset, n_rows,
+        impl_->cuda_handle = fn_open(static_cast<int32_t>(dev_idx), cuda_source.c_str(), table_offset, n_rows,
                                      static_cast<uint32_t>(PLE_HEAD_DIM), impl_->rb, cfmt,
                                      reserve_mib << 20, cerr, sizeof(cerr));
         if (!impl_->cuda_handle) {
@@ -1059,18 +1066,27 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             return false;
         }
         impl_->n_rows  = n_rows;
-        impl_->locked  = true;
         impl_->faulted = true;
         impl_->mode    = io.mode;
         StrataPleCudaStats st{};
         impl_->cuda_get_stats(impl_->cuda_handle, &st);
+        // An older explicitly selected .so might ignore the strict flag.
+        // Require a positive receipt of the RAM lock, not just a request.
+        const auto fn_locked = reinterpret_cast<decltype(&strata_ple_cuda_host_locked)>(
+            ::dlsym(dl, "strata_ple_cuda_host_locked"));
+        impl_->locked = st.host_bytes == 0 || (fn_locked && fn_locked(impl_->cuda_handle));
+        if (strict && !impl_->locked) {
+            err = "PLE: strict zero-SSD CUDA host tier lacks a verified RAM lock";
+            close();
+            return false;
+        }
         std::fprintf(stderr,
-                     "strata: PLE CUDA VRAM active [%s] fmt=%s rows=%llu -> VRAM=%.2f MiB (%.1f%%) + RAM=%.2f MiB | upload=%.1f ms (0 B SSD)\n",
+                     "strata: PLE CUDA VRAM active [%s] fmt=%s rows=%llu -> VRAM=%.2f MiB (%.1f%%) + RAM=%.2f MiB | upload=%.1f ms (host tier %s)\n",
                      st.device_name, fmt->name, (unsigned long long) st.total_rows,
                      (double) st.vram_bytes / (1024.0 * 1024.0),
                      100.0 * (double) st.vram_rows / (double) st.total_rows,
                      (double) st.host_bytes / (1024.0 * 1024.0),
-                     st.upload_ms);
+                     st.upload_ms, impl_->locked ? "locked or absent" : "pageable");
         return true;
     }
 #endif

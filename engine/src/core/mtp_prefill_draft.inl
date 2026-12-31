@@ -13,30 +13,6 @@ struct ScopedMtpEager {
     ~ScopedMtpEager() { g_mtp_eager_run = prev; }
 };
 
-bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char* what, std::string& err) {
-    cudaGraph_t graph = nullptr;
-    const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
-    if (!ok) {
-        if (graph) cudaGraphDestroy(graph);
-        return false;
-    }
-    cudaGraphExec_t got = nullptr;   // (a failed instantiate leaves nothing in the member)
-    const cudaError_t ie = ce != cudaSuccess ? ce : cudaGraphInstantiate(&got, graph, 0);
-    if (ie != cudaSuccess) {
-        if (graph) cudaGraphDestroy(graph);
-        err = std::string("mtp: ") + what + " capture: " + cudaGetErrorString(ie);   // the status that failed
-        return false;
-    }
-    if (exec) cudaGraphExecDestroy(exec);
-    exec = got;
-    mtp_list_nodes(graph, what);
-    cudaGraphDestroy(graph);
-    // an explicit upload: the first launch's implicit one blocked behind a device-side spin (verify.cpp); only a warm-up,
-    // so a failure (no VRAM left) is cleared and the first launch uploads it
-    if (cudaGraphUpload(exec, cs) != cudaSuccess || !mtp_stream_sync(cs)) (void) cudaGetLastError();
-    return true;
-}
-
 bool ensure_pf_dev_buf(int32_t*& pf_dev, int64_t& pf_cap, int64_t rows, int64_t per_row,
                        cudaStream_t cs, std::string& err) {
     if (rows < 0 || per_row <= 0 ||
@@ -82,6 +58,40 @@ inline void wait_draft_slot(const volatile int32_t* h_out, int j, uint32_t poll_
     strata_load_fence();
 }
 }  // namespace
+
+bool MtpDrafter::finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char* what, std::string& err) {
+    cudaGraph_t graph = nullptr;
+    const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
+    if (!ok) {
+        if (graph) cudaGraphDestroy(graph);
+        return false;
+    }
+    cudaGraphExec_t got = nullptr;   // (a failed instantiate leaves nothing in the member)
+    cudaError_t ie = ce != cudaSuccess ? ce : cudaGraphInstantiate(&got, graph, 0);
+    // #12170: retire only restartable prefill graphs. A prepared draft needs
+    // all of its round/step/pair graphs, not just the width being captured.
+    // Never evict a handle in flight or retry an invalid capture/launch error.
+    if (ce == cudaSuccess && ie == cudaErrorMemoryAllocation && env_flag_exact_1("STRATA_MTP_RECLAIM_PF_GRAPHS")) {
+        ie = reclaim_prefill_graphs(ie, cudaSuccess, exec, prefill_exec_, prefill_dev_exec_, [&] {
+            (void)cudaGetLastError(); // consume known instantiate OOM; never swallow a later device error
+            const auto front = cudaStreamSynchronize(cs);
+            return front == cudaSuccess && side_ ? cudaStreamSynchronize(side_) : front;
+        }, [](auto old) { return cudaGraphExecDestroy(old); }, [&] { return cudaGraphInstantiate(&got,graph,0); });
+    }
+    if (ie != cudaSuccess) {
+        if (graph) cudaGraphDestroy(graph);
+        err = std::string("mtp: ") + what + " capture: " + cudaGetErrorString(ie);   // the status that failed
+        return false;
+    }
+    if (exec) cudaGraphExecDestroy(exec);
+    exec = got;
+    mtp_list_nodes(graph, what);
+    cudaGraphDestroy(graph);
+    // an explicit upload: the first launch's implicit one blocked behind a device-side spin (verify.cpp); only a warm-up,
+    // so a failure (no VRAM left) is cleared and the first launch uploads it
+    if (cudaGraphUpload(exec, cs) != cudaSuccess || !mtp_stream_sync(cs)) (void) cudaGetLastError();
+    return true;
+}
 
 bool MtpDrafter::capture_prefill(int T, std::string& err) {
     if (T < 1 || T > max_t_ || T >= 9) { err = "mtp: prefill T out of range"; return false; }

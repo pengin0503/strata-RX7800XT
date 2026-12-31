@@ -107,15 +107,15 @@ class StubEngine:
     def _runner_read(self, plen):
         return S.StrataEngine._runner_read(self, plen)
 
-    def _shorter_waiting(self, plen):
-        return S.StrataEngine._shorter_waiting(self, plen)
+    def _shorter_waiting(self, plen, **kwargs):
+        return S.StrataEngine._shorter_waiting(self, plen, **kwargs)
 
     def _may_yield(self, plen, yields, **kwargs):
         return S.StrataEngine._may_yield(self, plen, yields, **kwargs)
 
-    def _take_control(self, cancel, plen, after_epoch=None, new=False, prompt=None):
+    def _take_control(self, cancel, plen, after_epoch=None, new=False, prompt=None, text_ids=None):
         return (yield from S.StrataEngine._take_control(
-            self, cancel, plen, after_epoch=after_epoch, new=new, prompt=prompt))
+            self, cancel, plen, after_epoch=after_epoch, new=new, prompt=prompt, text_ids=text_ids))
 
     def _release_preslot(self, cancel):
         pass

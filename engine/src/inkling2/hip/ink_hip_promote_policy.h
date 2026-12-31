@@ -10,6 +10,9 @@
 // depends only on the routing history.  STRATA_INK_PROMOTE_ASYNC=1 brings the poll back (speed experiments, not answers that must repeat).
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 
 namespace ink_hip {
@@ -25,5 +28,34 @@ inline bool ink_hip_promote_async_poll() { return ink_hip_promote_async_poll(std
 inline bool ink_hip_promote_usable_now(bool async_poll, bool copy_complete) {
     return async_poll ? copy_complete : true;  // deterministic mode waits for the copy, so it is complete by definition
 }
+
+// Adapted from Strata v0.2.47 #12288. Actual allocations are 64-byte-aligned
+// slots, not raw expert sizes. Never debit more than the available budget.
+struct CacheBudget { size_t resident, ring; bool staging_fits; };
+inline CacheBudget cache_budget(size_t budget, size_t expert, bool large) noexcept {
+    if (!expert || expert > SIZE_MAX - 63) return {budget, 0, false};
+    const size_t stride = (expert + 63) & ~size_t(63);
+    if (stride > budget / 2) return {0, 0, false};
+    const size_t room = budget - 2 * stride;
+    const bool wide = large && room > 0 && stride <= (room - 1) / 32;
+    const size_t floor = wide ? 32 : 16;
+    size_t cache = 0;
+    if (room && stride <= (room - 1) / floor) {
+        const size_t cap = size_t(wide ? 2048 : 256) << 20;
+        cache = std::min(cap, std::max(floor * stride, budget / (wide ? 4 : 10)));
+        cache -= cache % stride;
+    }
+    return {room - cache, cache, true};
+}
+
+// One compute stream consumes cache pointers. Each route readback fences all
+// its preceding kernels. Until the next such fence, none of this route's hits
+// may be evicted, even if more promotions occur before kernels are submitted.
+struct ProbeEpoch {
+    uint64_t generation = 1;
+    void after_fence() noexcept { ++generation; }
+    void claim(uint64_t& slot) const noexcept { slot = generation; }
+    bool claimed(uint64_t slot) const noexcept { return generation == slot; }
+};
 
 }  // namespace ink_hip

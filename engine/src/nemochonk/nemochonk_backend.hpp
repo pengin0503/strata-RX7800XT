@@ -189,6 +189,7 @@ struct NemoChonkBackendOpts {
   uint32_t vram_hot_experts_per_layer = 32U; // Hot-tier capacity for ZeroSsdExpertTierCache
   uint32_t cpu_threads = 0U;                 // 0 = auto
   bool fp8_dsa_kv = true;                    // True: OCP FP8 E4M3FN KV + Indexer cache
+  bool decaying_expert_heat = false;
 };
 
 struct NemoChonkBackendStats {

@@ -3812,10 +3812,12 @@ void test_fast_sse_json_escape_fast_parity() {
     }
     const std::string long_ascii(4096, 'q');
     check(long_ascii);
-    std::string long_mixed = long_ascii;
-    long_mixed[100] = '"';
-    long_mixed[1024] = '\\';
-    long_mixed.insert(2000, "日本語\n");
+    // Construct the same 4096-byte ASCII base without indexed stores that
+    // GCC 13 misdiagnoses under Release -Werror=stringop-overflow.
+    std::string long_mixed(100, 'q');
+    long_mixed.push_back('"');
+    long_mixed.append(923, 'q').push_back('\\');
+    long_mixed.append(975, 'q').append("日本語\n").append(2096, 'q');
     check(long_mixed);
 }
 

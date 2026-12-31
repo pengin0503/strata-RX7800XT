@@ -140,6 +140,24 @@ inline size_t pick_with_headroom(const std::vector<Placement>& c, double tol) {
     return pick;
 }
 
+// #12247: compare independently startable split candidates by their routed working
+// set, not a count of cold experts. Gate on the global maximum to avoid order-
+// dependent epsilon chains. Within half a percentage point use actual link costs.
+struct MassWindow { int64_t cut, held; double mass, ms, stage; };
+inline const MassWindow* routed_window(const std::vector<MassWindow>& c) {
+    auto valid=[](const MassWindow& x) { return std::isfinite(x.mass) && x.mass>0 && x.mass<=1.000001 &&
+        std::isfinite(x.ms) && x.ms>0 && std::isfinite(x.stage) && x.stage>=0; };
+    double hi=0;
+    for (const auto& x:c) if (valid(x)) hi=std::max(hi,x.mass);
+    const MassWindow* best=nullptr;
+    for (const auto& x:c) {
+        if (!valid(x) || x.mass<hi-0.005) continue;
+        if (!best || x.ms<best->ms || (x.ms==best->ms && (x.stage<best->stage ||
+            (x.stage==best->stage && (x.mass>best->mass || (x.mass==best->mass && x.cut<best->cut)))))) best=&x;
+    }
+    return best;
+}
+
 // ---- #2007: the miss cost of a stage on a narrower link.  0.1.41 scaled each stage's miss term by 20 GB/s / its probed
 // link (clamped to 1..64), for 2x 4090 D with CUDA1 on a physical x1 link (1.6 GB/s: x12, auto K 22 -> 38, prompt
 // ~350 -> ~1400 tok/s).  The same scale moved 2x Tesla T10 from K=23 to K=14: prompt -23%, decode -15% (xiake-1).

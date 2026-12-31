@@ -230,6 +230,17 @@ class Signed(unittest.TestCase):
         self.assertEqual((gone.via, [m.id for m in gone.models]), ("cache", ["qwen4-test"]))
         self.assertEqual(feed_models.load(None, fetch=False, trusted=self.trusted).via, "cache")
 
+    def test_same_verified_envelope_reuses_signature_but_not_model_objects(self):
+        from unittest.mock import patch
+        feed_models.load(self.feed("f1", 5, [model()]), trusted=self.trusted)
+        with patch.object(signing, "verify_bytes", wraps=signing.verify_bytes) as verifier:
+            first = feed_models.load(fetch=False, trusted=self.trusted)
+            second = feed_models.load(fetch=False, trusted=self.trusted)
+            self.assertEqual((first.via, second.via, verifier.call_count), ("cache", "cache", 1))
+            self.assertIsNot(first.models[0], second.models[0])
+            self.assertEqual(feed_models.load(fetch=False, trusted=pubkeys(signing.generate_key())).via, "none")
+            self.assertEqual(verifier.call_count, 2)
+
     def test_a_cache_that_was_edited_or_signed_by_another_key_is_worth_nothing(self):
         feed_models.load(self.feed("f1", 5, [model()]), trusted=self.trusted)
         path = feed_models.cache_file()

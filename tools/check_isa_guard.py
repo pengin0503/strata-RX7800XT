@@ -67,8 +67,31 @@ _PE_STD_TMPL_RE = re.compile(r"std@@|\?\$")
 SUBPROCESS_TIMEOUT_S = 300
 
 
+_INSN_PREFIX = re.compile(r"^(?:\{(?:vex|vex2|vex3|evex|rex|rex2|disp8|disp32)\}|data16|addr32|rep|repe|repne|repz|repnz|lock)\s+", re.I)
+
+
+def strip_insn_prefix(text: str) -> tuple[str, str]:
+    """Strip GNU objdump encoding/repeat prefixes (e.g. `{vex} vpdpbusd`) and return (mnemonic, ops)."""
+    s = text.strip()
+    while True:
+        m = _INSN_PREFIX.match(s)
+        if not m:
+            break
+        s = s[m.end():].lstrip()
+    parts = s.split(None, 1)
+    if not parts:
+        return "", ""
+    return parts[0], (parts[1] if len(parts) > 1 else "")
+
+
 def is_wide(raw0, mnemonic, ops):
     return raw0 == 0x62 or WIDE_MNEMONIC.match(mnemonic) is not None or WIDE_OPERAND.search(ops) is not None
+
+
+def object_source(obj: str) -> str:
+    """Object paths and MSVC library:member names identify a single translation unit."""
+    name = re.split(r"[:/\\]", obj)[-1]
+    return re.sub(r"\.(?:o|obj)$", "", name)
 
 
 def judge(name, obj, wide_text, guarded, weak, is_elf):
@@ -84,7 +107,7 @@ def judge(name, obj, wide_text, guarded, weak, is_elf):
     anon = ("(anonymous namespace)" in name) or ("?A0x" in name)
     if weak:
         return "weak / COMDAT symbol: the linker may pick this wide copy for every caller (ODR)"
-    if obj is not None and not any(obj.endswith(o + ".obj") or obj.endswith(o + ".o") or o in obj for o in WIDE_OBJECTS):
+    if obj is not None and object_source(obj) not in WIDE_OBJECTS:
         return "wide-ISA code outside the wide-ISA translation units (object %s)" % obj
     if anon or base in WIDE_PUBLIC:
         return None
@@ -157,23 +180,17 @@ def run_elf(path):
         if len(parts) < 3:
             continue
         raw = parts[1].split()
-        text = parts[2].strip().split(None, 1)
-        if not raw or not text:
+        mnemonic, ops = strip_insn_prefix(parts[2])
+        if not raw or not mnemonic:
             continue
-        try:
-            raw0 = int(raw[0], 16)
-        except ValueError:
-            continue
-        ops = text[1] if len(text) > 1 else ""
-        if is_wide(raw0, text[0], ops):
-            e = wide.setdefault((obj, cur), [0, text[0]])
+        if is_wide(int(raw[0], 16), mnemonic, ops):
+            e = wide.setdefault((obj, cur), [0, mnemonic])
             e[0] += 1
         # a static initialiser of a wide-ISA / older-CPU object: any VEX / EVEX encoding is an illegal instruction on a
         # CPU without AVX (or FMA, AVX2), and the initialiser runs before main
-        if cur.startswith("_GLOBAL__sub_I_") and obj and any(obj.endswith(o + ".o") for o in INIT_FREE_OBJECTS) and (
-            raw0 in (0xC4, 0xC5, 0x62) or (text[0].startswith("v") and text[0] not in ("verr", "verw"))
-        ):
-            e = inits.setdefault((obj, cur), [0, text[0]])
+        if cur.startswith("_GLOBAL__sub_I_") and obj and object_source(obj) in INIT_FREE_OBJECTS and \
+                (int(raw[0], 16) in (0xC4, 0xC5, 0x62) or (mnemonic.startswith("v") and mnemonic not in ("verr", "verw"))):
+            e = inits.setdefault((obj, cur), [0, mnemonic])
             e[0] += 1
     bad = []
     for (obj, name), (n, first) in sorted(wide.items(), key=lambda kv: (kv[0][0] or "", kv[0][1])):

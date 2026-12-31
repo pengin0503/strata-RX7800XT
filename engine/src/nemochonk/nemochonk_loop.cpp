@@ -500,7 +500,12 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
       hcfg.top_k = cfg.hisparse_top_k;
       hcfg.allocate_backing_storage = false;
     }
+    const uint32_t ctx_limit = cfg.dsa_kv.max_context_tokens;
+    hcfg.max_gpu_hot_cache_rows = hcfg.max_gpu_hot_cache_rows
+        ? std::min(hcfg.max_gpu_hot_cache_rows, ctx_limit) : ctx_limit;
+    hcfg.gpu_hot_cache_rows = std::min(hcfg.gpu_hot_cache_rows, hcfg.max_gpu_hot_cache_rows);
     hisparse_kv_pool_ = std::make_unique<HiSparseHostKvPool>(hcfg);
+    if (!hisparse_kv_pool_->is_valid()) return fail("HiSparse KV capacity is insufficient.");
   }
 
   // Pin GDP recurrent state + draft shortlist/shared-expert region in 64 MiB MALL.
@@ -615,8 +620,9 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
   // Sync HiSparseHostKvPool with any restored prefix tokens.
   if (cfg.enable_hisparse_kv && hisparse_kv_pool_ && hisparse_kv_pool_->is_valid() &&
       result.cached_prefix_tokens > 0U) {
-    (void)hisparse_kv_pool_->append_bulk_rows(result.cached_prefix_tokens,
-                                              /*promote_tail_local_window=*/true);
+    if (!hisparse_kv_pool_->append_bulk_rows(result.cached_prefix_tokens,
+                                              /*promote_tail_local_window=*/true))
+      return fail("HiSparse host KV capacity exhausted.");
   }
 
   // --------------------------------------------------------------------------
@@ -671,7 +677,8 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
 
     // Phase 6/7 live wiring: HiSparseHostKvPool append + 2-level sparse top-K retrieval + MALL.
     if (cfg.enable_hisparse_kv && hisparse_kv_pool_ && hisparse_kv_pool_->is_valid()) {
-      (void)hisparse_kv_pool_->append_bulk_rows(chunk_len, /*promote_tail_local_window=*/true);
+      if (!hisparse_kv_pool_->append_bulk_rows(chunk_len, /*promote_tail_local_window=*/true))
+        return fail("HiSparse host KV capacity exhausted.");
       run_hisparse_2level_retrieval(chunk_end - 1U, chunk_start, chunk_len, /*is_prefill=*/true,
                                     cfg.dsa_kv.max_context_tokens);
     }
@@ -1086,8 +1093,9 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
       // Phase 6/7 live wiring: HiSparseHostKvPool append + 2-level sparse retrieval + MALL.
       const uint32_t committed_tokens = 1U + emitted_accepted;
       if (cfg.enable_hisparse_kv && hisparse_kv_pool_ && hisparse_kv_pool_->is_valid()) {
-        (void)hisparse_kv_pool_->append_bulk_rows(committed_tokens,
-                                                  /*promote_tail_local_window=*/true);
+        if (!hisparse_kv_pool_->append_bulk_rows(committed_tokens,
+                                                  /*promote_tail_local_window=*/true))
+          return fail("HiSparse host KV capacity exhausted.");
         run_hisparse_2level_retrieval(session.checkpoint().seq_len() - 1U, 0U, 0U,
                                       /*is_prefill=*/false, cfg.dsa_kv.max_context_tokens);
       }
@@ -1130,7 +1138,8 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
 
       // Phase 6/7 live wiring: HiSparseHostKvPool append + 2-level sparse retrieval + MALL.
       if (cfg.enable_hisparse_kv && hisparse_kv_pool_ && hisparse_kv_pool_->is_valid()) {
-        (void)hisparse_kv_pool_->append_bulk_rows(1U, /*promote_tail_local_window=*/true);
+        if (!hisparse_kv_pool_->append_bulk_rows(1U, /*promote_tail_local_window=*/true))
+          return fail("HiSparse host KV capacity exhausted.");
         run_hisparse_2level_retrieval(session.checkpoint().seq_len() - 1U, 0U, 0U,
                                       /*is_prefill=*/false, cfg.dsa_kv.max_context_tokens);
       }

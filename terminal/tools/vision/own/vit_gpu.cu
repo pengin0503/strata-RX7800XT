@@ -37,6 +37,7 @@
 #define cudaMemset hipMemset
 #define cudaGetLastError hipGetLastError
 #define cudaDeviceSynchronize hipDeviceSynchronize
+#define cudaDeviceReset hipDeviceReset
 #define cudaMemGetInfo hipMemGetInfo
 #define cudaDataType_t hipDataType
 #define cublasHandle_t hipblasHandle_t
@@ -456,6 +457,7 @@ struct VitGpuImpl {
     int device = 0;
     cublasHandle_t blas = nullptr;
     std::vector<void*> allocs;      // every device allocation (weights and work buffers), freed in the destructor
+    bool device_ready = false;  // partial weight uploads may already have nonempty layers
     size_t bytes = 0, work_bytes = 0;
     std::vector<void*> work;        // the work buffers (a prefix of allocs is weights, the rest are these)
     size_t n_weight_allocs = 0;
@@ -682,13 +684,43 @@ struct VitGpuImpl {
         return true;
     }
 
-    ~VitGpuImpl() {
-        (void) cudaSetDevice(device);
+    void release_device_buffers() {
+        device_ready = false;
+        const bool had_ctx = !allocs.empty() || blas != nullptr || !layers.empty()
 #if defined(STRATA_VIT_HIPBLASLT)
-        lt_close();
+            || lt != nullptr || lt_ws != nullptr
 #endif
-        for (void* p : allocs) (void) cudaFree(p);
-        if (blas) cublasDestroy(blas);
+            ;
+        if (had_ctx) {
+            (void) cudaSetDevice(device);
+            (void) cudaDeviceSynchronize();
+#if defined(STRATA_VIT_HIPBLASLT)
+            lt_close();
+#endif
+            for (void* p : allocs) (void) cudaFree(p);
+            allocs.clear();
+            if (blas) { cublasDestroy(blas); blas = nullptr; }
+        }
+        layers.clear();
+        f16_notes.clear();
+        patch_w = patch_b = pos = post_w = post_b = mm0_b = mm2_b = nullptr;
+        mm0 = DevW{};
+        mm2 = DevW{};
+        d_x = d_y = d_ctx = d_out = nullptr;
+        d_a = d_f16 = d_q16 = d_k16 = d_v16 = d_S = d_q8_f16 = nullptr;
+#if defined(STRATA_VIT_HIP)
+        d_y16 = d_pv16 = nullptr;
+        y16_elems = pv16_elems = 0;
+#endif
+        bytes = work_bytes = 0;
+        n_weight_allocs = 0;
+        q8_scratch_elems = 0;
+        cap_patches = 0;
+        sp_elems = 0;
+    }
+
+    ~VitGpuImpl() {
+        release_device_buffers();
     }
     template <class T> bool alloc(T*& p, size_t n, std::string& err, bool weight) {
         void* q = nullptr;
@@ -894,6 +926,21 @@ static cudaError_t set_device_retrying(int device) {
 VitGpu::VitGpu() : impl_(new VitGpuImpl()) {}
 VitGpu::~VitGpu() = default;
 size_t VitGpu::device_bytes() const { return impl_->bytes; }
+bool VitGpu::device_loaded() const { return impl_->device_ready; }
+bool VitGpu::unload_device() {
+    const bool had_ctx = device_loaded() || !impl_->allocs.empty() || impl_->blas != nullptr;
+    impl_->release_device_buffers();
+    if (had_ctx) {
+        return cudaSetDevice(impl_->device) == cudaSuccess && cudaDeviceReset() == cudaSuccess;
+    }
+    return true;
+}
+bool VitGpu::reload_device(const Gguf& gg, const VitGeometry& g, int max_patches, std::string& err) {
+    if (device_loaded()) return true;
+    if (load(gg, g, impl_->device, max_patches, err)) return true;
+    impl_->release_device_buffers(); // an OOM must not leave a half-uploaded tower for the next ENC
+    return false;
+}
 
 bool VitGpu::available(std::string& why) {
     int n = 0;
@@ -916,6 +963,7 @@ std::string VitGpu::arch_name() {
 
 bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patches, std::string& err) {
     VitGpuImpl& m = *impl_;
+    m.release_device_buffers();
     std::string why;
     if (!vit_geometry_supported(g, why)) { err = "this tower is not supported: " + why; return false; }
     m.g = g;
@@ -1030,13 +1078,14 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
     if (const char* e = std::getenv("STRATA_VIT_SCORES_LARGE")) { const long v = std::atol(e); if (v >= 1) m.kScoreElemsLarge = (size_t) v << 20; }
     if (const char* e = std::getenv("STRATA_VIT_NPAD")) { const int v = std::atoi(e); if (v >= 8 && v % 8 == 0) m.n_pad = v; }
     if (const char* e = std::getenv("STRATA_VIT_QALIGN")) { const int v = std::atoi(e); if (v >= 1) m.q_align = v; }
-    return m.size_buffers(std::max(max_patches, 16), err);
+    m.device_ready = m.size_buffers(std::max(max_patches, 16), err);
+    return m.device_ready;
 }
 
 bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
     VitGpuImpl& m = *impl_;
     const VitGeometry& g = m.g;
-    if (m.layers.empty()) { err = "the tower is not loaded"; return false; }
+    if (!m.device_ready) { err = "the tower is not loaded"; return false; }
     if (img.w <= 0 || img.h <= 0 || img.w % g.align() != 0 || img.h % g.align() != 0) { err = "the picture size is not a multiple of patch * merge"; return false; }
     if (g.head_dim > 96 || g.head_dim % 4 != 0) { err = "this head size is not handled by the GPU attention kernel"; return false; }
     const int P = g.patch, D = g.width, H = g.heads, HD = g.head_dim, F = g.ffn;

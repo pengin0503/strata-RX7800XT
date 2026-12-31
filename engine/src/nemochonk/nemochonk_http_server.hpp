@@ -1108,7 +1108,11 @@ class NemoChonkHttpServer {
 
     if (const auto* tools = root.find("tools")) {
       if (tools->kind != http_detail::JsonValue::Kind::Array) { err = "'tools' must be a JSON array"; return false; }
-      out.has_tools = !tools->arr_val.empty();
+      // #12326: "none" omits tool definitions for this completion, without
+      // changing sampling logits or dropping previous tool messages.
+      const auto* choice = root.find("tool_choice");
+      out.has_tools = !tools->arr_val.empty() &&
+          !(choice && choice->kind==http_detail::JsonValue::Kind::String && choice->str_val=="none");
     }
     return true;
   }

@@ -14,6 +14,7 @@
 
 #include "ink_batch.h"
 #include "ink_json.h"
+#include "ink_vision_policy.h"
 #include "ink_safetensors_loader.h"
 #if __has_include("strata/common/serve_line_protocol.hpp")
 #include "strata/common/serve_line_protocol.hpp"
@@ -75,6 +76,42 @@ struct VisionShardInfo {
         return it == T.end() ? nullptr : &it->second;
     }
 };
+
+// A GPU/CPU fallback must not hold the whole vision section as a second RAM
+// copy. Stream one checked tensor at a time, from a .strata section or HF shard.
+inline size_t vision_numel(const VitTensor& t) noexcept {
+    const size_t width = t.fmt == F_F32 ? 4 : ((t.fmt == F_F16 || t.fmt == F_BF16) ? 2 : 0);
+    if (!width || t.shape.empty()) return 0;
+    size_t n = 1;
+    for (int64_t d : t.shape) {
+        if (d <= 0 || static_cast<uint64_t>(d) > SIZE_MAX / n) return 0;
+        n *= static_cast<size_t>(d);
+    }
+    return n <= SIZE_MAX / sizeof(float) && t.bytes == n * width ? n : 0;
+}
+inline bool vision_tensor_read(const VisionShardInfo& info, strata::artifact::StrataFileReader& rd,
+                               const VitTensor& t, void* dst, std::string& err) {
+    if (!vision_numel(t)) { err = "invalid vision tensor shape/byte length"; return false; }
+    if (info.is_safetensors) return detail::read_slice_from_file(t.shard_path, t.off, dst, static_cast<size_t>(t.bytes), err);
+    const auto& sec = rd.header().sections[1];
+    if (t.off > sec.byte_length || t.bytes > sec.byte_length - t.off || t.off > UINT64_MAX - sec.file_offset) {
+        err = "vision tensor outside section 1";
+        return false;
+    }
+    return rd.read_at(sec.file_offset + t.off, dst, static_cast<size_t>(t.bytes), err);
+}
+inline bool vision_tensor_f32(const VisionShardInfo& info, strata::artifact::StrataFileReader& rd,
+                              const VitTensor& t, std::vector<float>& out, std::string& err) {
+    const size_t n = vision_numel(t);
+    if (!n) { err = "invalid vision tensor shape/byte length"; return false; }
+    out.resize(n);
+    if (t.fmt == F_F32) return vision_tensor_read(info, rd, t, out.data(), err);
+    std::vector<uint16_t> halves(n);
+    if (!vision_tensor_read(info, rd, t, halves.data(), err)) return false;
+    for (size_t i = 0; i < n; ++i)
+        out[i] = t.fmt == F_BF16 ? bf16_to_f32(halves[i]) : fp16_to_f32(halves[i]);
+    return true;
+}
 
 struct ImageRec {
     int orig_w = 0, orig_h = 0;
@@ -163,6 +200,8 @@ inline bool vision_probe(const std::string& path, VisionShardInfo& vi, std::stri
                 } catch (...) {}
             }
             for (const auto& sp : shards) {
+                const uintmax_t file_bytes = fs::file_size(sp, ec);
+                if (ec) { err = "cannot stat vision weights: " + sp; return false; }
                 strata::image::StFile st;
                 std::string se = strata::image::st_read_header(sp, st);
                 if (!se.empty()) {
@@ -172,12 +211,24 @@ inline bool vision_probe(const std::string& path, VisionShardInfo& vi, std::stri
                 for (const auto& kv : st.tensors) {
                     if (kv.first.rfind("model.visual.", 0) != 0) continue;
                     VitTensor vt;
-                    vt.fmt = (kv.second.dtype == "F32") ? F_F32 : (kv.second.dtype == "F16" ? F_F16 : F_BF16);
+                    vt.fmt = fmt_from_str(kv.second.dtype);
+                    if (vt.fmt != F_F32 && vt.fmt != F_F16 && vt.fmt != F_BF16) {
+                        err = "unsupported vision tensor dtype: " + kv.second.dtype;
+                        return false;
+                    }
+                    if (st.data_start > file_bytes || kv.second.end > file_bytes - st.data_start || kv.second.end < kv.second.begin) {
+                        err = "invalid vision tensor file range: " + kv.first;
+                        return false;
+                    }
                     vt.shape = kv.second.shape;
                     vt.off = st.data_start + kv.second.begin;
                     vt.bytes = kv.second.end - kv.second.begin;
                     vt.shard_path = sp;
-                    vi.T[kv.first] = std::move(vt);
+                    if (vt.bytes > UINT64_MAX - vi.sec1_len || !vision_numel(vt) || !vi.T.emplace(kv.first, std::move(vt)).second) {
+                        err = "invalid or duplicate safetensors vision tensor: " + kv.first;
+                        return false;
+                    }
+                    vi.sec1_len += kv.second.end - kv.second.begin;  // size planning for a multi-shard GPU reader
                 }
             }
             vi.path = path;
@@ -236,7 +287,12 @@ inline bool vision_probe(const std::string& path, VisionShardInfo& vi, std::stri
             for (const JVal& s : t.at("shape").a) vt.shape.push_back(s.i());
             vt.off = static_cast<uint64_t>(t.at("offset").i());
             vt.bytes = static_cast<uint64_t>(t.at("bytes").i());
-            vi.T[t.at("name").str()] = std::move(vt);
+            const auto& sec = rd.header().sections[1];
+            if (!vision_numel(vt) || vt.off > sec.byte_length || vt.bytes > sec.byte_length - vt.off ||
+                !vi.T.emplace(t.at("name").str(), std::move(vt)).second) {
+                err = "invalid or duplicate vision tensor: " + t.at("name").str();
+                return false;
+            }
         }
     } catch (const std::exception& e) {
         err = std::string("vision manifest: ") + e.what();
@@ -389,7 +445,7 @@ inline bool expand_image_pads(
     const std::vector<ImageRec>& recs,
     std::vector<int32_t>& out_ids,
     std::vector<int32_t>& out_img_idx,
-    std::string& err) {
+    std::string& err, size_t limit = static_cast<size_t>(INT_MAX)) {
     size_t pads = 0;
     for (int32_t t : ids) pads += (t == image_token);
     if (pads != recs.size()) {
@@ -398,6 +454,18 @@ inline bool expand_image_pads(
     }
     out_ids.clear();
     out_img_idx.clear();
+    limit = std::min(limit, static_cast<size_t>(INT_MAX));
+    size_t total = ids.size() - pads;
+    if (total > limit) { err = "expanded image prompt exceeds context"; return false; }
+    for (const auto& r : recs) {
+        if (r.grid_h <= 0 || r.grid_w <= 0 || size_t(r.grid_h) > (limit - total) / size_t(r.grid_w)) {
+            err = "expanded image prompt exceeds context";
+            return false;
+        }
+        total += size_t(r.grid_h) * size_t(r.grid_w);
+    }
+    out_ids.reserve(total);
+    out_img_idx.reserve(total);
     size_t k = 0;
     int32_t row_cursor = 0;
     for (int32_t t : ids) {
@@ -424,56 +492,16 @@ public:
 
     bool load(const std::string& path, std::string& err) {
         if (loaded && info.path == path) return true;
+        loaded = false;
+        weights_.clear();
         if (!vision_probe(path, info, err)) return false;
-        weights_.clear();
-        if (info.is_safetensors) {
-            for (const auto& kv : info.T) {
-                const auto& vt = kv.second;
-                size_t n = 1;
-                for (int64_t d : vt.shape) n *= static_cast<size_t>(d);
-                std::vector<uint8_t> raw(vt.bytes);
-                if (!detail::read_slice_from_file(vt.shard_path, vt.off, raw.data(), static_cast<size_t>(vt.bytes), err)) return false;
-                std::vector<float> w(n);
-                if (vt.fmt == F_BF16) {
-                    const uint16_t* p = reinterpret_cast<const uint16_t*>(raw.data());
-                    for (size_t i = 0; i < n; ++i) w[i] = bf16_to_f32(p[i]);
-                } else if (vt.fmt == F_F16) {
-                    const uint16_t* p = reinterpret_cast<const uint16_t*>(raw.data());
-                    for (size_t i = 0; i < n; ++i) w[i] = fp16_to_f32(p[i]);
-                } else {
-                    std::memcpy(w.data(), raw.data(), n * sizeof(float));
-                }
-                weights_[kv.first] = std::move(w);
-            }
-            loaded = true;
-            return true;
-        }
         strata::artifact::StrataFileReader rd;
-        if (!rd.open(path, err)) return false;
-        std::vector<uint8_t> s1;
-        if (!rd.read_section(1, s1, err)) return false;
-        weights_.clear();
+        if (!info.is_safetensors && !rd.open(path, err)) return false;
         for (const auto& kv : info.T) {
-            const auto& vt = kv.second;
-            size_t n = 1;
-            for (int64_t d : vt.shape) n *= static_cast<size_t>(d);
-            std::vector<float> w(n);
-            const size_t elem_bytes = (vt.fmt == F_BF16 || vt.fmt == F_F16) ? 2u : 4u;
-            if (vt.off > s1.size() || n > (s1.size() - vt.off) / elem_bytes) {
-                err = "vision tensor out of section bounds: " + kv.first;
+            if (!vision_tensor_f32(info, rd, kv.second, weights_[kv.first], err)) {
+                weights_.clear();
                 return false;
             }
-            const uint8_t* src = s1.data() + vt.off;
-            if (vt.fmt == F_BF16) {
-                const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
-                for (size_t i = 0; i < n; ++i) w[i] = bf16_to_f32(p[i]);
-            } else if (vt.fmt == F_F16) {
-                const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
-                for (size_t i = 0; i < n; ++i) w[i] = fp16_to_f32(p[i]);
-            } else {
-                std::memcpy(w.data(), src, n * sizeof(float));
-            }
-            weights_[kv.first] = std::move(w);
         }
         loaded = true;
         return true;
@@ -488,6 +516,10 @@ public:
         const VitCfg& c = info.c;
         const int merge = c.merge;       // 2
         const int patch = c.patch;       // 20
+        if (!vision_grid_fits(img.grid_h, img.grid_w, patch, merge, img.pixel_values.size(), c.hidden)) {
+            err = "invalid vision pixel grid";
+            return false;
+        }
         const int cell = patch * merge;  // 40
         const int n_tok = img.num_lm_tokens();
         const int ph = img.grid_h * merge;

@@ -96,6 +96,7 @@ export function createAgentAndOpenAiRoutes(ctx) {
       pinnedPort: saved.port || null,
       minimizeToTray: saved.tray,
       autoStart: saved.autoStart === true,
+      ...(appUi?.mode === 'window' && process.platform === 'linux' ? { startMinimized: saved.startMinimized === true } : {}),
       portNotice: parsePortNotice(process.env.STRATA_PORT_NOTICE),
     };
   });
@@ -244,6 +245,10 @@ export function createAgentAndOpenAiRoutes(ctx) {
       const body = await readJsonObject(req);
       try { return json(res, 200, await agent.stopHelper({ chatId: String(body.sessionId ?? ''), helperId: body.helperId })); }
       catch (e) { return error(res, e.code === 'helper-gone' ? 409 : 400, e.message); }
+    }],
+    ['POST /api/shell/monitor-window', async (_req, res) => {
+      try { return json(res, 200, await appUi?.openMonitorWindow?.() ?? { opened: false }); }
+      catch (e) { return error(res, 502, e.message); }
     }],
     ['POST /api/chat/helper/window', async (req, res) => {
       const { sessionId, helperId, name } = await readJsonObject(req);

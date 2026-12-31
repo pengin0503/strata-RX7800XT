@@ -355,6 +355,7 @@ public:
         uint64_t last_use = 0;
         hipEvent_t ready_ev = nullptr;
         bool dma_in_flight = false;
+        uint64_t claim_epoch = 0;
     };
 
     ~HipHybridController() { release(); }
@@ -364,6 +365,8 @@ public:
         release();
         if (max_exp_bytes == 0) return true;
         is_uma_ = is_uma;
+        const char* wait = std::getenv("STRATA_INK_HIP_STREAM_WAIT");
+        stream_waits_ = wait && std::strcmp(wait, "1") == 0;
         slot_stride_ = (max_exp_bytes + 63u) & ~size_t(63u);
 
         if (hipStreamCreateWithFlags(&dma_stream_, hipStreamNonBlocking) != hipSuccess) {
@@ -433,6 +436,8 @@ public:
             free_doorbell();
             return false;
         }
+        if (stream_waits_ && hipHostMalloc(&h_step_exps_, 128u * sizeof(GpuExpertDesc), flags) != hipSuccess)
+            h_step_exps_ = nullptr; // optional only; the existing pageable descriptor upload remains usable
         db_cap_B_ = nb;
         db_cap_D_ = nd;
         db_cap_K_ = nk;
@@ -441,7 +446,14 @@ public:
 
     // Check if dir_idx is ready right now in the elastic VRAM cache ring (zero stall!).
     // Returns device pointer if resident & DMA complete, else nullptr.
-    const uint8_t* probe_ready(int dir_idx) noexcept {
+    void begin_fenced_route() noexcept {
+        epoch_.after_fence();
+        if (epoch_.generation == 0) {
+            for (auto& sl : slots_) sl.claim_epoch = 0;
+            epoch_.after_fence();
+        }
+    }
+    const uint8_t* probe_ready(int dir_idx, hipStream_t compute_stream) noexcept {
         if (!active_ || dir_idx < 0 || dir_idx >= static_cast<int>(dir_to_slot_.size())) return nullptr;
         const int s = dir_to_slot_[dir_idx];
         if (s < 0) return nullptr;
@@ -452,10 +464,14 @@ public:
             if (async_poll) {
                 if (hipEventQuery(sl.ready_ev) != hipSuccess) return nullptr;
             } else {
-                if (hipEventSynchronize(sl.ready_ev) != hipSuccess) return nullptr;
+                // Same deterministic placement as a host wait. Ordering on the only
+                // consumer stream suffices; the CPU can prepare the rest of the route.
+                const auto status = stream_waits_ ? hipStreamWaitEvent(compute_stream, sl.ready_ev, 0) : hipEventSynchronize(sl.ready_ev);
+                if (status != hipSuccess) return nullptr;
             }
             sl.dma_in_flight = false;
         }
+        epoch_.claim(sl.claim_epoch);
         sl.last_use = ++clock_;
         ++cache_hits_;
         return d_cache_ring_.dev_ptr + static_cast<size_t>(s) * slot_stride_;
@@ -465,8 +481,11 @@ public:
     // cache-ring slot; returns hipSuccess only when every segment copy was queued.
     static hipError_t copy_view_segments(uint8_t* dst, const strata::quant::sk::GgufExpertView& view, hipStream_t st) noexcept {
         const size_t hdr_b = sizeof(view.hdr);
-        if (!view.valid() || view.body_bytes == 0 || hdr_b + view.gu_bytes + view.up_bytes > view.dn_offset ||
-            static_cast<size_t>(view.dn_offset) + view.dn_bytes > view.body_bytes) {
+        if (!view.valid() || view.dn_offset > view.body_bytes || hdr_b > view.dn_offset ||
+            view.gu_bytes > view.dn_offset - hdr_b ||
+            view.up_bytes > view.dn_offset - hdr_b - view.gu_bytes ||
+            view.dn_bytes > view.body_bytes - view.dn_offset ||
+            (view.gu_bytes && !view.gu) || (view.up_bytes && !view.up) || (view.dn_bytes && !view.dn)) {
             return hipErrorInvalidValue;
         }
         hipError_t e = hipMemcpyAsync(dst, &view.hdr, hdr_b, hipMemcpyHostToDevice, st);
@@ -501,15 +520,18 @@ public:
         uint64_t oldest = UINT64_MAX;
         for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
             auto& sl = slots_[i];
+            if (epoch_.claimed(sl.claim_epoch)) continue;
             if (sl.dma_in_flight) {
                 // the victim must not depend on which copies happen to be done: wait (STRATA_INK_PROMOTE_ASYNC=1 skips the running ones)
                 static const bool async_poll = ink_hip::ink_hip_promote_async_poll();
                 if (async_poll) {
                     if (hipEventQuery(sl.ready_ev) != hipSuccess) continue;
-                } else {
-                    if (hipEventSynchronize(sl.ready_ev) != hipSuccess) continue;
+                } else if (!stream_waits_ && hipEventSynchronize(sl.ready_ev) != hipSuccess) {
+                    continue;
                 }
-                sl.dma_in_flight = false;
+                // In stream-wait mode the replacement is written by the very
+                // same DMA stream, hence cannot overtake the previous upload.
+
             }
             if (sl.dir_idx < 0) { victim = i; break; }
             if (sl.last_use < oldest) { oldest = sl.last_use; victim = i; }
@@ -527,8 +549,7 @@ public:
         const hipError_t ce = (view != nullptr)
             ? copy_view_segments(dst, *view, dma_stream_)
             : hipMemcpyAsync(dst, host_body, body_bytes, hipMemcpyHostToDevice, dma_stream_);
-        if (ce == hipSuccess) {
-            (void)hipEventRecord(vsl.ready_ev, dma_stream_);
+        if (ce == hipSuccess && hipEventRecord(vsl.ready_ev, dma_stream_) == hipSuccess) {
             ++prefetches_issued_;
         } else {
             dir_to_slot_[dir_idx] = -1;
@@ -541,9 +562,8 @@ public:
     // Waits for prior compute on slot (buf_idx & 1) before overwriting it -> 100% race-free double buffering!
     bool stage_prefill_async(int buf_idx, const uint8_t* host_body, size_t body_bytes, bool wait_prior_compute) noexcept {
         const int bi = buf_idx & 1;
-        if (wait_prior_compute) {
-            (void)hipStreamWaitEvent(dma_stream_, compute_ev_[bi], 0);
-        }
+        if (!host_body || !body_bytes || body_bytes > d_stage_[bi].bytes) return false;
+        if (wait_prior_compute && hipStreamWaitEvent(dma_stream_, compute_ev_[bi], 0) != hipSuccess) return false;
         if (hipMemcpyAsync(d_stage_[bi].dev_ptr, host_body, body_bytes, hipMemcpyHostToDevice, dma_stream_) != hipSuccess) {
             return false;
         }
@@ -553,34 +573,21 @@ public:
     // #6748: the same staging for a native expert that lives in the model mapping: one copy per segment
     // (32-byte header, gate, optional up, down) into the slot, so no assembled host copy is needed.
     bool stage_prefill_async_view(int buf_idx, const strata::quant::sk::GgufExpertView& view, bool wait_prior_compute) noexcept {
-        if (!view.valid() || view.body_bytes == 0) return false;
-        const size_t hdr_b = sizeof(view.hdr);
-        if (hdr_b + view.gu_bytes + view.up_bytes > view.dn_offset) return false;
-        if (static_cast<size_t>(view.dn_offset) + view.dn_bytes > view.body_bytes) return false;
         const int bi = buf_idx & 1;
         if (view.body_bytes > d_stage_[bi].bytes) return false;
-        if (wait_prior_compute) {
-            (void)hipStreamWaitEvent(dma_stream_, compute_ev_[bi], 0);
-        }
-        uint8_t* dst = static_cast<uint8_t*>(d_stage_[bi].dev_ptr);
-        if (hipMemcpyAsync(dst, &view.hdr, hdr_b, hipMemcpyHostToDevice, dma_stream_) != hipSuccess) return false;
-        if (view.gu_bytes != 0 &&
-            hipMemcpyAsync(dst + hdr_b, view.gu, view.gu_bytes, hipMemcpyHostToDevice, dma_stream_) != hipSuccess) return false;
-        if (view.up != nullptr && view.up_bytes != 0 &&
-            hipMemcpyAsync(dst + hdr_b + view.gu_bytes, view.up, view.up_bytes, hipMemcpyHostToDevice, dma_stream_) != hipSuccess) return false;
-        if (view.dn_bytes != 0 &&
-            hipMemcpyAsync(dst + view.dn_offset, view.dn, view.dn_bytes, hipMemcpyHostToDevice, dma_stream_) != hipSuccess) return false;
+        if (wait_prior_compute && hipStreamWaitEvent(dma_stream_, compute_ev_[bi], 0) != hipSuccess) return false;
+        if (copy_view_segments(d_stage_[bi].dev_ptr, view, dma_stream_) != hipSuccess) return false;
         return hipEventRecord(stage_ev_[bi], dma_stream_) == hipSuccess;
     }
 
     const uint8_t* wait_prefill_stage(int buf_idx, hipStream_t compute_stream) noexcept {
         const int bi = buf_idx & 1;
-        (void)hipStreamWaitEvent(compute_stream, stage_ev_[bi], 0);
+        if (hipStreamWaitEvent(compute_stream, stage_ev_[bi], 0) != hipSuccess) return nullptr;
         return d_stage_[bi].dev_ptr;
     }
 
-    void mark_prefill_compute_done(int buf_idx, hipStream_t compute_stream) noexcept {
-        (void)hipEventRecord(compute_ev_[buf_idx & 1], compute_stream);
+    bool mark_prefill_compute_done(int buf_idx, hipStream_t compute_stream) noexcept {
+        return hipEventRecord(compute_ev_[buf_idx & 1], compute_stream) == hipSuccess;
     }
 
     bool active() const noexcept { return active_; }
@@ -596,6 +603,7 @@ public:
     int32_t* h_ids() noexcept { return static_cast<int32_t*>(h_ids_); }
     float* h_ws() noexcept { return static_cast<float*>(h_ws_); }
     float* d_cpu_y() noexcept { return reinterpret_cast<float*>(d_cpu_y_.dev_ptr); }
+    GpuExpertDesc* h_step_exps() noexcept { return static_cast<GpuExpertDesc*>(h_step_exps_); }
     GpuExpertDesc* d_step_exps() noexcept { return reinterpret_cast<GpuExpertDesc*>(d_step_exps_.dev_ptr); }
     hipStream_t dma_stream() noexcept { return dma_stream_; }
     HybridCpuExpertPool& pool() noexcept { return cpu_pool_; }
@@ -625,6 +633,7 @@ public:
 
 private:
     void free_doorbell() {
+        if (h_step_exps_) { (void)hipHostFree(h_step_exps_); h_step_exps_ = nullptr; }
         if (h_x_)   { (void)hipHostFree(h_x_);   h_x_ = nullptr; }
         if (h_y_)   { (void)hipHostFree(h_y_);   h_y_ = nullptr; }
         if (h_ids_) { (void)hipHostFree(h_ids_); h_ids_ = nullptr; }
@@ -636,6 +645,7 @@ private:
 
     bool active_ = false;
     bool is_uma_ = false;
+    bool stream_waits_ = false;
     size_t slot_stride_ = 0;
     hipStream_t dma_stream_ = nullptr;
     strata::hip_uma::GpuBuffer d_stage_[2];
@@ -645,11 +655,13 @@ private:
     std::vector<CacheSlot> slots_;
     std::vector<int> dir_to_slot_;
     std::vector<float> decayed_freq_;
+    ink_hip::ProbeEpoch epoch_;
     uint64_t clock_ = 0;
     uint64_t cache_hits_ = 0;
     uint64_t prefetches_issued_ = 0;
 
     int db_cap_B_ = 0, db_cap_D_ = 0, db_cap_K_ = 0;
+    void* h_step_exps_ = nullptr;
     void* h_x_ = nullptr;
     void* h_y_ = nullptr;
     void* h_ids_ = nullptr;

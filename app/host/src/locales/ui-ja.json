@@ -71,5 +71,7 @@
  "localModelDrop": "ここにモデルファイルをドロップして読み込む",
  "localModelFormats": "対応形式は .gguf、.strata、.mix です",
  "qwenMainEngine": "Strata のメインエンジンを使う",
- "qwenMainEngineHint": "Compact、Balanced、Ultra で常にメインエンジンを使います（STRATA_QWEN4_ON_MAIN=1）。オフの場合、NVIDIA または Intel の GPU にモデルが収まらないときに自動で選択します。"
+ "qwenMainEngineHint": "Compact、Balanced、Ultra で常にメインエンジンを使います（STRATA_QWEN4_ON_MAIN=1）。オフの場合、NVIDIA または Intel の GPU にモデルが収まらないときに自動で選択します。",
+ "uiRev3_04": "最小化して起動",
+ "uiRev3_06": "別ウィンドウで開く"
 }

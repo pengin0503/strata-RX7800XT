@@ -38,6 +38,8 @@ public:
     NativeHead(const NativeHead&) = delete;
     NativeHead& operator=(const NativeHead&) = delete;
 
+    static bool split_head_budget(const std::vector<std::string>& shards, const GgufSplitValidation* prior,
+                                  uint64_t& out, std::string& err);
     bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err,
               int peer_device = -1, const GgufSplitValidation* prior = nullptr);
     void unload();

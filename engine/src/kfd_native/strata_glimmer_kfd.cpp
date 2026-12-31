@@ -16,6 +16,8 @@
 #include "kfd_http_server.hpp"
 #include "kfd_batch.hpp"
 #include "kfd_chat_park.hpp"
+#include "../glimmer/glimmer_host_pool.hpp"
+#include "../common/env_util.hpp"
 #include "kfd_compressed_rollback.hpp"
 #include "kfd_swa_checkpoint.hpp"
 
@@ -5147,15 +5149,19 @@ int main(int argc, char** argv) {
         rollback_state.enabled = enable_compressed_rollback;
         const auto& draft_kv = df2_engine.context_kv();
         uint64_t park_limit = 0;
+        // #12260: new DMA scheduling and snapshot layout are independently opt-in.
+        const bool compact_swa = strata::src_common::env_eq1("STRATA_KFD_CHAT_CACHE_COMPACT_SWA");
+        parked.preserve_displaced_on_restore(strata::src_common::env_eq1("STRATA_KFD_CHAT_CACHE_PRESERVE_LIVE"));
         if (*park_mib && keep_swa && !hetero_on) {
-            park_limit = parked.configure(*park_slots, uint64_t{*park_mib} << 20,
+            park_limit = parked.configure(*park_slots, std::min<uint64_t>(uint64_t{*park_mib} << 20,
+                probe_host_ram_budget().safe_pin_ceiling_bytes),
                 kv_slab->size + draft_kv.size, [&](size_t tokens) -> uint64_t {
                     return ChatParkPlan::build(layers, swa_kv_bytes, glob_kv_bytes,
-                                               draft_kv.gpu_va, draft_kv.size, tokens).bytes;
+                                               draft_kv.gpu_va, draft_kv.size, tokens, compact_swa).bytes;
                 });
         }
         if (*park_mib && !park_limit) {
-            std::cerr << "[KFD SERVE] Chat parking requires single-card FP16 row prefill and Tree16 or no draft\n";
+            std::cerr << "[KFD SERVE] Chat parking unavailable: check host RAM headroom, single-card FP16 row prefill and draft mode\n";
         }
         uint32_t park_seq = 0;
         const uint64_t park_fence = gtt_buf->gpu_va + offsetof(GttControlSlot, seq_park_done);
@@ -5180,10 +5186,17 @@ int main(int argc, char** argv) {
         };
         auto transfer_chat = [&](bool restore, size_t tokens, uint64_t host_offset, uint64_t capacity) -> ParkTransfer {
             const auto plan = ChatParkPlan::build(layers, swa_kv_bytes, glob_kv_bytes,
-                                                   draft_kv.gpu_va, draft_kv.size, tokens);
+                                                   draft_kv.gpu_va, draft_kv.size, tokens, compact_swa);
             if (!plan.bytes || plan.bytes > capacity) return ParkTransfer::skip;
             if (!parked_kv.size) {
                 // One reusable, GPU-addressable system RAM buffer. No file backing.
+                // Memory pressure can change since startup: do not consume OS
+                // reserve or substitute a pageable/file-backed cache on a miss.
+                if (park_limit > probe_host_ram_budget().safe_pin_ceiling_bytes) {
+                    std::cerr << "[KFD SERVE] Insufficient host headroom, disabling chat parking\n";
+                    park_limit = 0;
+                    return ParkTransfer::skip;
+                }
                 auto buf = drv.alloc_buffer(MemoryDomain::GttCoherent, park_limit, false);
                 if (!buf) {
                     std::cerr << "[KFD SERVE] No GTT for chat history, disabling parking\n";
@@ -5192,6 +5205,8 @@ int main(int argc, char** argv) {
                 }
                 parked_kv = *buf;
             }
+            if (host_offset > parked_kv.size || capacity > parked_kv.size - host_offset ||
+                host_offset > UINT64_MAX - parked_kv.gpu_va) return ParkTransfer::error;
             if (!snapshot_worker.wait_idle()) return ParkTransfer::error;
             const uint32_t seq = ++park_seq;
             const auto commands = plan.packets(parked_kv.gpu_va + host_offset, capacity, restore,
@@ -5259,6 +5274,11 @@ int main(int argc, char** argv) {
             st.prefix_hit_rate = prefix_cache.prefix_hit_rate();
             st.prefix_reused_tokens = prefix_cache.total_reused_tokens;
             st.total_requests = prefix_cache.total_requests;
+            st.chat_cache_budget_bytes = park_limit;
+            st.chat_cache_reserved_bytes = parked_kv.size;
+            st.chat_cache_saves = parked.stats().parks;
+            st.chat_cache_hits = parked.stats().hits;
+            st.chat_cache_evictions = parked.stats().evictions;
             st.gpu_clears = gpu_clears.load(std::memory_order_relaxed);
             st.async_snapshots = snapshot_worker.async_snapshots();
             st.snapshot_fg_fallbacks = snapshot_worker.foreground_fallbacks();

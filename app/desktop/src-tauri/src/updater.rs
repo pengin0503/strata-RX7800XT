@@ -476,6 +476,17 @@ fn set_title_on_main_thread(app: &AppHandle, title: &str) -> bool {
     received.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
 }
 
+fn open_monitor_window_on_main_thread(app: &AppHandle, host_port: u16) -> Result<(), String> {
+    let (sent, received) = mpsc::sync_channel(1);
+    let app_for_main = app.clone();
+    app.run_on_main_thread(move || {
+        let result = crate::open_monitor_window(&app_for_main, host_port);
+        let _ = sent.send(result);
+    }).map_err(|e| format!("could not schedule the monitor window: {e}"))?;
+    received.recv_timeout(Duration::from_secs(5))
+        .map_err(|_| "the monitor window did not open on the UI thread in time".to_string())?
+}
+
 fn open_helper_window_on_main_thread(app: &AppHandle, host_port: u16, session: &str, helper: &str, name: &str) -> Result<(), String> {
     let (sent, received) = mpsc::sync_channel(1);
     let app_for_main = app.clone();
@@ -590,6 +601,10 @@ fn handle(
         }
         #[cfg(not(feature = "rx7800xt-custom"))]
         ("GET", "/app-update/status") => respond(&mut stream, "200 OK", &lock_unpoisoned(&progress).json()),
+        ("POST", "/shell/monitor-window") => match open_monitor_window_on_main_thread(app, host_port) {
+            Ok(()) => respond(&mut stream, "200 OK", &serde_json::json!({ "opened": true })),
+            Err(e) => respond(&mut stream, "400 Bad Request", &serde_json::json!({ "error": e })),
+        },
         ("POST", p) if p.starts_with("/shell/helper?") => {
             let session = crate::shell::query_value(p, "sessionId").unwrap_or_default();
             let helper = crate::shell::query_value(p, "helperId").unwrap_or_default();

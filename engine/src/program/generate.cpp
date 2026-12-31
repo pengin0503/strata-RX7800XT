@@ -1,4 +1,5 @@
 #include "strata/core/logit_bias.hpp"
+#include "strata/program/capacity_checks.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
@@ -7633,10 +7634,25 @@ int main(int argc, char** argv) {
             return cap[(size_t) i] - (int64_t) strata::core::session_bytes(g, o.max_context, K, lb, le, session_with_rope) -
                    (i == 0 ? 0 : (int64_t) carve_bytes(lb, le));
         };
+        // #12182: compare candidates with the physical stage that owns each
+        // allocation. Isolated opt-in until the actual two-card board is timed.
+        const bool stage_pricing = env_eq1("STRATA_SPLIT_STAGE_PRICES");
+        const int64_t first_late = stage_pricing && !strata::qwen_defaults_026() && spill_discrete_gpu()
+            ? int64_t(strata::core::kLateAllocMib) << 20 : 0;
+        uint64_t last_head = 0;
+        if (stage_pricing && (mtp_first || df2_first) && !o.native_head_gguf.empty() &&
+            !strata::core::NativeHead::split_head_budget(o.native_head_shards,head_validation,last_head,err)) {
+            std::fprintf(stderr,"strata generate: %s\n",err.c_str());
+            return 1;
+        }
         std::vector<double> layer_ms((size_t) ns);
         for (int i = 0; i < ns; ++i) {
             const int dev = i == 0 ? 0 : stages[(size_t) i - 1]->dev;
             cap[(size_t) i] = stage_room(i == 0 ? -1 : dev, i > 0, (mtp_first || df2_first) ? i == 0 : i + 1 == ns, true);
+            if (stage_pricing) {
+                const uint64_t extra = i==0 ? uint64_t(first_late) : i+1==ns ? last_head : 0;
+                cap[(size_t)i] = extra >= uint64_t(std::max<int64_t>(0,cap[(size_t)i])) ? 0 : cap[(size_t)i]-int64_t(extra);
+            }
             int sms = 0, khz = 0;
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
             if (cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, dev) != cudaSuccess || khz <= 0) khz = 1800000;
@@ -7937,6 +7953,8 @@ int main(int argc, char** argv) {
         // #1428: 2 and 3 GPUs - every placement priced, kept (a few hundred) so the near-tie warning below can name the
         // best placement that is really a different one (not the neighbour one layer over)
         std::vector<std::pair<double, std::vector<int64_t>>> priced;
+        const bool rank_mass = ns == 2 && !profile.empty() && env_eq1("STRATA_SPLIT_RANK_MASS");
+        std::vector<strata::program::split_rules::MassWindow> mass_windows;
         auto consider = [&]() {
 #if defined(STRATA_MIXED_SPLIT)
             // MIXED SPLIT: the host's first stage runs [front_lb, at[0]): at least two layers, as vanilla's K >= 2, and
@@ -7954,6 +7972,8 @@ int main(int argc, char** argv) {
             ++tried;
             if (ns <= 3) priced.emplace_back(ms, at);
             const double mx = stage_max(at);
+            if (rank_mass && (!gate_on || can_start(parts_of(at))))
+                mass_windows.push_back({at.front(),held,hm,ms,mx});
             if (ms < best_ms - tie_eps || (ms <= best_ms + tie_eps && mx < best_max - tie_eps)) {
                 // feasibility gate: mirrors the serve path (`fits_one` + own_fits) for the 512-token last resort;
                 // a placement the prompt path cannot start is not chosen (#1094) - unless nothing can start, below
@@ -7977,11 +7997,15 @@ int main(int argc, char** argv) {
         };
         auto search = [&]() {
         priced.clear();
+        mass_windows.clear();
         if (ns == 2) {
             for (int64_t k = 2; k < L; ++k) { at[0] = k; consider(); }
             // a model with fewer than three layers enumerates nothing: keep the proportional guess rather than
             // leave `best` empty (an empty split would read split_at[i] out of bounds at the stage lb/le loop)
             if (best.empty()) proportional();
+            if (rank_mass) if (const auto* w = strata::program::split_rules::routed_window(mass_windows)) {
+                best = {w->cut}; best_ms = w->ms; best_max = w->stage; best_mass = w->mass; best_held = w->held;
+            }
         } else if (ns == 3) {
             for (int64_t k1 = 2; k1 + 1 < L; ++k1)
                 for (int64_t k2 = k1 + 1; k2 < L; ++k2) { at[0] = k1; at[1] = k2; consider(); }
@@ -8097,7 +8121,8 @@ int main(int argc, char** argv) {
         if (!best.empty() && strata::program::split_rules::restriction_possible(g.n_layers, ns) &&
             strata::program::split_rules::has_tiny_stage(best, g.n_layers)) {
             const std::vector<int64_t> first = best;
-            const double first_ms = best_ms;
+            const double first_ms = best_ms, first_mass = best_mass, first_max = best_max;
+            const int64_t first_held = best_held;
             auto fmt = [](const std::vector<int64_t>& v) {
                 std::string s;
                 for (const int64_t k : v) s += (s.empty() ? "" : ",") + std::to_string(k);
@@ -8137,7 +8162,7 @@ int main(int argc, char** argv) {
                 search();
                 min_stage_layers = 1;
                 if (best.empty()) {
-                    best = first; best_ms = first_ms;
+                    best = first; best_ms = first_ms; best_max = first_max; best_mass = first_mass; best_held = first_held;
                     std::fprintf(stderr, "strata generate: layer split auto: K=%s gives a stage fewer than %lld layers (a "
                                          "tiny expert cache clamps the prompt chunk, #1616), but no placement with at least "
                                          "that many layers can start; keeping it\n", fmt(first).c_str(),
@@ -8790,14 +8815,31 @@ int main(int argc, char** argv) {
             if (reserve_gib > 0.0 && slot_host > 0 && strata::core::detail::host_available_memory(hm)) {
                 // (the arena holds every expert once: each layer's blobs at that layer's size)
                 const strata::kernels::cpu::ExpertLayout& xl = strata::kernels::cpu::expert_layout();
-                uint64_t later = 0;
-                for (int64_t l = 0; l < g.n_layers; ++l)
-                    later += (uint64_t) g.n_expert * (!xl.native || (size_t) l < xl.bytes.size() ? xl.blob_bytes(l) : xl.max_blob);
-                if (o.prompt_cache > 0 && o.conversation_cache_mib > 0) later += (uint64_t) o.conversation_cache_mib << 20;
-                const uint64_t base = (uint64_t) (reserve_gib * 1073741824.0);
-                const uint64_t avail = (uint64_t) hm.available;
-                const uint64_t reserve = avail >= later + base ? later + base : base;
-                int ram_fit = avail > reserve ? (int) std::min<uint64_t>((avail - reserve) / slot_host, (uint64_t) o.batch) : 0;
+                using namespace strata::program::capacity;
+                uint64_t arena = 0;
+                const bool anonymous = !o.mmap_experts && o.shared_expert_arena.empty() && !env_eq1("STRATA_ARENA_MMAP");
+                if (anonymous) {
+                    const bool padded = !profile.empty() && !multi_gpu && o.peer_device < 1 && env_int("STRATA_PIN_BY_NEED", 0) > 0;
+                    for (int64_t l = 0; l < g.n_layers; ++l) {
+                        const uint64_t raw = !xl.native || (size_t)l < xl.bytes.size() ? xl.blob_bytes(l) : xl.max_blob;
+                        const uint64_t stride = padded ? page_ceil(raw) : raw;
+                        arena = add(arena,mul(uint64_t(g.n_expert),stride));
+                    }
+                    arena = add(arena,uint64_t(xl.max_blob)); // the loader's spare blob
+                    const bool fallback = strata::core::arena_ram_fallback_allowed(std::getenv("STRATA_ARENA_RAM_FALLBACK"),
+                        o.ple_io_explicit && o.ple_io == "ram", false);
+                    const auto headroom = strata::core::fallback_headroom(env_cfg::resident_headroom_bytes(), o.ram_keep,
+                        strata::core::fallback_safety_headroom(false));
+                    if (fallback && (hm.cgroup_limit < strata::core::arena_hard_limit_need(arena, o.ram_keep, headroom, true)
+                        || hm.available < strata::core::arena_need_with_keep(arena, o.ram_keep))) arena = 0;
+                }
+                const uint64_t cache = o.prompt_cache > 0 && o.conversation_cache_mib > 0
+                    ? mul(uint64_t(o.conversation_cache_mib),1ull<<20) : 0;
+                const uint64_t base = strata::core::ram_keep_from_gib(reserve_gib);
+                const uint64_t avail = hm.available;
+                const uint64_t slot_room = remaining_after_reserve(avail, arena, cache, base);
+                const uint64_t reserve = std::max(base, avail - slot_room);
+                int ram_fit = (int)std::min<uint64_t>(slot_room / slot_host, (uint64_t)o.batch);
                 if (ram_fit < o.batch && !stages.empty() && ram_fit > (int) stages.size() + 1)
                     ram_fit -= ram_fit % ((int) stages.size() + 1);
                 const double later_gib = (double) (reserve - base) / 1073741824.0;
@@ -10640,9 +10682,8 @@ int main(int argc, char** argv) {
 #endif
                 const char* fit_env = std::getenv("STRATA_VRAM_FIT_MODE");
                 const bool stepped_fit = fit_env != nullptr && (std::strcmp(fit_env, "stepped") == 0 || std::strcmp(fit_env, "binary") == 0);
-                const int max_fail = stepped_fit ? 16 : 8;
-                const int64_t next_b = stepped_fit ? (cache_bytes() - std::max<int64_t>(cache_bytes() / 16, 128ll << 20)) : (cache_bytes() / 4 * 3);
-                if (auto_cache && failed < max_fail && next_b > 0 && shrink_to(next_b)) {
+                const int64_t next_b = strata::program::capacity::retry_cache_bytes(cache_bytes(), failed, stepped_fit);
+                if (auto_cache && next_b > 0 && shrink_to(next_b)) {
                     ++failed;
                     std::fprintf(stderr, "strata generate: %s%s; trying a smaller expert cache: %d slots\n", err.c_str(),
                                  commit, o.expert_cache);
@@ -10657,15 +10698,28 @@ int main(int argc, char** argv) {
                 return 1;
             }
             if (!auto_cache || attempt - failed >= 6) break;
-            if (cudaMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes()) != cudaSuccess ||
-                cudaDeviceSynchronize() != cudaSuccess) {
-                const cudaError_t ce = cudaGetLastError();
-                std::fprintf(stderr, "strata generate: WARNING: auto expert-cache touch failed (%s); stopping cache shrink probe\n",
-                             cudaGetErrorString(ce));
-                break;
+            auto touched = cudaMemset(xcache.device_slot(0), 0, (size_t)xcache.bytes());
+            if (touched == cudaSuccess) touched = cudaDeviceSynchronize();
+            if (touched != cudaSuccess) {
+                std::fprintf(stderr,"strata generate: expert-cache initialization failed: %s\n",cudaGetErrorString(touched));
+                return 1; // an unsuccessfully initialized cache must not reach inference
             }
-            size_t free_b = 0, total_b = 0;
-            free_b = strata::core::device_free_bytes(); (void) total_b;
+            size_t free_b = strata::core::device_free_bytes();
+            // #12159: a transient anomalously low reading should not evict a
+            // GiB of hot experts. Never swallow the status of a real GPU fault.
+            if (env_eq1("STRATA_VRAM_CONFIRM_LOW") && free_b < (16u<<20)) {
+                const bool ok = strata::program::capacity::confirm_low_vram(free_b, [&](int delay_ms, size_t& next) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+                    const auto rc = cudaDeviceSynchronize();
+                    if (rc != cudaSuccess) {
+                        std::fprintf(stderr,"strata generate: expert cache pressure check: %s\n",cudaGetErrorString(rc));
+                        return false;
+                    }
+                    next = strata::core::device_free_bytes();
+                    return true;
+                });
+                if (!ok) return 1;
+            }
             // #6128: include mtp_bind, owned prefill buffers, and unpriced late allocations (cuBLAS, verify, graph
             // capture) in `want` so shrinking stops ONLY when post-load free VRAM stays >= vram_reserve_mib!
             const int64_t want = ((int64_t) o.vram_reserve_mib << 20) + pipe_first + post_cache_extra_b;
@@ -12124,7 +12178,13 @@ int main(int argc, char** argv) {
     // A14 (#11025): on HIP, pipelined decode or STRATA_SPLIT_OWN=1 uploads the table while the next window is in flight
     // and waits for this thread's CPU experts. A plain synchronous hipMemcpy on stream 0 can deadlock on dual-GPU setups
     // (7/7 hangs on 2x RX 6900 XT), so each device uses its own non-blocking stream and portable page-locked mirror.
-    auto res_put = [&host_res](int32_t* dst) -> cudaError_t {
+    const bool solo_res_default =
+#if defined(STRATA_MIXED_SPLIT)
+        front_lb == 0 && front_le == 0 &&
+#endif
+        !multi_gpu && !o.pipeline_windows && o.peer_device < 1 &&
+        !env_int("STRATA_SPLIT_OWN", 0) && env_eq1("STRATA_SOLO_RES_LEGACY");
+    auto res_put = [&host_res, solo_res_default](int32_t* dst) -> cudaError_t {
 #if defined(STRATA_USE_HIP)
         struct Lane {
             cudaStream_t stream = nullptr;
@@ -12134,7 +12194,7 @@ int main(int argc, char** argv) {
         static std::mutex mu;
         static std::map<int, Lane> lanes;   // by device, kept for the process
         int dev = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess) {
+        if (!solo_res_default && cudaGetDevice(&dev) == cudaSuccess) {
             const std::lock_guard<std::mutex> lock(mu);
             Lane& l = lanes[dev];
             const size_t n = host_res.size();
@@ -12152,7 +12212,7 @@ int main(int argc, char** argv) {
                 return e != cudaSuccess ? e : cudaStreamSynchronize(l.stream);
             }
         }
-        (void) cudaGetLastError();   // no stream or no page-locked memory: the plain copy
+        if (!solo_res_default) (void) cudaGetLastError();   // failed to construct a non-blocking lane
 #endif
         const cudaError_t e = cudaMemcpy(dst, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
         return e != cudaSuccess ? e : cudaStreamSynchronize(nullptr);
@@ -15839,10 +15899,10 @@ int main(int argc, char** argv) {
             {
                 std::lock_guard<std::mutex> lk(spill_cost_mu);
                 if (!spill_cost.worth(tokens, bytes)) {
-                    std::fprintf(stderr, "strata serve: conversation cache: not spilling %lld tokens (%s): reading them again "
-                                         "(about %.0f ms here) costs less than the SSD round trip of %llu MiB (about %.0f ms)\n",
+                    std::fprintf(stderr, "strata serve: conversation cache: not spilling %lld tokens (%s): reread %.0f ms; SSD round trip "
+                                         "for %llu MiB %.0f ms; reread must exceed %.0f ms with margin\n",
                                  (long long) tokens, why, spill_cost.reread_ms(tokens), (unsigned long long) (bytes >> 20),
-                                 spill_cost.round_trip_ms(bytes));
+                                 spill_cost.round_trip_ms(bytes), spill_cost.threshold_ms(bytes));
                     return false;
                 }
             }
@@ -19566,13 +19626,17 @@ int main(int argc, char** argv) {
                         // queued on the drafter's own stream after the window's host sync, so the draft graph reads it.
                         const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
                         const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
-                        if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
+                        const auto row_copy = cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
                                             ver.final_R_all() + (size_t) first[t] * stride,
                                             2 * stride * sizeof(float), cudaMemcpyDeviceToDevice,
-                                            slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
-                            !slot_mtp[(size_t) b]->draft(2, outb + first[t], pos[first[t]], keep[b] - 1,
+                                            slot_mtp[(size_t) b]->stream());
+                        if (row_copy != cudaSuccess) {
+                            std::printf("ERR batch MTP slot %d: direct row copy: %s\n", b, cudaGetErrorString(row_copy));
+                            return false;
+                        }
+                        if (!slot_mtp[(size_t) b]->draft(2, outb + first[t], pos[first[t]], keep[b] - 1,
                                                         sl.draft.data(), err)) {
-                            std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
+                            std::printf("ERR batch MTP slot %d: %s\n", b, err.empty() ? "direct draft failed without a diagnostic" : err.c_str());
                             return false;
                         }
                         sl.draft_ready = true;
@@ -19621,13 +19685,17 @@ int main(int argc, char** argv) {
                         for (const PendingSlotMtp& pm : pending_mtp) {
                             BSlot& sl = bs[(size_t) pm.b];
                             const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) pm.b]->device());
-                            if (cudaMemcpyAsync(slot_mtp_rows[(size_t) pm.b].get(),
+                            const auto row_copy = cudaMemcpyAsync(slot_mtp_rows[(size_t) pm.b].get(),
                                                 ver.final_R_all() + (size_t) pm.first * stride,
                                                 2 * stride * sizeof(float), cudaMemcpyDeviceToDevice,
-                                                slot_mtp[(size_t) pm.b]->stream()) != cudaSuccess ||
-                                !slot_mtp[(size_t) pm.b]->draft(2, outb + pm.first, pos[pm.first], pm.keep - 1,
+                                                slot_mtp[(size_t) pm.b]->stream());
+                            if (row_copy != cudaSuccess) {
+                                std::printf("ERR batch MTP slot %d: pending row copy: %s\n", pm.b, cudaGetErrorString(row_copy));
+                                return false;
+                            }
+                            if (!slot_mtp[(size_t) pm.b]->draft(2, outb + pm.first, pos[pm.first], pm.keep - 1,
                                                                 sl.draft.data(), err)) {
-                                std::printf("ERR batch MTP slot %d: %s\n", pm.b, err.c_str());
+                                std::printf("ERR batch MTP slot %d: %s\n", pm.b, err.empty() ? "pending draft failed without a diagnostic" : err.c_str());
                                 return false;
                             }
                             sl.draft_ready = true;
@@ -19821,7 +19889,7 @@ int main(int argc, char** argv) {
             if (!pm_drafting[(size_t) b]) return 1;
             for (;;) {
                 const int r = slot_mtp[(size_t) b]->chain_poll(err);
-                if (r < 0) { std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str()); return -1; }
+                if (r < 0) { std::printf("ERR batch MTP slot %d: %s\n", b, err.empty() ? "draft chain poll failed without a diagnostic" : err.c_str()); return -1; }
                 if (r == 1) break;
                 if (!wait) return 0;
             }
@@ -27657,6 +27725,8 @@ int main(int argc, char** argv) {
         }
         strata::core::SwiftPhases phases(phase_id);
         auto drain = [] { return cudaDeviceSynchronize() == cudaSuccess; };
+#else
+        constexpr const char* phase_id = nullptr;  // no HIP phase trace can conflict with DFlash on a CUDA worker
 #endif
         const auto gdn_log_start = ver.recorded_gdn_commits();
         const auto gdn_windows_start = ver.gdn_replay_windows(), gdn_rows_start = ver.gdn_replay_rows();

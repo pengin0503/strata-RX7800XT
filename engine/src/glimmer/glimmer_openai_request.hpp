@@ -106,8 +106,19 @@ inline bool parse_message_content(std::string_view value, std::string& out) {
     if (value == "null") return true;
     if (value.starts_with('"')) return read_string(value, out);
     return read_objects(value, [&](size_t& pos) {
-        std::string_view text;
-        if (!read_fields(value, pos, {{"text", text}})) return false;
+        // This endpoint passes only (role,text) to the model. Never turn
+        // distinct images into the same text-only prompt and KV cache key.
+        std::string_view text, type, image, input_image, audio, video, file;
+        if (!read_fields(value, pos, {{"text", text}, {"type", type}, {"image_url", image},
+                {"input_image", input_image}, {"input_audio", audio}, {"video_url", video},
+                {"file", file}})) return false;
+        if (!image.empty() || !input_image.empty() || !audio.empty() ||
+            !video.empty() || !file.empty()) return false;
+        if (!type.empty()) {
+            std::string kind;
+            if (!read_string(type, kind) || (kind != "text" && kind != "input_text" &&
+                    kind != "output_text") || text.empty()) return false;
+        }
         if (text.empty()) return true;
         std::string piece;
         if (!read_string(text, piece)) return false;

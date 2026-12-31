@@ -21,12 +21,13 @@ use serde_json::Value;
 pub struct Prefs {
     pub port: u16,
     pub tray: bool,
+    pub start_minimized: bool,
     pub language: String,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { port: 0, tray: false, language: "en".into() }
+        Prefs { port: 0, tray: false, start_minimized: false, language: "en".into() }
     }
 }
 
@@ -47,7 +48,8 @@ pub fn parse_prefs(text: &str) -> Prefs {
         .filter(|l| LANGUAGES.contains(l))
         .unwrap_or("en")
         .to_string();
-    Prefs { port, tray, language }
+    let start_minimized = value.get("startMinimized").and_then(Value::as_bool).unwrap_or(false);
+    Prefs { port, tray, start_minimized, language }
 }
 
 pub fn read_prefs() -> Prefs {

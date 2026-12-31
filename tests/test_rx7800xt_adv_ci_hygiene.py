@@ -345,7 +345,7 @@ class TestAdvR2T09CiDeep(unittest.TestCase):
         self.assertEqual(self.ci._normalize_rel_posix_path("./tools/ci_hardware_free_all.py"), "tools/ci_hardware_free_all.py")
         self.assertEqual(self.ci._normalize_rel_posix_path('"engine\\src\\split\\foo.cpp"'), "engine/src/split/foo.cpp")
 
-    def test_untouched_dirs_gate_catches_leading_dotdot_and_quoted_forbidden_patch(self) -> None:
+    def test_untouched_dirs_gate_catches_leading_dotdot_and_quoted_evidence_deletion(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pdir = root / "tools" / "patches"
@@ -365,9 +365,9 @@ class TestAdvR2T09CiDeep(unittest.TestCase):
 
             (pdir / "traversal.patch").unlink()
             (pdir / "quoted_forbidden.patch").write_text(
-                'diff --git "a/engine/src/split/my file.cpp" "b/engine/src/split/my file.cpp"\n'
-                '--- "a/engine/src/split/my file.cpp"\n'
-                '+++ "b/engine/src/split/my file.cpp"\n'
+                'diff --git "a/docs/history/my file.md" "b/docs/history/my file.md"\n'
+                '--- "a/docs/history/my file.md"\n'
+                '+++ /dev/null\n'
                 "@@ -1 +1 @@\n"
                 "-a\n"
                 "+b\n",
@@ -375,7 +375,7 @@ class TestAdvR2T09CiDeep(unittest.TestCase):
             )
             res2 = self.ci.run_untouched_dirs_gate(root, strict=False)
             self.assertFalse(res2.ok)
-            self.assertTrue(any("engine/src/split/" in e for e in res2.errors), msg=res2.errors)
+            self.assertTrue(any("docs/history/" in e for e in res2.errors), msg=res2.errors)
 
     def test_untouched_dirs_gate_fails_closed_when_git_status_errors_in_nonstrict_mode(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -388,7 +388,7 @@ class TestAdvR2T09CiDeep(unittest.TestCase):
             ):
                 res = self.ci.run_untouched_dirs_gate(root, strict=False)
             self.assertFalse(res.ok)
-            self.assertTrue(any("git status check failed" in e for e in res.errors), msg=res.errors)
+            self.assertTrue(any("git evidence check" in e and "failed" in e for e in res.errors), msg=res.errors)
 
     def test_gate_watched_paths_cover_app_engine_configs_and_workflows(self) -> None:
         self.assertTrue(self.ci._gate_matches_changed_paths("node_esm_tests", {"app/host/server/index.mjs"}))

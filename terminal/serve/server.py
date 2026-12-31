@@ -307,6 +307,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             tool_choice_of, unmark_think_literals, thinking_enabled)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
+from serve.fifo_lock import FifoLock  # noqa: E402
 from serve.hy4_flash_pictures import Hy4FlashPictures
 from serve import runconfig  # noqa: E402
 from serve import expert_heat  # noqa: E402
@@ -2276,7 +2277,7 @@ class StrataEngine:
 
     YIELDS_MAX = DEFAULT_YIELDS_MAX   # #656 / X26: per-request BYIELD cap, opt-in via STRATA_YIELDS_MAX
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None):
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None, text_ids=None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
         `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these)."""
@@ -2284,7 +2285,7 @@ class StrataEngine:
         # STRATA_COALESCE_PREFILL; X25 estimated unread tokens and the engine generation that estimate used)
         unread = (self._wait_unread_tokens(plen, prompt, cancel)
                   if WAIT_UNREAD_TOKENS and new and prompt is not None else plen)
-        entry = [plen, time.monotonic(), new, prompt, cancel, unread, getattr(self, "gen", None)]
+        entry = [plen, time.monotonic(), new, prompt, cancel, unread, getattr(self, "gen", None), after_epoch is not None, text_ids]
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
@@ -2615,21 +2616,59 @@ class StrataEngine:
                                                     self.slot_used[b]))
             return 0
 
-    def _shorter_waiting(self, plen: int) -> bool:
+    def _reads_in_slot(self, slot: int, ids: list[int]) -> int:
+        """The tokens of `ids` a BGEN into this slot reads: all but the start it holds (the caller holds slot_cv)."""
+        if self._is_glimmer_engine():
+            return len(ids)     # strata-glimmer does not go on from what the slot itself holds
+        return len(ids) - self._slot_prefix(slot, ids, {})
+
+    def _waiter_reads(self, entry, reader=None) -> int:
+        """The prompt tokens a waiting request would read if it were let in now (the caller holds slot_cv). The slot is
+        chosen as its admission chooses it, on what is free at this moment. `reader`: the prompt of a solo read that
+        would give way; its part takes a slot first."""
+        length = entry[0]
+        request = entry[4]
+        parked = entry[7]
+        ids = entry[8] if len(entry) > 8 else None
+        if ids is None or parked or getattr(request, "_strata_preslot", None) is not None:
+            return length
+        first = self.pick_slot(reader) if reader is not None else None
+        if reader is not None and first is None:
+            return length
+        if first is not None:
+            self.slot_busy[first] = True
+        try:
+            slot = self.pick_slot(ids)
+            return length if slot is None else self._reads_in_slot(slot, ids)
+        finally:
+            if first is not None:
+                self.slot_busy[first] = False
+
+    def _shorter_waiting(self, plen: int, reader=None) -> bool:
         """#656 / X25: someone waits for the control lines with an estimated unread prompt under half this one's
         remaining read.  Default (WAIT_UNREAD_TOKENS off) keeps the original full-length comparison."""
         with self.slot_cv:
-            if not WAIT_UNREAD_TOKENS:
-                return any(e[0] * 2 <= plen for e in self.wait_lens)
-            rem = max(1, plen - self._runner_read(plen))
-            return any((e[5] if len(e) > 5 and (len(e) <= 6 or e[6] == self.gen) else e[0]) * 2 <= rem
-                       for e in self.wait_lens)
+            rem = max(1, plen - self._runner_read(plen)) if WAIT_UNREAD_TOKENS else plen
+            free_count = self.slot_busy.count(False) if self.wait_lens else 0
+            for e in self.wait_lens:
+                if len(e) >= 9:
+                    # A parked read can resume its slot. A fresh one cannot evict
+                    # a live conversation, nor park the solo reader in its own prospective slot.
+                    if free_count <= int(reader is not None) and not (e[7] or getattr(e[4], "_strata_preslot", None) is not None):
+                        continue
+                    if e[0] * 2 <= rem or self._waiter_reads(e, reader) * 2 <= rem:
+                        return True
+                else:
+                    length = e[5] if WAIT_UNREAD_TOKENS and len(e) > 5 and (len(e) <= 6 or e[6] == self.gen) else e[0]
+                    if length * 2 <= rem:
+                        return True
+            return False
 
-    def _may_yield(self, plen: int, yields: int, *, embeddings=None, already_reserved: bool = False) -> bool:
+    def _may_yield(self, plen: int, yields: int, *, embeddings=None, already_reserved: bool = False, reader=None) -> bool:
         """X26 (#10904 / #10814): the per-request BYIELD cap.  `yields` lives in generate_batched, so the cap applies
         across legs of one request (including after re-entry), and BYIELD is never sent to an engine without it."""
         return (self._supports_byield() and not already_reserved and not embeddings
-                and yields < self.YIELDS_MAX and self._shorter_waiting(plen))
+                and yields < self.YIELDS_MAX and self._shorter_waiting(plen, reader=reader))
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
@@ -2681,7 +2720,7 @@ class StrataEngine:
         yielded_legs = []    # prompt reads that gave way before producing output
         ok = False
         try:
-            ok = yield from self._take_control(cancel, len(prompt), new=True,
+            ok = yield from self._take_control(cancel, len(prompt), new=True, text_ids=None if embeddings else prompt,
                                                prompt=prompt if (not embeddings and
                                                                  (COALESCE_PREFILL > 1 or WAIT_UNREAD_TOKENS)) else None)
         finally:
@@ -2694,6 +2733,7 @@ class StrataEngine:
         #                                                 of the old process must never read (or answer on) the new ones
         btrace("ctl acquired")
         slot, gen0, reserved = None, None, None
+        reads = len(prompt)     # the tokens its read is worth when others wait (`_shorter_waiting`)
         pre = getattr(cancel, "_strata_preslot", None)
         if pre is not None:                             # STRATA_COALESCE_PREFILL: a request before this one read the prompt into this slot
             if getattr(cancel, "_strata_preslot_gen", born) == born:
@@ -2708,7 +2748,7 @@ class StrataEngine:
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
-                    ok = yield from self._take_control(cancel, len(prompt))
+                    ok = yield from self._take_control(cancel, len(prompt), text_ids=None if embeddings else prompt)
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -2766,7 +2806,7 @@ class StrataEngine:
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved
                         if (not out and self._may_yield(len(prompt), yields, embeddings=embeddings,
-                                                        already_reserved=reserved is not None)):
+                                                        already_reserved=reserved is not None, reader=prompt)):
                             with self.slot_cv:          # the slot the part read will wait in
                                 reserved = self.pick_slot(prompt)
                                 if reserved is not None:
@@ -2826,6 +2866,7 @@ class StrataEngine:
                             with self.slot_cv:
                                 slot = self.pick_slot(prompt, patience_until=patience)
                                 if slot is not None:
+                                    reads = len(prompt) if embeddings else self._reads_in_slot(slot, prompt)
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
                                     if admit_wait:
@@ -2859,7 +2900,7 @@ class StrataEngine:
                             if cancel.is_set():
                                 return
                             if not holding:
-                                ok = yield from self._take_control(cancel, len(prompt))
+                                ok = yield from self._take_control(cancel, len(prompt), text_ids=None if embeddings else prompt)
                                 if not ok:
                                     return
                                 holding, born = True, self.gen
@@ -2872,7 +2913,7 @@ class StrataEngine:
                         holding = False
                         with self.slot_cv:
                             epoch = self.ctl_epoch
-                        ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch)
+                        ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch, text_ids=None if embeddings else prompt)
                         if not ok:
                             return
                         if self.gen != born:                    # #4451: the slot it holds was the old engine's
@@ -2916,7 +2957,7 @@ class StrataEngine:
 
                     def ask():        # as give_way above, for the slot this admission reads into
                         nonlocal asked
-                        if not asked and self._may_yield(len(prompt), yields, embeddings=embeddings):
+                        if not asked and self._may_yield(reads, yields, embeddings=embeddings):
                             self._send_for(born, f"BYIELD {slot}")
                             asked = True
 
@@ -3812,6 +3853,9 @@ class Vision:
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
         self.max_tokens = self.token_limit(cfg)
         self.elastic = cfg.get("elastic") is True
+        self.immediate_release = self.elastic and cfg.get("release_after_encode") is True
+        self.gpu_unloaded = False
+        self.keep_if_fits = cfg.get("keep_if_fits") is True and cfg.get("cuda_device") is None
         # A resident CPU reader has its own serialized encoder process and never changes GPU memory.
         # GPU and elastic readers must still take the engine turn before encoding or changing residency.
         self.requires_engine_turn = bool(cfg.get("gpu")) or self.elastic
@@ -3901,6 +3945,20 @@ class Vision:
         1,024 tokens that is 2,048; at 16,384 it is 3,674 (a 2,048 ask left the encoder out of memory for one large picture on an RTX A6000)."""
         if cfg.get("elastic_mib"):
             return int(cfg["elastic_mib"])
+        if cfg.get("elastic") is True and cfg.get("release_after_encode") is True:
+            # Only the opt-in active reader. Respect the actual projector size; an unusually large projector
+            # must not be capped to the 870 MiB reference model. Missing inputs use the conservative default.
+            mp = cfg.get("mmproj")
+            try:
+                size = Path(mp).stat().st_size if mp else 0
+            except (OSError, TypeError, ValueError):
+                size = 0
+            if size > 0:
+                limit = reader_room.READER_LIMIT_DEFAULT if max_tokens is None else int(max_tokens)
+                limit = min(max(limit or reader_room.READER_LIMIT_LARGEST, 256), reader_room.READER_LIMIT_LARGEST)
+                extra = (max(0, limit - reader_room.READER_LIMIT_DEFAULT) * (2612 - 283)
+                         / (reader_room.READER_LIMIT_LARGEST - reader_room.READER_LIMIT_DEFAULT))
+                return max(1024, math.ceil(size / (1 << 20) + 283 + extra + 384))
         return max(2048, math.ceil(reader_room.reader_needs_mib(max_tokens)))
 
     @staticmethod
@@ -4153,9 +4211,60 @@ class Vision:
         """Stop the encoder process (its VRAM or RAM goes back); the encoded images stay cached on disk."""
         self.close()
         self.stopped = True
+        self.gpu_unloaded = False
         if self.elastic and self.on_cpu:                # the next start tries the card again
             self.spawn, self.fallback, self.on_cpu = self.gpu_spawn, self.cpu_spawn, False
             self.cpu_note = None
+
+    def unload_gpu(self) -> bool:
+        """Release GPU Vision VRAM immediately while keeping the own reader process alive for the next RELOAD.
+        Falls back cleanly to unload() (process exit) for older readers, CPU mode, or any protocol error."""
+        with self.lock:
+            if not self.alive():
+                self.gpu_unloaded = False
+                return True
+            if self.reader == "own" and not self.on_cpu and not self.cpu_only:
+                try:
+                    self.proc.stdin.write("UNLOAD\n")
+                    self.proc.stdin.flush()
+                    reply = self._readline(30.0, "vision UNLOAD").strip()
+                    if reply == "OK unloaded":
+                        self.gpu_unloaded = True
+                        return True
+                except (OSError, RuntimeError, ValueError):
+                    pass
+            self.unload()
+            return True
+
+    def reload_gpu(self) -> bool:
+        """Reload GPU Vision weights into VRAM after unload_gpu() via RELOAD (no process respawn).
+        Falls back cleanly to restart() / CPU reader if the process died or GPU RELOAD fails (e.g. OOM)."""
+        with self.lock:
+            if not self.alive():
+                self.gpu_unloaded = False
+                self.restart()
+                return True
+            if not self.gpu_unloaded:
+                return True
+            try:
+                self.proc.stdin.write("RELOAD\n")
+                self.proc.stdin.flush()
+                reply = self._readline(VISION_READY_S or 120.0, "vision RELOAD").strip()
+                if re.fullmatch(r"OK reloaded [0-9]+", reply):
+                    self.gpu_unloaded = False
+                    return True
+                err_msg = reply or "vision RELOAD returned EOF"
+            except (OSError, RuntimeError, ValueError) as e:
+                err_msg = str(e)
+            # GPU RELOAD failed (e.g. tight VRAM OOM): close GPU process and fall back to CPU reader cleanly
+            self.close()
+            self.stopped = True
+            self.gpu_unloaded = False
+            if self.use_cpu():
+                print(f"[strata] the GPU picture reader RELOAD failed ({err_msg[:200]}); pictures are read on the CPU", flush=True)
+                self._start_reader()
+                return True
+            raise RuntimeError(f"vision RELOAD failed: {err_msg}")
 
     def all_cached(self, sources: list, *, strict: bool = False) -> bool:
         """Every picture of `sources` was encoded already (a conversation sends its pictures with each turn): no reader has to run.
@@ -4767,7 +4876,11 @@ def nodraft_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = Non
         first = engine_args(cfg, exe, announce=False)
         if "--draft" not in first and "--mtp" not in first:
             return None
-        alt = engine_args({**cfg, "drafting": "off"}, exe, announce=False) + list(extra or [])
+        alt = engine_args({**cfg, "drafting": "off", "mtp": False}, exe, announce=False) + list(extra or [])
+        # Preserve explicit CLI/user overrides. A retry that would reload the same optional
+        # weights is not a no-drafter OOM recovery; keep the original engine diagnostic.
+        if any(str(token).split("=", 1)[0] in {"--mtp", "--mtp-auto", "--draft", "--dflash2"} for token in alt):
+            return None
     except Exception:                                  # noqa: BLE001 - a retry that cannot be worked out is no retry
         return None
     return alt if alt != first + list(extra or []) else None
@@ -5616,7 +5729,7 @@ class Service:
         self.config_output_cap = None                 # the config's "max_tokens": the cap a request that asks for none gets, and /v1/models' limit.output
         self.opencc = None                            # opt-in OpenCC output filter converter
         self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
-        self.fifo = threading.Lock()
+        self.fifo = FifoLock()
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
@@ -5659,6 +5772,7 @@ class Service:
         self.active_cancels: set[threading.Event] = set()
         # #332: the API request monitor (/api-monitor) keeps the last 100 requests' prompts and answers in memory,
         # so it is off unless the config's "api_monitor" (or --api-monitor) turns it on
+        self.caller_detail = False
         self.api_monitor = False
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
         self.request_trace = threading.local()
@@ -5871,13 +5985,14 @@ class Service:
             with self.fifo:
                 yield
             return
+        since = time.perf_counter()
         while True:
             if cancel is not None and cancel.is_set():
                 raise QueueCancelled("the client disconnected while waiting for the engine")
             left = deadline - time.monotonic()
             if left <= 0:
                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-            if self.fifo.acquire(timeout=min(0.1, left)):
+            if self.fifo.acquire(timeout=min(0.1, left), since=since):
                 break
         try:
             if cancel is not None and cancel.is_set():
@@ -6170,11 +6285,28 @@ class Service:
         return (self.vision is not None and hasattr(self.vision, "alive") and not self.vision.alive()
                 and not getattr(self.vision, "elastic", False))
 
+    def _cli_vram_reserve_mib(self) -> int:
+        """Configured CLI --vram-reserve-mib of the running engine (0 when unset)."""
+        spawn = getattr(self.engine, "spawn", None)
+        args = spawn[1] if isinstance(spawn, (list, tuple)) and len(spawn) > 1 and isinstance(spawn[1], (list, tuple)) else ()
+        for i in reversed(range(len(args))):
+            flag = str(args[i])
+            if flag == "--vram-reserve-mib" and i + 1 < len(args):
+                raw = args[i+1]
+            elif flag.startswith("--vram-reserve-mib="):
+                raw = flag.partition("=")[2]
+            else:
+                continue
+            try:
+                return max(0, int(raw))
+            except (TypeError, ValueError, OverflowError):
+                continue
+        return 0
+
     def _engine_reserve(self) -> int | None:
         """The VRAM the engine keeps free for other programs outside an elastic encoder's turn: the last POST /v1/vram
-        reserve, or 0 when none was asked (the cache grows back to its full size; None would leave the reserve the engine
-        started with, a segment or more below the size it had)."""
-        return self.vram_reserve if self.vram_reserve_asked else 0
+        reserve, or the CLI reserve when the administrator has not changed it."""
+        return self.vram_reserve if self.vram_reserve_asked else self._cli_vram_reserve_mib()
 
     def _engine_has_vram_command(self) -> bool:
         """Does the running engine know the VRAM command?  The Strata engine says so in its INFO line (vram_elastic=0 or 1, every engine
@@ -6198,7 +6330,7 @@ class Service:
         the encoder starts anyway, as a non-elastic one would.  A CPU reader (no "gpu" in the vision section) uses no VRAM:
         it just starts, and the cache is not asked."""
         v = self.vision
-        if not getattr(v, "elastic", False) or v.alive():
+        if not getattr(v, "elastic", False) or (v.alive() and not getattr(v, "gpu_unloaded", False)):
             return
         if getattr(v, "cpu_only", False):               # a CPU reader needs no VRAM, so the cache is not asked
             t0 = time.time()
@@ -6208,12 +6340,15 @@ class Service:
                 raise EngineDied(f"the image encoder failed to start: {e}") from e
             print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s, on the CPU", flush=True)
             return
+        self.vision_full_experts = False
         if self.loaded() and not self._engine_has_vram_command():
             self.vision_no_shrink = self.vision_no_shrink_said = True      # the Qwen3.6 engine: no VRAM command (it would answer with its usage text)
         if hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
             try:
                 out = self.engine.vram((self._engine_reserve() or 0) + v.elastic_mib)
                 self.vision_held = True
+                cur, full = out.get("expert_cache_mib"), out.get("expert_cache_full_mib")
+                self.vision_full_experts = type(cur) is int and type(full) is int and 0 < full == cur
                 print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
                       f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
             except ValueError as e:
@@ -6227,8 +6362,13 @@ class Service:
             time.sleep(0.2)          # the driver's free-VRAM counter shows the cache's release a moment later
         free0, t0 = self.free_vram_mib(), time.time()
         try:
-            v.restart()
+            if getattr(v, "gpu_unloaded", False):
+                v.reload_gpu()
+            else:
+                v.restart()
         except Exception as e:      # a 503 as for a non-elastic encoder at a load, not a dropped connection
+            if getattr(v, "immediate_release", False):
+                self._vision_return_reserve()
             raise EngineDied(f"the image encoder failed to start: {e}") from e
         free1 = self.free_vram_mib()
         took = f", {free0 - free1} MiB of VRAM" if free0 is not None and free1 is not None else ""
@@ -6241,6 +6381,33 @@ class Service:
             except ValueError as e:
                 print(f"[strata] images: the expert cache did not grow back ({e})", flush=True)
             self.vision_held = False
+
+    def _vision_return_reserve(self):
+        """Restore the cache after a completed or failed image turn. A refused restore stays pending."""
+        if self.vision_held and self.loaded() and hasattr(self.engine, "vram"):
+            try:
+                self.engine.vram(self._engine_reserve())
+            except ValueError as exc:
+                print(f"[strata] images: deferred cache restore ({exc})", flush=True)
+                return
+            self.vision_held = False
+
+    def _vision_post_encode(self):
+        """Invoked under the image turn, including errors and cancellation."""
+        v = self.vision
+        if not getattr(v, "immediate_release", False) or getattr(v, "cpu_only", False):
+            return
+        if v.alive() and not getattr(v, "on_cpu", False) and not getattr(v, "gpu_unloaded", False):
+            # Optional warm retention only with a verifiable single-device context and all experts still present.
+            # No guessing when an OCuLink helper/reader runs in a different device namespace.
+            cards = getattr(self, "gpu_indices", None)
+            if (getattr(v, "keep_if_fits", False) and cards is not None and len(cards) == 1
+                    and getattr(self, "vision_full_experts", False)):
+                free = self.free_vram_mib()
+                if type(free) is int and free >= v.elastic_mib + 1024:
+                    return
+            v.unload_gpu()
+        self._vision_return_reserve()
 
     def _vision_room_check(self, v, note: str):
         """The expert cache cannot make room: the GPU reader goes into the VRAM that is free, if that is READER_NEEDS_MIB, else the
@@ -6874,6 +7041,18 @@ class Service:
             decoding = any(st.get("busy") and st.get("first_token") is not None for st, _ in self.live_reqs.values())
             if self.live_reqs:                          # parallel requests: the newest one's status
                 s = {**s, **dict(list(self.live_reqs.values())[-1][0]), "queued": s.get("queued", 0)}
+            # terminal_requests already owns the lifecycle; never maintain a second queue to reconcile.
+            q_view = []
+            q_count = 0
+            tick = time.time()
+            for row in self.terminal_requests.values():
+                if row.get("state") not in ("queued", "waiting"):
+                    continue
+                q_count += 1
+                if len(q_view) < 50:
+                    q_view.append({"id": row["id"], "prompt_tokens": row["prompt_tokens"],
+                                   "wait_s": round(max(0.0, tick - row["queued_at"]), 1),
+                                   **({"caller": row["caller"]} if self.caller_detail and "caller" in row else {})})
             hist = list(self.history)
             totals = dict(self.totals)
         now = time.time()
@@ -6897,7 +7076,9 @@ class Service:
                 "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if s.get("busy") else None,
                 # #4636: prompt tokens the prefix cache already held for the running request (RESUME): the Context gauge's Cached share
                 "reused": int(getattr(self.engine, "reused", 0) or 0) if s.get("busy") else None,
-                "tok_s_window_s": RATE_WINDOW_S if decoding else None}
+                "tok_s_window_s": RATE_WINDOW_S if decoding else None, "queue": q_view}
+        if q_count > len(q_view):
+            live["queue_omitted"] = q_count - len(q_view)
         if state == "reading" and progress:
             live["prompt_read"], live["prompt_total"] = progress
         par = int(getattr(self.engine, "batch", 0) or 0)
@@ -7164,6 +7345,7 @@ class Service:
                                else [self.vision.encode(src) for src in images])
                 finally:
                     self.last_image_at = time.time()
+                    self._vision_post_encode()
         literal = self.tok.encode(IMAGE_PAD, parse_special=False)
         out, k = [], 0
         for j, t in enumerate(ids):
@@ -7210,7 +7392,8 @@ class Service:
         if cancel is None:
             self.fifo.acquire()
         else:
-            while not self.fifo.acquire(timeout=0.25):
+            since = time.perf_counter()                 # its place in line, kept between two tries
+            while not self.fifo.acquire(timeout=0.25, since=since):
                 if cancel.is_set():
                     raise ClientGone()
         try:
@@ -7246,7 +7429,10 @@ class Service:
                             with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
                                 if not self._vision_all_cached([src], strict=True):
                                     self._vision_up()     # an elastic encoder is not running until a picture needs it
-                                self.vision.encode(src)
+                                try:
+                                    self.vision.encode(src)
+                                finally:
+                                    self._vision_post_encode()
                         else:
                             # Hy4-Flash in-process vision: validate readability without invoking a sidecar encoder
                             Vision.normalize(src if isinstance(src, bytes) else Vision.load(src))
@@ -7385,6 +7571,7 @@ class Service:
                                else [self.vision.encode(src) for src in images])
                 finally:
                     self.last_image_at = time.time()
+                    self._vision_post_encode()
                 # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
                 # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
                 # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
@@ -8034,6 +8221,8 @@ class Service:
             self.terminal_requests[request_id] = {"id": request_id, "state": "queued",
                                                     "queued_at": time.time(), "admitted_at": None,
                                                     "prompt_tokens": len(ids)}
+            if self.caller_detail and (caller := getattr(self.request_trace, "caller", None)):
+                self.terminal_requests[request_id]["caller"] = caller
             self._terminal_event_locked(request_id, "queued")
         queued_counted = True
         try:
@@ -8050,7 +8239,7 @@ class Service:
                     left = deadline - time.monotonic() if deadline is not None else QUEUE_BEAT_S
                     if left <= 0:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    got = self.fifo.acquire(timeout=min(QUEUE_BEAT_S, left))
+                    got = self.fifo.acquire(timeout=min(QUEUE_BEAT_S, left), since=waiting)     # keeps its place between two beats
                     if got:
                         if cancel.is_set():
                             self.fifo.release()
@@ -8127,6 +8316,7 @@ class Service:
                     ban_next_one = False            # next pass runs 1 token with stop_ids banned, then resumes unbiased
                     for ev in opening:
                         yield "event", ev
+                    canonical_retry_used = False
                     pass_n = 0      # (the passes of this request sent so far)
                     while True:
                         segment_before = getattr(self.engine, "last", None)
@@ -8166,6 +8356,7 @@ class Service:
                         seg = [] if can_continue else None
                         wrap, leaving = False, False
                         note = False                    # #7148: the landing note is due (reasoning_soft_landing)
+                        retry_budget = None
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
                         try:
@@ -8309,10 +8500,19 @@ class Service:
                             finish = "error"
                             timed_out = True
                             raise
-                        except ValueError as e:             # the engine's ERR line (it may have ended after it)
-                            finish = "error"
-                            print(f"[strata] the engine reported an error: {e}", flush=True)
-                            raise
+                        except ValueError as e:             # canonicalization of Hy4 may expand the model-side prompt
+                            if (not canonical_retry_used and self.fit_max_tokens and self.family == "hy4-flash"
+                                    and pass_max > 1 and n == 0 and not cancel.is_set()):
+                                why = str(e)
+                                exact = re.search(r"need (\d{1,10}) of (\d{1,10}) context positions", why)
+                                if exact and int(exact[1]) > int(exact[2]):
+                                    retry_budget = pass_max - (int(exact[1]) - int(exact[2]))
+                                elif re.search(r"prompt \+ max_new exceeds the \d{1,10} reserved positions", why):
+                                    retry_budget = pass_max - max(1, pass_max // 8)
+                            if retry_budget is None or not 0 < retry_budget < pass_max:
+                                finish = "error"
+                                print(f"[strata] the engine reported an error: {e}", flush=True)
+                                raise
                         except GeneratorExit:               # the client went away: an engine that never acknowledges
                             leaving = True                  # the STOP below is ended, but no error replaces this
                             raise
@@ -8329,6 +8529,14 @@ class Service:
                             segment_done = getattr(self.engine, "last", None)
                             if segment_done is not None and segment_done is not segment_before:
                                 segments.append(dict(segment_done))
+                        if retry_budget is not None:
+                            # No output has crossed the API. Never replay after the first token or change the prompt.
+                            if cancel.is_set():
+                                break
+                            canonical_retry_used = True
+                            max_new = retry_budget
+                            del segments[segments_before:]
+                            continue
                         if nonfinite and not cancel.is_set():
                             # #879: the engine emitted none of the poisoned window's tokens and reads its next prompt
                             # from token 0.  Nothing sent yet: the same request once more, unseen by the client
@@ -8638,6 +8846,7 @@ class Service:
                                 # counts those (the prompt it really read): that is the prompt_tokens a client is told
                                 image_prompt_tokens = int(last.get("prompt_tokens") or 0)
                             self.history.append({
+                                **({"caller": caller} if self.caller_detail and (caller := getattr(self.request_trace, "caller", None)) else {}),
                                 "id": request_id,
                                 "projection": (sampling or {}).get("experimental_speed_projection") is not False
                                 if loaded else None,
@@ -10231,6 +10440,9 @@ def make_handler(svc: Service):
                 req = _load_request_json(self._body())
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                if svc.caller_detail and path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                    from serve.caller import request_hint
+                    svc.request_trace.caller = request_hint(path, self.headers, req)
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses") and req.get("auto_route_loras") is True:
                     _maybe_auto_route_request(svc.engine, req, validate_only=True)
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
@@ -10385,6 +10597,7 @@ def make_handler(svc: Service):
                 if self.cancel_event is not None:
                     with svc.status_lock:
                         svc.active_cancels.discard(self.cancel_event)
+                svc.request_trace.caller = None
                 record = self.record
                 if record is not None:
                     with svc.status_lock:
@@ -12638,6 +12851,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if svc.allowed_hosts:
         print("[strata] Host check off: any name reaches this server (allowed_hosts \"*\")" if "*" in svc.allowed_hosts
               else f"[strata] also answers to the host names {', '.join(svc.allowed_hosts)} (allowed_hosts)", flush=True)
+    svc.caller_detail = cfg.get("caller_detail") is True
     svc.api_monitor = a.api_monitor or cfg.get("api_monitor") is True
     if svc.api_monitor:
         print("[strata] API request monitor on (/api-monitor): the last 100 requests' prompts and answers are kept in "

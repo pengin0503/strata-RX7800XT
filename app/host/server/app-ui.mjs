@@ -105,6 +105,10 @@ export function createAppUi({ env = process.env, shutdown = () => {}, open = ope
     get mode() { return mode; },
     /** What the page reads to decide what to show. */
     state: () => ({ mode, reason, canQuit: mode === 'browser', appUpdate: mode === 'browser' || mode === null ? 'unavailable' : 'available' }),
+    async openMonitorWindow() {
+      const shell = mode === 'window' ? bridge ?? originalBridge : null;
+      return shell?.openMonitorWindow ? shell.openMonitorWindow() : { opened: false };
+    },
     async openHelper(sessionId, helperId, name) {
       const shell = mode === 'window' ? bridge ?? originalBridge : null;
       return shell?.openHelper ? shell.openHelper(sessionId, helperId, name) : { opened: false };

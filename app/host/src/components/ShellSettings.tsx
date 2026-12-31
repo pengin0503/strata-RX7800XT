@@ -15,12 +15,13 @@ export interface ShellState {
     pinnedPort: number | null;
     minimizeToTray: boolean;
     autoStart?: boolean;
+    startMinimized?: boolean;
     portNotice: { wanted: number; used: number; terminal?: boolean; reserved?: boolean } | null;
 }
 
 const sanitizePort = (value: string) => value.replace(/[\uFF10-\uFF19]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)).replace(/[^0-9]/g, '').slice(0, 5);
 
-export function useShellState(): [ShellState | null, (patch: { port?: number | null; tray?: boolean; autoStart?: boolean }) => Promise<string | null>] {
+export function useShellState(): [ShellState | null, (patch: { port?: number | null; tray?: boolean; autoStart?: boolean; startMinimized?: boolean }) => Promise<string | null>] {
     const [shell, setShell] = useState<ShellState | null>(null);
     const mounted = useRef(true);
     const seq = useRef(0);
@@ -29,7 +30,7 @@ export function useShellState(): [ShellState | null, (patch: { port?: number | n
         api.get<ShellState>('/api/shell').then(s => { if (mounted.current && seq.current === 0) setShell(s); }).catch(() => undefined);
         return () => { mounted.current = false; };
     }, []);
-    const save = async (patch: { port?: number | null; tray?: boolean; autoStart?: boolean }) => {
+    const save = async (patch: { port?: number | null; tray?: boolean; autoStart?: boolean; startMinimized?: boolean }) => {
         const id = ++seq.current;
         try {
             const next = await api.post<ShellState>('/api/shell/prefs', patch);
@@ -75,6 +76,11 @@ export function TraySetting({ shell, save }: { shell: ShellState; save: (patch: 
 }
 
 /** Start Strata automatically when logging in (opt-in, off by default). */
+export function StartMinimizedSetting({ shell, save }: { shell: ShellState; save: (patch: { startMinimized: boolean }) => Promise<string | null> }) {
+    const on = shell.startMinimized === true;
+    return <button className="st-toggle" role="switch" aria-checked={on} aria-label={tr("Start minimized")} onClick={() => void save({ startMinimized: !on })}/>;
+}
+
 export function AutoStartSetting({ shell, save }: { shell: ShellState | null; save: (patch: { autoStart: boolean }) => Promise<string | null> }) {
     const on = shell?.autoStart === true;
     return <button className="st-toggle" role="switch" aria-checked={on} disabled={!shell} aria-label={tr("Auto-run Strata at startup")} onClick={() => void save({ autoStart: !on })}/>;

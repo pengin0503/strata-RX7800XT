@@ -29,6 +29,7 @@ export function cleanPrefs(raw) {
     port: validPort(value.port) ? value.port : 0,
     tray: value.tray === true,
     language: LANGUAGES.includes(value.language) ? value.language : 'en',
+    ...(typeof value.startMinimized === 'boolean' ? { startMinimized: value.startMinimized } : {}),
     ...(typeof value.autoStart === 'boolean' ? { autoStart: value.autoStart } : {}),
   };
 }
@@ -55,9 +56,10 @@ export function writeShellPrefs(patch, file = shellPrefsFile()) {
   }
   if (patch && 'tray' in patch) next.tray = patch.tray === true;
   if (patch && 'language' in patch && LANGUAGES.includes(patch.language)) next.language = patch.language;
+  if (patch && typeof patch.startMinimized === 'boolean') next.startMinimized = patch.startMinimized;
   if (patch && 'autoStart' in patch) next.autoStart = patch.autoStart === true;
   const keepAutoStart = next.autoStart || ('autoStart' in (patch ?? {})) || hasAutoStart;
-  const disk = { port: next.port, tray: next.tray, language: next.language, ...(keepAutoStart ? { autoStart: next.autoStart === true } : {}) };
+  const disk = { ...(typeof next.startMinimized === 'boolean' ? { startMinimized: next.startMinimized } : {}), port: next.port, tray: next.tray, language: next.language, ...(keepAutoStart ? { autoStart: next.autoStart === true } : {}) };
   mkdirSync(dirname(file), { recursive: true });
   const temporary = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   const payload = JSON.stringify(disk, null, 2) + '\n';

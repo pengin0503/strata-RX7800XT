@@ -1,4 +1,5 @@
 #include "nemochonk_hisparse_host_kv.hpp"
+#include "nemochonk_moe_scheduler.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -361,6 +362,21 @@ void test_sparse_mqa_prefill_rebase() {
 }
 
 void test_kv_resident_and_grow_plan() {
+  { // Charge scale bytes, page padding and the resident indexer on the proper side.
+    constexpr uint64_t row=8ULL*528ULL;
+    auto fixed=nano_host_kv_footprint(true,257,true,32,false,16*kGiB);
+    assert(fixed.ram_bytes==512*row && fixed.gpu_bytes==32*row+320*kHiSparseIndexerBytesPerToken);
+    auto grow=nano_host_kv_footprint(true,257,true,32,true,16*kGiB);
+    assert(grow.ram_bytes==fixed.ram_bytes && grow.gpu_bytes-fixed.gpu_bytes==225*row);
+    auto off=nano_host_kv_footprint(false,257,true,32,false,16*kGiB);
+    assert(!off.ram_bytes && !off.gpu_bytes);
+    QuantCodecRegistry reg{}; HeterogeneousQuantPlan plan{}; plan.context_tokens=257;
+    ResidencyBudget budget{}; auto old=evaluate_zero_ssd_plan(reg,plan,budget); assert(old.valid);
+    plan.host_kv=fixed; budget.ram_budget_bytes=old.total_ram_bytes+fixed.ram_bytes-1;
+    auto next=evaluate_zero_ssd_plan(reg,plan,budget);
+    assert(next.valid && !next.fits_ram && next.total_ram_bytes==old.total_ram_bytes+fixed.ram_bytes);
+    assert(next.dsa_kv_bytes==fixed.gpu_bytes);
+  }
   {
     const NanoKvResidentGrowPlan p = plan_nano_kv_resident_grow(-1, -1, 131072U);
     assert(!p.host_kv_enabled && !p.kv_grow && p.gpu_hot_cache_rows == 4096U);
@@ -422,11 +438,14 @@ void test_kv_resident_and_grow_plan() {
     const size_t row_sz = static_cast<size_t>(pool.row_bytes_all_layers());
     assert(pool.gpu_hot_cache_bytes() == 16ULL * row_sz);
     std::vector<uint8_t> row(row_sz);
+    const uint8_t* published = nullptr;
     for (uint32_t tok = 0U; tok < 20U; ++tok) {
+      if (tok==1) published=pool.read_gpu_hot_slot(0).data();
       std::fill(row.begin(), row.end(), static_cast<uint8_t>(tok));
       std::memcpy(row.data(), &tok, sizeof(tok));
       assert(pool.append_token_row(row, /*promote_to_gpu_hot=*/true));
     }
+    assert(published && pool.read_gpu_hot_slot(0).data()==published);
     // 16 -> 32 on the first append needing a 17th slot (doubling growth up to the cap).
     assert(pool.gpu_hot_cache_bytes() == 32ULL * row_sz);
     assert(pool.config().gpu_hot_cache_rows == 32U);
@@ -488,6 +507,37 @@ void test_kv_resident_and_grow_plan() {
 } // namespace
 
 int main() {
+  {
+    HiSparsePoolConfig c{}; c.num_sparse_layers = 1; c.gpu_hot_cache_rows = 4;
+    c.top_k = 2; c.local_window_tokens = 2; c.sparse_block_tokens = 4; c.indexer_page_tokens = 2;
+    HiSparseHostKvPool pool(c);
+    std::vector<uint8_t> data(pool.row_bytes_all_layers());
+    for (int i=0;i<12;++i) { std::fill(data.begin(),data.end(),uint8_t(i+1)); assert(pool.append_token_row(data)); }
+    assert(pool.rewind_to(9) && !pool.rewind_to(10)); // preserve accepted prefix, reject advancement
+    assert(pool.is_token_in_gpu_hot(8) && !pool.is_token_in_gpu_hot(9));
+    assert(pool.allocated_host_pages() == 3 && pool.read_host_row(9).empty());
+    assert(pool.append_bulk_rows(1,true)); // must not resurrect rejected bytes in partial page
+    uint32_t slot=99; assert(pool.is_token_in_gpu_hot(9,&slot));
+    for (uint8_t v: pool.read_gpu_hot_slot(slot)) assert(v==0);
+    assert(pool.rewind_to(4)); assert(pool.allocated_host_pages()==1);
+    assert(pool.rewind_to(0) && pool.allocated_host_pages()==0);
+    assert(!pool.is_token_in_gpu_hot(8) && pool.read_gpu_hot_slot(slot).empty());
+    c.max_gpu_hot_cache_rows=3; assert(!HiSparseHostKvPool(c).is_valid());
+  }
+  assert(!auto_nano_kv_resident_grow(-1,131072U,16*kGiB,HiSparseKvDtype::Fp8E4M3).host_kv_enabled);
+  assert(auto_nano_kv_resident_grow(-1,1048576U,16*kGiB,HiSparseKvDtype::Fp8E4M3).gpu_hot_cache_rows==16384);
+  assert(auto_nano_kv_resident_grow(-1,524288U,12*kGiB,HiSparseKvDtype::Bf16).gpu_hot_cache_rows==8192);
+  assert(auto_nano_kv_resident_grow(1,1048576U,16*kGiB,HiSparseKvDtype::Fp8E4M3).kv_grow);
+  {
+    ZeroSsdExpertTierCache shaped(1,true), legacy(1);
+    for(int i=0;i<48;++i) { shaped.access(0); legacy.access(0); }
+    for(int i=1;i<=16;++i) for(int j=0;j<2;++j) {
+      shaped.access(static_cast<uint16_t>(i)); legacy.access(static_cast<uint16_t>(i));
+    }
+    assert(shaped.tier_of(0)==ExpertResidencyTier::VramHot && legacy.tier_of(0)==ExpertResidencyTier::RamCold);
+    for(int i=0;i<512;++i) shaped.access(8);
+    assert(shaped.tier_of(8)==ExpertResidencyTier::VramHot && shaped.verify_zero_ssd_conservation());
+  }
   test_architectural_constants_alignment();
   test_packed_block_geometry_and_hybrid_grouping();
   test_vram_budget_80k_and_1m_rx7800xt();

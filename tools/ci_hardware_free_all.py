@@ -7,7 +7,7 @@ Single-command hardware-free CI runner orchestrating:
   3. 512K 0-SSD VRAM/RAM packer invariant check (`tools/vram_ram_packer_512k.py`)
   4. Sub-200B Frontier Pareto quality gate (`tools/frontier_200b_benchmark_gate.py`)
   5. Speculative CurveK/SAM invariant check (`tools/spec_curvek_sam.py`)
-  6. Overlay and patch isolation (split and Inkling)
+  6. Archived evidence retention and stored patch isolation
   7. Universal RX 7800 XT packer unittests (`tools/test_universal_rx7800xt_packer.py`)
   8. Day-0 universal eval harness unittests (`tools/test_day0_universal_eval_harness.py`)
   8b. Glimmer static/boundary verification gate (in-process, pure stdlib, runs in --quick)
@@ -40,15 +40,15 @@ from typing import Any, Mapping, Sequence
 
 SCHEMA_VERSION: str = "1.0"
 
-FORBIDDEN_UNTOUCHED_DIRS: tuple[str, ...] = (
-    "engine/src/mix/",
-    "engine/src/split/",
-    "engine/src/inkling2/",
-)
-# Do not apply the legacy XeStrata overlay restriction to deliberate native
-# Split or Inkling maintenance/deduplication in ordinary Strata commits.
-# Keep overlay, dirty-tree, and tools/patches/*.patch isolation intact.
-FROZEN_COMMITTED_DIRS: tuple[str, ...] = ()
+# AGENTS.md permits native engine edits. Only disappearance of archived evidence
+# is forbidden. GitHub workflows supply the authenticated push / PR base SHA.
+PROTECTED_EVIDENCE: tuple[str, ...] = ("docs/bench-results/", "docs/history/", "docs/research/", "PROGRESS.md")
+
+
+def _protected_evidence(path: str) -> bool:
+    return any(path == entry.rstrip("/") or (entry.endswith("/") and path.startswith(entry))
+               for entry in PROTECTED_EVIDENCE)
+
 
 WDDM_VRAM_CAP_MIB: float = 14848.0
 HEAVY_PROFILE_MIN_FREE_RAM_GIB: float = 8.5
@@ -975,51 +975,65 @@ def _extract_patch_touched_paths(patch_text: str) -> list[str]:
     return sorted(touched)
 
 
+def _patch_removals(text: str):
+    """Source names of textual deletions, renames and binary deletion headers."""
+    old = source = None
+    hunk_old = hunk_new = 0
+    for line in text.splitlines():
+        if hunk_old or hunk_new:
+            if line.startswith((" ", "-")):
+                hunk_old = max(0, hunk_old - 1)
+            if line.startswith((" ", "+")):
+                hunk_new = max(0, hunk_new - 1)
+            continue
+        if line.startswith("@@ "):
+            m = re.match(r"@@ -[0-9]+(?:,([0-9]+))? \+[0-9]+(?:,([0-9]+))? @@", line)
+            if m:
+                hunk_old, hunk_new = (int(n) if n is not None else 1 for n in m.groups())
+        elif line.startswith("diff --git "):
+            paths = re.findall(r'"(?:[^"\\]|\\.)*"|\S+', line[11:])
+            source = _unquote_git_path(paths[0]).removeprefix("a/") if paths else None
+            old = None
+        elif line.startswith("rename from "):
+            yield _unquote_git_path(line[len("rename from "):])
+        elif line.startswith("deleted file mode ") and source:
+            yield source
+        elif line.startswith("--- "):
+            old = _unquote_git_path(line[4:].split("\t", 1)[0]).removeprefix("a/")
+        elif line.startswith("+++ "):
+            if _unquote_git_path(line[4:].split("\t", 1)[0]) == "/dev/null" and old:
+                yield old
+            old = None
+
+
 def run_untouched_dirs_gate(
     repo_root: Path, *, strict: bool = False, timeout_sec: int = 30
 ) -> GateResult:
-    """Check overlay/worktree/patch isolation and any frozen committed dirs."""
-    gate_id = "untouched_dirs"
-    name = "Overlay and Patch Isolation"
+    """Preserve historical evidence in both staged and unstaged states and isolate patch paths."""
+    gate_id = "untouched_dirs"  # stable JSON/report API ID
+    name = "Evidence Retention and Patch Isolation"
     t0 = time.perf_counter()
     errors: list[str] = []
     git_checked = False
     patches_scanned = 0
-
     if (repo_root / ".git").exists():
-        targets = [d.rstrip("/") for d in FORBIDDEN_UNTOUCHED_DIRS]
-        rc, stdout, stderr, _, err_code = _run_subprocess(
-            ["git", "status", "--porcelain", "--", *targets], cwd=repo_root, timeout_sec=timeout_sec
-        )
-        if err_code is None and rc == 0:
-            git_checked = True
-            for ln in stdout.splitlines():
-                if ln.strip():
-                    errors.append(f"Git working tree touches forbidden path: {ln.strip()}")
+        base = os.environ.get("STRATA_CI_BASE_SHA", "")
+        if base and not re.fullmatch(r"[0-9a-fA-F]{40}", base):
+            errors.append("Invalid STRATA_CI_BASE_SHA: expected the full Git commit SHA")
         else:
-            errors.append(f"git status check failed: {stderr.strip() or err_code}")
-
-        if FROZEN_COMMITTED_DIRS:
-            ref_rc, _, _, _, ref_err = _run_subprocess(
-                ["git", "rev-parse", "--verify", "--quiet", "origin/rx7800xt-opt"],
-                cwd=repo_root, timeout_sec=timeout_sec,
-            )
-            if ref_err is None and ref_rc == 0:
-                d_rc, d_out, d_err, _, d_code = _run_subprocess(
-                    ["git", "diff", "--name-only", "origin/rx7800xt-opt...HEAD", "--", *FROZEN_COMMITTED_DIRS],
-                    cwd=repo_root, timeout_sec=timeout_sec,
-                )
-                if d_code is None and d_rc == 0:
-                    git_checked = True
-                    for ln in d_out.splitlines():
-                        if ln.strip():
-                            errors.append(f"Git diff origin/rx7800xt-opt..HEAD touches forbidden path: {ln.strip()}")
-                elif strict:
-                    errors.append(f"git diff check failed: {d_err.strip() or d_code}")
-    else:
-        for forbidden in FORBIDDEN_UNTOUCHED_DIRS:
-            if (repo_root / forbidden.rstrip("/")).exists():
-                errors.append(f"Zero-touch violation: forbidden directory '{forbidden}' exists in overlay")
+            # Compare index to the event base (implicit HEAD for local use, empty tree
+            # for an unborn branch) and worktree to index independently. A staged
+            # deletion cannot be hidden by recreating an untracked file at that name.
+            for where, refs in (("index", ["--cached", *([base] if base else [])]), ("worktree", [])):
+                cmd = ["git", "diff", "--no-ext-diff", "--no-renames", "--diff-filter=DT",
+                       "--name-only", "-z", *refs, "--", *PROTECTED_EVIDENCE]
+                rc, out, stderr, _, err = _run_subprocess(cmd, cwd=repo_root, timeout_sec=timeout_sec)
+                if err is not None or rc != 0:
+                    errors.append(f"git evidence check ({where}) failed: {stderr.strip() or err}")
+                elif out:
+                    errors.extend(f"Archived evidence deleted or replaced ({where}): {p!r}"
+                                  for p in out.split("\0") if p)
+            git_checked = True
 
     patches_dir = repo_root / "tools" / "patches"
     if patches_dir.is_dir():
@@ -1034,11 +1048,9 @@ def run_untouched_dirs_gate(
                 norm = _normalize_rel_posix_path(rel_target)
                 if ".." in PurePosixPath(norm).parts:
                     errors.append(f"{patch_file.name}: path traversal in '{norm}'")
-                for forbidden in FORBIDDEN_UNTOUCHED_DIRS:
-                    if norm == forbidden.rstrip("/") or norm.startswith(forbidden):
-                        errors.append(
-                            f"{patch_file.name}: touches forbidden path '{norm}' (zero-touch rule: {forbidden})"
-                        )
+            for path in sorted(set(_patch_removals(patch_text))):
+                if _protected_evidence(_normalize_rel_posix_path(path)):
+                    errors.append(f"{patch_file.name}: patch removes archived evidence: {path!r}")
     elif strict:
         errors.append(f"Strict mode violation: patches directory missing ({patches_dir})")
 
@@ -1046,9 +1058,9 @@ def run_untouched_dirs_gate(
     mode = "git" if git_checked else "overlay"
     return _finalize_gate(
         gate_id, name, 0 if not errors else 1, elapsed_ms, [],
-        f"0 violations across {list(FORBIDDEN_UNTOUCHED_DIRS)} (mode={mode}, patches_scanned={patches_scanned})",
+        f"Evidence deletions and patch paths checked (mode={mode}, patches_scanned={patches_scanned})",
         {
-            "forbidden_dirs": list(FORBIDDEN_UNTOUCHED_DIRS), "check_mode": mode,
+            "protected_evidence": list(PROTECTED_EVIDENCE), "check_mode": mode,
             "patches_scanned": patches_scanned, "violation_count": len(errors),
         },
         errors,
@@ -2283,7 +2295,7 @@ def run_all_gates(
         ("vram_ram_packer_512k", "512K 0-SSD VRAM/RAM Packer Invariant Check", lambda: run_vram_ram_packer_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("frontier_200b_gate", "Sub-200B Frontier Pareto Quality Gate", lambda: run_frontier_200b_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("spec_curvek_sam", "Speculative CurveK/SAM Invariant Check", lambda: run_spec_curvek_sam_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
-        ("untouched_dirs", "Overlay and Patch Isolation", lambda: run_untouched_dirs_gate(resolved_root, strict=strict)),
+        ("untouched_dirs", "Evidence Retention and Patch Isolation", lambda: run_untouched_dirs_gate(resolved_root, strict=strict)),
         ("glimmer_static_boundaries", "Glimmer Static & Boundary Verification", lambda: run_glimmer_static_boundaries_gate(resolved_root, strict=strict)),
         ("universal_packer_tests", "Universal RX 7800 XT Packer Unittests", lambda: run_universal_packer_tests_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("day0_eval_harness_tests", "Day-0 Universal Eval Harness Unittests", lambda: run_day0_eval_harness_tests_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),

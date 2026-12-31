@@ -359,6 +359,18 @@ class DsaLightningIndexer {
       const uint64_t vis_u64 = static_cast<uint64_t>(q_pos) + 1ULL;
       const uint32_t n_visible =
           (vis_u64 < static_cast<uint64_t>(n_kv)) ? static_cast<uint32_t>(vis_u64) : n_kv;
+      // The global cache may exceed K while this query's causal window does
+      // not. In that case every visible row wins independently of its score.
+      // Preserve the diagnostic path when exact scores were requested.
+      if (!opts.return_scores && n_visible <= cfg_.topk) {
+        auto& ids = res.selected_positions[qi];
+        ids.resize(n_visible);
+        std::iota(ids.begin(), ids.end(), 0U);
+        if (opts.materialize_additive_mask) {
+          std::fill_n(res.additive_mask.data() + static_cast<size_t>(qi) * n_kv, n_visible, 0.0f);
+        }
+        continue;
+      }
       const float* x_tok = x + static_cast<size_t>(qi) * static_cast<size_t>(cfg_.hidden_dim);
 
       layer_norm_f32(x_tok, w.q_norm_w, w.q_norm_b, x_norm.data(), cfg_.hidden_dim, cfg_.norm_eps);

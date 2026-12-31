@@ -117,6 +117,10 @@ target_link_libraries(strata-glimmer-kfd PRIVATE strata_kfd_native Threads::Thre
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   include(CTest)
   if(BUILD_TESTING)
+    add_executable(test_v247_host_ports tests/test_v247_host_ports.cpp)
+    target_link_libraries(test_v247_host_ports PRIVATE strata_kfd_native)
+    target_compile_options(test_v247_host_ports PRIVATE -UNDEBUG)
+    add_test(NAME kfd_v247_host COMMAND test_v247_host_ports)
     add_test(NAME kfd_native_host COMMAND test_kfd_native_cxx23)
     add_test(NAME kfd_wave_host COMMAND test_kfd_wave_abcd_ports)
     add_test(NAME kfd_citri_host COMMAND test_citri_ports_cxx23)
@@ -128,7 +132,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     endif()
     add_custom_target(check-kfd-host
       COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure -R "^kfd_"
-      DEPENDS test_kfd_native_cxx23 test_kfd_wave_abcd_ports test_citri_ports_cxx23 strata-glimmer-kfd
+      DEPENDS test_v247_host_ports test_kfd_native_cxx23 test_kfd_wave_abcd_ports test_citri_ports_cxx23 strata-glimmer-kfd
       USES_TERMINAL VERBATIM)
   endif()
 endif()

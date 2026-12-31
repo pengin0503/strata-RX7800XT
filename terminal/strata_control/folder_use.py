@@ -9,19 +9,37 @@ import os
 from pathlib import Path
 
 
-def in_use(folder) -> bool:
-    """True when any running process's program or working folder lies in `folder` (psutil; without psutil: False)."""
-    folder = Path(folder)
+def in_use_folders(folders) -> set[str]:
+    """Resolve all busy folders in one process-table walk. Match components, not string prefixes."""
+    pending = {os.path.normcase(os.path.abspath(f)) for f in folders if f}
+    if not pending:
+        return set()
     try:
         import psutil
     except ImportError:
-        return False
-    here = os.path.normcase(os.path.abspath(folder)) + os.sep
-    for p in psutil.process_iter(["exe", "cwd"]):
+        return set()
+    used = set()
+    for process in psutil.process_iter(["exe", "cwd"]):
         try:
-            for where in (p.info.get("exe"), p.info.get("cwd")):          # the program, or the folder a Python server runs in (a Control)
-                if where and os.path.normcase(os.path.abspath(where) + os.sep).startswith(here):
-                    return True
+            for where in (process.info.get("exe"), process.info.get("cwd")):
+                if not where:
+                    continue
+                path = os.path.normcase(os.path.abspath(where))
+                # Walk ancestors once rather than compare every folder for every process.
+                while path:
+                    if path in pending:
+                        used.add(path)
+                        pending.remove(path)
+                        if not pending:
+                            return used
+                    parent = os.path.dirname(path)
+                    if parent == path:
+                        break
+                    path = parent
         except (psutil.Error, OSError, ValueError):
             continue
-    return False
+    return used
+
+
+def in_use(folder) -> bool:
+    return bool(in_use_folders([folder]))

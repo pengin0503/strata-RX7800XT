@@ -79,6 +79,8 @@ struct CliOptions {
   PrefixCachingMode prefix_caching_mode = PrefixCachingMode::Block;
   DraftLmHeadQuant draft_lm_head_quant = DraftLmHeadQuant::None;
   bool enable_hisparse_host_kv = false;
+  bool decaying_expert_heat = false;
+  bool auto_kv_resident = false;
   int kv_resident = -1;   // upstream --kv-resident: -1 auto/unset, 0 off (VRAM KV), >0 resident cells
   int kv_grow = -1;       // upstream --kv-grow/--no-kv-grow: -1 unset, 0 off, 1 on
   bool enable_mall_64mib_residency = false;
@@ -132,7 +134,8 @@ void print_usage(const char* argv0) {
       "  --draft-lm-head-quant none|fp8|mxfp4|q4_0\n"
       "                                   Draft LM head quantization format (default: none)\n"
       "  --hisparse-host-kv               Enable HiSparse host KV cache offloading\n"
-      "  --kv-resident N                  VRAM-resident DSA KV cells for Nano host KV (0 = off/VRAM KV, >0 = cells)\n"
+      "  --decaying-expert-heat          Try heat-ranked expert promotion instead of LRU (default off)\n"
+      "  --kv-resident N|auto             VRAM-resident DSA KV cells for Nano host KV (0 = off/VRAM KV, >0 = cells)\n"
       "  --kv-grow                        Grow the GPU-resident Nano KV hot cache on demand (elastic KV)\n"
       "  --no-kv-grow                     Keep the Nano GPU KV hot cache fixed (default)\n"
       "  --mall-64mib                     Enable RX 7800 XT 64 MiB MALL residency mode\n"
@@ -222,9 +225,14 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     } else if (arg == "--hisparse-host-kv") {
       if (!reject_inline_val(arg)) return false;
       opts.enable_hisparse_host_kv = true;
+    } else if (arg == "--decaying-expert-heat") {
+      if (!reject_inline_val(arg)) return false;
+      opts.decaying_expert_heat = true;
     } else if (arg == "--kv-resident") {
       if (!need_val(arg, val)) return false;
       uint64_t v = 0;
+      opts.auto_kv_resident = (val == "auto");
+      if (opts.auto_kv_resident) { opts.kv_resident = -1; continue; }
       if (!parse_u64_strict_range(val, 0ULL, static_cast<uint64_t>(kMaxPositionEmbeddings), v)) {
         err = "invalid --kv-resident value (expected integer in 0..1048576): " + std::string(val);
         return false;
@@ -479,6 +487,13 @@ Rdna3WmmaWarmupResult run_rdna3_wmma_tile_warmup(bool enabled) {
   return res;
 }
 
+NanoKvResidentGrowPlan nano_kv_plan_for(const CliOptions& opts) {
+  if (opts.auto_kv_resident)
+    return auto_nano_kv_resident_grow(opts.kv_grow, opts.ctx, opts.vram_mib*kBytesPerMiB,
+                                      HiSparseKvDtype::Fp8E4M3);
+  return plan_nano_kv_resident_grow(opts.kv_resident, opts.kv_grow, opts.ctx);
+}
+
 EnginePipelineConfig build_engine_pipeline_config(const CliOptions& opts) {
   EnginePipelineConfig cfg{};
   cfg.host = opts.host;
@@ -520,9 +535,10 @@ EnginePipelineConfig build_engine_pipeline_config(const CliOptions& opts) {
   cfg.prefix_caching_mode = opts.prefix_caching_mode;
   cfg.draft_lm_head_quant = opts.draft_lm_head_quant;
   cfg.enable_hisparse_host_kv = opts.enable_hisparse_host_kv;
-  if (opts.kv_resident >= 0 || opts.kv_grow >= 0) {
+  cfg.decaying_expert_heat = opts.decaying_expert_heat;
+  if (opts.auto_kv_resident || opts.kv_resident >= 0 || opts.kv_grow >= 0) {
     const NanoKvResidentGrowPlan kv_plan =
-        plan_nano_kv_resident_grow(opts.kv_resident, opts.kv_grow, opts.ctx);
+        nano_kv_plan_for(opts);
     if (kv_plan.host_kv_enabled) {
       cfg.enable_hisparse_host_kv = true;
       cfg.kv_host_kv_disabled = false;
@@ -701,6 +717,7 @@ int run_inspect_gguf(const CliOptions& opts) {
 
   AutoZeroSsdConfig cfg{};
   cfg.context_tokens = opts.ctx;
+  cfg.host_kv = build_engine_pipeline_config(opts).host_kv_footprint();
   if (opts.vram_mib_explicit) {
     cfg.vram_usable_bytes = opts.vram_mib * kBytesPerMiB;
   }
@@ -808,6 +825,7 @@ int run_plan_only(const CliOptions& opts) {
   plan.hot_expert_codec = opts.hot_codec;
   plan.cold_expert_codec = opts.cold_codec;
   plan.context_tokens = opts.ctx;
+  plan.host_kv = build_engine_pipeline_config(opts).host_kv_footprint();
 
   ResidencyBudget budget{};
   budget.vram_budget_bytes = opts.vram_mib * 1024ULL * 1024ULL;
@@ -824,9 +842,9 @@ int run_plan_only(const CliOptions& opts) {
   const std::string_view pmode = prefix_caching_mode_name(opts.prefix_caching_mode);
   const std::string_view dquant = draft_lm_head_quant_name(opts.draft_lm_head_quant);
   const NanoKvResidentGrowPlan kv_plan =
-      plan_nano_kv_resident_grow(opts.kv_resident, opts.kv_grow, opts.ctx);
+      nano_kv_plan_for(opts);
   const bool effective_hisparse_host_kv =
-      (opts.kv_resident >= 0 || opts.kv_grow >= 0) ? kv_plan.host_kv_enabled : opts.enable_hisparse_host_kv;
+      (opts.auto_kv_resident || opts.kv_resident >= 0 || opts.kv_grow >= 0) ? kv_plan.host_kv_enabled : opts.enable_hisparse_host_kv;
 
   std::printf("[plan-only] model=%.*s ctx=%u effort=%.*s mtp_max=%u\n",
               static_cast<int>(kModelName.size()), kModelName.data(),
@@ -1671,6 +1689,7 @@ int run_serve(const CliOptions& opts) {
   quant_plan.hot_expert_codec = opts.hot_codec;
   quant_plan.cold_expert_codec = opts.cold_codec;
   quant_plan.context_tokens = desktop_cfg.max_context;
+  quant_plan.host_kv = build_engine_pipeline_config(opts).host_kv_footprint();
 
   ResidencyBudget budget{};
   budget.vram_budget_bytes = opts.vram_mib * kBytesPerMiB;

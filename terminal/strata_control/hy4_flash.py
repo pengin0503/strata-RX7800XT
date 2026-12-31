@@ -315,6 +315,15 @@ def available_vram_gib(card: dict) -> float:
     available = max(0.0, capacity - 0.62)
     if card.get("uma") or not card.get("driver") or "index" not in card:
         return available
+    vendor = str(card.get("vendor") or "").casefold()
+    if vendor and vendor != "nvidia":
+        # NVML and DRM ordinals do not share a namespace. Use a per-card measured
+        # usable value if provided; never turn AMD card 0 into NVML device 0.
+        for name in ("free_vram_gb", "vram_free_gb", "free_gb"):
+            free = card.get(name)
+            if isinstance(free, (int, float)) and not isinstance(free, bool) and math.isfinite(free) and free >= 0:
+                return min(available, float(free))
+        return available
     cmd = ["nvidia-smi", "-i", str(card["index"]), "--query-gpu=memory.free", "--format=csv,noheader,nounits"]
     popen_kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace")
     if os.name != "nt":
@@ -546,10 +555,24 @@ def _metal_defaults(s, src: Path | None) -> None:
 
 def _source_builds(src: Path) -> list[Path]:
     """The engine programs a source checkout may hold (the names carry .exe on Windows, and a Visual Studio build sits in Release/)."""
-    names = ("strata.exe", "strata") if os.name == "nt" else ("strata",)
+    names = (("strata-hy4-gguf.exe", "strata-hy4.exe", "strata.exe", "strata") if os.name == "nt"
+             else ("strata-hy4-gguf", "strata-hy4", "strata"))
     folders = (src.parent / "engine/build", src.parent / "build", src / "build", src / "build/Release",
                src.parent / "engine/build/Release", src / "build-4090", src / "build-local-h20")
     return [folder / name for folder in folders for name in names]
+
+
+def gguf_sibling_of(exe) -> Path | None:
+    """Dual-target packages keep the legacy SQ runtime alongside a dedicated GGUF binary (#12158)."""
+    if not exe:
+        return None
+    primary = Path(exe)
+    if primary.stem != "strata-hy4" or not primary.is_file() or "gguf" in runtime_capabilities(str(primary)):
+        return None
+    sibling = primary.with_name("strata-hy4-gguf" + primary.suffix)
+    if sibling.is_file() and os.access(sibling, os.X_OK) and "gguf" in runtime_capabilities(str(sibling)):
+        return sibling.resolve()
+    return None
 
 
 def installed_engine() -> Path | None:
@@ -558,7 +581,7 @@ def installed_engine() -> Path | None:
     try:
         from strata_control import engine_component as ec
         exe = ec.resolve().exe
-        return exe if exe.is_file() else None
+        return (gguf_sibling_of(exe) or exe) if exe.is_file() else None
     except Exception:                                    # noqa: BLE001 - no usable installed engine: the caller says what to do
         return None
 

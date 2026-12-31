@@ -102,14 +102,10 @@ def _process_uses(folder: Path) -> bool:
         return False
 
 
-def _qwen_entries(ctx: "updater.Context", root: Path | None = None, component_id: str = ec.COMPONENT_ID, family: str = QWEN) -> list[dict]:
-    """The Qwen engine's packages; with root, component_id and family those of a model shape's engine (the same package layout and checks)."""
-    root = ctx.components if root is None else root
-    found, problems = ec.scan(root, component_id)
-    wanted = ctx.hardware.get("backend")
-    runtime = ctx.hardware.get("runtime") or ec.runtime_version()
-    target = ctx.hardware.get("platform") or host_platform()
-    other_makes = frozenset(m for m in (ctx.hardware.get("makes") or []) if m in updater.GPU_MAKES and m != wanted)
+_SINGLE_FOLDER_PROBE = _process_uses
+
+
+def _probe_hardware(wanted, other_makes):
     seen = {wanted, *other_makes}
     cuda_here = ec.cuda_archs_present() if "cuda" in seen else []
     driver_here = ec.nvidia_driver_version() if "cuda" in seen else None
@@ -120,6 +116,18 @@ def _qwen_entries(ctx: "updater.Context", root: Path | None = None, component_id
         hip_cards = ec.hip_cards_present() if hasattr(ec, "hip_cards_present") else []
         hip_main = ec.hip_main_arch(hip_cards) if hasattr(ec, "hip_main_arch") else ""
         hip_here = list(ec.hip_counted(hip_here, main=hip_main))
+    return cuda_here, driver_here, hip_here
+
+
+def _qwen_entries(ctx: "updater.Context", root: Path | None = None, component_id: str = ec.COMPONENT_ID, family: str = QWEN, hw_probes=None) -> list[dict]:
+    """The Qwen engine's packages; with root, component_id and family those of a model shape's engine (the same package layout and checks)."""
+    root = ctx.components if root is None else root
+    found, problems = ec.scan(root, component_id)
+    wanted = ctx.hardware.get("backend")
+    runtime = ctx.hardware.get("runtime") or ec.runtime_version()
+    target = ctx.hardware.get("platform") or host_platform()
+    other_makes = frozenset(m for m in (ctx.hardware.get("makes") or []) if m in updater.GPU_MAKES and m != wanted)
+    cuda_here, driver_here, hip_here = hw_probes if hw_probes is not None else _probe_hardware(wanted, other_makes)
     try:
         active = ec.resolve(root, backend=wanted, full=False, runtime=ctx.hardware.get("runtime"), component_id=component_id).root.name
     except ec.EngineMissing:
@@ -149,9 +157,10 @@ def _qwen_entries(ctx: "updater.Context", root: Path | None = None, component_id
 
 # ----------------------------------------------------------------------------------------------- the list
 
-def _decorate(rows: list[dict]) -> None:
+def _decorate(rows: list[dict], busy_paths=None) -> None:
     for row in rows:
-        busy = _process_uses(Path(row["path"]))
+        busy = (_process_uses(Path(row["path"])) if busy_paths is None else
+                os.path.normcase(os.path.abspath(row["path"])) in busy_paths)
         row["running"] = busy
         if row["active"]:
             row["can_delete"], row["delete_blocked"], row["blocked_code"] = False, "This is the engine in use. Switch to another one first.", "active"
@@ -169,10 +178,20 @@ def list_engines(ctx: "updater.Context") -> dict:
         serving = bool(ctx.serving())
     except Exception:                                   # noqa: BLE001
         serving = False
-    qwen = _qwen_entries(ctx)
-    shapes = _shape_families(ctx)
-    for rows in (qwen, *(f["engines"] for f in shapes)):
-        _decorate(rows)
+    wanted = ctx.hardware.get("backend")
+    probes = _probe_hardware(wanted, (m for m in (ctx.hardware.get("makes") or []) if m in updater.GPU_MAKES and m != wanted))
+    qwen = _qwen_entries(ctx, hw_probes=probes)
+    shapes = _shape_families(ctx, hw_probes=probes)
+    groups = [qwen, *(f["engines"] for f in shapes)]
+    busy_paths = None
+    if _process_uses is _SINGLE_FOLDER_PROBE:
+        try:
+            busy_paths = folder_use.in_use_folders(row["path"] for group in groups for row in group)
+        except Exception:
+            # A failed bulk read falls back to the original per-folder check.
+            pass
+    for rows in groups:
+        _decorate(rows, busy_paths)
         rows.sort(key=lambda r: (ec._version_key(r["version"]), r["folder"]), reverse=True)
     families = [{"family": QWEN, "title": TITLES[QWEN], "engines": qwen}]
     families += shapes                                  # none on a PC that never had a model of another shape: the list is what it was
@@ -180,7 +199,7 @@ def list_engines(ctx: "updater.Context") -> dict:
             "total_bytes": sum(r["bytes"] for fam in families for r in fam["engines"]), "serving": serving}
 
 
-def _shape_families(ctx: "updater.Context") -> list[dict]:
+def _shape_families(ctx: "updater.Context", hw_probes=None) -> list[dict]:
     """One family per model shape whose engine is installed here (shape_engine.py: <components>/shapes/<shape>/engine/), each with its packages."""
     out = []
     try:
@@ -188,7 +207,7 @@ def _shape_families(ctx: "updater.Context") -> list[dict]:
     except Exception:                                   # noqa: BLE001 - a shapes folder that cannot be read lists nothing, as before
         return []
     for shape in shapes:
-        rows = _qwen_entries(ctx, shape_engine.root(shape, ctx.components), shape_engine.component_id(shape), SHAPE_PREFIX + shape)
+        rows = _qwen_entries(ctx, shape_engine.root(shape, ctx.components), shape_engine.component_id(shape), SHAPE_PREFIX + shape, hw_probes=hw_probes)
         if rows:
             out.append({"family": SHAPE_PREFIX + shape, "shape": shape, "title": None, "engines": rows})
     return out

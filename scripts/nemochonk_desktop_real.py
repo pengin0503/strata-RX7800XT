@@ -67,33 +67,58 @@ def local_weights(parser, model):
     return paths
 
 
-def validate_builtin_mtp(paths):
-    # Use Strata's projected metadata reader so large tokenizer arrays and
-    # weight payloads are not read into Python. llama.cpp still validates and
-    # loads the actual tensors, including any additional MTP-layer weights.
+def validate_pack(paths, builtin_mtp):
+    # Read each directory once. Do not decompress or map weight payloads merely
+    # to check membership; keep symlink shard names for the server itself.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "terminal" / "tools"))
     from gguf_reader import GGUFFile
 
-    keys = {"general.architecture", "nemochonk.block_count", "nemochonk.nextn_predict_layers"}
-    head = GGUFFile(paths[0], keep_metadata=keys.__contains__)
-    n = head.metadata.get("nemochonk.block_count")
-    if (head.metadata.get("general.architecture") != "nemochonk" or
-            head.metadata.get("nemochonk.nextn_predict_layers") != 1 or
-            type(n) is not int or n < 2):
-        raise ValueError("expected a NemoChonk GGUF with one built-in MTP block")
-    missing = {f"blk.{n-1}.nextn.{k}.weight" for k in
-               ("eh_proj", "enorm", "hnorm", "shared_head_norm")}
+    keys = {"general.architecture", "nemochonk.block_count", "nemochonk.nextn_predict_layers",
+            "split.no", "split.count", "split.tensors.count"}
+    seen, missing = set(), set()
+    total = architecture = None
     trunk_seen = False
-    for i, path in enumerate(paths):
-        gguf = head if i == 0 else GGUFFile(path, keep_metadata=lambda _: False)
-        for tensor in gguf.tensors:
-            trunk_seen |= tensor.name.startswith("blk.0.")
-            missing.discard(tensor.name)
-        if trunk_seen and not missing:
-            return
+    for index, path in enumerate(paths):
+        gguf = GGUFFile(path, keep_metadata=keys.__contains__)
+        meta = gguf.metadata
+        if index == 0:
+            architecture = meta.get("general.architecture")
+            if builtin_mtp:
+                n = meta.get("nemochonk.block_count")
+                if (architecture != "nemochonk" or type(meta.get("nemochonk.nextn_predict_layers")) is not int or
+                        meta["nemochonk.nextn_predict_layers"] != 1 or type(n) is not int or n < 2):
+                    raise ValueError("expected a NemoChonk GGUF with one built-in MTP block")
+                missing = {f"blk.{n-1}.nextn.{k}.weight" for k in
+                           ("eh_proj", "enorm", "hnorm", "shared_head_norm")}
+        if len(paths) > 1:
+            if type(meta.get("split.no")) is not int or meta["split.no"] != index:
+                raise ValueError(f"{path.name}: shard index does not match its filename")
+            if type(meta.get("split.count")) is not int or meta["split.count"] != len(paths):
+                raise ValueError(f"{path.name}: inconsistent shard count")
+            declared = meta.get("split.tensors.count")
+            if type(declared) is not int or declared < 1 or (total is not None and total != declared):
+                raise ValueError(f"{path.name}: inconsistent pack tensor count")
+            total = declared
+            if "general.architecture" in meta and meta["general.architecture"] != architecture:
+                raise ValueError(f"{path.name}: incompatible GGUF architecture")
+        for t in gguf.tensors:
+            if t.name in seen:
+                raise ValueError(f"duplicate tensor across GGUF directory: {t.name}")
+            seen.add(t.name)
+            trunk_seen |= t.name.startswith("blk.0.")
+            missing.discard(t.name)
+            if not t.shape or not all(t.shape) or t.offset % gguf.alignment:
+                raise ValueError(f"{path.name}: invalid tensor layout ({t.name})")
+            payload = gguf._size - gguf.data_start
+            size = t.expected_bytes()
+            if t.offset >= payload or (size is not None and size > payload - t.offset):
+                raise ValueError(f"{path.name}: tensor outside its shard ({t.name})")
+    if total is not None and len(seen) != total:
+        raise ValueError("incomplete GGUF tensor set")
     if missing:
         raise ValueError(f"missing built-in MTP tensors: {', '.join(sorted(missing))}")
-    raise ValueError("expected a combined Nano model, not a separate draft-only GGUF")
+    if builtin_mtp and not trunk_seen:
+        raise ValueError("expected a combined Nano model, not a separate draft-only GGUF")
 
 
 def main():
@@ -108,6 +133,12 @@ def main():
     parser.add_argument("--port", default=18088, type=bounded(1, 65535))
     parser.add_argument("--ctx", default=2048, type=bounded(1, 1048576))
     parser.add_argument("--threads", default=8, type=bounded(1, 256))
+    parser.add_argument("--kv-type", choices=("f16", "bf16", "q8_0", "q4_0"),
+                        help="Opt in to matching K/V cache formats supported by your llama-server")
+    parser.add_argument("--prefill-batch", type=bounded(1, 1048576),
+                        help="Maximum logical prompt batch (default: use server default)")
+    parser.add_argument("--prefill-ubatch", type=bounded(1, 1048576),
+                        help="Physical prompt microbatch; smaller values limit prefill workspace")
     parser.add_argument("--gpu-layers", default="auto", type=gpu_layers)
     parser.add_argument("--cpu-moe-layers", type=bounded(0, 1024),
                         help="Store expert weights on CPU for the first N GGUF blocks")
@@ -132,6 +163,12 @@ def main():
             os.execve(binary, [binary, "--list-devices"], env)
         except OSError as exc:
             parser.exit(1, f"Could not list llama-server devices: {exc}\n")
+    if args.prefill_ubatch is not None and args.prefill_batch is None:
+        parser.error("--prefill-ubatch requires an explicit --prefill-batch")
+    if args.prefill_batch is not None and args.prefill_batch > args.ctx:
+        parser.error("--prefill-batch cannot exceed --ctx")
+    if args.prefill_ubatch is not None and args.prefill_ubatch > args.prefill_batch:
+        parser.error("--prefill-ubatch cannot exceed --prefill-batch")
     if len(args.device) != len(set(args.device)):
         parser.error("--device IDs must be unique")
     if args.device and args.gpu_layers == "0":
@@ -142,11 +179,12 @@ def main():
 
     try:
         paths = local_weights(parser, args.model)
-        if args.builtin_mtp:
+        if args.builtin_mtp or len(paths) > 1:
             try:
-                validate_builtin_mtp(paths)
+                validate_pack(paths, args.builtin_mtp)
             except (OSError, ValueError) as exc:
-                parser.error(f"could not validate built-in MTP: {exc}")
+                purpose = "built-in MTP" if args.builtin_mtp else "split GGUF"
+                parser.error(f"could not validate {purpose}: {exc}")
         swaps = Path("/proc/swaps").read_text().splitlines()
     except OSError as exc:
         parser.error(str(exc))
@@ -163,6 +201,12 @@ def main():
         "--ctx-size", str(args.ctx), "--parallel", "1", "--threads", str(args.threads),
         "--n-gpu-layers", args.gpu_layers,
     ]
+    if args.kv_type is not None:
+        cmd += ["--cache-type-k", args.kv_type, "--cache-type-v", args.kv_type]
+    if args.prefill_batch is not None:
+        cmd += ["--batch-size", str(args.prefill_batch)]
+    if args.prefill_ubatch is not None:
+        cmd += ["--ubatch-size", str(args.prefill_ubatch)]
     if args.cpu_moe_layers is not None:
         cmd += ["--n-cpu-moe", str(args.cpu_moe_layers)]
     if args.device:

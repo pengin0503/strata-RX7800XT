@@ -77,6 +77,7 @@ inline std::string_view mapped_tensor_role_name(MappedTensorRole role) noexcept 
 }
 
 struct MappedGgufTensor {
+  uint32_t shard_index = 0;
   std::string original_name;
   std::string canonical_name;
   MappedTensorRole role = MappedTensorRole::Unknown;
@@ -122,6 +123,7 @@ struct AutoZeroSsdConfig {
   uint32_t max_hot_experts_per_layer = kMoeNumRoutedExperts;
   TrunkScaleMode requested_trunk_scale_mode = TrunkScaleMode::E4M3GridRoundOnly;
   float qscale_ratio_rel_tol = kDefaultQscaleRatioRelTol;
+  HostKvFootprint host_kv{};
 };
 
 struct AutoZeroSsdPlacement {
@@ -392,7 +394,7 @@ class Gguf95bMapper {
       const GgufReaderLimits& limits = GgufReaderLimits{}) {
     Gguf95bMapResult res{};
     std::string parse_err;
-    if (!reader_.open_and_parse(gguf_path, &parse_err, limits)) {
+    if (!reader_.open_pack_and_parse(gguf_path, &parse_err, limits)) {
       res.errors.push_back("GGUF parse failed: " + parse_err);
       return res;
     }
@@ -427,15 +429,17 @@ class Gguf95bMapper {
       res.sublayers[i].kind = kinds[i];
     }
 
+    const bool folded_mtp = reader.get_u64(kKeyBlockCount) == kUpstreamTrunkBlockCount + 1U &&
+                            reader.get_u64("nemochonk.nextn_predict_layers") == 1U;
     if (auto blk_cnt = reader.get_u64(kKeyBlockCount);
-        blk_cnt && *blk_cnt != kNumSublayers && *blk_cnt != 40ULL) {
-      res.errors.push_back("nemochonk.block_count mismatch (expected 72 or upstream 40)");
+        blk_cnt && *blk_cnt != kNumSublayers && *blk_cnt != 40ULL && !folded_mtp) {
+      res.errors.push_back("nemochonk.block_count mismatch (expected 72 or 40 trunk blocks, optionally plus one MTP block)");
     }
     if (auto exp_cnt = reader.get_u64(kKeyExpertCount); exp_cnt && *exp_cnt != kMoeNumRoutedExperts) {
       res.errors.push_back("nemochonk.expert_count mismatch (expected 512)");
     }
 
-    const bool folded = reader.get_u64(kKeyBlockCount) == kUpstreamTrunkBlockCount;
+    const bool folded = folded_mtp || reader.get_u64(kKeyBlockCount) == kUpstreamTrunkBlockCount;
     const auto layout = folded ? fold_hybrid_pattern_to_upstream_blocks(pattern_str) : UpstreamFoldedLayout{};
     res.mapped_tensors.reserve(reader.tensors().size());
     uint64_t routed_elem_sum = 0ULL, vram_trunk_bytes = 0ULL, total_routed_expert_bytes = 0ULL;
@@ -446,6 +450,7 @@ class Gguf95bMapper {
 
     for (const auto& t : reader.tensors()) {
       MappedGgufTensor m{};
+      m.shard_index = t.shard_index;
       m.original_name = t.name;
       m.ggml_type_id = t.ggml_type_id;
       m.codec_name = t.codec_name;
@@ -731,7 +736,7 @@ class Gguf95bMapper {
                                                         const AutoZeroSsdConfig& cfg,
                                                         Gguf95bMapResult& res) {
     if (!reader.is_parsed() || qscale_t.codec_name != "F32" || qscale_t.num_elements != 1ULL) return;
-    if (checked_add_u64(qscale_t.absolute_offset, qscale_t.byte_size) > reader.file_size()) return;
+    if (checked_add_u64(qscale_t.absolute_offset, qscale_t.byte_size) > reader.tensor_file_size(qscale_t)) return;
 
     const size_t pos = qscale_t.name.rfind("qscale_weight");
     if (pos == std::string::npos) return;
@@ -743,7 +748,7 @@ class Gguf95bMapper {
     const bool is_bf16 = (weight_t != nullptr && weight_t->codec_name == "BF16");
     if (!weight_t || (!is_f32 && !is_bf16) || weight_t->num_elements == 0ULL ||
         weight_t->byte_size > kMaxInspectBytes ||
-        checked_add_u64(weight_t->absolute_offset, weight_t->byte_size) > reader.file_size()) {
+        checked_add_u64(weight_t->absolute_offset, weight_t->byte_size) > reader.tensor_file_size(*weight_t)) {
       return;
     }
 
@@ -822,6 +827,7 @@ class Gguf95bMapper {
     bool ovf = false;
     const uint64_t kv_per_tok = cfg.fp8_dsa_kv ? kDsaFp8KvBytesPerToken : (kDsaFp8KvBytesPerToken * 2ULL);
     p.dsa_kv_bytes = checked_mul_u64(static_cast<uint64_t>(cfg.context_tokens), kv_per_tok, &ovf);
+    if (cfg.host_kv.ram_bytes) p.dsa_kv_bytes = cfg.host_kv.gpu_bytes;
     uint64_t vram_fixed = checked_add_u64(p.vram_trunk_bytes, p.dsa_kv_bytes, &ovf);
     vram_fixed = checked_add_u64(vram_fixed, p.gdp_state_bytes, &ovf);
     vram_fixed = checked_add_u64(vram_fixed, p.runtime_vram_overhead_bytes, &ovf);
@@ -857,6 +863,7 @@ class Gguf95bMapper {
     p.cold_expert_ram_bytes = total_routed_expert_bytes - p.hot_expert_vram_bytes;
     p.total_vram_bytes = checked_add_u64(vram_fixed, p.hot_expert_vram_bytes, &ovf);
     p.total_ram_bytes = checked_add_u64(p.cold_expert_ram_bytes, p.runtime_ram_overhead_bytes, &ovf);
+    p.total_ram_bytes = checked_add_u64(p.total_ram_bytes, cfg.host_kv.ram_bytes, &ovf);
     if (ovf) {
       errors.push_back("u64 overflow computing total VRAM/RAM footprint");
       return p;

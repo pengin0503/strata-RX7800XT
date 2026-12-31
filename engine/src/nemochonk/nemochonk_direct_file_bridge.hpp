@@ -22,6 +22,7 @@
 #define STRATA_NEMOCHONK_HAS_IO_URING_DIRECT_LOADER 0
 #endif
 
+#include <optional>
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -113,6 +114,7 @@ struct AsyncBatchReadItem {
   void* dst = nullptr;
   uint32_t expert_id = 0;
   uint64_t user_tag = 0;
+  std::optional<uint32_t> gguf_shard{}; // raw ranges are relative to the already selected file
 };
 
 // Multi-tensor GGUF / Safetensors shard read plan for zero-copy batched dispatch.
@@ -145,6 +147,7 @@ struct AsyncBatchReadPlan {
                        uint32_t expert_id = 0U,
                        uint64_t user_tag = 0ULL) {
     add_range(tensor.absolute_offset, tensor.byte_size, dst, expert_id, user_tag);
+    items.back().gguf_shard = tensor.shard_index;
   }
 
   void add_tensor_slice(const DirectTensorSlice& slice,
@@ -190,7 +193,7 @@ class DirectFileZeroCopyBridge {
   // Opens a GGUF or Safetensors weight file with O_DIRECT (falling back
   // transparently to buffered pread on tmpfs or filesystems without O_DIRECT)
   // and activates IoUringDirectLoader when available and enabled.
-  bool open(const std::string& path, std::string* err = nullptr) {
+  bool open(const std::string& path, std::string* err = nullptr, uint32_t gguf_shard = 0U) {
     close();
     if (path.empty()) {
       set_err(err, "DirectFileZeroCopyBridge: empty path");
@@ -287,6 +290,7 @@ class DirectFileZeroCopyBridge {
 
     fd_ = opened_fd;
     path_ = path;
+    gguf_shard_ = gguf_shard;
     file_size_ = static_cast<uint64_t>(st.st_size);
     file_dev_ = st.st_dev;
     file_ino_ = st.st_ino;
@@ -384,6 +388,9 @@ class DirectFileZeroCopyBridge {
     // Validate all batch items up front so partial corrupt writes are avoided.
     for (size_t i = 0; i < plan.items.size(); ++i) {
       const AsyncBatchReadItem& item = plan.items[i];
+      if (item.gguf_shard && *item.gguf_shard != gguf_shard_) {
+        set_err(err, "DirectFileZeroCopyBridge: GGUF tensor belongs to another shard"); return false;
+      }
       if (item.byte_size == 0ULL) continue;
       if (item.dst == nullptr) {
         set_err(err, "DirectFileZeroCopyBridge: null destination buffer in batch item " +
@@ -700,6 +707,9 @@ class DirectFileZeroCopyBridge {
                           bool drain_after = true,
                           SwapRoundResult* aggregate_result = nullptr,
                           std::string* err = nullptr) {
+    if (tensor.shard_index != gguf_shard_) {
+      set_err(err, "DirectFileZeroCopyBridge: GGUF tensor belongs to another shard"); return false;
+    }
     return stream_to_staging_ring(tensor.absolute_offset, tensor.byte_size, dst_device, ring,
                                   expert_id, defer_copies, drain_after, aggregate_result, err);
   }
@@ -1147,6 +1157,7 @@ class DirectFileZeroCopyBridge {
   DirectBridgeConfig cfg_{};
   int fd_ = -1;
   std::string path_;
+  uint32_t gguf_shard_ = 0U;
   uint64_t file_size_ = 0;
   uint64_t io_uring_registered_ram_bytes_ = 0;
   bool io_uring_attempted_ = false;

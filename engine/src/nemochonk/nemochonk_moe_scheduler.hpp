@@ -81,8 +81,8 @@ enum class ExpertResidencyTier : uint8_t {
 // Guarantee: every expert ID in [0, 512) is always in exactly one of {VramHot, RamCold}.
 class ZeroSsdExpertTierCache {
  public:
-  explicit ZeroSsdExpertTierCache(uint32_t vram_hot_capacity_per_layer)
-      : capacity_(std::min<uint32_t>(vram_hot_capacity_per_layer, kMoeNumRoutedExperts)) {
+  explicit ZeroSsdExpertTierCache(uint32_t vram_hot_capacity_per_layer, bool decaying_heat = false)
+      : decaying_heat_(decaying_heat), capacity_(std::min<uint32_t>(vram_hot_capacity_per_layer, kMoeNumRoutedExperts)) {
     tier_.fill(ExpertResidencyTier::RamCold);
     last_used_.fill(0);
     hit_count_.fill(0);
@@ -102,8 +102,15 @@ class ZeroSsdExpertTierCache {
   bool access(uint16_t expert_id, uint32_t promote_threshold = 2, bool allow_promotion = true) {
     if (expert_id >= kMoeNumRoutedExperts) return false;
     ++tick_;
+    // #11874, an epoch-based half-life of 256 selections per layer. Halve
+    // every score together so ranking has a common scale; never on the
+    // default LRU path. One selection contributes 16 fixed-point units.
+    if (decaying_heat_) {
+      if ((tick_ & 255U) == 0U) for (auto& h : hit_count_) h /= 2U;
+      hit_count_[expert_id] += 16U; // bounded by <8192 under periodic halving
+    }
     last_used_[expert_id] = tick_;
-    if (hit_count_[expert_id] < std::numeric_limits<uint32_t>::max()) ++hit_count_[expert_id];
+    if (!decaying_heat_ && hit_count_[expert_id] < std::numeric_limits<uint32_t>::max()) ++hit_count_[expert_id];
 
     if (tier_[expert_id] == ExpertResidencyTier::VramHot) {
       ++vram_hits_;
@@ -111,7 +118,7 @@ class ZeroSsdExpertTierCache {
     }
 
     ++ram_hits_;
-    if (allow_promotion && capacity_ > 0 && hit_count_[expert_id] >= promote_threshold) {
+    if (allow_promotion && capacity_ > 0 && (decaying_heat_ ? hit_count_[expert_id] / 16U : hit_count_[expert_id]) >= promote_threshold) {
       promote_to_vram(expert_id);
     }
     return false;
@@ -138,13 +145,18 @@ class ZeroSsdExpertTierCache {
       uint64_t oldest = std::numeric_limits<uint64_t>::max();
       bool found = false;
       for (uint16_t i = 0; i < kMoeNumRoutedExperts; ++i) {
-        if (tier_[i] == ExpertResidencyTier::VramHot && last_used_[i] < oldest) {
+        if (tier_[i] == ExpertResidencyTier::VramHot &&
+            (!found || (decaying_heat_ && hit_count_[i] != hit_count_[victim]
+                         ? hit_count_[i] < hit_count_[victim] : last_used_[i] < oldest))) {
           oldest = last_used_[i];
           victim = i;
           found = true;
         }
       }
       if (found) {
+        // Moving a slab over PCIe costs work. Require >1.2*victim heat
+        // plus two selections before replacing an already resident expert.
+        if (decaying_heat_ && 5U * hit_count_[expert_id] <= 6U * hit_count_[victim] + 160U) return;
         tier_[victim] = ExpertResidencyTier::RamCold;
         --hot_count_;
       }
@@ -153,6 +165,7 @@ class ZeroSsdExpertTierCache {
     ++hot_count_;
   }
 
+  bool decaying_heat_ = false;
   uint32_t capacity_ = 0;
   uint32_t hot_count_ = 0;
   uint64_t tick_ = 0;

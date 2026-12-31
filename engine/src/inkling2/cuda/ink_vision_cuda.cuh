@@ -285,39 +285,32 @@ public:
         sm_ = sm;
         prec_ = default_precision(sm);
         if (!ink2::vision_probe(path, info_, err)) return false;
-        if (info_.is_safetensors) { err = "vision: the GPU reader takes the .strata Vision shard (the CPU reader reads the safetensors folder)"; return false; }
         const ink2::VitCfg& c = info_.c;
         if (c.head_dim != 64 || c.hidden != c.heads * c.head_dim) { err = "vision: unexpected head size"; return false; }
         strata::artifact::StrataFileReader rd;
-        if (!rd.open(path, err)) return false;
-        std::vector<uint8_t> s1;
-        if (!rd.read_section(1, s1, err)) return false;
+        if (!info_.is_safetensors && !rd.open(path, err)) return false;
 
         auto need = [&](const std::string& n) -> const ink2::VitTensor* {
             const ink2::VitTensor* t = info_.find(n);
             if (!t) err = "vision shard missing tensor " + n;
             return t;
         };
-        auto numel = [](const ink2::VitTensor& t) { size_t n = 1; for (int64_t d : t.shape) n *= (size_t)d; return n; };
+        auto numel = [](const ink2::VitTensor& t) { return ink2::vision_numel(t); };
         auto to_f32 = [&](const ink2::VitTensor& t, std::vector<float>& v) {
-            const size_t n = numel(t);
-            v.resize(n);
-            const uint8_t* src = s1.data() + t.off;
-            if (t.fmt == ink2::F_BF16) { const uint16_t* p = (const uint16_t*)src; for (size_t i = 0; i < n; ++i) v[i] = ink2::bf16_to_f32(p[i]); }
-            else if (t.fmt == ink2::F_F16) { const uint16_t* p = (const uint16_t*)src; for (size_t i = 0; i < n; ++i) v[i] = ink2::fp16_to_f32(p[i]); }
-            else std::memcpy(v.data(), src, n * 4);
+            return ink2::vision_tensor_f32(info_, rd, t, v, err);
         };
         auto to_bf16 = [&](const ink2::VitTensor& t, std::vector<uint16_t>& v) {
             const size_t n = numel(t);
             v.resize(n);
-            if (t.fmt == ink2::F_BF16) { std::memcpy(v.data(), s1.data() + t.off, n * 2); return; }
+            if (t.fmt == ink2::F_BF16) return ink2::vision_tensor_read(info_, rd, t, v.data(), err);
             std::vector<float> f;
-            to_f32(t, f);
+            if (!to_f32(t, f)) return false;
             for (size_t i = 0; i < n; ++i) {
                 uint32_t u; std::memcpy(&u, &f[i], 4);
                 u += 0x7FFFu + ((u >> 16) & 1u);
                 v[i] = (uint16_t)(u >> 16);
             }
+            return true;
         };
 
         // 1. sizes of the two arenas (BF16 matrices, FP32 vectors), 256-byte aligned pieces
@@ -377,14 +370,15 @@ public:
         std::vector<uint16_t> hb;
         std::vector<float> hf;
         for (const Piece& p : pieces) {
-            if (p.bf) {
-                std::vector<uint16_t> all;
-                for (auto* t : p.src) { to_bf16(*t, hb); all.insert(all.end(), hb.begin(), hb.end()); }
-                if (!ck(cudaMemcpy((char*)d_bf_ + p.off, all.data(), all.size() * 2, cudaMemcpyHostToDevice), "weight upload", err)) { release(); return false; }
-            } else {
-                std::vector<float> all;
-                for (auto* t : p.src) { to_f32(*t, hf); all.insert(all.end(), hf.begin(), hf.end()); }
-                if (!ck(cudaMemcpy((char*)d_f_ + p.off, all.data(), all.size() * 4, cudaMemcpyHostToDevice), "weight upload", err)) { release(); return false; }
+            size_t offset = p.off;
+            for (auto* t : p.src) {
+                if (p.bf) {
+                    if (!to_bf16(*t, hb) || !ck(cudaMemcpy((char*)d_bf_ + offset, hb.data(), hb.size() * 2, cudaMemcpyHostToDevice), "weight upload", err)) { release(); return false; }
+                    offset += hb.size() * 2;
+                } else {
+                    if (!to_f32(*t, hf) || !ck(cudaMemcpy((char*)d_f_ + offset, hf.data(), hf.size() * 4, cudaMemcpyHostToDevice), "weight upload", err)) { release(); return false; }
+                    offset += hf.size() * 4;
+                }
             }
         }
         auto B = [&](int i) { return (const __nv_bfloat16*)((const char*)d_bf_ + pieces[i].off); };
@@ -397,9 +391,10 @@ public:
             o.w_qkv = B(L.qkv); o.b_qkv = F(L.bqkv); o.w_o = B(L.o); o.b_o = F(L.bo); o.w_fc = B(L.fc); o.b_fc = F(L.bfc); o.w_pr = B(L.pr); o.b_pr = F(L.bpr);
             o.ln1w = F(L.ln1w); o.ln1b = F(L.ln1b); o.ln2w = F(L.ln2w); o.ln2b = F(L.ln2b); o.ls1 = F(L.ls1); o.ls2 = F(L.ls2);
         }
-        to_f32(*t_cls, h_cls_);
-        to_f32(*t_clsp, h_cls_pos_);
-        to_f32(*t_pos, h_pos_emb_);
+        if (!to_f32(*t_cls, h_cls_) || !to_f32(*t_clsp, h_cls_pos_) || !to_f32(*t_pos, h_pos_emb_)) {
+            release();
+            return false;
+        }
         if ((int)h_cls_.size() != c.hidden || (int)h_cls_pos_.size() != c.hidden ||
             h_pos_emb_.size() != (size_t)c.posemb_grid * c.posemb_grid * c.hidden) {
             err = "vision: unexpected embedding shapes";
@@ -430,6 +425,10 @@ public:
         if (cudaSetDevice(gpu_) != cudaSuccess) { err = "vision: cudaSetDevice failed"; return false; }
         const auto t0 = std::chrono::steady_clock::now();
         const ink2::VitCfg& vc = info_.c;
+        if (!ink2::vision_grid_fits(img.grid_h, img.grid_w, vc.patch, vc.merge, img.pixel_values.size(), vc.hidden)) {
+            err = "invalid vision pixel grid";
+            return false;
+        }
         const int merge = vc.merge, patch = vc.patch, cell = patch * merge;
         const int n_tok = img.num_lm_tokens();
         const int ph = img.grid_h * merge, pw = img.grid_w * merge;

@@ -29,7 +29,7 @@ const loadSetup = () => import('../screens/Setup');
 const loadSettings = () => import('../screens/Settings');
 const ModelRunScreen = lazyScreen(() => import('../screens/ModelRun'), (m) => m.ModelRunScreen);
 const ServingScreen = lazyScreen(() => import('../screens/Serving'), (m) => m.ServingScreen);
-const MonitorScreen = lazyScreen(() => import('../screens/Monitor'), (m) => m.MonitorScreen);
+const MonitorScreen = lazyScreen<typeof import('../screens/Monitor'), { popout?: boolean }>(() => import('../screens/Monitor'), (m) => m.MonitorScreen);
 const TasksScreen = lazyScreen(() => import('../screens/Tasks'), (m) => m.TasksScreen);
 const SkillsScreen = lazyScreen(() => import('../screens/Skills'), (m) => m.SkillsScreen);
 const MediaStudioScreen = lazyScreen(() => import('../screens/MediaStudio'), (m) => m.MediaStudioScreen);
@@ -337,6 +337,8 @@ function HelperWindow() {
     </div></div></main>;
 }
 export function App() {
-    const helper = new URLSearchParams(window.location.search).get('helperWindow') === '1';
-    return <AppBoundary>{helper ? <HelperWindow /> : <AppShell />}</AppBoundary>;
+    const query = new URLSearchParams(window.location.search);
+    const helper = query.get('helperWindow') === '1';
+    const monitor = query.get('monitorWindow') === '1';
+    return <AppBoundary>{helper ? <HelperWindow /> : monitor ? <main className="main monitor-popout-window"><Suspense fallback={<BootSkeleton/>}><MonitorScreen popout/></Suspense></main> : <AppShell />}</AppBoundary>;
 }

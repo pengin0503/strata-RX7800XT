@@ -186,7 +186,8 @@ struct SpillCost {
             return std::numeric_limits<double>::infinity();
         return (double) bytes / write_bytes_per_ms + (double) bytes / read_bytes_per_ms;
     }
-    bool worth(int64_t tokens, uint64_t bytes) const { return reread_ms(tokens) > kMargin * round_trip_ms(bytes); }
+    double threshold_ms(uint64_t bytes) const { return kMargin * round_trip_ms(bytes); }
+    bool worth(int64_t tokens, uint64_t bytes) const { return reread_ms(tokens) > threshold_ms(bytes); }
 };
 
 /// This process's spill folder.  open() makes `<root>`, cleans the dead folders and takes its own; the destructor gives the

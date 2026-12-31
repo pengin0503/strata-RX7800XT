@@ -237,6 +237,11 @@ class QuantCodecRegistry {
 
 // Heterogeneous quantization plan: allows keeping trunk & hot experts at higher precision
 // while storing cold routed experts in any current or future compact quantization format.
+struct HostKvFootprint {
+  uint64_t gpu_bytes = 0; // indexer and peak hot slots
+  uint64_t ram_bytes = 0; // full page-rounded host KV, independent of expert weights
+};
+
 struct HeterogeneousQuantPlan {
   std::string trunk_codec = "Q4_K_M";           // GDP + DSA + Dense + Shared + Embed/LMHead + MTP
   std::string hot_expert_codec = "IQ3_XS";      // VRAM-resident hot routed experts
@@ -246,6 +251,7 @@ struct HeterogeneousQuantPlan {
   bool fp8_dsa_kv = true;                       // 5 KiB/tok when true, 10 KiB/tok when FP16
   uint64_t runtime_vram_overhead_bytes = 1280ULL * 1024ULL * 1024ULL; // 1.25 GiB activations/HIP workspaces
   uint64_t runtime_ram_overhead_bytes = 2048ULL * 1024ULL * 1024ULL;  // 2.0 GiB OS/staging buffer headroom
+  HostKvFootprint host_kv{};
 };
 
 struct ResidencyBudget {
@@ -302,6 +308,7 @@ inline ZeroSsdPlanResult evaluate_zero_ssd_plan(const QuantCodecRegistry& reg,
 
   const uint64_t kv_per_tok = plan.fp8_dsa_kv ? kDsaFp8KvBytesPerToken : (kDsaFp8KvBytesPerToken * 2ULL);
   res.dsa_kv_bytes = checked_mul_u64(static_cast<uint64_t>(plan.context_tokens), kv_per_tok, &ovf);
+  if (plan.host_kv.ram_bytes) res.dsa_kv_bytes = plan.host_kv.gpu_bytes;
   res.gdp_state_bytes = kGdpTotalStateBytes;
 
   uint64_t vram_acc = checked_add_u64(res.trunk_bytes, res.hot_expert_bytes, &ovf);
@@ -309,6 +316,7 @@ inline ZeroSsdPlanResult evaluate_zero_ssd_plan(const QuantCodecRegistry& reg,
   vram_acc = checked_add_u64(vram_acc, res.gdp_state_bytes, &ovf);
   res.total_vram_bytes = checked_add_u64(vram_acc, plan.runtime_vram_overhead_bytes, &ovf);
   res.total_ram_bytes = checked_add_u64(res.cold_expert_bytes, plan.runtime_ram_overhead_bytes, &ovf);
+  res.total_ram_bytes = checked_add_u64(res.total_ram_bytes, plan.host_kv.ram_bytes, &ovf);
 
   if (ovf) {
     res.error = "u64 byte arithmetic overflow";

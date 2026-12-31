@@ -368,6 +368,10 @@ void run_sparse_selection_and_causal_test(uint32_t n_kv,
   require(res.n_tokens == 3U && res.n_kv == n_kv && res.topk == 2048U, "result metadata");
   require(res.selected_positions.size() == 3U, "3 query rows");
   require(res.additive_mask.size() == 3U * static_cast<size_t>(n_kv), "additive mask size");
+  opts.return_scores = false;
+  auto fast = indexer.build_indexer_mask(kLayer, x_q.data(), 3U, q_positions, wview, opts);
+  require(fast.valid && fast.selected_positions == res.selected_positions &&
+          fast.additive_mask == res.additive_mask && fast.scores.empty(), "mixed-window score-free parity");
   require(res.scores.size() == 3U * static_cast<size_t>(n_kv), "scores size");
 
   for (uint32_t qi = 0U; qi < 3U; ++qi) {

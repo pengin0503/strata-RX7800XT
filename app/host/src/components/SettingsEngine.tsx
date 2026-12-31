@@ -36,7 +36,7 @@ function unfitWords(engine: InstalledEngine): string {
 /** Settings > Engine: the engines installed on this computer. Switch to any of them (the newest too) or delete one. Updating is in About. */
 export function SettingsEngine() {
   const native = useNative();
-  const { list, failed, reload } = useEngineList();
+  const { list, failed, failDetail, reload } = useEngineList();
   const mountedRef = useRef(true);
   const [use, setUse] = useState<InstalledEngine | null>(null);
   const [del, setDel] = useState<InstalledEngine | null>(null);
@@ -100,7 +100,7 @@ export function SettingsEngine() {
       <p className="small muted">{tr("Switch between installed engine versions or remove unused ones.")}</p>
       {!list && !failed ? <p className="small muted">{tr("Loading…")}</p> : null}
       {list && !list.available ? <p className="small muted">{tr("Engines can be switched and deleted in the installed Strata app.")}</p> : null}
-      {failed ? <p className="small inline-error" role="alert">{tr("The installed engines couldn't be read. Try again in a moment.")}</p> : null}
+      {failed ? <ErrorNotice message={tr("The installed engines couldn't be read. Try again in a moment.")} detail={failDetail || undefined} action={tr("Try again")} onRetry={() => void reload()}/> : null}
       {list?.available && count === 0 ? <p className="small muted">{tr("No engine is installed on this computer yet. Update in About downloads the right one.")}</p> : null}
       {groups.map(group => <div key={group.family} className="engine-group">
         {groups.length > 1 ? <h3 className="engine-group__title">{group.title ? tr(group.title) : engineGroupTitle(group, native?.catalog?.families)}</h3> : null}

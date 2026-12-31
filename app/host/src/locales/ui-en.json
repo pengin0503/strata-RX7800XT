@@ -71,5 +71,7 @@
  "localModelDrop": "Drop a local model file to load",
  "localModelFormats": "Supports .gguf, .strata, and .mix",
  "qwenMainEngine": "Use main strata engine",
- "qwenMainEngineHint": "Always use the main strata engine for Compact/Balanced/Ultra (sets STRATA_QWEN4_ON_MAIN=1). Off: Strata chooses it by itself when the model does not fit the graphics card (NVIDIA and Intel)."
+ "qwenMainEngineHint": "Always use the main strata engine for Compact/Balanced/Ultra (sets STRATA_QWEN4_ON_MAIN=1). Off: Strata chooses it by itself when the model does not fit the graphics card (NVIDIA and Intel).",
+ "uiRev3_04": "Start minimized",
+ "uiRev3_06": "Pop out"
 }

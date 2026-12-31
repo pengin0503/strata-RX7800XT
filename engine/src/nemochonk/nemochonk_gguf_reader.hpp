@@ -246,6 +246,7 @@ inline GgufTensorTier classify_gguf_tensor_tier(std::string_view name) noexcept 
 // ============================================================================
 
 struct GgufParsedTensor {
+  uint32_t shard_index = 0; // offsets are relative to this file, never a virtual concatenation
   std::string name;
   std::vector<uint64_t> dims;
   uint64_t num_elements = 0;
@@ -732,6 +733,67 @@ class GgufReader {
     return true;
   }
 
+  // #11455: combined placement and payload lookup for standard split GGUF.
+  // Parse siblings sequentially; retain only each descriptor and its already-open
+  // payload file, not another tokenizer/metadata table per shard.
+  bool open_pack_and_parse(const std::string& path, std::string* err = nullptr,
+                           const GgufReaderLimits& limits = GgufReaderLimits{}) {
+    if (!open_and_parse(path, err, limits)) return false;
+    auto fail = [&](std::string msg) { reset_parsed_state(); if (err) *err = std::move(msg); return false; };
+    // Standard converter writes split.tensors.count as I32; accept unsigned too.
+    auto declared = [](const GgufReader& r) -> std::optional<uint64_t> {
+      const auto* v = r.get_kv("split.tensors.count");
+      if (!v) return {};
+      if (auto n = v->as_i32(); n && *n >= 0) return static_cast<uint64_t>(*n);
+      return v->as_u64_widening();
+    };
+    auto count = get_u64("split.count");
+    // Check filenames as well: never treat a numbered partial pack without
+    // split metadata as a complete zero-SSD model.
+    const size_t leaf = path.find_last_of('/');
+    const size_t leaf_len = leaf == std::string::npos ? path.size() : path.size() - leaf - 1;
+    const size_t n = path.size();
+    const bool numbered = leaf_len >= 20 && path[n-20]=='-' &&
+        path.compare(n-14,4,"-of-")==0 && (path.ends_with(".gguf") || path.ends_with(".GGUF")) &&
+        path.find_first_not_of("0123456789",n-19) == n-14 && path.find_first_not_of("0123456789",n-10) == n-5;
+    if (!count && !numbered && !get_kv("split.no") && !get_kv("split.count") && !get_kv("split.tensors.count"))
+      return true;
+    if (!count || !*count || *count > 1024 || get_u64("split.no") != 0ULL) return fail("invalid first GGUF shard");
+    auto total = declared(*this);
+    if (!total || !*total || *total > limits.max_tensors || tensor_count() > *total)
+      return fail("invalid total GGUF tensor count");
+    auto five = [](uint32_t x) {
+      std::string out(5, '0'); for (int i=4;i>=0;--i) { out[static_cast<size_t>(i)]=char('0' + x%10U); x/=10U; }
+      return out;
+    };
+    if ((*count > 1 || numbered) && (!numbered || path.compare(n-19,5,"00001") ||
+        path.compare(n-10,5,five(static_cast<uint32_t>(*count))))) return fail("start from the first named GGUF shard");
+    const auto arch = get_string("general.architecture");
+    for (uint32_t id=1; id<*count; ++id) {
+      std::string sibling = path; sibling.replace(n-19,5,five(id+1U));
+      GgufReader part;
+      part.codec_registry_ = codec_registry_; part.ggml_type_map_ = ggml_type_map_;
+      auto remaining = limits;
+      remaining.max_tensors = *total - tensor_count();
+      if (!part.open_and_parse(sibling, err, remaining)) { reset_parsed_state(); return false; }
+      if (part.get_u64("split.no") != id || part.get_u64("split.count") != count ||
+          declared(part) != total || (part.get_kv("general.architecture") &&
+          part.get_string("general.architecture") != arch)) return fail("inconsistent GGUF shard metadata");
+      for (auto& t : part.tensors_) {
+        if (!tensor_index_.emplace(t.name,tensors_.size()).second) return fail("duplicate tensor across GGUF shards");
+        t.shard_index = id;
+        tensors_.push_back(std::move(t));
+      }
+      other_shards_.push_back({std::move(part.file_),part.file_size_});
+    }
+    if (tensor_count()!=*total) return fail("incomplete GGUF tensor directory");
+    return true;
+  }
+
+  uint64_t tensor_file_size(const GgufParsedTensor& t) const noexcept {
+    return t.shard_index == 0U ? file_size_ :
+        (t.shard_index <= other_shards_.size() ? other_shards_[t.shard_index-1U].size : 0);
+  }
   bool is_parsed() const noexcept { return parsed_; }
   const std::string& path() const noexcept { return path_; }
   uint32_t version() const noexcept { return version_; }
@@ -814,7 +876,7 @@ class GgufReader {
     }
     bool ovf = false;
     const uint64_t end_off = checked_add_u64(t->absolute_offset, t->byte_size, &ovf);
-    if (ovf || end_off > file_size_) {
+    if (ovf || end_off > tensor_file_size(*t)) {
       if (err) *err = "GGUF tensor bounds exceed file size";
       return false;
     }
@@ -823,16 +885,17 @@ class GgufReader {
       return false;
     }
 
-    if (!file_.is_open()) {
+    auto& payload = t->shard_index ? other_shards_[t->shard_index-1U].file : file_;
+    if (!payload.is_open()) {
       if (err) *err = "GGUF file handle is not open";
       return false;
     }
-    if (::fseeko(file_.get(), static_cast<off_t>(t->absolute_offset), SEEK_SET) != 0) {
+    if (::fseeko(payload.get(), static_cast<off_t>(t->absolute_offset), SEEK_SET) != 0) {
       if (err) *err = "failed to seek to GGUF tensor offset";
       return false;
     }
     out.resize(static_cast<size_t>(t->byte_size));
-    if (t->byte_size > 0ULL && !file_.read_exact(out.data(), out.size())) {
+    if (t->byte_size > 0ULL && !payload.read_exact(out.data(), out.size())) {
       out.clear();
       if (err) *err = "short read while reading GGUF tensor payload";
       return false;
@@ -879,6 +942,7 @@ class GgufReader {
   void reset_parsed_state() {
     parsed_ = false;
     file_.close();
+    other_shards_.clear();
     path_.clear();
     file_size_ = 0;
     version_ = 0;
@@ -897,6 +961,8 @@ class GgufReader {
   bool parsed_ = false;
   std::string path_;
   mutable ScopedFile file_;
+  struct Shard { mutable ScopedFile file; uint64_t size; };
+  std::vector<Shard> other_shards_;
   uint64_t file_size_ = 0;
   uint32_t version_ = 0;
   uint64_t alignment_ = kGgufDefaultAlignment;

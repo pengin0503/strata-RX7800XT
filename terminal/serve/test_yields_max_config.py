@@ -109,11 +109,14 @@ class StubEngine:
     def _is_glimmer_engine(self):
         return StrataEngine._is_glimmer_engine(self)
 
-    def _shorter_waiting(self, plen):
-        return StrataEngine._shorter_waiting(self, plen)
+    def _shorter_waiting(self, plen, **kwargs):
+        return StrataEngine._shorter_waiting(self, plen, **kwargs)
 
     def _may_yield(self, plen, yields, **kwargs):
         return StrataEngine._may_yield(self, plen, yields, **kwargs)
+
+    def _reads_in_slot(self, slot, prompt):
+        return len(prompt)  # no prefixes in this protocol stub
 
     def pick_slot(self, prompt, patience_until=None):
         return 0 if not self.slot_busy[0] else None

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <cmath>
 #include <condition_variable>
 #include <cstdarg>
@@ -340,8 +341,9 @@ inline bool parse_gen_cmd(const std::string& line, ParsedGen& r, std::string& er
         return false;
     }
     char* e = nullptr;
+    errno = 0;
     long mn = std::strtol(w[arg_idx].c_str(), &e, 10);
-    if (*e || mn < 0) { err = "bad max_new"; return false; }
+    if (errno == ERANGE || e == w[arg_idx].c_str() || *e || mn < 0 || mn > INT_MAX) { err = "bad max_new"; return false; }
     r.max_new = static_cast<int>(mn);
 
     for (size_t k = arg_idx + 1; k + 1 < w.size(); ++k) {
@@ -484,6 +486,7 @@ struct ActiveReq {
     std::vector<int32_t> prompt_ids;
     std::vector<int32_t> prompt_img_idx;
     std::vector<float> img_embeds;
+    bool cache_has_images = false; // KV identity persists across failed admissions
     std::vector<int32_t> hist;
     std::vector<int32_t> gen_ids;
     std::vector<int32_t> cached_prefix;       // tokens currently resident in slot KV
@@ -683,8 +686,26 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         rq.prompt_ms = 0.0;
         rq.decode_t0 = 0.0;
         rq.gen_ids.clear();
+        const bool had_images = rq.cache_has_images;
+        const bool can_compare = had_images && !pg.images.empty() && image_slot_keep_enabled();
+        std::vector<float> prior_image_rows;
+        std::vector<int32_t> prior_image_map;
+        if (can_compare) {
+            prior_image_rows.swap(rq.img_embeds);
+            prior_image_map.swap(rq.prompt_img_idx);
+        }
         rq.img_embeds.clear();
         rq.prompt_img_idx.clear();
+        // Fail closed on prepare_picture/load errors, not only on successful
+        // admission. Live old KV can be reused ONLY after exact comparison below.
+        std::vector<int32_t> prior_image_ids;
+        if (had_images) {
+            if (can_compare) prior_image_ids.swap(rq.cached_prefix);
+            else rq.cached_prefix.clear();
+            rq.prompt_ckpt_prefix.clear();
+            rq.shared_prefix.clear();
+            rq.cache_has_images = false;
+        }
 
         if (!pg.images.empty()) {
             if (!images_ok) {
@@ -698,7 +719,14 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 if (!prepare_picture(f, vprobe.c, rc, err)) { rq.active = false; return false; }
                 recs.push_back(std::move(rc));
             }
-            if (!expand_image_pads(pg.ids, c.image_token_id, recs, rq.prompt_ids, rq.prompt_img_idx, err)) {
+            if (!expand_image_pads(pg.ids, c.image_token_id, recs, rq.prompt_ids, rq.prompt_img_idx, err,
+                                   eff_max_ctx > 0 ? static_cast<size_t>(eff_max_ctx - 1) : 0u)) {
+                rq.active = false;
+                return false;
+            }
+            // Reject over-context image prompts before loading either vision model.
+            if (rq.prompt_ids.empty() || rq.prompt_ids.size() >= static_cast<size_t>(eff_max_ctx)) {
+                err = "expanded image prompt exceeds context";
                 rq.active = false;
                 return false;
             }
@@ -714,6 +742,12 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     if (!cpu_vit.loaded && !cpu_vit.load(cfg.vision_path, err)) { rq.active = false; return false; }
                     if (!cpu_vit.encode(recs[k], emb, err)) { rq.active = false; return false; }
                 }
+                const size_t rows = static_cast<size_t>(recs[k].num_lm_tokens());
+                if (c.hidden <= 0 || rows > SIZE_MAX / size_t(c.hidden) || emb.size() != rows * size_t(c.hidden)) {
+                    err = "image encoder returned the wrong row geometry";
+                    rq.active = false;
+                    return false;
+                }
                 rq.img_embeds.insert(rq.img_embeds.end(), emb.begin(), emb.end());
                 proto("IMG %zu %d %d %d", k, recs[k].grid_h, recs[k].grid_w, recs[k].num_lm_tokens());
             }
@@ -728,6 +762,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             rq.active = false;
             return false;
         }
+        // Upstream Hy4 v0.2.47: clamp against the final (image-expanded)
+        // prompt, not the number of input placeholders.
+        rq.max_new = std::min(rq.max_new, eff_max_ctx - rq.prompt_len);
         if (pg.images.empty() && pg.pin >= rq.prompt_len) {
             err = "bad pin boundary";
             rq.active = false;
@@ -751,7 +788,14 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 std::fprintf(stderr, "[ink-kvq] prefix cache reuse disabled while STRATA_INK_KVQ=1 (safety rule)\n");
             }
         }
-        if (pg.images.empty() && !kvq_no_prefix) {
+        if (can_compare && !kvq_no_prefix && !prior_image_ids.empty() &&
+            prior_image_ids.size() < rq.prompt_ids.size() &&
+            std::equal(prior_image_ids.begin(), prior_image_ids.end(), rq.prompt_ids.begin()) &&
+            same_slot_images(prior_image_rows, prior_image_map, rq.img_embeds, rq.prompt_img_idx, prior_image_ids.size())) {
+            rq.cached_prefix.swap(prior_image_ids);
+            reuse = static_cast<int>(rq.cached_prefix.size()); // same live slot, no synthetic rewind
+        }
+        if (pg.images.empty() && !had_images && !kvq_no_prefix) {
             int full_match = 0;
             if (!rq.cached_prefix.empty() && static_cast<int>(rq.cached_prefix.size()) < rq.prompt_len) {
                 const int clen = static_cast<int>(rq.cached_prefix.size());
@@ -800,6 +844,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             proto("RESUME %d", reuse);
         }
         if (reuse < static_cast<int>(rq.shared_prefix.size())) rq.shared_prefix.clear();
+        rq.cache_has_images = !pg.images.empty();
         rq.pin = pg.images.empty() ? pg.pin : 0;
         rq.shared_pending = rq.pin > reuse && static_cast<int>(rq.shared_prefix.size()) != rq.pin;
         rq.reused_tokens = reuse;
@@ -863,6 +908,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 if (s >= 0 && s < P && !reqs[s].active && parse_id_list(line.substr(sp + 1), cids, cerr)) {
                     backend.reset_slot(s);
                     reqs[s].cached_prefix.clear();
+                    reqs[s].cache_has_images = false;
                     reqs[s].prompt_ckpt_prefix.clear();
                     reqs[s].shared_prefix.clear();
                     if (backend.supports_bco_prewarm() && !cids.empty() && static_cast<int>(cids.size()) < eff_max_ctx) {
@@ -1277,14 +1323,11 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     if (rq.shared_pending && rq.prefill_pos < rq.pin) {
                         take = std::min(take, rq.pin - rq.prefill_pos);
                     }
-                    const int img_base = static_cast<int>(merged_img_embeds.size()) / c.hidden;
-                    if (!rq.img_embeds.empty()) {
-                        merged_img_embeds.insert(merged_img_embeds.end(), rq.img_embeds.begin(), rq.img_embeds.end());
-                    }
                     for (int k = 0; k < take; ++k) {
                         const int p_i = rq.prefill_pos + k;
                         const bool is_last = (p_i == rq.prompt_len - 1);
-                        int img_idx = (rq.prompt_img_idx[p_i] >= 0) ? (img_base + rq.prompt_img_idx[p_i]) : -1;
+                        const int img_idx = append_image_row(rq.img_embeds, rq.prompt_img_idx[p_i], c.hidden, merged_img_embeds);
+                        if (img_idx < -1) { proto("ERR inconsistent image row"); return 1; }
                         batch.push(s, p_i, rq.prompt_ids[p_i], is_last, img_idx);
                         if (is_last) logit_slots.push_back(s);
                     }
@@ -1302,14 +1345,11 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         if (rq.shared_pending && rq.prefill_pos < rq.pin) {
                             take = std::min(take, rq.pin - rq.prefill_pos);
                         }
-                        const int img_base = static_cast<int>(merged_img_embeds.size()) / c.hidden;
-                        if (!rq.img_embeds.empty()) {
-                            merged_img_embeds.insert(merged_img_embeds.end(), rq.img_embeds.begin(), rq.img_embeds.end());
-                        }
                         for (int k = 0; k < take; ++k) {
                             const int p_i = rq.prefill_pos + k;
                             const bool is_last = (p_i == rq.prompt_len - 1);
-                            int img_idx = (rq.prompt_img_idx[p_i] >= 0) ? (img_base + rq.prompt_img_idx[p_i]) : -1;
+                            const int img_idx = append_image_row(rq.img_embeds, rq.prompt_img_idx[p_i], c.hidden, merged_img_embeds);
+                            if (img_idx < -1) { proto("ERR inconsistent image row"); return 1; }
                             batch.push(s, p_i, rq.prompt_ids[p_i], is_last, img_idx);
                             if (is_last) logit_slots.push_back(s);
                         }
@@ -1367,6 +1407,11 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 auto& rq = reqs[s];
                 for (int k = 0; k < prefill_fed[s]; ++k) rq.cached_prefix.push_back(rq.prompt_ids[rq.prefill_pos + k]);
                 rq.prefill_pos += prefill_fed[s];
+                if (rq.prefill_pos == rq.prompt_len && rq.cache_has_images && !image_slot_keep_enabled()) {
+                    // No decode token reads prompt embeddings. Without multimodal
+                    // reuse there is no reason to retain this CPU memory until the next request.
+                    std::vector<float>().swap(rq.img_embeds);
+                }
                 rq.cur_pos = rq.prefill_pos;
                 rq.prompt_ms += step_ms;
                 if (rq.shared_pending && rq.prefill_pos == rq.pin) {

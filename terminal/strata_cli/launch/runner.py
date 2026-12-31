@@ -35,7 +35,7 @@ from typing import Any, Callable
 from strata_cli.launch import access as acc
 from strata_cli.launch import modelstate
 from strata_cli.launch import settings as S
-from strata_cli.launch.catalog import Catalog, CatalogUnavailable, pick_row
+from strata_cli.launch.catalog import Catalog, CatalogUnavailable, pick_row, plan_cached, plan_reads
 from strata_cli.launch.custom import custom_alias
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -778,6 +778,8 @@ def carry_settings(cfg: dict, prev: dict | None) -> None:
         if key == "lazy_load" and prev[key] and cfg.get("vision"):
             continue                                         # lazy loading is text-only; the page itself refuses it for a picture model
         cfg[key] = prev[key]
+    if isinstance(prev.get("think_eos_ban"), bool):
+        cfg["think_eos_ban"] = prev["think_eos_ban"]
     sampling = prev.get("sampling")
     if isinstance(sampling, dict):
         keep = {k: v for k, v in sampling.items() if k in WEB_SAMPLING_KEYS and not untouched_default(f"sampling.{k}")}
@@ -788,7 +790,7 @@ def carry_settings(cfg: dict, prev: dict | None) -> None:
 
 
 def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str], log: str | None = None, gpus: "list[int] | dict | None" = None,
-                  prev: dict | None = None, defaults: dict | None = None) -> dict:
+                  prev: dict | None = None, defaults: dict | None = None, extra: dict[str, str] | None = None) -> dict:
     """The private run config of this launch: the installed one plus the choices that are not setup's (host, port, key, cards, advanced).
     `prev` is the config this launch wrote last time: its calibrated values, hand edits and the values the Settings view
     saved (serve/runconfig.py, carry_settings) are kept (strata_control/arg_layers.py: explicit launch values, then
@@ -872,7 +874,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         elif "--prompt-cache-spread" not in cfg["args"]:
             cfg["args"] = [*cfg["args"], "--prompt-cache-spread"]
     word_flags = S.WORD_VALUE_FLAGS
-    extra = s.extra
+    extra = s.extra if extra is None else extra
     if "--draft" in extra and not is_inkling:                # --draft on|off is Inkling-2-Mini's engine option: the other engines do not take it
         extra = {k: v for k, v in extra.items() if k != "--draft"}
     a_changes, e_changes = S.as_argv_changes(extra, bool_flags, word_flags) if extra else ({}, {})
@@ -2448,6 +2450,26 @@ class Runner:
             self.key_written = True
             self.emit("config", self.key_written_notice, None, level="warn")
 
+    def _launch_overrides(self, base: dict) -> dict[str, str]:
+        # Only ask about explicitly provided engine options. Environment and server settings
+        # never require executing a probe. Keep settings intact if no flag list is readable.
+        wanted = {k for k in self.s.set_keys if k in self.s.extra and k.startswith("--") and k not in SERVER_CONFIG_OPTIONS}
+        extra = self.s.extra
+        if not wanted or not base.get("exe"):
+            return extra
+        from strata_control import engine_component as ec, tuning
+        try:
+            ref = str(base["exe"])
+            exe = ec.expand(ref, base, full=False) if ec.is_reference(ref) else ref
+            flags = tuning.engine_flag_inventory(Path(exe)) if exe else None  # --help only; never execute a user flag as a probe
+        except (ValueError, OSError, RuntimeError):
+            flags = None
+        kept, notes = S.split_set_flags(extra, self.s.set_keys, flags, frozenset(SERVER_CONFIG_OPTIONS))
+        for note in notes:
+            self.notices.append(note)
+            self.emit("config", note, None, level="warn")
+        return kept
+
     def build_config(self, base_path: Path) -> Path:
         from strata_control import tune_knobs
         base = read_config(base_path)
@@ -2465,7 +2487,7 @@ class Runner:
             self.emit("config", note, None, level="warn")
         cfg = derive_config(base, self.s, bool_flags=tune_knobs.BOOL_FLAGS,
                             log=str(launch_dir() / f"{self.name}.engine.log"), gpus=cards_for_launch(self.s, self.catalog, base=base),
-                            prev=previous, defaults=defaults)
+                            prev=previous, defaults=defaults, extra=self._launch_overrides(base))
         if self.is_inkling():                                # a --kv the Inkling engine does not take is said, never dropped quietly
             kv_note = S.inkling_kv_note(self.s.kv, cfg.get("backend"))
             if kv_note:
@@ -3321,7 +3343,7 @@ class Runner:
                 except engine_component.EngineMissing:
                     engine, here = False, []                     # none for this model's shape here: the plan says it is downloaded first (it used to say nothing: the error left engine True)
             else:
-                report = engine_component.status(Path(self.components_dir) if self.components_dir else None)
+                report = self._plan_engine_status()
                 engine = bool(report.get("usable"))
                 here = [str(i.get("version")) for i in report.get("installed") or [] if i.get("version")]
         except Exception:                                    # noqa: BLE001 - the plan must not fail on this
@@ -3422,7 +3444,7 @@ class Runner:
         out: list[str] = list(self.identity_notes)
         try:
             from strata_control import engine_component as ec
-            report = ec.status(Path(self.components_dir) if self.components_dir else None)
+            report = self._plan_engine_status()
             if report.get("usable"):
                 stale = self.stale_engine(report["engine"].get("version"))
                 if stale:
@@ -3435,7 +3457,18 @@ class Runner:
             pass
         return out
 
+    @plan_cached
+    def _plan_engine_status(self):
+        if not self.components_dir and hasattr(self.catalog, "engine_report"):
+            return self.catalog.engine_report()
+        from strata_control import engine_component
+        return engine_component.status(Path(self.components_dir) if self.components_dir else None)
+
     def plan(self) -> dict:
+        with plan_reads():
+            return self._read_plan()
+
+    def _read_plan(self) -> dict:
         s = self.s
         self.keep_saved_off()                                # the plan names the drafter the start will run
         self.keep_saved_word()

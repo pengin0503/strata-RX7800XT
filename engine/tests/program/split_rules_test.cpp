@@ -12,6 +12,14 @@ static int failed = 0;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); ++failed; } } while (0)
 
 int main() {
+    {
+        std::vector<MassWindow> x{{3,300,.950,14,8},{7,120,.985,20,11},{9,110,.981,18,10},
+                                  {11,200,std::nan(""),12,6},{13,111,.985,INFINITY,5}};
+        CHECK(routed_window(x) && routed_window(x)->cut==9);
+        std::reverse(x.begin(),x.end());
+        CHECK(routed_window(x) && routed_window(x)->cut==9);
+        CHECK(!routed_window({{1,99,0,1,1},{1,99,.97,-1,1}}));
+    }
     // the reporter's 4-GPU pick on a 48-layer model: layers 0-1, 2, 3-19, 20-47 -> cuts 2,3,20
     CHECK(smallest_stage({2, 3, 20}, 48) == 1);
     CHECK(has_tiny_stage({2, 3, 20}, 48));

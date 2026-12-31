@@ -32,6 +32,8 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <new>
+#include <stdexcept>
 #include <span>
 #include <string>
 #include <string_view>
@@ -51,6 +53,7 @@ enum class VisionPipelineStatus : uint8_t {
   kPlaceholderMismatch,     // image count != <|image|> placeholder count
   kDispatchFailed,          // encoder / async H2D backend returned false
   kIoError,                 // SVE1 read/write failure
+  kHostAllocationFailed,
 };
 
 [[nodiscard]] constexpr std::string_view status_name(VisionPipelineStatus s) noexcept {
@@ -64,6 +67,7 @@ enum class VisionPipelineStatus : uint8_t {
     case VisionPipelineStatus::kInsufficientVram:    return "insufficient_vram";
     case VisionPipelineStatus::kPlaceholderMismatch: return "placeholder_mismatch";
     case VisionPipelineStatus::kDispatchFailed:      return "dispatch_failed";
+    case VisionPipelineStatus::kHostAllocationFailed: return "host_allocation_failed";
     case VisionPipelineStatus::kIoError:             return "io_error";
   }
   return "unknown";
@@ -393,10 +397,17 @@ struct ExpandedPrompt {
     return VisionPipelineStatus::kPlaceholderMismatch;
   }
 
+  const size_t text_count = prompt_tokens.size() - placeholder_count;
+  if (text_count > UINT32_MAX || image_outputs.size() > UINT32_MAX)
+    return VisionPipelineStatus::kExceedsTileLimit;
+  uint64_t vision_count = 0;
   for (const auto& vo : image_outputs) {
     if (vo.rows <= 0 || vo.dim <= 0 || static_cast<uint64_t>(vo.dim) != expected_dim) {
       return VisionPipelineStatus::kInvalidImageInput;
     }
+    if (static_cast<uint64_t>(vo.rows) > UINT32_MAX - vision_count)
+      return VisionPipelineStatus::kExceedsTileLimit;
+    vision_count += static_cast<uint64_t>(vo.rows);
     uint64_t need = 0ULL;
     if (!checked_mul_u64(static_cast<uint64_t>(vo.rows), static_cast<uint64_t>(vo.dim), need) ||
         vo.main.size() != static_cast<size_t>(need)) {
@@ -404,6 +415,14 @@ struct ExpandedPrompt {
     }
   }
 
+  if (vision_count > out.sequence.max_size() ||
+      text_count > out.sequence.max_size() - vision_count)
+    return VisionPipelineStatus::kExceedsTileLimit;
+  try {
+    out.sequence.reserve(static_cast<size_t>(vision_count) + text_count);
+  } catch (const std::bad_alloc&) {
+    return VisionPipelineStatus::kHostAllocationFailed;
+  }
   uint32_t img_idx = 0U;
   for (int32_t tok : prompt_tokens) {
     if (tok == image_token_id) {
@@ -523,6 +542,8 @@ class GlimmerVisionPipeline {
     if (active_mode_ == vision::VisionMode::kDisabled) {
       return VisionPipelineStatus::kDisabled;
     }
+    if (!cfg_.merge_size || cfg_.patch_size > UINT32_MAX / cfg_.merge_size)
+      return VisionPipelineStatus::kInvalidImageInput;
     const uint32_t align = cfg_.patch_size * cfg_.merge_size;
     if (align == 0U || limits_.tile_size == 0U || (limits_.tile_size % align) != 0U) {
       return VisionPipelineStatus::kInvalidImageInput;
@@ -555,6 +576,19 @@ class GlimmerVisionPipeline {
       return VisionPipelineStatus::kExceedsTileLimit;
     }
 
+    // Reject the whole expansion before allocating thumbnail or high-res planes.
+    const bool tile = enable_dynamic_tiling &&
+        (img.width > limits_.tile_size || img.height > limits_.tile_size);
+    const auto [tx, ty] = tile ? select_dynamic_tile_grid(img.width, img.height,
+        limits_.tile_size, limits_.min_tiles, limits_.max_tiles) : std::pair{1U, 1U};
+    const uint32_t t_grid = limits_.tile_size / align;
+    const uint64_t tile_toks = static_cast<uint64_t>(t_grid) * t_grid;
+    const uint64_t n_tiles = static_cast<uint64_t>(tx) * ty;
+    if (tile && (!n_tiles || n_tiles > limits_.max_tiles ||
+        tile_toks > (limits_.max_image_tokens - thumb_tokens) / n_tiles))
+      return VisionPipelineStatus::kExceedsTileLimit;
+    out.tiles.reserve(1 + static_cast<size_t>(tile ? n_tiles : 0));
+
     PreprocessedTile thumb{};
     thumb.is_thumbnail = true;
     thumb.canvas_size = thumb_size;
@@ -568,13 +602,7 @@ class GlimmerVisionPipeline {
     uint64_t running_tokens = thumb_tokens;
 
     // 2. High-res dynamic tiling via pillow_resize_bicubic_rgba8 + picture_planes
-    if (enable_dynamic_tiling &&
-        (img.width > limits_.tile_size || img.height > limits_.tile_size)) {
-      const auto [tx, ty] = select_dynamic_tile_grid(
-          img.width, img.height, limits_.tile_size, limits_.min_tiles, limits_.max_tiles);
-      if (tx == 0U || ty == 0U || static_cast<uint64_t>(tx) * ty > limits_.max_tiles) {
-        return VisionPipelineStatus::kExceedsTileLimit;
-      }
+    if (tile) {
       out.tiles_x = tx;
       out.tiles_y = ty;
 
@@ -589,26 +617,10 @@ class GlimmerVisionPipeline {
           static_cast<int64_t>(limits_.tile_size),
           static_cast<int64_t>(limits_.tile_size),
       };
-      const uint32_t t_grid = limits_.tile_size / align;
-      const uint64_t tile_toks = static_cast<uint64_t>(t_grid) * t_grid;
-      std::vector<uint8_t> tile_rgba(
-          static_cast<size_t>(limits_.tile_size) * limits_.tile_size * 4U);
-
+      const size_t side = limits_.tile_size;
+      const size_t plane = side * side;
       for (uint32_t y = 0U; y < ty; ++y) {
         for (uint32_t x = 0U; x < tx; ++x) {
-          if (running_tokens + tile_toks > limits_.max_image_tokens) {
-            return VisionPipelineStatus::kExceedsTileLimit;
-          }
-          for (uint32_t row = 0U; row < limits_.tile_size; ++row) {
-            const size_t src_off =
-                (static_cast<size_t>(y * limits_.tile_size + row) * static_cast<size_t>(grid_w_px) +
-                 static_cast<size_t>(x * limits_.tile_size)) * 4U;
-            const size_t dst_off = static_cast<size_t>(row) * limits_.tile_size * 4U;
-            std::copy_n(resized.data() + src_off,
-                        static_cast<size_t>(limits_.tile_size) * 4U,
-                        tile_rgba.data() + dst_off);
-          }
-
           PreprocessedTile pt{};
           pt.tile_x = x;
           pt.tile_y = y;
@@ -616,13 +628,18 @@ class GlimmerVisionPipeline {
           pt.canvas_size = tile_canvas;
           pt.grid_w = t_grid;
           pt.grid_h = t_grid;
-          pt.chw_rgb = strata::core::vision_prep::picture_planes(
-              tile_rgba,
-              static_cast<int64_t>(limits_.tile_size),
-              static_cast<int64_t>(limits_.tile_size),
-              tile_canvas);
-          if (pt.chw_rgb.empty()) return VisionPipelineStatus::kInvalidImageInput;
-
+          // Crops already have exactly the output dimensions. Normalize
+          // strided source rows directly instead of making three RGBA copies.
+          pt.chw_rgb.resize(plane * 3);
+          for (size_t r = 0; r < side; ++r) {
+            const size_t row = ((size_t{y} * side + r) * size_t(grid_w_px) + size_t{x} * side) * 4;
+            for (size_t c = 0; c < side; ++c) {
+              const size_t index = r * side + c;
+              for (size_t channel = 0; channel < 3; ++channel)
+                pt.chw_rgb[channel * plane + index] =
+                    static_cast<float>(resized[row + c * 4 + channel]) * (2.f / 255.f) - 1.f;
+            }
+          }
           out.tiles.push_back(std::move(pt));
           running_tokens += tile_toks;
         }
@@ -638,7 +655,8 @@ class GlimmerVisionPipeline {
       strata::core::VisionOut& out,
       IVisionEncoderBackend* preferred_gpu_backend = nullptr,
       bool enable_dynamic_tiling = true,
-      std::string* err = nullptr) {
+      std::string* err = nullptr) try {
+    out = {};
     if (active_mode_ == vision::VisionMode::kDisabled) {
       if (err) *err = "vision pipeline is disabled (--vision off)";
       return VisionPipelineStatus::kDisabled;
@@ -656,18 +674,41 @@ class GlimmerVisionPipeline {
       return st;
     }
 
-    if (active_mode_ == vision::VisionMode::kGpu && preferred_gpu_backend != nullptr) {
+    // Reserve the full projected payload before dispatch, not the raw RGB size.
+    uint64_t embed_count = 0;
+    if (!cfg_.projector_out_dim || !checked_mul_u64(prep.total_tokens, cfg_.projector_out_dim, embed_count) ||
+        embed_count > limits_.max_h2d_staging_bytes / sizeof(float)) {
+      if (err) *err = "vision embedding staging limit exceeded";
+      return VisionPipelineStatus::kExceedsTileLimit;
+    }
+    if (active_mode_ == vision::VisionMode::kGpu) {
+      if (!preferred_gpu_backend) {
+        if (err) *err = "no GPU encoder";
+        return VisionPipelineStatus::kDispatchFailed;
+      }
       if (ensure_loaded_for_image_turn(preferred_gpu_backend, err) &&
           preferred_gpu_backend->encode_and_project(prep, cfg_, out, stats_, err)) {
         return VisionPipelineStatus::kOk;
       }
-      ++stats_.gpu_fallback_to_cpu_count;
+      // cpu_backend_ is a synthetic test projector, not the real model.
+      // Never report a successful inference after a real GPU backend failed.
+      out = {};
+      return VisionPipelineStatus::kDispatchFailed;
     }
 
     if (!cpu_backend_.encode_and_project(prep, cfg_, out, stats_, err)) {
+      out = {};
       return VisionPipelineStatus::kDispatchFailed;
     }
     return VisionPipelineStatus::kOk;
+  } catch (const std::bad_alloc&) {
+    out = {};
+    if (err) *err = "out of memory";
+    return VisionPipelineStatus::kHostAllocationFailed;
+  } catch (const std::length_error&) {
+    out = {};
+    if (err) *err = "size overflow";
+    return VisionPipelineStatus::kHostAllocationFailed;
   }
 
   // Wave s11p39: Evict idle GPU Vision weights to host RAM during text-only turns.

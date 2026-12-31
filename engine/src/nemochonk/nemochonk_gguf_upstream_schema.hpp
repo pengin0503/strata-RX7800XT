@@ -513,7 +513,10 @@ inline UpstreamValidationResult validate_upstream_nemochonk_gguf(
   }
 
   if (reader.get_kv(kKeyBlockCount) != nullptr) {
-    detail::validate_exact_u32_kv(reader, kKeyBlockCount, kUpstreamTrunkBlockCount, false, res.errors);
+    const uint32_t expected = (reader.get_u64(kKeyBlockCount) == kUpstreamTrunkBlockCount + 1U &&
+                               reader.get_u64("nemochonk.nextn_predict_layers") == 1U)
+                                ? kUpstreamTrunkBlockCount + 1U : kUpstreamTrunkBlockCount;
+    detail::validate_exact_u32_kv(reader, kKeyBlockCount, expected, false, res.errors);
   }
 
   if (const GgufValue* rbs = reader.get_kv(kKeyRouterBiasSpace)) {

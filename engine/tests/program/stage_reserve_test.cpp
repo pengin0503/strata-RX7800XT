@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include "strata/program/capacity_checks.hpp"
 
 using namespace strata::program::stage_reserve;
 
@@ -30,6 +31,24 @@ int64_t legacy_room(int64_t fb, int64_t vram_reserve_mib, int64_t vram_reserve_l
 }  // namespace
 
 int main() {
+    using namespace strata::program::capacity;
+    constexpr uint64_t gib=1ull<<30;
+    check(remaining_after_reserve(28*gib,16*gib,4*gib,8*gib)==0,"cache and arena fit exactly");
+    check(remaining_after_reserve(27*gib,16*gib,4*gib,8*gib)==3*gib,"tight host still charges arena");
+    check(remaining_after_reserve(10*gib,16*gib,0,8*gib)==0,"unavoidable arena refuses slots");
+    check(remaining_after_reserve(10*gib,0,gib,8*gib)==gib,"mapped arena excluded");
+    check(add(UINT64_MAX,1)==UINT64_MAX && mul(UINT64_MAX,2)==UINT64_MAX,"no wrapped memory credits");
+    check(retry_cache_bytes(4*gib,16,true)==3*gib && retry_cache_bytes(4*gib,32,true)==0,"stepped deep retry");
+    check(retry_cache_bytes(4*gib,3,true)==int64_t(4*gib-(gib/4)) && retry_cache_bytes(4*gib,8,false)==0,"legacy retry");
+
+    check(page_ceil(4096)==4096 && page_ceil(4097)==8192 && page_ceil(UINT64_MAX)==UINT64_MAX, "saturating page stride");
+    size_t low = 0; int calls=0;
+    check(confirm_low_vram(low,[&](int pause,size_t& n){ ++calls; n=calls==2 ? 16u<<20 : 1; return pause==calls*50; }) &&
+          calls==2 && low==(16u<<20),"recovered sample stops before shrinking");
+    calls=0; low=1;
+    check(confirm_low_vram(low,[&](int,size_t&){++calls;return true;}) && calls==3 && low==1,"genuinely low sample is bounded");
+    check(!confirm_low_vram(low,[&](int,size_t&){return false;}),"device failure never turned into a low sample");
+
     // the same numbers as the old expression over a grid of settings
     long cases = 0;
     for (int64_t fb : {int64_t(0), int64_t(500) << 20, int64_t(3000) << 20, int64_t(15) << 30})

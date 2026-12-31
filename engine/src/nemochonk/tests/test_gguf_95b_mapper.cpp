@@ -559,6 +559,35 @@ void test_custom_future_quant_id_and_naming_variants(const ScopedTempDir& dir) {
 }
 
 // The public 40-block file stores mixer 5 and routed FFN 6 together in block 3.
+void test_split_pack(const ScopedTempDir& dir) {
+  const auto head = dir.file("model-00001-of-00002.gguf");
+  const auto tail = dir.file("model-00002-of-00002.gguf");
+  auto split_meta = [](uint32_t id) -> std::vector<SyntheticKv> {
+    return {{"split.no",GgufValueType::Uint32,"",id}, {"split.count",GgufValueType::Uint32,"",2},
+            {"split.tensors.count",GgufValueType::Uint32,"",2}};
+  };
+  auto meta = split_meta(0);
+  meta.push_back({"nemochonk.block_count",GgufValueType::Uint32,"",41});
+  meta.push_back({"nemochonk.nextn_predict_layers",GgufValueType::Uint32,"",1});
+  std::vector<uint8_t> a(32,11), b(32,37), got;
+  write_synthetic_gguf(head,meta,{{"blk.0.test",{8},0,32,a}},true);
+  auto set_tail=[&](std::string name,uint32_t id) {
+    write_synthetic_gguf(tail,split_meta(id),{{name,{8},0,32,b}},true);
+  };
+  Gguf95bMapper mapper;
+  CHECK(!mapper.map_and_plan_from_file(head).valid); // missing
+  set_tail("blk.40.nextn.eh_proj.weight",1);
+  auto merged=mapper.map_and_plan_from_file(head);
+  CHECK(merged.valid && merged.has_mtp_drafter && merged.mapped_tensors.size()==2);
+  CHECK(merged.mapped_tensors.size()==2 && merged.mapped_tensors[1].shard_index==1);
+  CHECK(mapper.reader().read_tensor_bytes("blk.0.test",got) && got==a);
+  CHECK(mapper.reader().read_tensor_bytes("blk.40.nextn.eh_proj.weight",got) && got==b);
+  CHECK(!mapper.map_and_plan_from_file(tail).valid); // cannot start from shard 2
+  set_tail("blk.0.test",1); CHECK(!mapper.map_and_plan_from_file(head).valid);
+  CHECK(!mapper.reader().is_parsed());
+  set_tail("blk.1.test",0); CHECK(!mapper.map_and_plan_from_file(head).valid);
+}
+
 void test_folded_block(const ScopedTempDir& dir) {
   const auto path = dir.file("folded.gguf");
   std::vector<SyntheticTensor> tensors;
@@ -582,6 +611,7 @@ int main() {
 
   test_mixed_iq3_95b_zero_ssd_and_late_moe_mapping(tmp);
   test_folded_block(tmp);
+  test_split_pack(tmp);
   test_uniform_iq2_xxs_warning(tmp);
   test_oversized_q8_0_spill_rejection(tmp);
   test_qscale_weight_e4m3_guard(tmp);

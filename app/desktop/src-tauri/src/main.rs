@@ -91,6 +91,26 @@ fn open_helper_window(app: &tauri::AppHandle, port: u16, session_id: &str, helpe
     Ok(())
 }
 
+/// Opens a reusable floating native window showing live Monitor metrics (#12338).
+fn open_monitor_window(app: &tauri::AppHandle, port: u16) -> Result<(), String> {
+    const LABEL: &str = "monitor";
+    if let Some(window) = app.get_webview_window(LABEL) {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        return Ok(());
+    }
+    let mut url: tauri::Url = format!("http://127.0.0.1:{port}/").parse().map_err(|_| "The monitor window address is invalid.")?;
+    url.query_pairs_mut().append_pair("monitorWindow", "1");
+    WebviewWindowBuilder::new(app, LABEL, WebviewUrl::External(url))
+        .title("Strata Monitor")
+        .inner_size(560.0, 680.0)
+        .min_inner_size(380.0, 420.0)
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// The running App Host, kept so it can be stopped on exit.
 #[cfg(not(target_os = "linux"))]
 struct HostProcess(Mutex<Option<Child>>);
@@ -1150,7 +1170,13 @@ fn run_window_process() -> ! {
                     }
                 });
             }
-            open_window(app, port, &token)
+            open_window(app, port, &token)?;
+            if shell::read_prefs().start_minimized || std::env::var("STRATA_START_MINIMIZED").as_deref() == Ok("1") {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.minimize();
+                }
+            }
+            Ok(())
         })
         .on_window_event(|window, event| {
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {

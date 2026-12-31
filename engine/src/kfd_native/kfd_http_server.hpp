@@ -81,6 +81,8 @@ struct KfdServeStatus {
     uint64_t    prefix_reused_tokens{0ull};
     uint64_t    total_requests{0ull};
     uint64_t    gpu_clears{0ull};
+    uint64_t    chat_cache_budget_bytes{}, chat_cache_reserved_bytes{};
+    uint64_t    chat_cache_saves{}, chat_cache_hits{}, chat_cache_evictions{};
     uint64_t    async_snapshots{0ull};
     uint64_t    snapshot_fg_fallbacks{0ull};
     uint64_t    tool_namespace_remaps{0ull};
@@ -119,6 +121,10 @@ struct KfdServeStatus {
             << "\"prefix_reused_tokens\":" << prefix_reused_tokens << ","
             << "\"total_requests\":" << total_requests << ","
             << "\"gpu_clears\":" << gpu_clears << ","
+            << "\"chat_cache\":{\"budget_bytes\":" << chat_cache_budget_bytes
+            << ",\"reserved_gtt_bytes\":" << chat_cache_reserved_bytes
+            << ",\"saves\":" << chat_cache_saves << ",\"hits\":" << chat_cache_hits
+            << ",\"evictions\":" << chat_cache_evictions << "},"
             << "\"async_snapshots\":" << async_snapshots << ","
             << "\"snapshot_fg_fallbacks\":" << snapshot_fg_fallbacks << ","
             << "\"tool_namespace_remaps\":" << tool_namespace_remaps << ","

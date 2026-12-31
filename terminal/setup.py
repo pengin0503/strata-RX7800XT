@@ -187,7 +187,7 @@ def file_pin(url: str):
 # --source / STRATA_SOURCE: huggingface (what auto means), or modelscope: only when asked for (a different host
 # serving current files, not our pinned revision: setup never switches to it by itself, it recommends it, #908).
 MS_DEFAULT = "https://www.modelscope.cn"
-SOURCES = ("auto", "modelscope", "huggingface")
+SOURCES = ("auto", "modelscope", "huggingface", "hf-mirror")
 HF_FILE = re.compile(r"^https?://[^/]+/(?P<repo>[^/]+/[^/]+)/resolve/(?P<rev>[^/]+)/(?P<path>.+)$")
 _sources = {}                                      # model_source()'s answer per (STRATA_SOURCE, HF_ENDPOINT, host)
 _ms_files = {}
@@ -230,7 +230,7 @@ def model_source() -> str:
     want = (os.environ.get("STRATA_SOURCE") or "auto").strip().lower()
     key = (want, os.environ.get("HF_ENDPOINT") or "", ms_endpoint())
     if key not in _sources:
-        _sources[key] = "modelscope" if want in ("ms", "modelscope") else "huggingface"
+        _sources[key] = "modelscope" if want in ("ms", "modelscope") else ("hf-mirror" if want == "hf-mirror" else "huggingface")
     return _sources[key]
 
 
@@ -320,6 +320,12 @@ def _model_download_candidates(orig_url: str, *, pin_here=None, expect=None) -> 
     canon_hf = _canonical_hf_url(orig_url)
     if canon_hf is None:
         return [(orig_url, None)]
+    # Only substitute the known mirror for the official, digest-pinned URL. A custom
+    # source, private HF_ENDPOINT or file without a pin is never forwarded.
+    if model_source() == "hf-mirror":
+        if orig_url != canon_hf or not pin_here or hf_endpoint() != HF_DEFAULT:
+            return [(orig_url, None)]
+        return [(HF_MIRROR_DEFAULT + canon_hf[len(HF_DEFAULT):], None), (canon_hf, None)]
     ms_mode = model_source() == "modelscope"
     explicit_hf = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/")
     ms = ms_file(canon_hf)
@@ -4058,15 +4064,17 @@ def download(url, dst: Path, what=None, expect: tuple | None = None, mirrors: tu
             warn(f"{what or dst.name}: ModelScope does not answer; downloading it from {hf_endpoint()}")
             ms = None
     orig_url = url
-    candidates = _model_download_candidates(orig_url, pin_here=pin_here, expect=expect) if failover_enabled() else [(url, ms)]
+    candidates = _model_download_candidates(orig_url, pin_here=pin_here, expect=expect) if failover_enabled() or model_source() == "hf-mirror" else [(url, ms)]
     cand_urls = tuple(u for u, _ in candidates)
-    eff_mirrors = mirrors or (cand_urls if (failover_enabled() and pin_here and len(cand_urls) > 1) else ())
+    eff_mirrors = mirrors or (cand_urls if (pin_here and len(cand_urls) > 1) else ())
     for cand_idx, (cur_url, ms) in enumerate(candidates):
         has_fallback = cand_idx + 1 < len(candidates)
         if cand_idx > 0 and ms is not None:            # skip a ModelScope mirror whose published copy drifted from the pin
             _pin_size = pin_here[0] if pin_here else (int(expect[0]) if expect and expect[0] else 0)
             _ms_m = ms_meta(*ms) if _pin_size else None
             if _ms_m is not None and _ms_m[0] and _ms_m[0] != _pin_size:
+                if not has_fallback:
+                    fail(f"{what or dst.name}: ModelScope's copy does not match the pinned size.", "Choose the original pinned source.")
                 warn(f"{what or dst.name}: ModelScope's copy is {_ms_m[0]:,} bytes, not the pinned {_pin_size:,}; "
                      f"switching to {netpolicy.host_of(candidates[cand_idx + 1][0])}")
                 continue
@@ -4074,6 +4082,8 @@ def download(url, dst: Path, what=None, expect: tuple | None = None, mirrors: tu
         total = 0
         # the file's pinned size and SHA-256, when it has them (ModelScope's copy is checked against the same pin)
         pin = REPO_PINS.get(ms[0], {}).get(ms[1].rsplit("/", 1)[-1]) if ms is not None else file_pin(cur_url)
+        if model_source() == "hf-mirror" and pin_here:
+            pin = pin_here
         probe_failed = False
         for _unpinned in range(2):                     # the size: one request under the network rule (no more 5 x 60 s in silence)
             try:
@@ -4082,6 +4092,9 @@ def download(url, dst: Path, what=None, expect: tuple | None = None, mirrors: tu
                     total = int(r.headers.get("Content-Length", 0) or 0)
                 break
             except urllib.error.HTTPError as e:
+                if e.code == 404 and has_fallback and model_source() == "hf-mirror":
+                    probe_failed = True
+                    break
                 if e.code == 404 and hf_unpinned(cur_url) != cur_url:  # the pinned revision is gone from the repository
                     if not allow_unpinned():
                         fail(f"the pinned version of {what or dst.name} is no longer on Hugging Face",
@@ -12473,7 +12486,7 @@ def main() -> int:
                     help="put back the engine an update replaced (kept in engine/.previous), and keep the current one there")
     ap.add_argument("--build", action="store_true", help="compile the engine instead of using the ready-made one")
     ap.add_argument("--source", choices=SOURCES, default=None,
-                    help="where the model files come from: auto (default: Hugging Face), huggingface or modelscope "
+                    help="where the model files come from: auto (default: Hugging Face), huggingface, hf-mirror (pinned files) or modelscope "
                          "(mainland China: the same files, checked against ModelScope's published SHA-256; "
                          "STRATA_SOURCE)")
     ap.add_argument("--prepare-pack", metavar="PACK_DIR",

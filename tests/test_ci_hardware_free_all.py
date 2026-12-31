@@ -448,8 +448,9 @@ class TestCiHardwareFreeAll(unittest.TestCase):
             self.assertIn(root / "terminal/requirements.txt", set(root.glob(pattern)))
 
     @unittest.skipUnless(shutil.which("git"), "git required for committed-scope check")
-    def test_committed_split_maintenance_is_not_an_xestrata_overlay(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+    def test_native_source_changes_are_allowed_before_and_after_commit(self) -> None:
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"STRATA_CI_BASE_SHA": ""}):
             repo = Path(tmp)
             def git(*args: str) -> None:
                 subprocess.run(
@@ -459,11 +460,13 @@ class TestCiHardwareFreeAll(unittest.TestCase):
             git("init", "-q")
             git("commit", "--allow-empty", "-qm", "baseline")
             git("update-ref", "refs/remotes/origin/rx7800xt-opt", "HEAD")
-            for module, expected in (("split", "PASS"), ("inkling2", "PASS")):
+            for module, expected in (("split", "PASS"), ("inkling2", "PASS"), ("mix", "PASS")):
                 path = repo / "engine" / "src" / module / "fixture.txt"
                 path.parent.mkdir(parents=True)
                 path.write_text("standalone maintenance", encoding="utf-8")
+                self.assertTrue(self.mod.run_untouched_dirs_gate(repo).ok)
                 git("add", ".")
+                self.assertTrue(self.mod.run_untouched_dirs_gate(repo).ok)
                 git("commit", "-qm", module)
                 result = self.mod.run_untouched_dirs_gate(repo)
                 self.assertEqual(result.status, expected, result.message)
@@ -600,38 +603,63 @@ class TestCiHardwareFreeAll(unittest.TestCase):
         self.assertEqual(payload["status"], "FAIL")
         self.assertIn("error", payload)
 
-    def test_untouched_dir_overlay_violation_fails(self) -> None:
+    def test_source_archive_is_not_a_forbidden_engine_overlay(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            _create_stub_passing_repo(root)
-            (root / "engine" / "src" / "split").mkdir(parents=True)
+            (root / "engine/src/split").mkdir(parents=True)
+            (root / "engine/src/split/model.cpp").write_text("source")
+            self.assertTrue(self.mod.run_untouched_dirs_gate(root).ok)
 
-            proc = _run_cli("--repo-root", str(root), "--quick", "--json")
-            self.assertEqual(proc.returncode, 1)
-            payload = json.loads(proc.stdout)
-            self._assert_valid_schema(payload)
-            by_id = {g["id"]: g for g in payload["gates"]}
-            self.assertEqual(by_id["untouched_dirs"]["status"], "FAIL")
-            self.assertEqual(by_id["untouched_dirs"]["error_code"], "UNTOUCHED_DIR_VIOLATION")
-
-    def test_untouched_dir_patch_violation_fails(self) -> None:
+    def test_saved_patch_may_change_engine_but_not_remove_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            _create_stub_passing_repo(root)
-            bad_patch = root / "tools" / "patches" / "bad_touch.patch"
-            bad_patch.write_text(
-                "--- a/engine/src/inkling2/core.cpp\n"
-                "+++ b/engine/src/inkling2/core.cpp\n"
-                "@@ -1 +1 @@\n-old\n+new\n",
-                encoding="utf-8",
-            )
+            patch = root / "tools/patches/changes.patch"
+            patch.parent.mkdir(parents=True)
+            patch.write_text("--- a/engine/src/inkling2/model.cpp\n+++ b/engine/src/inkling2/model.cpp\n@@ -1 +1 @@\n-old\n+new\n")
+            self.assertTrue(self.mod.run_untouched_dirs_gate(root).ok)
+            for change in ("--- a/PROGRESS.md\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n",
+                           'rename from "docs/research/with spaces.md"\nrename to notes.md\n',
+                           "diff --git a/docs/bench-results/log.raw b/docs/bench-results/log.raw\ndeleted file mode 100644\n"):
+                patch.write_text(change)
+                result = self.mod.run_untouched_dirs_gate(root)
+                self.assertFalse(result.ok, change)
+                self.assertEqual(result.error_code, "UNTOUCHED_DIR_VIOLATION")
 
-            proc = _run_cli("--repo-root", str(root), "--quick", "--json")
-            self.assertEqual(proc.returncode, 1)
-            payload = json.loads(proc.stdout)
-            by_id = {g["id"]: g for g in payload["gates"]}
-            self.assertEqual(by_id["untouched_dirs"]["status"], "FAIL")
-            self.assertEqual(by_id["untouched_dirs"]["error_code"], "UNTOUCHED_DIR_VIOLATION")
+    @unittest.skipUnless(shutil.which("git"), "requires Git")
+    def test_evidence_deletions_in_index_worktree_and_event_commits(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"STRATA_CI_BASE_SHA": ""}):
+            root = Path(tmp)
+            def git(*args):
+                return subprocess.check_output(["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                      "-c", "commit.gpgsign=false", *args], cwd=root).decode().strip()
+            git("init", "-q")
+            names = ["PROGRESS.md", "docs/history/日本語\nlog.md", "docs/bench-results/board.bin", "docs/research/design.md"]
+            for idx, n in enumerate(names):
+                path = root / n
+                path.parent.mkdir(exist_ok=True, parents=True)
+                path.write_text(str(idx))
+            git("add", ".")
+            git("commit", "-qm", "evidence")
+            base = git("rev-parse", "HEAD")
+            # An ordinary edit is allowed; renamed-away and deleted evidence is not.
+            (root / names[0]).write_text("append")
+            self.assertTrue(self.mod.run_untouched_dirs_gate(root).ok)
+            for n in names:
+                (root / n).unlink()
+                self.assertFalse(self.mod.run_untouched_dirs_gate(root).ok, n)
+                git("add", "-u")
+                (root / n).write_text("untracked replacement")
+                self.assertFalse(self.mod.run_untouched_dirs_gate(root).ok, n)
+                git("restore", "--source=HEAD", "--staged", "--worktree", "--", n)
+            git("mv", names[1], "moved.md")
+            git("commit", "-qm", "move evidence")
+            with patch.dict(os.environ, {"STRATA_CI_BASE_SHA": base}):
+                self.assertFalse(self.mod.run_untouched_dirs_gate(root).ok)
+            with patch.dict(os.environ, {"STRATA_CI_BASE_SHA": "f" * 40}):
+                self.assertFalse(self.mod.run_untouched_dirs_gate(root).ok)
+            with patch.dict(os.environ, {"STRATA_CI_BASE_SHA": "--help"}):
+                self.assertFalse(self.mod.run_untouched_dirs_gate(root).ok)
 
     def test_nonzero_exit_and_invalid_json_gate_failures(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

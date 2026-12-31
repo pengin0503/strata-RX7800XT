@@ -433,10 +433,16 @@ def _component_exe(reference: str, cfg: dict) -> str:
     """The engine a run config names as "component:strata-engine". No engine for this PC is a clear notice and exit 5;
     the server never goes looking on the internet for one (strata_control/engine_component.py)."""
     try:
-        return engine_component.expand(reference, cfg)
+        exe = engine_component.expand(reference, cfg)
     except engine_component.EngineMissing as e:
         print(f"[strata] {e}", file=sys.stderr, flush=True)
         raise SystemExit(e.exit_code) from None
+    if isinstance(cfg, dict) and cfg.get("arch") == "hy4-flash":
+        from strata_control.hy4_flash import gguf_sibling_of
+        sibling = gguf_sibling_of(exe)
+        if sibling is not None:
+            return str(sibling)
+    return exe
 
 
 def undeclared_tool_calls_setting(cfg: dict) -> str:

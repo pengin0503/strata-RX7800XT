@@ -10,6 +10,8 @@
 //   - Per-job (request_id, layer, slot, epoch) tagging for instant safe cancellation without
 //     ever invoking CUDA driver APIs from worker threads.
 
+#include "strata/platform/cgroup_mem.hpp"
+
 #include <atomic>
 #include <algorithm>
 #include <chrono>
@@ -61,33 +63,6 @@ struct HostJobTag {
 };
 
 namespace host_pool_detail {
-
-inline bool read_u64_file(const char* path, uint64_t& out) {
-    std::ifstream f(path);
-    if (!f) return false;
-    std::string s;
-    if (!(f >> s)) return false;
-    if (s == "max") return false;
-    char* endp = nullptr;
-    unsigned long long v = std::strtoull(s.c_str(), &endp, 10);
-    if (endp == s.c_str()) return false;
-    out = static_cast<uint64_t>(v);
-    return true;
-}
-
-inline bool read_stat_key(const char* path, const char* target_key, uint64_t& out) {
-    std::ifstream f(path);
-    if (!f) return false;
-    std::string key;
-    uint64_t val = 0;
-    while (f >> key >> val) {
-        if (key == target_key) {
-            out = val;
-            return true;
-        }
-    }
-    return false;
-}
 
 inline int read_cgroup_cpu_quota() {
 #if defined(__linux__)
@@ -210,7 +185,10 @@ inline int recommended_host_worker_count(int requested_max = 0) {
 }
 
 // Probes physical RAM, OS commit-charge headroom (Windows), and Linux cgroup v1+v2 memory limits.
-inline HostRamBudget probe_host_ram_budget() {
+inline HostRamBudget probe_host_ram_budget(
+        [[maybe_unused]] const std::string& meminfo = "/proc/meminfo",
+        [[maybe_unused]] const std::string& self_cgroup = "/proc/self/cgroup",
+        [[maybe_unused]] const std::string& cg_root = "/sys/fs/cgroup") {
     HostRamBudget b;
 #if defined(_WIN32)
     MEMORYSTATUSEX ms{};
@@ -224,51 +202,33 @@ inline HostRamBudget probe_host_ram_budget() {
 #elif defined(__linux__)
     uint64_t mem_total_kb = 0, mem_avail_kb = 0, mem_free_kb = 0;
     {
-        std::ifstream f("/proc/meminfo");
-        std::string key, unit;
-        uint64_t val = 0;
-        while (f >> key >> val >> unit) {
+        std::ifstream f(meminfo);
+        std::string line;
+        bool saw_avail = false;
+        while (std::getline(f, line)) {
+            std::istringstream in(line);
+            std::string key, unit;
+            uint64_t val = 0;
+            if (!(in >> key >> val >> unit) || unit != "kB" || val > UINT64_MAX / 1024) continue;
             if (key == "MemTotal:") mem_total_kb = val;
-            else if (key == "MemAvailable:") mem_avail_kb = val;
+            else if (key == "MemAvailable:") { mem_avail_kb = val; saw_avail = true; }
             else if (key == "MemFree:") mem_free_kb = val;
         }
+        if (!saw_avail) mem_avail_kb = mem_free_kb;
     }
     b.total_physical_bytes = mem_total_kb * 1024ull;
-    b.available_physical_bytes = (mem_avail_kb > 0 ? mem_avail_kb : mem_free_kb) * 1024ull;
+    b.available_physical_bytes = mem_avail_kb * 1024ull;
     b.commit_available_bytes = b.available_physical_bytes;
     b.usable_budget_bytes = b.available_physical_bytes;
-
-    // cgroup v2 memory limits (subtract reclaimable inactive_file from memory.stat)
-    uint64_t limit = 0, used = 0;
-    if (host_pool_detail::read_u64_file("/sys/fs/cgroup/memory.max", limit)) {
-        host_pool_detail::read_u64_file("/sys/fs/cgroup/memory.current", used);
-        uint64_t inactive_file = 0;
-        host_pool_detail::read_stat_key("/sys/fs/cgroup/memory.stat", "inactive_file", inactive_file);
-        const uint64_t eff_used = (used > inactive_file) ? (used - inactive_file) : 0ull;
+    // v0.2.47 #12329: the container's ceiling may be an ancestor rather
+    // than the mount root. Reuse the common walk (including the v1 layout).
+    const auto room = strata::platform::cgroup_mem::probe_cgroup_room(
+        b.total_physical_bytes, self_cgroup, cg_root);
+    if (room.limit_bytes != strata::platform::cgroup_mem::kUnlimited) {
         b.cgroup_constrained = true;
-        b.cgroup_limit_bytes = limit;
-        b.cgroup_used_bytes = eff_used;
-        uint64_t cg_avail = (limit > eff_used) ? (limit - eff_used) : 0;
-        b.usable_budget_bytes = std::min(b.usable_budget_bytes, cg_avail);
-    } else if (host_pool_detail::read_u64_file(
-                   "/sys/fs/cgroup/memory/memory.limit_in_bytes", limit)) {
-        // Ignore sentinel values >= 2^60 used by unconstrained cgroup v1 hosts.
-        if (limit < (uint64_t{1} << 60)) {
-            host_pool_detail::read_u64_file(
-                "/sys/fs/cgroup/memory/memory.usage_in_bytes", used);
-            uint64_t inactive_file = 0;
-            if (!host_pool_detail::read_stat_key(
-                    "/sys/fs/cgroup/memory/memory.stat", "total_inactive_file", inactive_file)) {
-                host_pool_detail::read_stat_key(
-                    "/sys/fs/cgroup/memory/memory.stat", "inactive_file", inactive_file);
-            }
-            const uint64_t eff_used = (used > inactive_file) ? (used - inactive_file) : 0ull;
-            b.cgroup_constrained = true;
-            b.cgroup_limit_bytes = limit;
-            b.cgroup_used_bytes = eff_used;
-            uint64_t cg_avail = (limit > eff_used) ? (limit - eff_used) : 0;
-            b.usable_budget_bytes = std::min(b.usable_budget_bytes, cg_avail);
-        }
+        b.cgroup_limit_bytes = room.limit_bytes;
+        b.cgroup_used_bytes = room.limit_bytes - std::min(room.limit_bytes, room.available_bytes);
+        b.usable_budget_bytes = std::min(b.usable_budget_bytes, room.available_bytes);
     }
 #else
     // Portable conservative fallback if neither Windows nor Linux.
@@ -279,9 +239,9 @@ inline HostRamBudget probe_host_ram_budget() {
     constexpr uint64_t kPinReserve = 2ull * 1024ull * 1024ull * 1024ull;
     const uint64_t after_res = (b.usable_budget_bytes > kPinReserve) ? (b.usable_budget_bytes - kPinReserve) : 0ull;
 #if defined(_WIN32)
-    b.safe_pin_ceiling_bytes = std::min<uint64_t>(after_res, (b.usable_budget_bytes * uint64_t{40}) / uint64_t{100});
+    b.safe_pin_ceiling_bytes = std::min<uint64_t>(after_res, (b.usable_budget_bytes / 5) * 2 + (b.usable_budget_bytes % 5) * 2 / 5);
 #else
-    b.safe_pin_ceiling_bytes = std::min<uint64_t>(after_res, (b.usable_budget_bytes * uint64_t{60}) / uint64_t{100});
+    b.safe_pin_ceiling_bytes = std::min<uint64_t>(after_res, (b.usable_budget_bytes / 5) * 3 + (b.usable_budget_bytes % 5) * 3 / 5);
 #endif
     return b;
 }

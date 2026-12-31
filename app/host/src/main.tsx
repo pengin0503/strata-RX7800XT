@@ -25,7 +25,8 @@ document.addEventListener('visibilitychange', syncWindowVisibility);
 
 // Upstream v0.2.45 Web UI R4: read the host's SQLite draft journal before the
 // router/composer mount, then let hydrateInitialUiResume restore unsent input.
-void prepareUiResume().finally(() => {
+const monitorOnly = new URLSearchParams(window.location.search).get('monitorWindow') === '1';
+void (monitorOnly ? Promise.resolve() : prepareUiResume()).finally(() => {
   void translationsReady().then(() => {
     createRoot(el).render(
       <StrictMode>

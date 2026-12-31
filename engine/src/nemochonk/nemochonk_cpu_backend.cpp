@@ -245,7 +245,7 @@ bool CpuNemoChonkBackend::init(const NemoChonkModelDims& dims,
   moe_tier_caches_.clear();
   moe_tier_caches_.reserve(dims_.num_moe_layers);
   for (uint32_t l = 0U; l < dims_.num_moe_layers; ++l) {
-    moe_tier_caches_.emplace_back(opts_.vram_hot_experts_per_layer);
+    moe_tier_caches_.emplace_back(opts_.vram_hot_experts_per_layer, opts_.decaying_expert_heat);
   }
 
   // Pre-size reusable scratch buffers

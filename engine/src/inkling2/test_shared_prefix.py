@@ -4,6 +4,11 @@ import subprocess
 import sys
 import time
 import unittest
+import json
+import struct
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
 
 ENGINE = sys.argv.pop(1)
 PREFIX = list(range(1, 21))
@@ -30,9 +35,11 @@ class Engine:
             if line.startswith("READY "):
                 break
 
-    def request(self, ids, pin=20, slot=None, ckpt=None):
+    def request(self, ids, pin=20, slot=None, ckpt=None, image=None):
         self.prefill_progress = []
         cmd = "GEN 3" if slot is None else f"BGEN {slot} 0"
+        if image is not None:
+            cmd += f" image={image.as_posix().replace(' ', '%20')}"
         if pin is not None:
             cmd += f" pin={pin}"
         if ckpt is not None:
@@ -66,6 +73,47 @@ class Engine:
         if self.p.returncode:
             raise AssertionError(f"engine exit {self.p.returncode}")
 
+
+class ImagePrefix(unittest.TestCase):
+    def test_exact_continuation_and_image_text_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            shard = base / "test.safetensors"
+            names = ["backbone.embeddings.patch_embedding.weight", "backbone.embeddings.position_embedding",
+                     "backbone.embeddings.class_embedding", "backbone.embeddings.cls_position_embedding",
+                     "backbone.ln_pre.weight", "proj_in.weight", "proj_out.weight"]
+            header = json.dumps({"model.visual." + n: {"dtype": "BF16", "shape": [1], "data_offsets": [2*i, 2*i+2]}
+                                 for i, n in enumerate(names)}).encode()
+            shard.write_bytes(struct.pack("<Q",len(header)) + header + bytes(2*len(names)))
+            picture = base / "pixels.bmp"
+            def bmp(color):
+                # A two-cell 80x40 uncompressed 24-bit BMP, no row padding.
+                data = bytes([color] * (80*40*3))
+                picture.write_bytes(b"BM" + struct.pack("<IHHI", 54+len(data), 0, 0, 54)
+                    + struct.pack("<IiiHHIIiiII", 40, 80, 40, 1, 24, 0, len(data), 0, 0, 0, 0) + data)
+            with patch.dict(os.environ, {"INK_TEST_VISION":str(shard), "STRATA_INK_IMAGE_SLOT_KEEP":"1"}):
+                engine = Engine()
+                try:
+                    bmp(255)
+                    a = [1,47,2]
+                    tokens, reuse = engine.request(a, pin=None, image=picture)
+                    self.assertEqual(reuse,0)
+                    b = a + tokens + [4]
+                    tokens2, reuse = engine.request(b, pin=None, image=picture)
+                    self.assertEqual(reuse, len(a)+1+len(tokens)-1)
+                    cold = Engine()
+                    try:
+                        self.assertEqual(tokens2, cold.request(b, pin=None, image=picture)[0])
+                    finally:
+                        cold.close()
+                    bmp(0)
+                    c = b + tokens2 + [5]
+                    tokens3, reuse = engine.request(c, pin=None, image=picture)
+                    self.assertEqual(reuse,0)
+                    text = [1,47,47,2] + c[3:] + tokens3 + [6]
+                    self.assertEqual(engine.request(text, pin=None)[1],0)
+                finally:
+                    engine.close()
 
 class SharedPrefix(unittest.TestCase):
     def setUp(self):

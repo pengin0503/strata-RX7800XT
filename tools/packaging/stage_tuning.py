@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -23,8 +24,45 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 ROOT = REPO / "terminal"          # the Terminal's source tree: the same layout as the archive
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(REPO / "tools"))
 
 from strata_control import hipblaslt_tuning as ht  # noqa: E402
+
+
+def stage_rocblas(stage_dir: Path, archs: list[str], tables: Path) -> list[str]:
+    """The engine chooses only its exact architecture and full rocBLAS build string at runtime."""
+    out = stage_dir / ht.TABLE_DIR
+    copied = []
+    if not tables.is_dir():
+        return copied
+    for src in sorted(tables.iterdir()):
+        match = re.fullmatch(r"(gfx[0-9a-f]+)-rocblas-([0-9][A-Za-z0-9._+-]*)\.txt", src.name)
+        if not match or match[1] not in archs or not src.is_file():
+            continue
+        with src.open(encoding="utf8") as f:
+            header = next((s.strip() for s in f if s.strip() and not s.lstrip().startswith("#")), "")
+        if header.split() != ["STRATA_ROCBLAS_TUNING_V1", match[1], match[2]]:
+            raise SystemExit(f"rocBLAS table header does not match its filename: {src}")
+        out.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, out / src.name)
+        copied.append(src.name)
+    return copied
+
+
+def stage_strp(stage_dir: Path, selected: Path) -> str:
+    """Validate the exact staged bytes, then publish. A profile is never installed implicitly."""
+    from strp_nonuniform_gen import validate_strp
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    name = "qwen4_strp_ranks.bin"
+    with tempfile.NamedTemporaryFile(dir=stage_dir, delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        shutil.copyfile(selected, tmp)
+        validate_strp(tmp, expect_layers=40, expect_experts=256)
+        tmp.replace(stage_dir / name)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return name
 
 
 def stage(stage_dir: Path, archs: list[str], version: int | None, tables: Path, expect: list[str]) -> list[str]:
@@ -57,6 +95,7 @@ def stage(stage_dir: Path, archs: list[str], version: int | None, tables: Path, 
     bad = [a for a in expect if a in left]
     if bad:
         raise SystemExit(f"required tables are missing for {', '.join(bad)} at hipBLASLt {version}")
+    copied.extend(stage_rocblas(stage_dir, archs, tables))
     return copied
 
 
@@ -68,11 +107,14 @@ def main(argv=None) -> int:
     ap.add_argument("--version", type=int, help="the hipBLASLt version number (100500), instead of --rocm")
     ap.add_argument("--tables", type=Path, default=ROOT / "tools" / "hip")
     ap.add_argument("--expect", default="", help="architectures that must have a table (an error when one is missing)")
+    ap.add_argument("--strp-profile", type=Path, help="also stage this calibrated Qwen4 40x256 STRP profile (opt-in)")
     a = ap.parse_args(argv)
     archs = [x for x in re.split(r"[;, ]+", a.archs) if x]
     version = a.version if a.version else ht.version_from_header(a.rocm) if a.rocm else None
     copied = stage(a.stage, archs, version, a.tables, [x for x in re.split(r"[;, ]+", a.expect) if x])
-    print(f"hipBLASLt {version}: " + (", ".join(copied) if copied else "no tuning tables in this package"))
+    if a.strp_profile is not None:
+        copied.append(stage_strp(a.stage, a.strp_profile))
+    print(f"AMD package (hipBLASLt {version}): " + (", ".join(copied) if copied else "no tuning tables in this package"))
     return 0
 
 

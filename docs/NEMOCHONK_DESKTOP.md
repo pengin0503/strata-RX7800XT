@@ -58,3 +58,15 @@ STRATA_NANO_TEST_LLAMA_SERVER=/absolute/path/to/llama-server \
 STRATA_NANO_TEST_GGUF=/absolute/path/to/small-text.gguf \
 node --test app/host/tests/nemochonk-desktop-live.test.mjs
 ```
+
+### Optional memory controls
+
+On a compatible llama-server, `--kv-type q8_0` sets both K and V to Q8_0
+(`f16`, `bf16` and `q4_0` are also accepted). Use the same model and prompt
+to compare quality with the default; support depends on the server/backend.
+To bound prompt workspace independently of the total context, for example,
+pass `--ctx 8192 --prefill-batch 512 --prefill-ubatch 64`. The second
+batch is the physical microbatch, not a limit on the number of generated
+tokens. Both controls are opt-in; no change to swap or SSD policy.
+Split GGUF inputs are checked as one tensor directory before the server
+starts. Select the first shard, with all siblings in the same directory.

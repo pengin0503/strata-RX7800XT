@@ -14,6 +14,22 @@ OLD = SCRIPTS / "nemochonk_95b_strata_desktop_launch.sh"
 BENCH = SCRIPTS / "nemochonk_95b_gguf_fetch_and_bench.sh"
 
 
+def split_image(index, count, names, total, arch=None):
+    def string(s):
+        raw = s.encode()
+        return struct.pack("<Q", len(raw)) + raw
+    meta = [(k, struct.pack("<IH", 2, val)) for k, val in
+            (("split.no", index), ("split.count", count))]
+    meta.append(("split.tensors.count", struct.pack("<Ii", 5, total)))
+    if arch:
+        meta.append(("general.architecture", struct.pack("<I", 8) + string(arch)))
+    data = struct.pack("<4sIQQ", b"GGUF", 3, len(names), len(meta))
+    data += b"".join(string(k) + v for k, v in meta)
+    data += b"".join(string(n) + struct.pack("<IQIQ", 1, 8, 0, i*32)
+                     for i, n in enumerate(names))
+    return data + bytes((-len(data) % 32) + len(names)*32)
+
+
 class DesktopLaunch(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory(prefix="nano desktop ")
@@ -58,7 +74,7 @@ class DesktopLaunch(unittest.TestCase):
     def test_split_symlinks_keep_the_names_used_for_shard_discovery(self):
         for i in (1, 2):
             blob = self.dir / f"blob-{i}"
-            blob.write_bytes(b"GGUF")
+            blob.write_bytes(split_image(i-1, 2, [f"blk.{i}.w"], 2, "nemochonk" if i == 1 else None))
             (self.dir / f"nano-{i:05d}-of-00002.gguf").symlink_to(blob)
         first = self.dir / "nano-00001-of-00002.gguf"
         p = self.launch(first)
@@ -66,6 +82,31 @@ class DesktopLaunch(unittest.TestCase):
         args, _ = json.loads(p.stdout)
         self.assertEqual(Path(args[args.index("--model") + 1]), first)
         self.assertTrue(first.with_name("nano-00002-of-00002.gguf").is_file())
+
+    def test_split_headers_must_describe_one_complete_pack(self):
+        first, second = [self.dir / f"nano-{i:05d}-of-00002.gguf" for i in (1, 2)]
+        first.write_bytes(split_image(0, 2, ["a"], 2, "nemochonk"))
+        for bad in [split_image(0, 2, ["b"], 2), split_image(1, 3, ["b"], 2),
+                    split_image(1, 2, ["a"], 2), split_image(1, 2, ["b"], 3),
+                    split_image(1, 2, ["b"], 2, "llama"),
+                    split_image(1, 2, [], 2)]:
+            second.write_bytes(bad)
+            p = self.launch(first)
+            self.assertEqual(p.returncode, 2, p.stdout)
+            self.assertEqual(p.stdout, "")
+
+    def test_kv_and_prompt_caps_are_only_forwarded_when_requested(self):
+        for params in (("--prefill-ubatch","32"), ("--prefill-batch","32","--prefill-ubatch","64"),
+                       ("--ctx","32","--prefill-batch","64"), ("--kv-type","INT8-KV-ish")):
+            self.assertEqual(self.launch(None,*params).returncode,2)
+        if not Path("/proc/swaps").exists() or len(Path("/proc/swaps").read_text().splitlines())!=1:
+            self.skipTest("launcher intentionally refuses active Linux swap")
+        p=self.launch(None,"--kv-type","q8_0","--prefill-batch","512","--prefill-ubatch","64")
+        self.assertEqual(p.returncode,0,p.stderr)
+        args,_=json.loads(p.stdout)
+        for opt,val in (("--cache-type-k","q8_0"),("--cache-type-v","q8_0"),
+                        ("--batch-size","512"),("--ubatch-size","64")):
+            self.assertEqual(args[args.index(opt)+1],val)
 
     def test_device_listing_does_not_require_weights(self):
         p = subprocess.run(["python3", REAL, "--llama-server", self.server, "--list-devices"],

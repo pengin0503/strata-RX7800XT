@@ -17,6 +17,7 @@
 #include "../ink_kvq_store.h"
 #include "../ink_kvq_two_tier.h"
 #include "ink_vision.h"
+#include "ink_vision_policy.h"
 #include "ink_hip_ops.hip.h"
 #include "ink_hip_kvq_ops.hip.h"
 #include "ink_hip_tree.hip.h"
@@ -615,6 +616,9 @@ struct GpuVisionState {
         for (auto& kv : w_f32) free_gpu_buffer(kv.second);
         w_bf16.clear();
         w_f32.clear();
+        std::vector<float>().swap(h_cls);
+        std::vector<float>().swap(h_cls_pos);
+        std::vector<float>().swap(h_pos_emb);
         loaded = false;
     }
 };
@@ -1567,7 +1571,7 @@ public:
         size_t max_exp_bytes = 0;
         for (uint16_t idx : model.vram_load_order) {
             if (idx >= n_dir) continue;
-            const size_t aligned = (dir[idx].body_bytes + 63u) & ~size_t(63u);
+            const size_t aligned = (size_t(dir[idx].body_bytes) + 63u) & ~size_t(63u);
             total_all_exp_bytes += aligned;
             max_exp_bytes = std::max(max_exp_bytes, aligned);
         }
@@ -1595,13 +1599,10 @@ public:
         size_t hybrid_cache_budget = 0;
         size_t static_vram_budget = vram_budget;
         if (total_all_exp_bytes > vram_budget && max_exp_bytes > 0) {
-            const size_t stage2_b = 2u * max_exp_bytes;
-            if (static_vram_budget > stage2_b + 16u * max_exp_bytes) {
-                hybrid_cache_budget = std::min<size_t>(256ULL << 20, std::max<size_t>(16u * max_exp_bytes, static_vram_budget / 10));
-                static_vram_budget -= (hybrid_cache_budget + stage2_b);
-            } else if (static_vram_budget > stage2_b) {
-                static_vram_budget -= stage2_b;
-            }
+            const char* e = std::getenv("STRATA_INK_HIP_LARGE_CACHE");
+            const auto budget = ink_hip::cache_budget(vram_budget, max_exp_bytes, e && std::strcmp(e, "1") == 0);
+            hybrid_cache_budget = budget.ring;
+            static_vram_budget = budget.resident;
         }
 
         // Plan contiguous GPU arena(s) for all experts fitting in GPU 0 (+ GPU 1 when Dual-GPU EP is active)
@@ -7285,12 +7286,20 @@ public:
 
     bool encode_image(const ImageRec& img, std::vector<float>& out_embeds, std::string& err) override {
         if (opts_.vision_path.empty()) return false;
-        if (!vision_.loaded) {
-            if (!load_vision_gpu(opts_.vision_path, err)) return false;
+        if (!hip_ok(hipSetDevice(gpu0_id_), "vision select primary", err)) return false;
+        if (!vision_.loaded && !load_vision_gpu(opts_.vision_path, err)) {
+            vision_.release();
+            return false;
         }
         const VitCfg& vc = vision_.info.c;
         const int merge = vc.merge;
         const int patch = vc.patch;
+        // Reject malformed/overflowing geometry before any host or device allocation.
+        if (!vision_grid_fits(img.grid_h, img.grid_w, patch, merge, img.pixel_values.size(), vc.hidden)) {
+            vision_.release();
+            err = "invalid vision pixel grid";
+            return false;
+        }
         const int cell = patch * merge;
         const int n_tok = img.num_lm_tokens();
         const int ph = img.grid_h * merge;
@@ -7392,6 +7401,7 @@ public:
             !hip_ok(alloc_gpu_buffer(d_mid, static_cast<size_t>(n_tok) * vc.proj_hidden * 4, mem_info_.is_uma), "vit mid", err) ||
             !hip_ok(alloc_gpu_buffer(d_out, static_cast<size_t>(n_tok) * vc.out_hidden * 4, mem_info_.is_uma), "vit out", err)) {
             cleanup_img();
+            vision_.release();
             return false;
         }
 
@@ -7462,6 +7472,13 @@ public:
         const bool ok = hip_ok(hipMemcpyAsync(out_embeds.data(), d_out.dev_ptr, out_embeds.size() * 4, hipMemcpyDeviceToHost, stream_), "vit D2H", err)
                      && hip_ok(hipStreamSynchronize(stream_), "vit sync", err);
         cleanup_img();
+        if (!ok) {
+            vision_.release();
+        } else if (elastic_reader_enabled()) {
+            size_t free_b = 0, total_b = 0;
+            const bool measured = hipMemGetInfo(&free_b, &total_b) == hipSuccess;
+            if (!vision_keep_resident(mem_info_.is_uma, vram_experts_loaded_ == adj_dir_.size(), measured, free_b)) vision_.release();
+        }
         return ok;
     }
 
@@ -8163,40 +8180,32 @@ private:
         vision_.release();
         if (!vision_probe(path, vision_.info, err)) return false;
         strata::artifact::StrataFileReader rd;
-        if (!rd.open(path, err)) return false;
-        std::vector<uint8_t> s1;
-        if (!rd.read_section(1, s1, err)) return false;
-
+        if (!vision_.info.is_safetensors && !rd.open(path, err)) return false;
         for (const auto& kv : vision_.info.T) {
             const auto& vt = kv.second;
-            size_t n = 1;
-            for (int64_t d : vt.shape) n *= static_cast<size_t>(d);
-            std::vector<float> f32(n);
-            const uint8_t* src = s1.data() + vt.off;
-            if (vt.fmt == F_BF16) {
-                const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
-                for (size_t i = 0; i < n; ++i) f32[i] = ink2::bf16_to_f32(p[i]);
-            } else if (vt.fmt == F_F16) {
-                const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
-                for (size_t i = 0; i < n; ++i) f32[i] = ink2::fp16_to_f32(p[i]);
-            } else {
-                std::memcpy(f32.data(), src, n * 4);
+            const size_t n = vision_numel(vt);  // already checked in probe
+            const bool host_tensor = kv.first == "model.visual.backbone.embeddings.class_embedding" ||
+                                     kv.first == "model.visual.backbone.embeddings.cls_position_embedding" ||
+                                     kv.first == "model.visual.backbone.embeddings.position_embedding";
+            const bool matrix = !host_tensor && (kv.first == "model.visual.backbone.embeddings.patch_embedding.weight" ||
+                     (vt.shape.size() >= 2 && vt.shape[0] >= 64 && n / static_cast<size_t>(vt.shape[0]) >= 64));
+            // Register ownership before allocation: a failed H2D is cleaned up by release().
+            if (matrix && vt.fmt == F_BF16) {
+                std::vector<uint16_t> bf(n);
+                if (!vision_tensor_read(vision_.info, rd, vt, bf.data(), err)) return false;
+                for (auto& bits : bf) if ((bits & 0x7fffu) > 0x7f80u) bits |= 0x40u;
+                if (!upload_raw(vision_.w_bf16[kv.first], bf.data(), bf.size() * 2, err)) return false;
+                continue;
             }
-
-            if (kv.first == "model.visual.backbone.embeddings.class_embedding") vision_.h_cls = f32;
-            else if (kv.first == "model.visual.backbone.embeddings.cls_position_embedding") vision_.h_cls_pos = f32;
-            else if (kv.first == "model.visual.backbone.embeddings.position_embedding") vision_.h_pos_emb = f32;
-            else if (kv.first == "model.visual.backbone.embeddings.patch_embedding.weight" ||
-                     (vt.shape.size() >= 2 && vt.shape[0] >= 64 && (n / static_cast<size_t>(vt.shape[0])) >= 64)) {
-                auto bf = f32_vec_to_bf16(f32);
-                GpuBuffer b;
-                if (!upload_raw(b, bf.data(), bf.size() * 2, err)) return false;
-                vision_.w_bf16[kv.first] = b;
-            } else {
-                GpuBuffer b;
-                if (!upload_raw(b, f32.data(), f32.size() * 4, err)) return false;
-                vision_.w_f32[kv.first] = b;
-            }
+            std::vector<float> f32;
+            if (!vision_tensor_f32(vision_.info, rd, vt, f32, err)) return false;
+            if (kv.first == "model.visual.backbone.embeddings.class_embedding") vision_.h_cls = std::move(f32);
+            else if (kv.first == "model.visual.backbone.embeddings.cls_position_embedding") vision_.h_cls_pos = std::move(f32);
+            else if (kv.first == "model.visual.backbone.embeddings.position_embedding") vision_.h_pos_emb = std::move(f32);
+            else if (matrix) {
+                const auto bf = f32_vec_to_bf16(f32);
+                if (!upload_raw(vision_.w_bf16[kv.first], bf.data(), bf.size() * 2, err)) return false;
+            } else if (!upload_raw(vision_.w_f32[kv.first], f32.data(), f32.size() * 4, err)) return false;
         }
         vision_.loaded = true;
         return true;
@@ -10260,6 +10269,7 @@ private:
                     !hip_ok(hipStreamSynchronize(stream_), "hyb route sync", err)) {
                     return false;
                 }
+                hybrid_.begin_fenced_route();
                 const double hp_t1 = hyb_prof_.on ? HybProf::now() : 0.0;
                 const auto& dir = adj_dir_;
                 const bool is_core_repeat_candidate = (ip >= c_.core_start && ip < c_.core_end && visit < (c_.core_start + 2 * (c_.core_end - c_.core_start)));
@@ -10290,7 +10300,11 @@ private:
                             continue;
                         }
                         // Probe elastic VRAM cache ring first (zero stall!)
-                        const uint8_t* cached_dev = hybrid_.probe_ready(dir_idx);
+                        // Once this batched route selected CPU/staged execution for an expert,
+                        // promoting it for later visits must not ALSO run the full GPU descriptor
+                        // for its earlier rows. One placement per expert, per descriptor table.
+                        const uint8_t* cached_dev = (eid_to_job[eid] < 0 && eid_to_mx8[eid] < 0)
+                            ? hybrid_.probe_ready(dir_idx, stream_) : nullptr;
                         if (cached_dev != nullptr) {
                             step_exps[eid].body = cached_dev;
                             step_exps[eid].dn_offset = dir[dir_idx].dn_offset;
@@ -10381,17 +10395,35 @@ private:
                 }
 
                 // OVERLAPPED EXECUTION: CPU computes S_K/SF4 RAM experts in DDR5 WHILE GPU computes VRAM + ElasticCache + double-buffered MX8!
+                // The route D2H sync above ensures the pinned patch table is no longer in flight.
+                if (any_cache_patch) {
+                    const size_t n = step_exps.size();
+                    if (n > 128) { err = "hybrid descriptor table exceeds capacity"; return false; }
+                    const GpuExpertDesc* src_desc = step_exps.data();
+                    if (auto* pinned = hybrid_.h_step_exps()) {
+                        std::memcpy(pinned, src_desc, n * sizeof(GpuExpertDesc));
+                        src_desc = pinned;
+                    }
+                    if (!hip_ok(hipMemcpyAsync(hybrid_.d_step_exps(), src_desc,
+                                               n * sizeof(GpuExpertDesc), hipMemcpyHostToDevice, stream_),
+                                "hybrid descriptors H2D", err)) return false;
+                }
                 if (!cpu_jobs.empty()) {
                     hybrid_.pool().launch_async(&cpu_jobs, hybrid_.h_x(), hybrid_.h_y(), B, D, c_.inter);
                 }
+                auto stage_failed = [&]() {
+                    if (!cpu_jobs.empty()) hybrid_.pool().wait_and_reduce();
+                    (void)hipStreamSynchronize(hybrid_.dma_stream());
+                    (void)hipStreamSynchronize(stream_);
+                    err = "hybrid decode expert stage or fence failed";
+                    return false;
+                };
                 for (int p_i = 0; p_i < 2 && p_i < static_cast<int>(mx8_stream_jobs.size()); ++p_i) {
-                    (void)hybrid_.stage_prefill_async(p_i, mx8_stream_jobs[p_i].body, dir[mx8_stream_jobs[p_i].dir_idx].body_bytes, false);
+                    if (!hybrid_.stage_prefill_async(p_i, mx8_stream_jobs[p_i].body, dir[mx8_stream_jobs[p_i].dir_idx].body_bytes, false)) return stage_failed();
                 }
                 if (any_gpu_exp) {
                     const GpuExpertDesc* d_exps = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
                     if (any_cache_patch) {
-                        (void)hipMemcpyAsync(hybrid_.d_step_exps(), step_exps.data(),
-                                             step_exps.size() * sizeof(GpuExpertDesc), hipMemcpyHostToDevice, stream_);
                         d_exps = hybrid_.d_step_exps();
                     }
                     k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
@@ -10408,6 +10440,7 @@ private:
                     const auto& mj = mx8_stream_jobs[mi];
                     const int m = static_cast<int>(mj.tok_idx.size());
                     const uint8_t* body_dev = hybrid_.wait_prefill_stage(mi, stream_);
+                    if (!body_dev) return stage_failed();
                     const int chunk_cap = std::max(1, sc_moe_gu_cap_);
                     float* gu_buf = reinterpret_cast<float*>(sc_moe_gu_.dev_ptr);
                     half_t* act_buf = reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr);
@@ -10425,9 +10458,9 @@ private:
                             ye_buf, reinterpret_cast<const int32_t*>(sc_exp_tok_idx_.dev_ptr),
                             reinterpret_cast<const float*>(sc_exp_tok_w_.dev_ptr), moeout, cur_m, D);
                     }
-                    hybrid_.mark_prefill_compute_done(mi, stream_);
+                    if (!hybrid_.mark_prefill_compute_done(mi, stream_)) return stage_failed();
                     if (mi + 2 < static_cast<int>(mx8_stream_jobs.size())) {
-                        (void)hybrid_.stage_prefill_async(mi + 2, mx8_stream_jobs[mi + 2].body, dir[mx8_stream_jobs[mi + 2].dir_idx].body_bytes, true);
+                        if (!hybrid_.stage_prefill_async(mi + 2, mx8_stream_jobs[mi + 2].body, dir[mx8_stream_jobs[mi + 2].dir_idx].body_bytes, true)) return stage_failed();
                     }
                 }
                 const double hp_t2 = hyb_prof_.on ? HybProf::now() : 0.0;
@@ -10473,6 +10506,7 @@ private:
                     return false;
                 }
 
+                hybrid_.begin_fenced_route();
                 const auto& dir = adj_dir_;
                 struct ActiveExp {
                     int eid, dir_idx, beg, m_e;
@@ -10494,7 +10528,7 @@ private:
                     if (expert_gpu_offset_[dir_idx] != static_cast<size_t>(-1)) {
                         dev_p = expert_gpu_arena_.dev_ptr + expert_gpu_offset_[dir_idx];
                     } else if (hybrid_.active()) {
-                        dev_p = hybrid_.probe_ready(dir_idx);
+                        dev_p = hybrid_.probe_ready(dir_idx, stream_);
                     }
                     if (dev_p != nullptr) {
                         gpu_exps.push_back({eid, dir_idx, beg, m_e, dev_p, nullptr, nullptr});
@@ -10579,14 +10613,20 @@ private:
                     return true;
                 };
 
+                auto stage_failed = [&]() {
+                    if (hybrid_.active()) (void)hipStreamSynchronize(hybrid_.dma_stream());
+                    (void)hipStreamSynchronize(stream_);
+                    err = "hybrid prefill expert stage or fence failed";
+                    return false;
+                };
                 // Kick off initial 2 RAM expert DMAs BEFORE running GPU-resident experts -> full PCIe overlap!
                 if (hybrid_.active()) {
                     for (int p_i = 0; p_i < 2 && p_i < static_cast<int>(ram_exps.size()); ++p_i) {
                         const auto& re0 = ram_exps[p_i];
                         if (re0.view != nullptr) {
-                            (void)hybrid_.stage_prefill_async_view(p_i, *re0.view, false);
+                            if (!hybrid_.stage_prefill_async_view(p_i, *re0.view, false)) return stage_failed();
                         } else {
-                            (void)hybrid_.stage_prefill_async(p_i, re0.host_ptr, dir[re0.dir_idx].body_bytes, false);
+                            if (!hybrid_.stage_prefill_async(p_i, re0.host_ptr, dir[re0.dir_idx].body_bytes, false)) return stage_failed();
                         }
                     }
                 }
@@ -10594,7 +10634,7 @@ private:
                     (void)hipMemsetAsync(d_by, 0, static_cast<size_t>(B) * c_.top_k * D * sizeof(float), stream_);
                 }
                 for (const auto& ge : gpu_exps) {
-                    if (!exec_one(ge, ge.dev_ptr)) return false;
+                    if (!exec_one(ge, ge.dev_ptr)) return stage_failed();
                 }
 
                 for (int ri = 0; ri < static_cast<int>(ram_exps.size()); ++ri) {
@@ -10602,14 +10642,14 @@ private:
                     const uint8_t* body_dev = nullptr;
                     if (hybrid_.active()) {
                         body_dev = hybrid_.wait_prefill_stage(ri, stream_);
-                        if (!exec_one(re, body_dev)) return false;
-                        hybrid_.mark_prefill_compute_done(ri, stream_);
+                        if (!body_dev || !exec_one(re, body_dev)) return stage_failed();
+                        if (!hybrid_.mark_prefill_compute_done(ri, stream_)) return stage_failed();
                         if (ri + 2 < static_cast<int>(ram_exps.size())) {
                             const auto& nxt = ram_exps[ri + 2];
                             if (nxt.view != nullptr) {
-                                (void)hybrid_.stage_prefill_async_view(ri + 2, *nxt.view, true);
+                                if (!hybrid_.stage_prefill_async_view(ri + 2, *nxt.view, true)) return stage_failed();
                             } else {
-                                (void)hybrid_.stage_prefill_async(ri + 2, nxt.host_ptr, dir[nxt.dir_idx].body_bytes, true);
+                                if (!hybrid_.stage_prefill_async(ri + 2, nxt.host_ptr, dir[nxt.dir_idx].body_bytes, true)) return stage_failed();
                             }
                         }
                     } else {

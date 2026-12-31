@@ -17,7 +17,7 @@ export const MAX_DENSITY = 6;
 /** Room kept free in a window for the engine's own framing and the chat template (the engine keeps 64 tokens of slack itself). */
 export const WINDOW_SLACK = 1024;
 
-const CONTEXT_OVERFLOW_RE = /request exceeds the context window|leaves no room to answer|context[_ ]length|context window|too many tokens|maximum context/i;
+const CONTEXT_OVERFLOW_RE = /request exceeds the context window|leaves no room to answer|context[_ ]length|context window|too many tokens|maximum context|exceeds the \d+ reserved positions|(?:exceeds?|exhausted|out of|not enough) (?:the )?(?:available )?context positions/i;
 
 function strLen(value) {
   if (typeof value === 'string') return value.length;

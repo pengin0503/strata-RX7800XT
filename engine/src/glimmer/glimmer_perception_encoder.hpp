@@ -87,9 +87,13 @@ struct PerceptionConfig {
                                                     const PerceptionConfig& cfg,
                                                     uint64_t safety_floor_bytes = 768ULL * 1024ULL * 1024ULL) noexcept {
   if (requested == VisionMode::kDisabled) return VisionMode::kDisabled;
-  if (requested == VisionMode::kAuto) {
-    const uint64_t required = cfg.mmproj_weight_bytes + safety_floor_bytes;
-    return (free_vram_bytes >= required) ? VisionMode::kGpu : VisionMode::kCpuOffload;
+  if (requested == VisionMode::kAuto || requested == VisionMode::kGpu) {
+    // v0.2.47 elastic vision reserve: subtraction avoids overflow and
+    // respects the actual projector, not just a fixed model-size estimate.
+    if (free_vram_bytes < cfg.mmproj_weight_bytes ||
+        free_vram_bytes - cfg.mmproj_weight_bytes < safety_floor_bytes)
+      return VisionMode::kCpuOffload;
+    if (requested == VisionMode::kAuto) return VisionMode::kGpu;
   }
   if (requested == VisionMode::kGpu && free_vram_bytes < cfg.min_free_vram_for_gpu) {
     return VisionMode::kCpuOffload; // Guardrail prevents OOM on 12/16 GiB GPUs

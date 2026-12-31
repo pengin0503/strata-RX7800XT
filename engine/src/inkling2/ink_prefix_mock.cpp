@@ -53,7 +53,7 @@ public:
                 ::strata::platform::parse_env_int("INK_TEST_SLOW_TEARDOWN_MS", 0)));
         }
     }
-    const char* backend_name() const noexcept override { return "prefix-test"; }
+    const char* backend_name() const noexcept override { return std::getenv("INK_TEST_VISION") ? "hip-mock" : "prefix-test"; }
     std::string device_info() const override { return "mock"; }
     ink2::BackendStats stats() const override { return {}; }
     bool init(const ink2::InkModelFile&, const ink2::BackendOpts&, std::string&) override { return true; }
@@ -68,6 +68,11 @@ public:
     bool supports_shared_checkpoint() const override { return !std::getenv("INK_TEST_NO_CHECKPOINT"); }
     bool save_shared_checkpoint(int s, int n) override { return save(s, n, shared[s]); }
     bool restore_shared_checkpoint(int s, int n) override { return restore(s, n, shared[s]); }
+    bool encode_image(const ink2::ImageRec& img, std::vector<float>& out, std::string&) override {
+        out.resize(img.num_lm_tokens());
+        for (size_t i = 0; i < out.size(); ++i) out[i] = img.pixel_values[i * 40 * 40 * 3];
+        return true;
+    }
     bool forward_batch(const ink2::StepBatch& b, float* logits, ink2::TapCapture*, std::string&) override {
         int row = 0;
         for (int i = 0; i < b.n_tokens; ++i) {
@@ -75,7 +80,9 @@ public:
             require(position[s] == p);
             global[s].resize(p + 1);
             global[s][p] = b.token_ids[i];
-            recurrent[s] = recurrent[s] * 131 + b.token_ids[i];
+            const int row_idx = b.img_embed_idx[i];
+            const uint64_t val = row_idx < 0 ? b.token_ids[i] : (b.img_embeds[row_idx] > 0 ? 10 : 20);
+            recurrent[s] = recurrent[s] * 131 + val;
             ++position[s];
             if (b.want_logits[i]) {
                 std::fill(logits + row * 64, logits + (row + 1) * 64, -10.0f);
@@ -97,6 +104,13 @@ int main() {
     cfg.bopts.chunk = 64;
     cfg.bopts.max_ctx = 32768;
     cfg.draft_mode = "off";
+    if (const char* v = std::getenv("INK_TEST_VISION")) {
+        cfg.vision_path = v;
+        cfg.bopts.vision_reader = "gpu";
+        cfg.bopts.chunk = 1;
+        model.m.c.hidden = 1;
+        model.m.c.image_token_id = 47;
+    }
     if (const char* t = std::getenv("INK_TEST_TAIL_ROLE")) cfg.tail_role_token = std::atoll(t);   // --tail-role-token
     int rc;
     {

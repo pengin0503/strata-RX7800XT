@@ -428,6 +428,12 @@ void test_async_batch_zero_copy_aligned_reads(const std::string& aligned_path,
   plan.require_4k_alignment = true;
   plan.bypass_page_cache = true;
   plan.reserve(4U);
+  { // A valid absolute offset does not make a tensor from another shard readable here.
+    AsyncBatchReadPlan invalid{}; auto other = t0; other.shard_index = 1U;
+    invalid.add_gguf_tensor(t0, buf0.ptr); invalid.add_gguf_tensor(other, buf1.ptr);
+    AsyncBatchReadResult failed{}; CHECK(!bridge.read_tensors_batch_zero_copy(invalid, &failed, &err));
+    CHECK(failed.tensors_completed == 0 && err.find("another shard") != std::string::npos);
+  }
   plan.add_gguf_tensor(t0, buf0.ptr, /*expert_id=*/0U, /*user_tag=*/100ULL);
   plan.add_tensor_slice(s1, buf1.ptr, /*user_tag=*/101ULL);
   plan.add_range(off2, static_cast<uint64_t>(buf2.size), buf2.ptr, /*expert_id=*/5U,

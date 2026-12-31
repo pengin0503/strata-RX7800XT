@@ -14,7 +14,7 @@ import { NativeOperations } from '../components/NativeOperations';
 import { LocalRlhfSetting } from '../components/LocalRlhfSetting';
 import { FontChoice } from '../components/FontChoice';
 import { ElectricityPrice } from '../components/ElectricityPrice';
-import { ApprovalNotifySetting, AutoChatTitleSetting, AutoLoadModelSetting, AutoStartSetting, AutoUpdateCheckSetting, DoneSoundSetting, HideFailedToolsSetting, NumberQuotesSetting, PortSetting, TraySetting, useShellState } from '../components/ShellSettings';
+import { ApprovalNotifySetting, AutoChatTitleSetting, AutoLoadModelSetting, AutoStartSetting, StartMinimizedSetting, AutoUpdateCheckSetting, DoneSoundSetting, HideFailedToolsSetting, NumberQuotesSetting, PortSetting, TraySetting, useShellState } from '../components/ShellSettings';
 import { ModelPortSetting } from '../components/ModelPortSetting';
 import { PromptCacheSpreadSetting } from '../components/PromptCacheSpreadSetting';
 import { CompactionSetting } from '../components/CompactionSetting';
@@ -49,6 +49,7 @@ export function SettingsScreen() {
         { section: 'General', label: 'Sound when work finishes', hint: 'Plays a short sound when an answer or task that took a while is finished, or when Strata is in the background.', aliases: 'audio chime done complete notification', control: <DoneSoundSetting /> },
         { section: 'General', label: 'Notify me when Strata needs an answer', hint: 'In Manual mode, shows a desktop notification when the assistant waits for your approval and Strata is in the background.', aliases: 'approval permission alert notification manual', control: <ApprovalNotifySetting /> },
         ...(shell?.tray ? [{ section: 'General', label: 'Minimise to tray', hint: 'Closing the window keeps Strata running in the tray, next to the clock. Choose Quit in the tray menu to stop it. Applies the next time Strata starts.', aliases: 'tray background close notification area', control: <TraySetting shell={shell} save={saveShell} /> }] : []),
+        ...(typeof shell?.startMinimized === 'boolean' ? [{ section: 'General', label: 'Start minimized', hint: '', aliases: 'startup taskbar minimized', control: <StartMinimizedSetting shell={shell} save={saveShell} /> }] : []),
         { section: 'General', label: 'Auto-run Strata at startup', hint: 'Starts Strata automatically when you sign in to your computer.', aliases: 'startup login boot launch automatically', control: <AutoStartSetting shell={shell} save={saveShell} /> },
         { section: 'General', label: 'Auto-load last used model', hint: 'Loads the model you used last automatically when Strata starts, if it is ready on disk.', aliases: 'startup model load automatic last used', control: <AutoLoadModelSetting /> },
         { section: 'General', label: 'Auto-generate short chat titles', hint: 'Uses the active model to name a new conversation with a short title after the first reply.', aliases: 'title chat name summary automatic generate', control: <AutoChatTitleSetting /> },

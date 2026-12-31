@@ -314,6 +314,12 @@ int main() {
     assert(tcs->arr_val[0].find("function")->find("name")->str_val == "get_weather");
   }
 
+  for (const auto* stream: {"false","true"}) {
+    const auto p=std::string(R"({"messages":[{"role":"user","content":"hi"}],"tools":[{}],"tool_choice":"none","stream":)") + stream + "}";
+    const auto rep=http_post_json(port,"/v1/chat/completions",p);
+    assert(rep.status_code==200 && rep.body.find("\"tool_calls\"")==std::string::npos);
+  }
+
   // 7. POST /v1/chat/completions (SSE streaming with reasoning_content + content)
   {
     const std::string payload =

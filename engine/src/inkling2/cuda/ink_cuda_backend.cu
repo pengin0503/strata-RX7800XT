@@ -370,7 +370,16 @@ public:
     // --vision-idle-s 0 it stays once loaded.  Its room is part of the memory held back from the experts at start (init), so a card does not run out.
     bool encode_image(const ImageRec& img, std::vector<float>& out_embeds, std::string& err) override {
         if (!initialized_ || !vit_planned_ || vit_path_.empty()) return false;
-        cudaSetDevice(gpu_id_);
+        if (cudaSetDevice(gpu_id_) != cudaSuccess) { err = "vision select primary failed"; return false; }
+        if (vit_unreserved_ && (!vit_ || !vit_->loaded())) {
+            size_t avail = 0, total = 0;
+            // This fork does not have v0.2.47's VMM expert pool. Do not silently
+            // evict experts to RAM/SSD: if weights + workspace do not fit, use CPU.
+            if (strata::ink::ink_cuda_mem_info(&avail, &total, gpu_id_) != cudaSuccess || avail < vit_need_) {
+                err = "insufficient free VRAM for the on-demand image reader";
+                return false;
+            }
+        }
         if (!vit_) vit_ = std::make_unique<strata::ink::InkVisionCuda>();
         if (!vit_->loaded()) {
             const double t0 = strata::ink::now_s();
@@ -381,7 +390,12 @@ public:
         }
         const bool ok = vit_->encode(img, out_embeds, err);
         vit_last_ = std::chrono::steady_clock::now();
-        if (!ok) vit_->release();    // a picture that did not fit: give everything back, the CPU reader reads it
+        if (!ok) vit_->release();
+        else if (vit_unreserved_) {
+            size_t avail = 0, total = 0;
+            const bool measured = strata::ink::ink_cuda_mem_info(&avail, &total, gpu_id_) == cudaSuccess;
+            if (!ink2::vision_keep_resident(primary_integrated_, model_.n_host_experts == 0, measured, avail)) vit_->release();
+        }
         return ok;
     }
     int idle_release_in_ms() const override {
@@ -575,6 +589,9 @@ public:
         // The GPU picture reader (ink_vision_policy.h: 24 GB or more, or --vision-reader gpu): its weights and the working buffers of a 1,024-token picture
         // come out of the experts' budget like the KV and the workspace do, so the card is not filled to the last byte before the first picture.
         primary_mem_bytes_ = prop.totalGlobalMem;
+        primary_integrated_ = prop.integrated != 0;
+        vit_unreserved_ = ink2::elastic_reader_enabled();
+        vit_need_ = 0;
         vit_planned_ = false;
         vit_elastic_ = false;
         vit_path_.clear();
@@ -592,10 +609,15 @@ public:
                 vit_elastic_ = (all_gpus.size() == 1) && !shares_ram && opts.vision_idle_s != 0;
                 const size_t room = (size_t)vinfo.sec1_len + strata::ink::InkVisionCuda::activation_bytes(
                                         vinfo.c, 1024, strata::ink::InkVisionCuda::default_precision(sm_cc)) + (64ull << 20);
-                min_reserve_bytes += room;
-                std::fprintf(stderr, "[InkCUDA] picture reader on the card: %.0f MiB held back from the experts (weights + a 1,024-token picture); %s\n",
-                             (double)room / 1048576.0,
-                             vit_elastic_ ? "it is put on the card with the first picture and taken off after the idle time" : "it stays on the card once loaded");
+                vit_need_ = room;
+                if (vit_unreserved_) {
+                    vit_elastic_ = !shares_ram && opts.vision_idle_s != 0;
+                    std::fprintf(stderr, "[InkCUDA] image reader on demand: no startup reservation, need ~%.0f MiB when requested\n", (double)room / 1048576.0);
+                } else {
+                    min_reserve_bytes += room;
+                    std::fprintf(stderr, "[InkCUDA] picture reader reserve %.0f MiB (%s)\n",
+                                 (double)room / 1048576.0, vit_elastic_ ? "idle release" : "keep loaded");
+                }
             }
         }
 
@@ -2417,6 +2439,9 @@ private:
 
     strata::ink::InkCudaModel model_;
     size_t primary_mem_bytes_ = 0;
+    size_t vit_need_ = 0;
+    bool primary_integrated_ = false;
+    bool vit_unreserved_ = false;
     bool vit_planned_ = false;
     bool vit_elastic_ = false;
     double vit_idle_s_ = 120.0;

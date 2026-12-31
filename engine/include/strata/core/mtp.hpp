@@ -320,6 +320,7 @@ private:
     MtpFrontTrial kv_only_trial(const char* name = "STRATA_MTP_KV_ONLY_NO_INJECT") const;
     void prepare_heads(HeadKind kind, int tokens, const int32_t* positions, QsaState* const* states, cudaStream_t cs);
     void project_attention_output(int tokens, cudaStream_t cs);
+    bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char* what, std::string& err);
     bool capture_prefill(int T, std::string& err);
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
     bool capture_round(int T, bool coupled, std::string& err);

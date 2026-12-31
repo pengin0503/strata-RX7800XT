@@ -54,18 +54,20 @@ struct ChatParkPlan {
     // Global KV is linear. The two sliding rings must retain their physical
     // slot mappings, including the extra history used by LiveSwaReuse.
     [[nodiscard]] static ChatParkPlan build(const auto& layers, uint64_t swa_bytes,
-            uint64_t global_bytes, uint64_t draft, uint64_t draft_bytes, size_t tokens) {
+            uint64_t global_bytes, uint64_t draft, uint64_t draft_bytes, size_t tokens,
+            bool compact_swa = false) {
         constexpr uint64_t row = Config::kKvDim * sizeof(uint16_t);
         if (layers.size() != Config::kNumLayers || !tokens || tokens > global_bytes / row) return {};
         ChatParkPlan plan;
         auto add = [&](uint64_t va, uint64_t n) {
-            if (!va || !n || n > (1ull << 30)) return false;
+            if (!va || !n || n > (1ull << 30) || (n - 1) > UINT64_MAX - va) return false;
             plan.spans[plan.count++] = {va, static_cast<uint32_t>(n)};
             plan.bytes += n;
             return true;
         };
         for (uint32_t i = 0; i < Config::kNumLayers; ++i) {
-            const uint64_t n = Config::is_global_layer(i) ? tokens * row : swa_bytes;
+            const uint64_t n = Config::is_global_layer(i) ? tokens * row :
+                (compact_swa ? std::min<uint64_t>(swa_bytes, tokens * row) : swa_bytes);
             if (!add(layers[i].k_cache, n) || !add(layers[i].v_cache, n)) return {};
         }
         if (draft_bytes && !add(draft, draft_bytes)) return {};
@@ -80,7 +82,8 @@ struct ChatParkPlan {
 
     [[nodiscard]] std::optional<Packets> packets(uint64_t host, uint64_t capacity,
             bool restore, uint64_t fence, uint32_t seq) const noexcept {
-        if (!bytes || bytes > capacity || !host || !fence || fence % 4) return std::nullopt;
+        if (!bytes || bytes > capacity || !host || bytes - 1 > UINT64_MAX - host ||
+            !fence || fence % 4) return std::nullopt;
         Packets p;
         sdma6::CommandWriter w{p.words.data(), static_cast<uint32_t>(p.words.size()), 0};
         for (uint32_t i = 0; i < count; ++i) {
@@ -144,6 +147,7 @@ class ParkedChat {
     std::function<uint64_t(size_t)> bytes_of_{};        // tokens -> GTT bytes for one parked conversation
     uint32_t max_slots_ = 1;
     uint64_t budget_ = 0, used_ = 0;
+    bool preserve_displaced_ = false;
     ChatParkSlotStats stats_{};
 
     void add_free(uint64_t off, uint64_t n) {
@@ -218,6 +222,8 @@ public:
         return cap;
     }
 
+    void preserve_displaced_on_restore(bool enabled) noexcept { preserve_displaced_ = enabled; }
+
     [[nodiscard]] size_t slot_count() const noexcept { return slots_.size(); }
     [[nodiscard]] const ChatParkSlotStats& stats() const noexcept { return stats_; }
 
@@ -244,6 +250,9 @@ public:
             }
         }
         if (best != slots_.end()) {
+            // #12260: a save must not evict or overwrite the selected restore.
+            // The transfer callback orders a pending async save before the restore.
+            if (preserve_displaced_ && !park_live(cache, live, transfer, &*best)) return false;
             const size_t parked_tokens = best->saved.cached_tokens.size();
             const auto offset = best->offset, bytes = best->bytes;
             if (do_transfer(transfer, true, parked_tokens, offset, bytes) != ParkTransfer::done) return false;
@@ -257,18 +266,30 @@ public:
             ++stats_.hits;
             return true;
         }
+        return d.hit || prompt.empty() || park_live(cache, live, transfer, nullptr);
+    }
+
+private:
+    template <class Transfer>
+    bool park_live(const Cache& cache, const LiveSwaReuse& live, Transfer& transfer,
+                   const Slot* pinned) {
         const auto size = cache.cached_tokens.size();
-        if (d.hit || prompt.empty() || !live.tracked || live.generation != cache.cache_generation ||
+        if (!live.tracked || live.generation != cache.cache_generation ||
             size < 4096 || !bytes_of_) return true;
         const uint64_t bytes = bytes_of_(size);
-        if (!bytes || bytes > budget_) {
+        if (!bytes || bytes > budget_ - (pinned ? pinned->bytes : 0)) {
+            ++stats_.skipped_too_large;
+            return true;
+        }
+        if (pinned && bytes > std::max(pinned->offset, budget_ - pinned->offset - pinned->bytes)) {
+            // Even evicting every other entry cannot make a contiguous span.
             ++stats_.skipped_too_large;
             return true;
         }
         // Prefix-upgrade dedup: a newer snapshot of the same conversation replaces its ancestor (#11341).
         for (auto it = slots_.begin(); it != slots_.end();) {
             const auto& older = it->saved.cached_tokens;
-            if (it->saved.lora_epoch == cache.lora_epoch && older.size() <= size &&
+            if (&*it != pinned && it->saved.lora_epoch == cache.lora_epoch && older.size() <= size &&
                 std::equal(older.begin(), older.end(), cache.cached_tokens.begin())) {
                 // Same immutable IDs, same geometry and no weaker retained history:
                 // the published copy can be reused without a second full GTT save.
@@ -289,7 +310,12 @@ public:
         uint64_t offset = 0;
         while (slots_.size() >= max_slots_ || !alloc_slot(bytes, offset)) {
             if (slots_.empty()) { ++stats_.skipped_too_large; return true; }
-            free_slot(std::prev(slots_.end()));
+            auto victim = std::prev(slots_.end());
+            if (&*victim == pinned) {
+                if (victim == slots_.begin()) { ++stats_.skipped_too_large; return true; }
+                --victim;
+            }
+            free_slot(victim);
             ++stats_.evictions;
         }
         const auto result = do_transfer(transfer, false, size, offset, bytes);
@@ -303,6 +329,7 @@ public:
         return result != ParkTransfer::error;
     }
 
+public:
     // Caller serializes requests and drains both compute queues first.
     // Never publish cached IDs before all their KV has been transferred.
     [[nodiscard]] bool prepare(Cache& cache, LiveSwaReuse& live,
@@ -319,6 +346,7 @@ public:
                 if (do_transfer(transfer, true, parked, 0, budget_) != ParkTransfer::done) return false;
                 // Keep live telemetry and advance its generation. A decision
                 // made for the displaced request can no longer be committed.
+                ++stats_.hits;
                 cache.cached_tokens = std::move(saved_.cached_tokens);
                 clear();
                 live = rings_;
@@ -339,6 +367,7 @@ public:
             return false;
         }
         if (result == ParkTransfer::done) {
+            ++stats_.parks;
             saved_.cached_tokens = cache.cached_tokens;
             saved_.swa_window = cache.swa_window;
             saved_.lora_epoch = cache.lora_epoch;

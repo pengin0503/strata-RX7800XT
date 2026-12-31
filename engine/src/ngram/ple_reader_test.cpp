@@ -43,6 +43,16 @@ bool env_flag_nonzero(const char* name) {
 
 #if defined(__linux__)
 #include <sys/resource.h>
+#if defined(__GLIBC__)
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+static std::atomic<long> refault_hints_observed{0};
+extern "C" int madvise(void* address, size_t size, int advice) noexcept {
+    if (advice == MADV_WILLNEED) refault_hints_observed.fetch_add(1, std::memory_order_relaxed);
+    return (int)::syscall(SYS_madvise, address, size, advice);
+}
+#endif
 #include <sys/wait.h>
 #endif
 
@@ -188,6 +198,54 @@ std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f
     out.close();
     return out ? path : std::string();
 }
+
+#if defined(__linux__) && defined(__GLIBC__)
+// #11078: observe calls from the production gather, not a simulated row policy.
+// The separate process restores the parent's memlock limit and persistent team.
+void refault_advice_after_denied_lock(const std::string& dir) {
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        struct rlimit lim{};
+        if (::setrlimit(RLIMIT_MEMLOCK, &lim) != 0) _exit(2);
+        const auto& fmt = k::ple_format_info(k::PleFormat::IQ4_NL);
+        constexpr unsigned rows = 512;
+        const auto path = write_format_table(dir, fmt, rows);
+        std::string err;
+        bool lock_bypassed = false;
+        for (int arm : {0, 1}) {
+            ::setenv("STRATA_PLE_REFAULT_HINT", arm ? "1" : "0", 1);
+            k::PleIoOptions io; io.mode = k::PleIo::Mmap; io.lock = true;
+            k::PleTable t;
+            if (!t.open(path, err, io)) _exit(3);
+            if (t.locked()) { lock_bypassed = true; break; } // CAP_IPC_LOCK or sanitizer-intercepted mlock
+            for (size_t tokens : {4u,128u}) {
+                std::vector<uint32_t> ids(tokens*k::PLE_N_HEADS);
+                for (size_t i=0; i<ids.size(); ++i) ids[i]=(i*13)%rows;
+                std::vector<float> out(ids.size()*k::PLE_HEAD_DIM);
+                const long before = refault_hints_observed.load();
+                if (!t.gather_batch(ids.data(),tokens,out.data(),err) ||
+                    (refault_hints_observed.load()>before) != bool(arm)) _exit(4);
+                std::vector<uint8_t> raw(fmt.row_bytes);
+                float ref[k::PLE_HEAD_DIM];
+                for (size_t i=0; i<ids.size(); ++i) {
+                    expected_row(ids[i],fmt.row_bytes,raw.data());
+                    fmt.dequant(raw.data(),1.0f,ref);
+                    if (std::memcmp(out.data()+i*k::PLE_HEAD_DIM,ref,sizeof(ref))) _exit(5);
+                }
+            }
+        }
+        std::remove(path.c_str());
+        _exit(lock_bypassed ? 77 : 0);
+    }
+    int st = 0;
+    const bool joined = pid>0 && ::waitpid(pid,&st,0)==pid;
+    if (joined && WIFEXITED(st) && WEXITSTATUS(st)==77) {
+        std::fprintf(stderr,"skipped refault advice: locked pages despite RLIMIT_MEMLOCK=0\n");
+        return;
+    }
+    CHECK(joined && WIFEXITED(st) && WEXITSTATUS(st)==0, "refault advice/bytes failed: status %d", st);
+}
+#endif
 
 void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32_t rows) {
     CHECK(gguf_type_id(f.name) != 0xFFFFFFFFu, "%s: no GGUF type id in this test", f.name);
@@ -1303,8 +1361,8 @@ int selftest(const std::string& dir, uint32_t rb) {
                 // Both fixture widths straddle the first boundary (HEADER=192).
                 // A complete page 1 can join page 0, but a use spanning pages 1-2
                 // cannot: that would overflow a two-page slot. Exercise both planners.
-                const char* pair = std::getenv("STRATA_PLE_PAIR_PAGES");
-                const bool paired = pair && std::strcmp(pair, "1") == 0;
+                // The Linux Direct reader always merges legal two-page runs.
+                // Illegal third pages and gaps must still produce two reads.
                 const uint32_t p1 = (uint32_t) ((ng::PAGE - HEADER + rb - 1) / rb);
                 const uint32_t p2 = (uint32_t) ((2 * ng::PAGE - HEADER + rb - 1) / rb);
                 auto check_reads = [&](std::vector<uint32_t> rows, uint64_t expected) {
@@ -1313,13 +1371,13 @@ int selftest(const std::string& dir, uint32_t rb) {
                     CHECK(rd.snapshot().reads - before == expected, "page pair: expected %llu reads",
                           (unsigned long long) expected);
                 };
-                check_reads({p1, 0, p1, N}, paired ? 1 : 2);
-                check_reads({p1, p1 - 1}, paired ? 1 : 2);
+                check_reads({p1, 0, p1, N}, 1);
+                check_reads({p1, p1 - 1}, 1);
                 check_reads({0, p2 - 1}, 2);
                 check_reads({0, p2}, 2);
                 std::vector<uint32_t> dense(65, p1);
                 dense[5] = 0;
-                check_reads(dense, paired ? 1 : 2);
+                check_reads(dense, 1);
 #endif
                 // batch sizes around the small-buffer bound (64), empty, one, and well above it; each shape twice, big and
                 // small alternating so the reusable overflow vector is reused at a smaller size too
@@ -1541,12 +1599,15 @@ int main(int argc, char** argv) {
     bool direct_first = false;
     bool direct_only = false;
     bool sync_submit = false;
-    bool self = false;
+    bool self = false, refault_only = false;
     std::string transfer_path;
     std::string make_path, make_fmt, ram_path;   // --make-table PATH FORMAT (uses --rows), --ram-time PATH
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--selftest") self = true;
+#if defined(__linux__) && defined(__GLIBC__)
+        else if (a == "--refault-check") refault_only = true;
+#endif
         else if (a == "--q8-transfer-time" && i + 1 < argc) transfer_path = argv[++i];
         else if (a == "--make-table" && i + 2 < argc) { make_path = argv[i + 1]; make_fmt = argv[i + 2]; i += 2; }
         else if (a == "--ram-time" && i + 1 < argc) ram_path = argv[++i];
@@ -1560,6 +1621,11 @@ int main(int argc, char** argv) {
         else if (a == "--sync") sync_submit = true;
         else { std::fprintf(stderr, "usage: ple_reader_test --selftest [--dir D] | --q8-transfer-time FILE | --gguf SHARD2 [--rows N] [--tokens F]\n"); return 2; }
     }
+#if defined(__linux__) && defined(__GLIBC__)
+    if (refault_only) { refault_advice_after_denied_lock(dir); return g_fail ? 1 : 0; }
+#else
+    (void)refault_only;
+#endif
     if (!transfer_path.empty()) return q8_transfer_time(transfer_path);
     if (self) {
         // ng::ROW_BYTES (90, IQ4_NL, production default) and 110 (#296, OrcaRouter's Q5_0 PLE rows) through the
@@ -1567,6 +1633,9 @@ int main(int argc, char** argv) {
 #if defined(__linux__)
         // Run the memlock-limit child before any test starts the
         // process-wide gather worker team.
+#if defined(__GLIBC__)
+        refault_advice_after_denied_lock(dir);
+#endif
         malformed_ple_is_not_published(dir);
 #endif
         all_formats_round_trip(dir);               // every format of k::ple_formats(), both readers, vs its dequantizer

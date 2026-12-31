@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -403,7 +404,7 @@ class CiHardwareFreeParallelAndChangedOnlyTest(unittest.TestCase):
     def test_changed_only_skips_unrelated_and_always_runs_untouched_dirs(self) -> None:
         import subprocess
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"STRATA_CI_BASE_SHA": ""}):
             root = Path(tmp)
             self._create_stub_repo(root)
 

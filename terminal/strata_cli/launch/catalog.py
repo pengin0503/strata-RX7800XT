@@ -9,6 +9,10 @@ words instead of guessing.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import wraps
+
 import importlib.util
 import json
 import math
@@ -38,6 +42,35 @@ def _merge_families(cat: Any, families: dict) -> dict:
     except Exception:                                  # noqa: BLE001
         pass
     return all_fams
+
+
+_plan_reads = ContextVar("strata_launch_plan_reads", default=None)
+
+
+@contextmanager
+def plan_reads():
+    """Share inventory reads only inside this synchronous preview. No cross-thread or cross-plan cache."""
+    if _plan_reads.get() is not None:
+        yield
+        return
+    token = _plan_reads.set({})
+    try:
+        yield
+    finally:
+        _plan_reads.reset(token)
+
+
+def plan_cached(fn):
+    @wraps(fn)
+    def read(self, *args, **kwargs):
+        cache = _plan_reads.get()
+        if cache is None or args or kwargs:
+            return fn(self, *args, **kwargs)
+        key = (id(self), fn)
+        if key not in cache:
+            cache[key] = fn(self)
+        return cache[key]
+    return read
 
 
 class CatalogUnavailable(RuntimeError):
@@ -493,11 +526,15 @@ class Catalog:
                         os=str(hw.get("os") or ""), avx2=(hw.get("cpu") or {}).get("avx2"), raw=hw,
                         engine_vendor=self.engine_vendor(hw))
 
+    @plan_cached
+    def engine_report(self):
+        from strata_control import engine_component as ec
+        return ec.status()
+
     def installed_backend(self) -> str | None:
         """The installed engine's backend (cuda, hip, sycl, cpu, metal), None when there is no usable engine yet."""
         try:
-            from strata_control import engine_component as ec
-            rep = ec.status()
+            rep = self.engine_report()
             if rep.get("usable"):
                 return (rep.get("engine") or {}).get("backend")
         except Exception:                                    # noqa: BLE001
@@ -519,6 +556,7 @@ class Catalog:
         return gpu_fit.pick_vendor(list(hw.get("gpus") or []), chosen or self.installed_backend())
 
     # ---- the tables
+    @plan_cached
     def tables(self):
         models, families, contexts, source = self.strata.tables()
         return models, families, list(contexts), source
@@ -539,7 +577,13 @@ class Catalog:
     def recommendation(self, hw: dict | None = None) -> dict:
         return self.strata.recommend(hw or self.hardware())
 
+    @plan_cached
     def rows(self, hw: dict | None = None, own: tuple[str, str] | None = None) -> list[ModelRow]:
+        # Standalone picker refreshes also run many folder and engine reads.
+        with plan_reads():
+            return self._rows(hw, own)
+
+    def _rows(self, hw: dict | None = None, own: tuple[str, str] | None = None) -> list[ModelRow]:
         """The model list for this computer. `own`: (family, model) of the files in the person's own folder (apply_disk: no download for it)."""
         hw = hw or self.hardware()
         comp = Computer(ram_gb=hw.get("ram_gb"), gpus=list(hw.get("gpus") or []), engine_vendor=self.engine_vendor(hw))
@@ -850,8 +894,7 @@ class Catalog:
         if family in ("hy4-flash", "inkling-2-mini"):
             return "present"
         try:
-            from strata_control import engine_component as ec
-            rep = ec.status()
+            rep = self.engine_report()
             exe = (rep.get("engine") or {}).get("exe") if rep.get("usable") else None
         except Exception:                                    # noqa: BLE001
             exe = None
@@ -942,6 +985,7 @@ class Catalog:
         except (OSError, ValueError, AttributeError, TypeError):
             return True
 
+    @plan_cached
     def data_dir_choice(self) -> tuple[Path, str]:
         """(the data folder, where it came from): the person's own setting, the desktop app's folder, a Documents/Strata that holds models,
         else the default beside the install. The same rule for every command."""

@@ -198,6 +198,7 @@ function shellState() {
     port: PORT, defaultPort: DEFAULT_PORT,
     pinnedPort: saved.port || null, minimizeToTray: saved.tray,
     autoStart: saved.autoStart === true,
+    ...(process.platform === 'linux' && appUi.mode === 'window' ? { startMinimized: saved.startMinimized === true } : {}),
     portNotice: parsePortNotice(process.env.STRATA_PORT_NOTICE),
   };
 }
@@ -650,6 +651,7 @@ const handleWorkspaceApi = createWorkspaceApiRoutes({
 });
 
 const { handleAgentApi, openai } = createAgentAndOpenAiRoutes({
+  appUi, shellNotifier, shellState,
   WORKSPACE, store, hub, native, agent, agentTools, modelProviders, models, serving,
   runtimeModels, runtimeState, compactionView, optimizerSettings, helperRecords, chatFolders,
   savedChat, chatHelperRow, runTurn, clientName, trialByChat, stopTrial, state,

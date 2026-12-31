@@ -11,7 +11,19 @@ const FAMILIES = ['qwen'];
 const SHAPE_FAMILY = /^shape:[a-z][a-z0-9_]{1,21}[a-z0-9]$/;
 
 /** { status, body } for GET /api/engines. Without Control (a source checkout) the list is not available and the page says so. */
-export async function listEngines(control) {
+const inventories = new WeakMap();
+export function listEngines(control) {
+  if (!control || typeof control.engines !== 'function') return readEngines(control);
+  const pending = inventories.get(control);
+  if (pending) return pending;
+  const request = readEngines(control).finally(() => {
+    if (inventories.get(control) === request) inventories.delete(control);
+  });
+  inventories.set(control, request);
+  return request;
+}
+
+async function readEngines(control) {
   if (typeof control?.engines !== 'function') return { status: 200, body: { available: false, families: [], total_bytes: 0 } };
   try {
     const listing = await control.engines();
@@ -43,6 +55,8 @@ export async function changeEngine(control, action, body, { modelsRunning = () =
   }
   try {
     const result = await handler.call(control, { family, folder });
+    // A list read started before this mutation no longer describes the installed set.
+    inventories.delete(control);
     const payload = result && typeof result === 'object' && !Array.isArray(result) ? result : {};
     return { status: 200, body: { ok: true, ...payload } };
   } catch (error) {

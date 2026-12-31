@@ -61,6 +61,7 @@ inline std::vector<uint32_t> select_dsa_topk_positions(const std::vector<float>&
 
   std::vector<uint32_t> indices(n);
   std::iota(indices.begin(), indices.end(), 0U);
+  if (k == n) return indices; // all positions already in output order
 
   // Non-finite entries rank as the lowest score with the same tie rule.
   auto cmp = [&indexer_scores](uint32_t a, uint32_t b) {

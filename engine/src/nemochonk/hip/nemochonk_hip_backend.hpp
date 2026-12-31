@@ -133,6 +133,7 @@ struct HybridBudgetConfig {
   uint32_t pp_pool_max_chunk = ::strata::nemochonk::rdna3_v0238::kPpPoolMaxChunk;
   uint32_t max_num_seqs = 8U;
   uint32_t spec_align = 1U;
+  bool decaying_expert_heat = false;
 };
 
 struct HybridBudgetReport {
@@ -489,7 +490,7 @@ class HybridMoeExecutionPlanner {
   explicit HybridMoeExecutionPlanner(const HybridBudgetConfig& cfg = HybridBudgetConfig{})
       : cfg_(cfg), moe_sublayer_indices_(extract_all_moe_sublayer_indices(kHybridPattern)) {
     caches_.reserve(kNumMoeLayers);
-    for (uint32_t l = 0U; l < kNumMoeLayers; ++l) caches_.emplace_back(cfg_.vram_hot_experts_per_layer);
+    for (uint32_t l = 0U; l < kNumMoeLayers; ++l) caches_.emplace_back(cfg_.vram_hot_experts_per_layer, cfg_.decaying_expert_heat);
     sublayer_to_moe_.fill(-1);
     for (uint32_t m = 0U; m < static_cast<uint32_t>(moe_sublayer_indices_.size()); ++m) {
       if (moe_sublayer_indices_[m] < kNumSublayers) sublayer_to_moe_[moe_sublayer_indices_[m]] = static_cast<int32_t>(m);

@@ -609,8 +609,16 @@ int main(int argc, char** argv) {
         if (launched)
             std::printf("  %-42s %s (%d cases, %d layers)\n", "gdn_commit_layers == per-layer commit", lb_bad ? "*** NO ***" : "bitwise",
                         lb_n, L);
-        else
-            std::printf("  %-42s skipped (the per-layer commit is not the state-only kernel here)\n", "gdn_commit_layers");
+        else {
+            auto eq = [](const char* name, const char* value) {
+                const char* raw = std::getenv(name);
+                return raw && !std::strcmp(raw,value);
+            };
+            const bool requested = eq("STRATA_GDN_SPLIT_BATCH","1") && eq("STRATA_GDN_SPLIT","1") &&
+                                   !eq("STRATA_DBG_GDN","1") && !eq("STRATA_GDN_COMMIT_SPLIT","0");
+            std::printf("  %-42s %s\n","gdn_commit_layers",requested ? "*** EXPECTED BATCH WAS NOT LAUNCHED ***" : "skipped");
+            lb_bad += requested;
+        }
         bad += lb_bad;
     }
 

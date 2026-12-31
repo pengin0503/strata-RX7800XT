@@ -346,7 +346,9 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     elif s.api_key:
         s.no_key = False
     if a.set:
-        s.extra = {**s.extra, **S.settings_from_pairs(a.set)}
+        pairs = S.settings_from_pairs(a.set)
+        s.extra = {**s.extra, **pairs}
+        s.set_keys = tuple(dict.fromkeys((*s.set_keys, *pairs)))
     if getattr(a, "draft", None):
         s.extra = {**s.extra, "--draft": a.draft}
     if getattr(a, "turbo", False) or getattr(a, "turbo_max", False):

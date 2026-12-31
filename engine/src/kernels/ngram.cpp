@@ -414,8 +414,9 @@ struct PleTable::Impl {
     size_t hint_page = 0;
     bool hint_reported = false;
     strata::ngram::PleHintReceipt<PLE_N_HEADS * kMaxPrefetch> hinted;
+    bool refault_hints() const noexcept { return hint_page && file && !locked && faulted; }
     void hint_mmap(const uint32_t* ids, size_t count, bool remember) {
-        if (!data || !g_ple_prefetch || locked || faulted) { hinted.n = 0; return; }
+        if (!data || !g_ple_prefetch || locked || (faulted && !refault_hints())) { hinted.n = 0; return; }
         if (!remember && hinted.consume(ids, count)) return;
         const bool ok = strata::ngram::ple_page_hints(reinterpret_cast<uintptr_t>(data), rb, n_rows,
             ids, count, hint_page, [this](uintptr_t p, size_t n) {
@@ -702,6 +703,9 @@ struct PleTable::Impl {
         bytes_read += ok_rows * (uint64_t) rb;
     }
     void prefetch_mmap_rows16(const uint32_t* rows16, [[maybe_unused]] bool remember = false) {
+#if defined(__linux__)
+        if (refault_hints()) { hint_mmap(rows16, PLE_N_HEADS, remember); return; }
+#endif
         if (data == nullptr || !g_ple_prefetch || locked || faulted) return;
 #if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
@@ -1239,8 +1243,8 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
                      strata::platform::linux_mem_tune::tune_decision_name(tune_res.plan.decision),
                      tune_res.note.c_str());
     }
-    if (io.mode == PleIo::Mmap && !impl_->locked && !impl_->faulted) {
-        const char* v = std::getenv("STRATA_PLE_MMAP_MERGE");
+    if (io.mode == PleIo::Mmap && !impl_->locked && impl_->file) {
+        const char* v = std::getenv(impl_->faulted ? "STRATA_PLE_REFAULT_HINT" : "STRATA_PLE_MMAP_MERGE");
         if (v && !std::strcmp(v, "1")) {
             const long page = ::sysconf(_SC_PAGESIZE);
             if (page > 0) impl_->hint_page = size_t(page);
@@ -1930,6 +1934,9 @@ bool PleTable::gather_batch_impl(const uint32_t* rows, size_t n_tokens, void* ou
     // MADV_WILLNEED, a hint that cannot change a value: an unfetched page is faulted by the read) while this window is read.
     constexpr size_t kWin = 4096;   // rows a window
     auto hint = [&](size_t a, size_t b) {
+#if defined(__linux__)
+        if (impl_->refault_hints()) { impl_->hint_mmap(rows+a, b-a, false); return; }
+#endif
         if (impl_->data == nullptr || !g_ple_prefetch || impl_->locked || impl_->faulted) return;
 #if defined(__linux__)
         if (impl_->hint_page) { impl_->hint_mmap(rows + a, b - a, false); return; }
@@ -1961,7 +1968,11 @@ bool PleTable::gather_batch_impl(const uint32_t* rows, size_t n_tokens, void* ou
     // hardware_concurrency() must not leave the final stripes unprocessed.
     const unsigned n_thr = impl_->data && n >= 2048 ? ple_gather_pool().size() : 1u;
     if (n_thr > 1u) {
-        const bool in_ram = impl_->locked || impl_->faulted;
+        const bool in_ram = (impl_->locked || impl_->faulted)
+#if defined(__linux__)
+            && !impl_->refault_hints()
+#endif
+            ;
         const uint8_t* data = impl_->data;
         const uint64_t n_rows = impl_->n_rows;
         const size_t rb = impl_->rb;
@@ -2020,6 +2031,9 @@ bool PleTable::gather_batch_impl(const uint32_t* rows, size_t n_tokens, void* ou
         return true;
     }
     if (impl_->data != nullptr && (impl_->locked || impl_->faulted)) {
+#if defined(__linux__)
+        if (impl_->refault_hints()) hint(0,n);
+#endif
         const uint8_t* data = impl_->data;
         const uint64_t n_rows = impl_->n_rows;
         const size_t rb = impl_->rb;

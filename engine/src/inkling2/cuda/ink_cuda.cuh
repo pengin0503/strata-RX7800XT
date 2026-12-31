@@ -133,10 +133,19 @@ inline cudaError_t ink_cuda_mem_info(size_t* vfree, size_t* vtot, int dev = -1) 
     int prev_dev = -1;
     if (dev >= 0) {
         int cur_dev = -1;
-        if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev != dev && cudaSetDevice(dev) == cudaSuccess) prev_dev = cur_dev;
+        const cudaError_t current = cudaGetDevice(&cur_dev);
+        if (current != cudaSuccess) return current;
+        if (cur_dev != dev) {
+            const cudaError_t switched = cudaSetDevice(dev);
+            if (switched != cudaSuccess) return switched;  // never report the wrong card's room
+            prev_dev = cur_dev;
+        }
     }
     cudaError_t ce = cudaMemGetInfo(vfree, vtot);
-    if (prev_dev >= 0) cudaSetDevice(prev_dev);
+    if (prev_dev >= 0) {
+        const cudaError_t restored = cudaSetDevice(prev_dev);
+        if (restored != cudaSuccess) return restored;
+    }
     if (ce != cudaSuccess) return ce;
 #if defined(__linux__)
     int cur = dev;

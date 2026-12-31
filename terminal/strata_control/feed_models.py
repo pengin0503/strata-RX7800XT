@@ -23,6 +23,7 @@ import os
 import re
 import tempfile
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 from strata_control import atomic, feed as feedmod
@@ -58,9 +59,23 @@ def cache_file(root: str | os.PathLike | None = None) -> Path:
     return updater.updates_dir(Path(root) if root else engine_component.components_dir()) / CACHE_NAME
 
 
+def _verify_envelope(raw: bytes, keys: tuple) -> tuple[bytes, str]:
+    from strata_control import signing
+    doc = json.loads(raw.decode("utf-8"))
+    payload = base64.b64decode(doc["payload"], validate=True)
+    signature = base64.b64decode(doc["signature"], validate=True)
+    key_id = signing.verify_bytes(dict(keys), payload, json.loads(signature.decode("utf-8-sig")))
+    return payload, key_id
+
+
+# Retain immutable bytes only: callers still get fresh, independent parsed model metadata.
+_cached_envelope = lru_cache(maxsize=2)(_verify_envelope)
+
+
 def remember(feed: feedmod.Feed, root: str | os.PathLike | None = None) -> None:
     """Keep the signed feed document that carried a model list, so the list can be shown offline. A feed without models removes an older cache (the list was withdrawn);
     when there is no cache and no models, nothing is written. Never raises: a read-only folder just means no offline list."""
+    _cached_envelope.cache_clear()
     try:
         path = cache_file(root)
         if not feed.models:
@@ -89,10 +104,9 @@ def _read_cache(root, trusted: dict) -> feedmod.Feed | None:
     feed is what an offline PC has. None when there is no cache or it does not verify."""
     from strata_control import signing
     try:
-        doc = json.loads(cache_file(root).read_text(encoding="utf-8"))
-        payload = base64.b64decode(doc["payload"], validate=True)
-        signature = base64.b64decode(doc["signature"], validate=True)
-        key_id = signing.verify_bytes(trusted, payload, json.loads(signature.decode("utf-8-sig")))
+        raw = cache_file(root).read_bytes()
+        verify = _cached_envelope if len(raw) <= 2 * 1024 * 1024 else _verify_envelope
+        payload, key_id = verify(raw, tuple(sorted(trusted.items())))
         return feedmod.parse(payload, source="cache", key_id=key_id)
     except (OSError, ValueError, KeyError, TypeError, signing.SignatureError, feedmod.FeedError):
         return None

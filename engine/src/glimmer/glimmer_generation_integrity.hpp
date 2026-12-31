@@ -7,6 +7,18 @@
 
 namespace strata::glimmer::generation_integrity {
 
+// #12315: retain the original [M,5,H] coordinates, but do not pack prompt
+// rows older than the draft attention window. Verification still uses all taps.
+struct TapPackSlice {
+  size_t input_elements{}, output_elements{};
+  int rows{};
+  static constexpr TapPackSlice from(int m, int h, int first) noexcept {
+    if (m <= 0 || h <= 0 || first < 0 || first > m) return {};
+    const size_t in = static_cast<size_t>(first) * static_cast<size_t>(h);
+    return {in, 5U * in, m - first};
+  }
+};
+
 // Always retire the stream, even when enqueue fails: caller-owned storage can
 // also be the source of an earlier H2D on the same stream.
 template<class Copy, class Retire>

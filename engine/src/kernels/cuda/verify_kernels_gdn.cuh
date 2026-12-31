@@ -1042,15 +1042,17 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
     if (!state || !qkv || !h || !gate || !beta || conv_channels <= 0 || n_layers <= 0 || n_layers > 65535 ||
         n_max < 1 || n_max > kVerifyLongT || n_keep == nullptr || h_v <= 0 || h_k <= 0 || h_v % h_k != 0)
         return false;
-    // the per-layer commit's kernel choice (gdn_step_norm_multi below): only its state-only kernel is batched here.
+    // #12091: opt in to batching state-only replay under GDN_SPLIT too. The
+    // fork's existing rolling HIP path and explicit per-layer diagnostics win.
+    const bool force_split_per_layer = gdn_split_env() && !env_eq1("STRATA_GDN_SPLIT_BATCH");
     // On RDNA3/4 HIP, rolling commit already supersedes gdn_state_replay_kernel, so allow batched all-layer commit
     // (including fused conv-history) even when STRATA_GDN_SPLIT=1 is active.
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     const bool rolling = gdn_rolling_env();
     const bool per_layer = rolling ? ((!gdn_split_env() && !gdn_commit_split_env()) || gdn_dbg_env())
-                                   : (gdn_split_env() || !gdn_commit_split_env() || gdn_dbg_env());
+                                   : (force_split_per_layer || !gdn_commit_split_env() || gdn_dbg_env());
 #else
-    const bool per_layer = gdn_split_env() || !gdn_commit_split_env() || gdn_dbg_env();
+    const bool per_layer = force_split_per_layer || !gdn_commit_split_env() || gdn_dbg_env();
 #endif
     if (per_layer) return false;
     cudaStream_t st = (cudaStream_t) stream;

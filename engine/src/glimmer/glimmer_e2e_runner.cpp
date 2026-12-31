@@ -2326,7 +2326,8 @@ class GlimmerE2EGpuRunner {
                                     bool skip_tap_at_begin = false,
                                     bool use_tree = false,
                                     bool dump_full_logits = false,
-                                    const int32_t* h_tokens = nullptr) {
+                                    const int32_t* h_tokens = nullptr,
+                                    int first_tap = 0) {
     const int H = static_cast<int>(cfg_.hidden_size);
     const int Q = static_cast<int>(cfg_.num_q_heads * cfg_.head_dim);
     const int KV = static_cast<int>(cfg_.num_kv_heads * cfg_.head_dim);
@@ -2423,7 +2424,9 @@ class GlimmerE2EGpuRunner {
     for (uint32_t l = static_cast<uint32_t>(layer_begin); l < l_end; ++l) {
       const auto& lw = layers_[l];
       if (capture_df2_taps && tap_cursor < 5 && static_cast<int>(l) == df2_.target_layers[tap_cursor]) {
-        df2_hip::launch_df2_pack_tap_f16(d_bx_, d_btaps_f16_, tap_cursor, M, H, stream_);
+        const auto taps = generation_integrity::TapPackSlice::from(M, H, first_tap);
+        df2_hip::launch_df2_pack_tap_f16(d_bx_ + taps.input_elements,
+            d_btaps_f16_ + taps.output_elements, tap_cursor, taps.rows, H, stream_);
         ++tap_cursor;
         if (stop_after_tap50 && static_cast<int>(l) == df2_.target_layers[4]) {
           return;  // Layer 50 tap packed in d_btaps_f16_; caller records ev_tap_ready_
@@ -2938,7 +2941,9 @@ class GlimmerE2EGpuRunner {
   bool forward_batched(const int32_t* tokens, int M, int start_pos,
                        bool capture_df2_taps, bool logits_all,
                        std::vector<int32_t>& out_argmax,
-                       bool use_tree = false) {
+                       bool use_tree = false, int first_tap = 0) {
+    if (first_tap < 0 || first_tap > M ||
+        (first_tap && (!capture_df2_taps || logits_all || use_tree))) return false;
     // Check before signed addition, graph/scratch access, or host staging.
     if (!tokens || start_pos < 0 || M <= 0 || M > INT32_MAX - start_pos ||
         static_cast<uint32_t>(start_pos + M) > max_ctx_ || (logits_all && M > 16)) return false;
@@ -3106,7 +3111,7 @@ class GlimmerE2EGpuRunner {
       }
     } else {
       enqueue_forward_batched_body(M, start_pos, capture_df2_taps, logits_all, !out_argmax.empty(), nullptr,
-                                   0, -1, true, false, false, use_tree, dump_logits_active, tokens);
+                                   0, -1, true, false, false, use_tree, dump_logits_active, tokens, first_tap);
     }
 
     if (logits_all) {
@@ -3966,7 +3971,8 @@ class GlimmerE2EGpuRunner {
       int start_off,
       int32_t& next_tok,
       const std::function<bool()>& on_prefill_keepalive,
-      bool warn_restore_skip) {
+      bool warn_restore_skip, bool keep_draft = true) {
+    const bool live_taps = strata::src_common::env_eq1("STRATA_GLIMMER_LIVE_PREFILL_TAPS");
     const int total_p = static_cast<int>(prompt_ids.size());
     offload_df2_weights_for_prefill(total_p - start_off, total_p);
     int chunk_sz = select_prefill_chunk_sz(total_p - start_off);
@@ -3981,7 +3987,7 @@ class GlimmerE2EGpuRunner {
         }
       }
       int cur_m = std::min(chunk_sz, total_p - off);
-      bool need_taps = df2_.loaded && (off + cur_m > df2_commit_start);
+      bool need_taps = keep_draft && df2_.loaded && (off + cur_m > df2_commit_start);
       if (need_taps && df2_.slab_offloaded) {
         if (restore_df2_weights_from_ram()) {
           chunk_sz = select_prefill_chunk_sz(total_p - off);
@@ -3993,7 +3999,9 @@ class GlimmerE2EGpuRunner {
       }
       const bool last_chunk = (off + cur_m == total_p);
       std::vector<int32_t> argmax_out(last_chunk ? 1 : 0);
-      if (!forward_batched(prompt_ids.data() + off, cur_m, off, need_taps, false, argmax_out)) {
+      const int first_tap = live_taps && need_taps ? std::max(0, df2_commit_start - off) : 0;
+      if (!forward_batched(prompt_ids.data() + off, cur_m, off, need_taps, false, argmax_out,
+                           false, first_tap)) {
         return false;
       }
       if (need_taps && !df2_.slab_offloaded && df2_.d_slab != nullptr) {
@@ -4096,7 +4104,11 @@ class GlimmerE2EGpuRunner {
     auto t_pf0 = std::chrono::steady_clock::now();
     int32_t next_tok = 0;
     if (use_wmma_pf) {
-      if (!run_prefill_chunks(prompt_ids, 0, next_tok, nullptr, false)) {
+      // Unlike serving, CLI benchmarks cannot append a subsequent request
+      // to this KV. A one-token result needs no draft-context projection.
+      const bool keep_draft = max_new_tokens > 1 ||
+          !strata::src_common::env_eq1("STRATA_GLIMMER_ONE_TOKEN_NO_DRAFT_CTX");
+      if (!run_prefill_chunks(prompt_ids, 0, next_tok, nullptr, false, keep_draft)) {
         std::cerr << "Error: batched prefill failed\n";
         return false;
       }

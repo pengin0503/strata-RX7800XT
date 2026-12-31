@@ -264,7 +264,7 @@ function markTurn(sessionId: string, turn: LiveTurn | null, expected?: LiveTurn)
 
 /* ------------------------------------------------------------------- prefs */
 
-function applyPrefs() {
+export function applyPrefs() {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
   void setTranslationLanguage(state.language);
@@ -1002,6 +1002,18 @@ function answerAgentTool(sessionId: string, messageId: string, tool: ToolCall, a
     else setState('proposed');
     pushToast('error', 'That answer was not delivered', error instanceof Error ? error.message : undefined);
   });
+}
+
+/** A floating monitor reads only telemetry, never starts a second chat writer or task listener. */
+export function refreshMonitorOnly(signal: AbortSignal) {
+  const read = <K extends 'hardware' | 'monitor' | 'runtime' | 'serving'>(key: K, path: string) =>
+    api.get<NonNullable<AppState[K]>>(path, signal).then(value => {
+      if (!signal.aborted) set({ [key]: value });
+    }).catch(() => {});
+  return Promise.all([
+    read('monitor', '/api/monitor?drives=1'), read('runtime', '/api/runtime'),
+    read('serving', '/api/serving'), state.hardware ? null : read('hardware', '/api/hardware'),
+  ]);
 }
 
 export function bootOnce() {

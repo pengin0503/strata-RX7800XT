@@ -2,6 +2,7 @@
 #include "strata/core/mtp.hpp"
 #include "strata/kernels/mtp_attn_live_chunks.hpp"
 #include "strata/core/mtp_row_flow.hpp"
+#include "strata/core/mtp_graph_retry.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/mtp_dense_io.hpp"
 #include "strata/core/zero_sync_decode.hpp"

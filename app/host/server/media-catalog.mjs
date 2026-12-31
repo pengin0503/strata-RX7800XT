@@ -1,7 +1,7 @@
 /**
  * app/host/server/media-catalog.mjs
  *
- * Verified model/backend catalog, download-state ledger and disk/VRAM/zero-swap
+ * Verified model/backend catalog, download-state ledger and disk/VRAM/RAM
  * fit checks for the Strata media GUI. Pure offline logic: no network download,
  * no process spawn, no GPU call.
  *
@@ -137,10 +137,7 @@ export function diskFreeMibOf(dir, statfs = defaultStatfs) {
   } catch { return null; }
 }
 
-/**
- * Disk + VRAM + RAM + zero-swap fit check for one model/quant.
- * `swapBytes > 0` always fails: AGENTS.md hard invariant is OS swap = 0 B.
- */
+// System-wide swap usage is telemetry. Capacity depends on the model and available resources.
 export function checkModelFit({
   model,
   quant = defaultQuantFor(model),
@@ -154,38 +151,34 @@ export function checkModelFit({
   scratchMib = 2048,
   policy = 'auto',
 } = {}) {
-  if (!model) return { ok: false, reason: 'unknown model', zeroSwapGuard: true };
+  if (!model) return { ok: false, reason: 'unknown model' };
   const weightMib = model.quants?.[quant];
-  if (!Number.isFinite(weightMib)) return { ok: false, reason: `quant "${quant}" unavailable`, zeroSwapGuard: true };
+  if (!Number.isFinite(weightMib)) return { ok: false, reason: `quant "${quant}" unavailable` };
   const peakMib = weightMib + (model.vaeMib ?? 0) + scratchMib;
   const requiredDiskMib = Math.ceil(weightMib * 1.15) + 512; // download staging + temp headroom
   const diskKnown = Number.isFinite(diskFreeMib) && diskFreeMib >= 0;
   const diskOk = diskKnown ? diskFreeMib >= requiredDiskMib : false;
   const fitsRx = peakMib <= rxCapMib;
   const fitsRtx = peakMib <= rtxCapMib - llmRtxVramMib;
-  const swap = swapBytes === null || swapBytes === undefined ? NaN : Number(swapBytes);
-  const swapOk = Number.isFinite(swap) && swap === 0;
   const ramOk = Number.isFinite(ramMib) && ramMib >= peakMib * 0.5;
   const warnings = [];
   if (!diskKnown) warnings.push('disk free space unknown; run a fit check with a models directory');
   else if (!diskOk) warnings.push(`need ${requiredDiskMib} MiB free disk for ${quant} weights plus staging`);
-  if (!swapOk) warnings.push(`OS swap active (${swapBytes} bytes); 0 B swap invariant violated`);
   if (!ramOk) warnings.push('host RAM below streaming/pinned-GTT requirement');
   if (model.verification !== VERIFICATION_TAG && model.verification !== 'REPO-DOC')
     warnings.push(`${model.id}: primary-source verification still pending`);
-  let reason = 'fits RX 7800 XT / RTX 3060 / 32 GiB RAM with zero swap';
-  if (!swapOk) reason = `OS swap is active (${swapBytes} bytes); 0 B swap invariant violated — unload the chat model and free RAM before downloading or starting media`;
-  else if (!diskOk) reason = diskKnown
+  let reason = 'fits GPU and host memory budgets';
+  if (!diskOk) reason = diskKnown
     ? `insufficient disk space: ${requiredDiskMib} MiB required, ${diskFreeMib} MiB free`
     : 'disk free space unknown';
   else if (!fitsRx && !fitsRtx) reason = 'weights exceed both 16 GB RX and 12 GB RTX single-phase caps; choose a smaller quantization';
   else if (!ramOk) reason = 'host RAM below streaming/pinned-GTT requirement; 0 B swap at risk';
   return {
-    ok: swapOk && diskOk && ramOk && (fitsRx || fitsRtx),
+    ok: diskOk && ramOk && (fitsRx || fitsRtx),
     model: model.id, quant, weightMib, peakMib,
     requiredDiskMib, diskFreeMib: diskKnown ? diskFreeMib : null, diskOk,
     rxCapMib, rtxCapMib, ramMib, fitsRx, fitsRtx,
-    swapBytes: swap, swapGuard: swapOk, zeroSwapGuard: true,
+    swapBytes: Number.isFinite(swapBytes) ? swapBytes : null,
     llmVramMib, llmRtxVramMib, policy, warnings, reason,
   };
 }

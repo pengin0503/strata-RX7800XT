@@ -22,7 +22,10 @@ export function nativeGgufFixture(file,kind,change = t => t, overrides = {}) {
   const dimensions = swift ? {block_count:40,embedding_length:2048,expert_count:256,expert_used_count:8}
     : {block_count:52,embedding_length:6656,feed_forward_length:19968,'attention.head_count':32,'attention.head_count_kv':2};
   field('general.architecture',8,string(arch));field('general.file_type',4,u32(swift?23:15));
-  for(const [k,n] of Object.entries({...dimensions,...overrides})) field(arch+'.'+k,4,u32(n));
+  for(const [k,n] of Object.entries({...dimensions,...overrides})) {
+    if(Array.isArray(n)) field(arch+'.'+k,9,Buffer.concat([u32(7),u64(n.length),Buffer.from(n)]));
+    else field(arch+'.'+k,4,u32(n));
+  }
   field('tokenizer.ggml.tokens',9,Buffer.concat([u32(8),u64(202048),Buffer.alloc(8*202048)]));
   if (swift) {
     for(let i=0;i<40;i++)for(const role of ['gate','up','down'])

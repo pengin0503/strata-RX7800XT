@@ -1,6 +1,6 @@
 // app/host/tests/media-catalog.test.mjs
 // Offline tests for the verified media catalog, download state and
-// disk/VRAM/RAM/zero-swap fit checks. No network, GPU, process or socket.
+// disk/VRAM/RAM/capacity checks. No network, GPU, process or socket.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -66,7 +66,7 @@ test('editing, Japanese and voice clone gating follows verified facts', () => {
   assert.equal(selectMediaModel({ modality: 'video', task: 'video-t2v', modelId: 'wan22-a14b', quant: 'int4' }).ok, true);
 });
 
-test('disk + VRAM fit check for RX 16 GB, RTX 12 GB, RAM 32 GB and zero swap', () => {
+test('disk + VRAM fit check for RX 16 GB, RTX 12 GB, RAM 32 GB and system-wide swap telemetry', () => {
   // qwen-image-edit-2511 Q4_K_M estimate 12500 + 700 VAE + 2048 scratch
   const model = modelById('qwen-image-edit-2511');
   assert.equal(defaultQuantFor(model), 'int4');
@@ -77,12 +77,10 @@ test('disk + VRAM fit check for RX 16 GB, RTX 12 GB, RAM 32 GB and zero swap', (
   assert.equal(fit.diskOk, true);
   assert.equal(fit.fitsRx, true);
   assert.equal(fit.fitsRtx, false); // > 12288 MiB
-  assert.equal(fit.swapGuard, true);
-  assert.equal(fit.zeroSwapGuard, true);
+  assert.equal(fit.swapBytes, 0);
   assert.equal(checkModelFit({ model, quant: 'int4', diskFreeMib: 1000 }).diskOk, false);
   assert.equal(checkModelFit({ model, quant: 'int4', diskFreeMib: null }).ok, false);
-  assert.equal(checkModelFit({ model, quant: 'int4', diskFreeMib: 40000, swapBytes: 4096 }).swapGuard, false);
-  assert.match(checkModelFit({ model, quant: 'int4', diskFreeMib: 40000, swapBytes: 4096 }).reason, /0 B swap invariant/);
+  assert.equal(checkModelFit({ model, quant: 'int4', diskFreeMib: 40000, swapBytes: 4096 }).ok, true);
   assert.equal(checkModelFit({ model, quant: 'int4', diskFreeMib: 40000, ramMib: 1024 }).ok, false);
   assert.equal(checkModelFit({ model, quant: 'fp16', diskFreeMib: 100000 }).fitsRx, false);
   // TTS sidecar fits RTX 3060 12 GB while LLM occupies RX
@@ -115,7 +113,7 @@ test('download-state ledger: refresh, transitions and validation', () => {
   assert.equal(store.entries().length, 1);
 });
 
-test('integration catalog exposes verified entries, fit, download state and swap guard', async () => {
+test('integration catalog exposes verified entries, fit, download state and swap telemetry', async () => {
   const svc = createMediaIntegration({
     enabled: true,
     modelsDir: '/models',
@@ -127,7 +125,7 @@ test('integration catalog exposes verified entries, fit, download state and swap
   });
   const c = svc.catalog();
   assert.equal(c.verifiedSources.length, 6);
-  assert.equal(c.zeroSwapGuard, true);
+  assert.equal(c.swapBytes, 0);
   assert.equal(c.downloadEnabled, false);
   assert.equal(c.rxCapMib, 15872);
   assert.equal(c.rtxCapMib, 12288);
@@ -146,13 +144,16 @@ test('integration catalog exposes verified entries, fit, download state and swap
   assert.equal(ok.ok, true);
   assert.equal(ok.job.backend, 'sdcpp');
 
-  const swapping = createMediaIntegration({
-    enabled: true, swapBytes: 8192, diskFreeMib: 40000,
-    runner: { async run() { return {}; } },
-  });
-  const blocked = await swapping.start({ modality: 'tts', modelId: 'qwen3-tts-1.7b', quant: 'int4', text: 'こんにちは' });
-  assert.equal(blocked.ok, false);
-  assert.match(blocked.reason, /OS swap is active/);
-  assert.equal(swapping.catalog().swapGuard, false);
-  assert.equal(swapping.catalog().zeroSwapGuard, true);
+  for (const usage of [8192, null]) {
+    const service = createMediaIntegration({
+      enabled: true, swapBytes: () => usage, diskFreeMib: 40000,
+      runner: { async run() { return {}; } },
+    });
+    const result = await service.start({ modality: 'tts', modelId: 'qwen3-tts-1.7b', quant: 'int4', text: 'こんにちは' });
+    assert.equal(result.ok, true, result.reason);
+    const catalog = service.catalog();
+    assert.equal(catalog.swapBytes, usage);
+    assert.equal(catalog.models.find(m => m.id === 'qwen3-tts-1.7b').fit.swapBytes, usage);
+    assert.equal(service.checkFit({ modelId: 'qwen3-tts-1.7b' }).swapBytes, usage);
+  }
 });

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseLocalDevices, planTargetGpu, createOffloadReceipt, assertNoTargetSwap } from '../server/llama-target-plan.mjs';
+import { parseLocalDevices, planTargetGpu, createOffloadReceipt } from '../server/llama-target-plan.mjs';
 const devices=`ggml_cuda_init: found 1 CUDA devices\nAvailable devices:\n  Vulkan1: AMD Radeon RX 7800 XT (16368 MiB, 15200 MiB free)\n  ROCm0: AMD Radeon RX 7800 XT (16368 MiB, 15200 MiB free)\n  Vulkan2: NVIDIA GeForce RTX 3060 (12288 MiB, 11900 MiB free)\n  CUDA0: NVIDIA GeForce RTX 3060 (12288 MiB, 11900 MiB free)\n  ROCm1: AMD Radeon Graphics (512 MiB, 300 MiB free)\n  CUDA1: NVIDIA GeForce RTX 4090 (24576 MiB, 24576 MiB free)`;
 const help='--device --split-mode --gpu-layers --tensor-split --fit --lazy-mode --no-mmproj-auto';
 const MiB=1024**2;
@@ -36,10 +36,6 @@ test('unequal layer weights and hybrid attention choose a feasible contiguous la
  const [a,b]=p.args[p.args.indexOf('--tensor-split')+1].split(',').map(Number);
  assert.equal(Array.from({length:5},(_,i)=>i/5<a/(a+b)).filter(Boolean).length,3);
  const unknown={...g,knownWire:false};assert.equal(planTargetGpu({devices:d,help,model:unknown,mode:'cuda',ctx:8192}).partition,null);
-});
-
-test('target refuses configured swap even at zero usage, never edits the host',()=>{
- const hdr='Filename Type Size Used Priority\n';assert.doesNotThrow(()=>assertNoTargetSwap(hdr));assert.throws(()=>assertNoTargetSwap(hdr+'/swapfile file 4096 0 -2\n'),/swap is enabled/);assert.throws(()=>assertNoTargetSwap('unknown'),/validate/);
 });
 
 test('optional bandwidth model considers both layer orders without changing default placement',()=>{

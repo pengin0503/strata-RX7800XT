@@ -22,8 +22,8 @@ as a temporary execution path without importing, repacking or copying weights.
    if exposed by the external binary and CUDA for the RTX; Vulkan may serve as
    the RX fallback. This is not a change from native KFD + CUDA.
 3. The launcher validates all shards and binary identity before replacing the
-   old engine, refuses configured Linux swap, and requests full layer GPU
-   offload. It disables optional fit/lazy modes only if the installed binary
+   old engine and requests full layer GPU offload. System-wide swap use does
+   not block a desktop launch. It disables optional fit/lazy modes only if the installed binary
    advertises the exact flags. It registers chat only with positive server
    load receipts (complete layer count plus a model buffer on each chosen
    device). A partial layer offload or missing receipt fails visibly. A

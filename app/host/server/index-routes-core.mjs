@@ -635,7 +635,6 @@ export function createCoreApiRoutes(ctx) {
         enabled: c.enabled, models: c.models, backends: c.backends,
         rxCapMib: c.rxCapMib, rtxCapMib: c.rtxCapMib, ramMib: c.ramMib,
         diskFreeMib: c.diskFreeMib, swapBytes: c.swapBytes,
-        swapGuard: c.swapGuard, zeroSwapGuard: c.zeroSwapGuard,
         downloadEnabled: c.downloadEnabled,
         verifiedAt: c.verifiedAt, verifiedSources: c.verifiedSources,
         downloadStates: c.downloadStates,

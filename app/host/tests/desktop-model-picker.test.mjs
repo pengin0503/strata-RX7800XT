@@ -33,6 +33,39 @@ test('renamed Glimmer is routed by metadata from file and folder, never by displ
   }
 });
 
+const glimmerPattern = Array(13).fill([1, 1, 1, 0]).flat();
+const padded = ([name, type, shape]) => [name, type, [...shape, ...Array(4 - shape.length).fill(1)]];
+
+test('KLDQ-v4 boolean layer map and singleton-padded tensors select native Glimmer in the picker and preview', async t => {
+  const { dir } = files(t);
+  for (const embedding of [21, 12]) {
+    const path = join(dir, 'model-' + embedding + '.gguf');
+    nativeGgufFixture(path, 'glimmer', tensor => {
+      const result = padded(tensor);
+      if (result[0] === 'token_embd.weight') result[1] = embedding;
+      return result;
+    }, { 'attention.sliding_window_pattern': glimmerPattern });
+    assert.equal(desktopModels([{ kind: 'model', path }])[0].engine, 'glimmer');
+    assert.equal((await previewDesktopModel(path, noImport)).localModel.engine, 'glimmer');
+  }
+});
+
+test('Glimmer accepts only the exact native layer map and trailing singleton padding', t => {
+  const { dir } = files(t);
+  let index = 0;
+  const route = (pattern, change) => {
+    const path = join(dir, `candidate-${++index}.gguf`);
+    nativeGgufFixture(path, 'glimmer', change, { 'attention.sliding_window_pattern': pattern });
+    return desktopModels([{ kind: 'model', path }])[0].engine;
+  };
+  assert.equal(route(4, padded), 'glimmer');
+  assert.equal(route(glimmerPattern), 'glimmer');
+  for (const pattern of [3, glimmerPattern.slice(0, 48), glimmerPattern.with(51, 1), glimmerPattern.with(0, 2)])
+    assert.equal(route(pattern), 'llama');
+  for (const role of ['output.weight', 'output_norm.weight', 'blk.51.ffn_down.weight'])
+    assert.equal(route(4, ([name, type, shape]) => [name, type, name === role ? [...shape, 2] : shape]), 'llama');
+});
+
 test('one row per complete set, keep unknown architectures, exclude auxiliaries and damaged files', async t => {
   const { dir, items, add } = files(t);
   const first = add('q-00001-of-00002.gguf', 'qwen4exp', { splitCount: 2, splitNo: 0 });
@@ -100,7 +133,7 @@ require('node:http').createServer((req,res) => {
   res.end(JSON.stringify({data:[{id:get('--alias')}]}));
 }).listen(+get('--port'),get('--host'));
 `, { mode: 0o755 });
-  const launcher = createGlimmerLauncher({ modelProviders, dataDir: dir, llamaBin: bin, readSwap: async()=>'Filename Type Size Used Priority\n' });
+  const launcher = createGlimmerLauncher({ modelProviders, dataDir: dir, llamaBin: bin });
   t.after(() => launcher.stop());
   const config = { backend: 'auto', modelPath, ctx: 512, port: 0 };
   const live = await launcher.start(config);
@@ -178,7 +211,7 @@ test('two-GPU external route requires real load receipts, not only a ready HTTP 
  console.error('load_tensors: offloaded '+(partial?'48':'49')+'/49 layers to GPU');console.error('load_tensors: ROCm0 model buffer size = 6.00 MiB');console.error('load_tensors: CUDA0 model buffer size = 5.00 MiB');
  require('node:http').createServer((q,r)=>r.end(JSON.stringify(q.url==='/props'?{model_alias:get('--alias'),default_generation_settings:{n_ctx:512}}:{data:[{id:get('--alias')}]}))).listen(+get('--port'),get('--host'));
  `,{mode:0o755});
- const launcher=createGlimmerLauncher({modelProviders,dataDir:dir,llamaBin:bin,readSwap:async()=>'Filename Type Size Used Priority\n'});t.after(()=>launcher.stop());
+ const launcher=createGlimmerLauncher({modelProviders,dataDir:dir,llamaBin:bin});t.after(()=>launcher.stop());
  const cfg={backend:'auto',modelPath,ctx:512,port:0,gpu2:'cuda'};
  writeFileSync(mode,'yes');await assert.rejects(launcher.start(cfg),/did not confirm all layers/);assert.equal(modelProviders.list().connections.length,0);
  rmSync(mode);const ready=await launcher.start(cfg);assert.deepEqual(ready.live.gpu_offload.devices,['ROCm0','CUDA0']);assert.equal(ready.live.gpu_offload.total,49);assert.equal(modelProviders.list().connections.length,1);await launcher.stop();

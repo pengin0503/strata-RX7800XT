@@ -14,15 +14,6 @@ const HELP_LIMIT = 8;
 const helpCache = new Map();
 const hasOption = (help,option) => new RegExp(`(?:^|[\\s,])${option}(?=$|[\\s,=])`,'m').test(help);
 
-/** A configured swap device is unacceptable even when its used count is 0.
- * No settings are changed; the owner can prepare the machine before launch.
- */
-export function assertNoTargetSwap(text) {
-  const lines=String(text).trim().split(/\r?\n/);
-  if(!/^Filename\s+Type\s+Size\s+Used\s+Priority\s*$/.test(lines[0]))throw new Error('Cannot validate Linux swap state.');
-  if(lines.slice(1).some(line=>line.trim()))throw new Error('Linux swap is enabled. Disable it before starting a target GPU model.');
-}
-
 export function parseLocalDevices(output) {
   const amd=[],nvidia=[];
   for (const line of output.split(/\r?\n/)) {

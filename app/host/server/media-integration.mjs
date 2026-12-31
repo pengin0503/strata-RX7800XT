@@ -415,7 +415,12 @@ export function createMediaIntegration({
   let seq = 0;
   let activeId = null;
   const downloads = createDownloadStateStore({ modelsDir, statfs, exists, now });
-  const liveSwapBytes = () => (typeof swapBytes === 'function' ? swapBytes() : swapBytes);
+  const liveSwapBytes = () => {
+    try {
+      const bytes = typeof swapBytes === 'function' ? swapBytes() : swapBytes;
+      return Number.isFinite(bytes) && bytes >= 0 ? bytes : null;
+    } catch { return null; }
+  };
   const freeDiskMib = () => Number.isFinite(diskFreeMib) ? diskFreeMib : downloads.diskFreeMib();
 
   const backendBinaries = () => {
@@ -432,7 +437,7 @@ export function createMediaIntegration({
     modelId, quant, diskFreeMib: overrideDisk = null,
     llmVramMib: overrideLlm = llmVramMib,
     llmRtxVramMib: overrideLlmRtx = llmRtxVramMib,
-    swapBytes: overrideSwap = swapBytes,
+    swapBytes: overrideSwap = liveSwapBytes(),
     policy = 'auto',
   } = {}) => {
     const model = modelById(modelId);
@@ -455,6 +460,7 @@ export function createMediaIntegration({
   const catalog = () => {
     const binaries = backendBinaries();
     const free = freeDiskMib();
+    const swap = liveSwapBytes();
     return {
       enabled,
       runnerAvailable: !!runner,
@@ -468,7 +474,7 @@ export function createMediaIntegration({
           download: downloads.snapshot(m.id, quant),
           fit: checkModelFit({
             model: m, quant, diskFreeMib: free,
-            llmVramMib, llmRtxVramMib, swapBytes,
+            llmVramMib, llmRtxVramMib, swapBytes: swap,
             rxCapMib, rtxCapMib, ramMib,
           }),
         };
@@ -476,9 +482,7 @@ export function createMediaIntegration({
       caps: rxCapMib,
       rxCapMib, rtxCapMib, ramMib,
       diskFreeMib: free,
-      swapBytes: liveSwapBytes(),
-      swapGuard: (() => { const s = liveSwapBytes(); return s !== null && s !== undefined && Number.isFinite(Number(s)) && Number(s) === 0; })(),
-      zeroSwapGuard: true,
+      swapBytes: swap,
       downloadEnabled: false,
       verifiedAt: VERIFIED_AT,
       verifiedSources: VERIFIED_SOURCES,
@@ -505,10 +509,6 @@ export function createMediaIntegration({
     if (!enabled) return { ok: false, reason: 'media integration is disabled' };
     if (!runner) return { ok: false, reason: 'no media backend runner configured (binary not bundled)' };
     if (activeId) return { ok: false, reason: `job ${activeId} is already running`, activeId };
-    const currentSwap = liveSwapBytes();
-    const swap = currentSwap === null || currentSwap === undefined ? NaN : Number(currentSwap);
-    if (!Number.isFinite(swap) || swap !== 0)
-      return { ok: false, reason: `OS swap is active or unknown (${currentSwap} bytes); 0 B swap invariant violated` };
     const modality = request.modality;
     if (!['image', 'tts', 'video'].includes(modality))
       return { ok: false, reason: 'modality must be image, tts or video' };

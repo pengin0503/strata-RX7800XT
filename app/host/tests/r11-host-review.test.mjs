@@ -185,10 +185,19 @@ test('startup during a save preserves the live writer temporary file',async t=>{
  createChatStore({dir});assert.equal(existsSync(temporary),true);release();assert.equal((await saving).rev,1);
 });
 
-test('native model startup refuses configured Linux swap before probing binaries',async t=>{
+test('system-wide swap use must not hide the actual model startup error',async t=>{
+ const {default:fs}=await import('node:fs/promises');
+ const {syncBuiltinESMExports}=await import('node:module');
+ const original=fs.readFile;
+ const mock=t.mock.method(fs,'readFile',async(path,...args)=>{
+   if(path==='/proc/swaps')return 'Filename Type Size Used Priority\n/swapfile file 4096 512 -2\n';
+   return original(path,...args);
+ });
+ syncBuiltinESMExports();
+ t.after(()=>{mock.mock.restore();syncBuiltinESMExports();});
  const root=tmp(t),{createGlimmerLauncher}=await import('../server/glimmer-launcher.mjs');
- const launcher=createGlimmerLauncher({rootDir:root,readSwap:async()=>'Filename Type Size Used Priority\n/swapfile file 4096 0 -2\n'});
- if(process.platform==='linux')await assert.rejects(launcher.start({backend:'kfd',modelPath:'/missing.gguf',gpu2:'off'}),/swap is enabled/);
+ const launcher=createGlimmerLauncher({rootDir:root});
+ await assert.rejects(launcher.start({backend:'kfd',modelPath:join(root,'missing.gguf'),gpu2:'off'}),/Glimmer KFD が見つかりません|GGUF model not found/);
 });
 test('long fragmented diagnostic line cannot be reinterpreted as valid offload receipt',async()=>{
  const {createOffloadReceipt}=await import('../server/llama-target-plan.mjs');

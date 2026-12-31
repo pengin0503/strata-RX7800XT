@@ -3,7 +3,7 @@ import { discoverRx7800XtCard } from './rx7800xt/linux-rocm-telemetry.mjs';
 import { readFile } from 'node:fs/promises';
 import { swiftLaunch } from './swift-desktop.mjs';
 import { assertGgufSetCurrent, inspectGgufSetAsync } from './local-models.mjs';
-import { assertNoTargetSwap, createOffloadReceipt, discoverLlamaTarget, llamaBinaryIdentity, planTargetGpu } from './llama-target-plan.mjs';
+import { createOffloadReceipt, discoverLlamaTarget, llamaBinaryIdentity, planTargetGpu } from './llama-target-plan.mjs';
 import { classifyGguf } from './desktop-model-picker.mjs';
 import { probeNativeProjectionCapabilities, anyProjectionFlagEnabled } from './native-projection-capabilities.mjs';
 /**
@@ -284,7 +284,7 @@ async function waitForVramRelease(baseline) {
 }
 
 // One owner of the local inference process, including the Swift HTTP bridge.
-export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaBin = findLlamaServer(), readSwap = () => readFile('/proc/swaps', 'utf8') } = {}) {
+export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaBin = findLlamaServer() } = {}) {
   const repoRoot = resolve(process.env.STRATA_DESKTOP_REPO || rootDir || join(process.cwd(), '..', '..'));
   let child = null;
   let baseline = null;
@@ -472,18 +472,13 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     };
   }
 
-  async function guardSwap(signal) {
-    if(process.platform==='linux')assertNoTargetSwap(await readSwap());
-    signal.throwIfAborted();
-  }
-
   async function start(opts = {}) {
     if (operation) throw new Error('A local model is already starting or stopping.');
     const task = begin('checking', opts);
     const { signal } = task.controller;
     lastError = '';
     try {
-      await guardSwap(signal);
+      signal.throwIfAborted();
       const result = await launch(opts, signal);
       signal.throwIfAborted();
       modelLoadLog(dataDir, 'ready', result.activeConfig?.modelPath, result.live?.backend);
@@ -728,7 +723,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     Object.assign(operation.info, { modelPath: config.modelPath, backend: config.backend });
     const reusePort = child && activeConfig?.port === config.port;
     if (!reusePort) config.port = await checkPort(config.port);
-    await guardSwap(signal);
+    signal.throwIfAborted();
     assertInputs?.();
     if (child) {
       operation.info.phase = 'releasing';
@@ -740,7 +735,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     const { port, ctx, modelPath } = config;
     args[args.indexOf('--port') + 1] = String(port);
     baseline = await vramBaseline();
-    await guardSwap(signal);
+    signal.throwIfAborted();
     assertInputs?.();
     lastError = '';
     activeConfig = config;

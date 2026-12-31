@@ -82,6 +82,8 @@ test('choosing any shard finds the first, validates every shard and catches miss
  const model=inspectLocalModel(second);assert.equal(model.variant.local.shards,2);assert.ok(model.variant.local.path.endsWith('00001-of-00002.gguf'));assert.equal(model.variant.source.bytes,statSync(first).size+statSync(second).size);
  for (const splitTotal of [null, 1]) {
    ggufFixture(second,{splitNo:1,splitCount:2,splitTotal});
+   // The next same-size rewrite must have a distinct file stamp even within one clock tick.
+   utimesSync(second, 1, splitTotal ?? 2);
    assert.equal(inspectLocalModel(second).variant.local.shards,2);
  }
  ggufFixture(second,{splitNo:1,splitCount:2,splitTotal:3});
@@ -299,7 +301,9 @@ test('per-layer attention geometry is bounded and estimates hybrid KV from actua
  const model=inspectGgufSet(file);model.m['hybrid.attention.head_count'].values[0]=999;
  assert.equal(inspectGgufSet(file).m['hybrid.attention.head_count'].values[0],16);
  entries[3][2]=arr([16,8]); // does not describe all four layers
+ // Header padding can leave the file length and a coarse timestamp unchanged.
  writeRawGGUF(file,{entries,tensors:[{dims:[16],type:0}],payloadBytes:64});
+ utimesSync(file, 1, 1);
  assert.throws(()=>inspectLocalModel(file),/head_count/);
 });
 

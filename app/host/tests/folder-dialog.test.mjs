@@ -91,7 +91,7 @@ test('the model page takes a folder or one .gguf file, with or without quotes ar
     assert.equal(await typedFolder(join(dir, 'model-00001-of-00002.gguf'), only), join(dir, 'model-00001-of-00002.gguf'));
     assert.equal(await typedFolder(`"${join(dir, 'model-00001-of-00002.gguf')}"`, only), join(dir, 'model-00001-of-00002.gguf'));
     assert.equal(await typedFolder(`  "${dir}"  `, only), dir);
-    await assert.rejects(typedFolder(join(dir, 'notes.txt'), only), /folder, or a \.gguf file/);
+    await assert.rejects(typedFolder(join(dir, 'notes.txt'), only), /folder, or a \.gguf\b.*file/);
     await assert.rejects(typedFolder(join(dir, 'missing.gguf'), only), /does not exist/);
     // the other pickers still refuse a file
     await assert.rejects(typedFolder(join(dir, 'model-00001-of-00002.gguf'), { isAbsolute }), /not a file/);

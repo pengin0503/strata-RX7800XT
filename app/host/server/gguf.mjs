@@ -60,10 +60,14 @@ export function readGGUF(file, names = new Set()) {
       bounded(n);p+=n;
     }
   }
-  function value(type,keep,depth=0,retainLayerArray=false){
+  function value(type,keep,depth=0,layerKey=''){
    if(type===8)return string(keep);
    if(type===9){if(depth>0)throw new Error('GGUF metadata nested arrays are not supported.');const element=u32(),count=u64();if(element===9)throw new Error('GGUF metadata nested arrays are not supported.');if(element!==8&&!Object.hasOwn(widths,element))throw new Error('GGUF metadata uses an unsupported array element type.');if(count>limits.MAX_ARRAY_ITEMS)throw new Error('GGUF metadata array is too large.');const ew=Object.hasOwn(widths,element)?widths[element]:0;
-    if(retainLayerArray&&count<=4096&&[0,1,2,3,4,5,10,11].includes(element)){
+    // A sliding-window map is a BOOL array, not a vector of head counts.
+    const slidingMap=layerKey.endsWith('.sliding_window_pattern');
+    if(slidingMap && element===7 && count<=4096)
+      return {count,values:Array.from(bytes(count))};
+    if(layerKey && !slidingMap && count<=4096&&[0,1,2,3,4,5,10,11].includes(element)){
       bounded(count*ew);const values=[];for(let i=0;i<count;i++)values.push(value(element,true,depth+1));
       return {count,values};
     }
@@ -87,7 +91,11 @@ export function readGGUF(file, names = new Set()) {
    if(key==='tokenizer.chat_template'&&type===8){
      const n=u64();if(n>limits.MAX_STRING_BYTES)throw new Error('GGUF metadata contains an oversized string.');
      bounded(n);p+=n;metadata[key]=n>0;
-   }else{const layerArray=/\.attention\.(head_count|head_count_kv|key_length|value_length)$/.test(key);const item=value(type,keep,0,layerArray);if(keep)metadata[key]=key==='tokenizer.chat_template'?!!item:item;}
+   }else{
+     const layerKey=/\.attention\.(head_count|head_count_kv|key_length|value_length|sliding_window_pattern)$/.test(key)?key:'';
+     const item=value(type,keep,0,layerKey);
+     if(keep)metadata[key]=key==='tokenizer.chat_template'?!!item:item;
+   }
   }
   const alignment=metadata['general.alignment']??32;if(!Number.isInteger(alignment)||alignment<8||alignment>limits.MAX_ALIGNMENT||alignment%8)throw new Error('GGUF tensor alignment is invalid.');
   let tensorEnd=0,parameters=0,previousEnd=0,ordered=true;

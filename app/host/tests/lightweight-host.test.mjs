@@ -118,7 +118,7 @@ test('native-control caches sourceMeta & diskSpace, throttles poll(), clears tim
     child.exitCode = null;
     child.kill = () => {
       child.exitCode = 0;
-      queueMicrotask(() => child.emit('exit', 0));
+      queueMicrotask(() => { child.emit('exit', 0); child.emit('close', 0); });
       return true;
     };
     if (args[0]?.endsWith('strata_mcp.py')) {
@@ -141,6 +141,7 @@ test('native-control caches sourceMeta & diskSpace, throttles poll(), clears tim
         if (command === 'git') child.stdout.emit('data', Buffer.from('v0.1.70\n'));
         child.exitCode = 0;
         child.emit('exit', 0);
+        child.emit('close', 0);
       });
     }
     return child;

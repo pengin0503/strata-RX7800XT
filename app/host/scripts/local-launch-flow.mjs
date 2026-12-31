@@ -21,6 +21,16 @@ mkdirSync(join(home, 'models'));
 writeFileSync(join(home, 'data', 'state.json'), JSON.stringify({ setup: { complete: true, dismissed: true } }));
 ggufFixture(model);
 writeFileSync(bin, `#!/usr/bin/env node
+if (process.argv.includes('--help')) {
+  console.log('--device --split-mode --gpu-layers --tensor-split --fit --lazy-mode');
+  process.exit(0);
+}
+if (process.argv.includes('--list-devices')) {
+  console.log('  ROCm0: AMD Radeon RX 7800 XT (16368 MiB, 15000 MiB free)');
+  process.exit(0);
+}
+console.error('load_tensors: offloaded 49/49 layers to GPU');
+console.error('load_tensors: ROCm0 model buffer size = 5.00 MiB');
 const arg = key => process.argv[process.argv.indexOf(key) + 1];
 const exists = require('node:fs').existsSync;
 if (exists(arg('--model') + '.fail')) {
@@ -94,6 +104,18 @@ try {
   await button('停止').click();
   await button('読み込む').waitFor();
   assert.equal((await status()).running, false);
+  // Loading another model's settings must not overwrite the running Swift context.
+  await page.route('**/api/glimmer/status', async route => {
+    const response = await route.fetch();
+    const data = await response.json();
+    await route.fulfill({ response, json: { ...data, running: true,
+      activeConfig: { backend: 'swift', modelPath: '/models/other.gguf', preset: 'code' },
+      live: { backend: 'Swift', max_ctx: 131072, loras: [] },
+    } });
+  });
+  await page.reload();
+  await page.locator('.local-live').waitFor();
+  assert.match(await page.locator('.local-live').innerText(), /Swift · 128K · DFlash-2 Q8/);
   assert.deepEqual(errors, []);
   console.log('PASS: load, reload, cancel, failure, retry into chat, reconnect, stop');
 } catch (err) {

@@ -351,7 +351,7 @@ test('a cancel targets one load, waits for cleanup and cannot stop the next mode
       return { connections };
     },
   };
-  const launcher = createGlimmerLauncher({ llamaBin, dataDir: dir, modelProviders, readSwap:async()=>'Filename Type Size Used Priority\n' });
+  const launcher = createGlimmerLauncher({ llamaBin, dataDir: dir, modelProviders });
   t.after(async () => {
     await launcher.stop();
     rmSync(dir, { recursive: true, force: true });

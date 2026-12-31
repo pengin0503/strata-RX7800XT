@@ -6,7 +6,7 @@ const optionalWires=new Set(nativeExperimentalWires);
 const expected=Object.entries({block_count:52,embedding_length:6656,feed_forward_length:19968,
   'attention.head_count':32,'attention.head_count_kv':2});
 const semantics=Object.entries({'attention.key_length':128,'attention.value_length':128,
- 'attention.sliding_window':2048,'attention.sliding_window_pattern':4,
+ 'attention.sliding_window':2048,
  'attention.layer_norm_rms_epsilon':Math.fround(1e-5),'rope.freq_base':500000,
  final_logit_softcapping:20,logit_scale:Math.fround(0.19611613513818404)});
 const norms=Object.entries({attn_norm:6656,post_attention_norm:6656,ffn_norm:6656,post_ffw_norm:6656,
@@ -14,7 +14,16 @@ const norms=Object.entries({attn_norm:6656,post_attention_norm:6656,ffn_norm:665
 const projections=Object.entries({attn_q:[6656,4096],attn_k:[6656,256],attn_v:[6656,256],attn_gate:[6656,4096],
  attn_output:[4096,6656],ffn_gate:[6656,19968],ffn_up:[6656,19968],ffn_down:[19968,6656]});
 
-const shapeMatches=(t,shape)=>Array.isArray(t?.shape)&&t.shape.length===shape.length&&shape.every((v,i)=>v===t.shape[i]);
+// KLDQ-v4 exports ggml's four axes even for vectors and matrices.
+const shapeMatches=(t,shape)=>Array.isArray(t?.shape)&&t.shape.length<=4&&
+  shape.every((v,i)=>v===t.shape[i])&&t.shape.slice(shape.length).every(v=>v===1);
+
+function matchesSlidingPattern(pattern) {
+  // GlimmerConfig::is_global_layer: every fourth layer is global.
+  if(pattern===undefined || pattern===4)return true;
+  return pattern?.count===52 && Array.isArray(pattern.values) && pattern.values.length===52 &&
+    pattern.values.every((flag,i)=>flag===(i%4===3?0:1));
+}
 function mismatch(message){return {mismatch:message,experimentalWires:[],experimentalFfnWires:[],firstExperimentalRole:null};}
 
 // One shape/role traversal for both installed-default and experimental
@@ -24,6 +33,8 @@ export function analyzeGlimmerProfile({m,arch,version,nativeRoles:roles}) {
  const alignment=m['general.alignment']??32;
  if((alignment&(alignment-1))!==0)return mismatch('This GGUF alignment requires external engine validation.');
  if(expected.some(([key,v])=>m[arch+'.'+key]!==v))return mismatch('Glimmer decoder geometry does not match the native 52-layer profile.');
+ if(!matchesSlidingPattern(m[arch+'.attention.sliding_window_pattern']))
+   return mismatch('Native Glimmer graph mismatch: attention.sliding_window_pattern');
  for(const [key,v] of semantics){
   const observed=m[arch+'.'+key];
   if(observed!==undefined&&observed!==v)return mismatch(`Native Glimmer graph mismatch: ${key}`);
@@ -40,7 +51,7 @@ export function analyzeGlimmerProfile({m,arch,version,nativeRoles:roles}) {
      const name=`blk.${l}.${role}.weight`,t=roles.get(name);
      // The actual native layer prebind accepts trailing singleton dimensions
      // but never allows a flattened/transposed non-singleton norm.
-     if(t?.type!==0||!Array.isArray(t.shape)||!t.shape.length||t.shape[0]!==width||!t.shape.slice(1).every(v=>v===1))
+     if(t?.type!==0||!shapeMatches(t,[width]))
        return mismatch(`Native normalization shape/encoding mismatch: ${name}`);
    }
    for(const [role,shape] of projections){

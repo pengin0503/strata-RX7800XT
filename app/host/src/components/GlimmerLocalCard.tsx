@@ -520,7 +520,7 @@ export function GlimmerLocalCard({ selected, managed, nativeBusy }: {
       </div>
       <strong title={currentPath}>{currentPath?.split('/').pop() || st.live.model}</strong>
       {st.live.backend === 'Swift' ? (
-        <p className="xs muted">Swift · 32K · {st.activeConfig?.preset === 'ja' ? 'DFlash-2 Agent Q4' : st.activeConfig?.preset === 'code' ? 'DFlash-2 Q8' : 'DFlash-2 オフ'}</p>
+        <p className="xs muted">Swift · {st.live.max_ctx / 1024}K · {st.activeConfig?.preset === 'ja' ? 'DFlash-2 Agent Q4' : st.activeConfig?.preset === 'code' ? 'DFlash-2 Q8' : 'DFlash-2 オフ'}</p>
       ) : st.live.backend === 'llama-server' ? (
         <p className="xs muted">{`llama-server · ${st.live.max_ctx.toLocaleString()} トークン${st.live.gpu_offload ? ` · ${st.live.gpu_offload.devices.join(' + ')} (${st.live.gpu_offload.offloaded}/${st.live.gpu_offload.total} 層)` : ''}`}</p>
       ) : (

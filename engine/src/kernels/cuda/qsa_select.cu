@@ -596,7 +596,14 @@ static void qsa_block_topk_impl(const float* scores, const int32_t* steps, int64
     // same ids.  STRATA_TOPK_STREAM=0 restores the register kernel there.
     // campaign3: on HIP too (was CUDA-only; gfx11 has no sm_90 cluster path and fell to the ref radix past the
     // register kernel's reach - the deep-decode top-k cost).  Same ids as the ref kernel.
-    const bool use_wide = (reach > fit) || (counted && reach > 22528 && [] {
+#if defined(__HIPCC__) && defined(STRATA_USE_HIP) && defined(__linux__)
+    // Wave 4E-3 (bit-exact FP32): past reg<19> reach (19,456 blocks = ~78K tokens), 1-read sampled top-k
+    // beats reg<33> and 4-pass wide with identical ids (KL = 0.000000).
+    const bool hip_sample_early = counted && nq <= TS_MAXQ && reach > (int64_t) TK_T * 19 && hip_topk_sample_on();
+#else
+    constexpr bool hip_sample_early = false;
+#endif
+    const bool use_wide = (reach > fit) || hip_sample_early || (counted && reach > 22528 && [] {
         const char* v = std::getenv("STRATA_TOPK_STREAM");
         return v == nullptr || v[0] != '0';
     }());
@@ -621,7 +628,7 @@ static void qsa_block_topk_impl(const float* scores, const int32_t* steps, int64
             if (observed_masks) *observed_masks = trial;
             return;
         }
-        if (trial < 0 && counted && nq <= TS_MAXQ && reach > 28672 && hip_topk_sample_on()) {
+        if (trial < 0 && hip_sample_early) {
             block_topk_sample_hip_kernel<false><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(
                 scores, steps, max_blocks, cap, ids);
             block_topk_wide_kernel<true><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(

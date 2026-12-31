@@ -61,11 +61,13 @@ int main() {
         const auto ex_lin = gfx11_discrete_exact_env(g, false, false);
         const auto ex_win = gfx11_discrete_exact_env(g, false, true);
         const auto wm     = gfx11_discrete_wmma_env(g, false);
-        CHECK(ex_lin.size() == 28);
-        CHECK(ex_win.size() == 30);
-        CHECK(wm.size() == 12);
+        CHECK(ex_lin.size() == 32);
+        CHECK(ex_win.size() == 34);
+        CHECK(wm.size() == 15);
         CHECK(has_kv(ex_lin, "STRATA_GDN_HEAD", "1"));
         CHECK(has_kv(ex_lin, "STRATA_GDN_PP", "2"));
+        CHECK(has_kv(ex_lin, "STRATA_PF_GDN_FP32_BUNDLE", "1"));
+        CHECK(has_kv(ex_lin, "STRATA_PF_MOE_COMBINE_REUSE", "1"));
         CHECK(has_kv(ex_lin, "STRATA_EXPERT_V2", "1"));
         CHECK(has_kv(ex_lin, "STRATA_EXPERT_V2K", "1"));
         CHECK(has_kv(ex_lin, "STRATA_Q6_PACKED_INPLACE", "1"));
@@ -81,7 +83,10 @@ int main() {
         CHECK(has_kv(ex_win, "STRATA_VERIFY_ASYNC_LAUNCH", "1"));
         CHECK(has_kv(ex_win, "GPU_ENABLE_PAL_SDMA", "1"));
         CHECK(has_kv(wm, "STRATA_HIP_WMMA", "1"));
+        CHECK(has_kv(wm, "STRATA_PA_FAST", "1"));
         CHECK(has_kv(wm, "STRATA_SELECT_WMMA", "1"));
+        CHECK(has_kv(wm, "STRATA_PF_HC_FUSE", "1"));
+        CHECK(has_kv(wm, "STRATA_PF_GDN_AB", "1"));
         CHECK(!has_kv(wm, "STRATA_GDN_CHUNKED", "1"));
         CHECK(has_kv(wm, "STRATA_PF_F16", "2"));
         CHECK(has_kv(wm, "STRATA_PF_P1A", "1"));
@@ -179,7 +184,7 @@ int main() {
 
         put_var("STRATA_GFX1101_V7", "1");
         const auto v7_win = gfx11_discrete_exact_env("gfx1101", false, true);
-        CHECK(v7_win.size() == 33);
+        CHECK(v7_win.size() == 41);
         CHECK(has_kv(v7_win, "STRATA_PLE_RAM_NOPIN", "1"));
         CHECK(!has_kv(v7_win, "GPU_MAX_HW_QUEUES", "1"));
         CHECK(!has_kv(v7_win, "GPU_MAX_HW_QUEUES", "6"));

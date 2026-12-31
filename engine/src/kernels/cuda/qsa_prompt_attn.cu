@@ -805,11 +805,23 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
                                  void* stream, int64_t policy_rows) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (n_q <= 0 || q == nullptr || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
-    if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
-        pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head_kv > 0 && s.page_size > 0 &&
+    if (s.head_dim == HD && s.n_head_kv > 0 && s.page_size > 0 &&
         s.n_head == (int64_t) G * s.n_head_kv && cap > 0 && ids && steps && pools.page_table &&
-        hip_wmma_usable(policy_rows > 0 ? policy_rows : n_q, cap))
-        return launch_wmma(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16, policy_rows);
+        hip_wmma_usable(policy_rows > 0 ? policy_rows : n_q, cap)) {
+        if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
+            pools.k_q4 == nullptr && pools.v_q4 == nullptr)
+            return launch_wmma(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16, policy_rows);
+        const char* q4_off = std::getenv("STRATA_PROMPT_ATTN_Q4");
+        if (!(q4_off != nullptr && q4_off[0] == '0')) {
+            if (pools.k_q4 != nullptr && pools.v_q4 != nullptr)
+                return launch_wmma_q4(2, q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16, policy_rows);
+            if (pools.k_q != nullptr && pools.k_scale != nullptr && pools.v_q4 != nullptr) {
+                const char* tq4_e = std::getenv("STRATA_KV_V_TQ4");
+                const bool tq4 = tq4_e != nullptr && (tq4_e[0] == '1' || tq4_e[0] == 't' || tq4_e[0] == 'T');
+                return launch_wmma_q4(tq4 ? 4 : 3, q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16, policy_rows);
+            }
+        }
+    }
 #else
     (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s; (void) qf; (void) o16; (void) ld16; (void) n_q; (void) stream; (void) policy_rows;
 #endif
@@ -833,11 +845,11 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         const char* q4_off = std::getenv("STRATA_PROMPT_ATTN_Q4");
         if (!(q4_off != nullptr && q4_off[0] == '0')) {
             if (pools.k_q4 != nullptr && pools.v_q4 != nullptr)
-                return launch_wmma_q4(2, q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream, policy_rows);
+                return launch_wmma_q4(2, q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream, nullptr, nullptr, 0, policy_rows);
             if (pools.k_q != nullptr && pools.k_scale != nullptr && pools.v_q4 != nullptr) {
                 const char* tq4_e = std::getenv("STRATA_KV_V_TQ4");
                 const bool tq4 = tq4_e != nullptr && (tq4_e[0] == '1' || tq4_e[0] == 't' || tq4_e[0] == 'T');
-                return launch_wmma_q4(tq4 ? 4 : 3, q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream, policy_rows);
+                return launch_wmma_q4(tq4 ? 4 : 3, q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream, nullptr, nullptr, 0, policy_rows);
             }
         }
     }

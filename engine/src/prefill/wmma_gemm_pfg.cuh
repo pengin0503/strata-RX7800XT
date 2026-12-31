@@ -29,7 +29,7 @@ __device__ __forceinline__ void grouped_tile_origin(int b, int M, int N, int bm,
     n0 = (rem / gsize) * bn;
 }
 
-template <int TN>
+template <int TN, bool NtStore = false>
 __device__ __forceinline__ void store_acc_grid(const f8 (&acc)[4][TN], float* __restrict__ Y,
                                                int m0, int n0, int M, int N, int ldy,
                                                int wm, int wn, int WN, int l16, int hi, int accumulate) {
@@ -44,7 +44,13 @@ __device__ __forceinline__ void store_acc_grid(const f8 (&acc)[4][TN], float* __
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
 #pragma unroll
-                    for (int j = 0; j < TN; ++j) row[16 * j] = acc[i][j][e];
+                    for (int j = 0; j < TN; ++j) {
+                        if constexpr (NtStore) {
+                            __builtin_nontemporal_store(acc[i][j][e], &row[16 * j]);
+                        } else {
+                            row[16 * j] = acc[i][j][e];
+                        }
+                    }
                     row += s2;
                 }
             }
@@ -151,7 +157,7 @@ __global__ void __launch_bounds__(256, 1) kernel(const _Float16* __restrict__ X,
 #endif
 }
 
-template <bool SetPrio = false>
+template <bool SetPrio = false, bool NtStore = false>
 __global__ void __launch_bounds__(256, 1) kernel_bk64(const _Float16* __restrict__ X, const _Float16* __restrict__ W,
                                                       float* __restrict__ Y, int M, int N, int K, int ldy, int accumulate,
                                                       int ldx, int ldw) {
@@ -231,7 +237,7 @@ __global__ void __launch_bounds__(256, 1) kernel_bk64(const _Float16* __restrict
             hip_lds_barrier();
         }
     }
-    store_acc_grid<4>(acc, Y, m0, n0, M, N, ldy, wm, wn, WN, l16, hi, accumulate);
+    store_acc_grid<4, NtStore>(acc, Y, m0, n0, M, N, ldy, wm, wn, WN, l16, hi, accumulate);
 #endif
 }
 
@@ -344,8 +350,9 @@ __global__ void __launch_bounds__(256, 1) kernel_bk64_dual_n(
 #endif
 }
 
-// Wave 4D-1: Grouped MoE FP16 WMMA PFG GEMM (128x256x64, 55,296 B LDS, VGPR=250, SCR=0).
+// Wave 4D-1 + 4E-7: Grouped MoE FP16 WMMA PFG GEMM (128x256x64, 55,296 B LDS, VGPR=250, SCR=0).
 // Runs up to StrataPfGemmGroupedDesc::kMaxTasks dequantized experts in one launch for full 60-CU utilization.
+template <bool NtStore = false>
 __global__ void __launch_bounds__(256, 1) kernel_bk64_grouped(StrataPfGemmGroupedDesc desc) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     const int gbid = blockIdx.x;
@@ -432,7 +439,7 @@ __global__ void __launch_bounds__(256, 1) kernel_bk64_grouped(StrataPfGemmGroupe
             hip_lds_barrier();
         }
     }
-    store_acc_grid<4>(acc, Y, m0, n0, M, N, N, wm, wn, WN, l16, hi, 0);
+    store_acc_grid<4, NtStore>(acc, Y, m0, n0, M, N, N, wm, wn, WN, l16, hi, 0);
 #else
     (void) desc;
 #endif

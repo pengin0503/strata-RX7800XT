@@ -458,7 +458,7 @@ template <int Width = N, int Streams = HC>
 static bool try_gr_write_norm_rs_4s(float* R, const float* bo, const float* inj, int64_t inj_ld,
                                   const float* w_norm_next, float eps, float* rs, uint16_t* xn16,
                                   int64_t T, void* stream, uint16_t* xn16_lo, int64_t eff_ldx, bool f16img) {
-    if constexpr (Width == 2048 && Streams == 4) {
+    if constexpr (Width >= 1024 && (Width % 1024) == 0 && Width <= 8192 && Streams >= 1 && Streams <= 8) {
         if (xn16_lo == nullptr &&
             (((uintptr_t) R | (uintptr_t) bo | (uintptr_t) w_norm_next) & 15u) == 0u &&
             (((uintptr_t) xn16) & 7u) == 0u && (eff_ldx & 3) == 0 &&

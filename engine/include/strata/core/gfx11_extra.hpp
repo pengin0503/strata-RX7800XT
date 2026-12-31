@@ -52,6 +52,8 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
         {"STRATA_GDN_NOY", "1"},
         {"STRATA_CVEC_FUSE", "1"},
         {"STRATA_PF_PAD", "1"},
+        {"STRATA_PF_GDN_FP32_BUNDLE", "1"},
+        {"STRATA_PF_MOE_COMBINE_REUSE", "1"},
         {"STRATA_TOPK_REG_MIN_BLOCKS", "4096"},
         // Decode (bitwise-exact)
         {"STRATA_Q8_PACKED", "1"},
@@ -134,6 +136,8 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_wmma_env(
         {"STRATA_SELECT_WMMA", "1"},
         {"STRATA_PF_GEMM", "1"},
         {"STRATA_PF_HCDOWN", "1"},
+        {"STRATA_PF_HC_FUSE", "1"},
+        {"STRATA_PF_GDN_AB", "1"},
         {"STRATA_HC_UPMIX", "1"},
         {"STRATA_PF_FUSED", "1"},
         {"STRATA_PF_F16", "2"},

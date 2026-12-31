@@ -737,8 +737,8 @@ bool run_qsa_paged_attn(ImplT& m, const core::QsaState& st, const strata::kernel
     if (T <= 0) return true;
     const QsaAttnPools pools = core::qsa_attn_pools(st);
     const auto kv_fmt = core::qsa_kv_format(st);
-    const bool rotate = st.kv_rot;
-    const bool gate_asked = !old_attn && !rotate && fuse_gate;
+    const bool rotate = st.kv_rot || st.kv_hybrid;
+    const bool gate_asked = !old_attn && (!st.kv_rot || st.kv_q4 || st.kv_hybrid) && fuse_gate;
 #if !defined(STRATA_GPU_METAL)
     const bool use_pattn = allow_pattn && pattn_mode() != 0;
 #endif

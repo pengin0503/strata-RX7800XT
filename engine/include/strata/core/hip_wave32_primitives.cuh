@@ -37,7 +37,8 @@
 #endif
 
 #if (defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)) && \
-    defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)
+    ((defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32)) || \
+     (!defined(__AMDGCN_WAVEFRONT_SIZE) && (STRATA_HIP_DEVICE_GFX11 || STRATA_HIP_DEVICE_GFX12)))
 #define STRATA_HIP_DEVICE_WAVE32 1
 #else
 #define STRATA_HIP_DEVICE_WAVE32 0

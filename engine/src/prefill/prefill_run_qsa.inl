@@ -446,7 +446,7 @@
                         }
                         pt.mark(kPfQsa, cs);
                     } else {
-                        const bool gate_asked = !st.kv_rot && !st.kv_hybrid && run_qsa_fuse_gate;
+                        const bool gate_asked = (!st.kv_rot || st.kv_q4 || st.kv_hybrid) && run_qsa_fuse_gate;
                         const int64_t ld_o = ld_a > 0 ? ld_a : ZV;
                         const bool page_wave = page_trial && strata::kernels::qsa_prompt_attn_page_wave(
                             m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, gate_asked ? nullptr : m.attn, T, m.cs,
@@ -511,7 +511,7 @@
                                                                        m.steps_dev + t0 * strata::kernels::kStepCount, m.cap,
                                                                        s, m.attn_scratch, m.attn + t0 * kQW, nb, m.cs);
                             }
-                        if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
+                        if (!gated && (st.kv_rot || st.kv_hybrid)) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
                         pt.mark(kPfQsa, cs);
                         if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
                     }

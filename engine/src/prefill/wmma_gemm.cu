@@ -867,12 +867,13 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
             return hipGetLastError() == hipSuccess;
         }
         const unsigned grid = (unsigned) grid64;
+        const bool nt_y = !acc && (parse_env_int("STRATA_PF_GEMM_NT_Y", 0) > 0);
         if (setprio) {
-            pfg::kernel_bk64<true><<<grid, 256, 0, s>>>((const _Float16*) X, (const _Float16*) W, Y, (int) T, (int) N, (int) K,
-                                                        (int) ldy, acc, (int) ldx, (int) ldw);
+            if (nt_y) pfg::kernel_bk64<true, true><<<grid, 256, 0, s>>>((const _Float16*) X, (const _Float16*) W, Y, (int) T, (int) N, (int) K, (int) ldy, acc, (int) ldx, (int) ldw);
+            else      pfg::kernel_bk64<true, false><<<grid, 256, 0, s>>>((const _Float16*) X, (const _Float16*) W, Y, (int) T, (int) N, (int) K, (int) ldy, acc, (int) ldx, (int) ldw);
         } else {
-            pfg::kernel_bk64<false><<<grid, 256, 0, s>>>((const _Float16*) X, (const _Float16*) W, Y, (int) T, (int) N, (int) K,
-                                                         (int) ldy, acc, (int) ldx, (int) ldw);
+            if (nt_y) pfg::kernel_bk64<false, true><<<grid, 256, 0, s>>>((const _Float16*) X, (const _Float16*) W, Y, (int) T, (int) N, (int) K, (int) ldy, acc, (int) ldx, (int) ldw);
+            else      pfg::kernel_bk64<false, false><<<grid, 256, 0, s>>>((const _Float16*) X, (const _Float16*) W, Y, (int) T, (int) N, (int) K, (int) ldy, acc, (int) ldx, (int) ldw);
         }
     } else if (N >= 1024) {
         const int64_t grid64 = mt * ((N + 255) / 256);
@@ -918,7 +919,10 @@ bool strata_pf_gemm_f16_grouped(const StrataPfGemmGroupedDesc& in_desc, void* st
         tot += tc;
     }
     if (tot <= 0) return false;
-    pfg::kernel_bk64_grouped<<<(unsigned) tot, 256, 0, static_cast<hipStream_t>(stream)>>>(d);
+    // Wave 4E-7 (universal, bit-exact): NT output store preserves 48 MiB dq_gu/dq_d weights in 64 MiB MALL (-3.2% grouped GEMM).
+    const bool nt_y = (parse_env_int("STRATA_PF_GEMM_NT_Y", 1) > 0);
+    if (nt_y) pfg::kernel_bk64_grouped<true><<<(unsigned) tot, 256, 0, static_cast<hipStream_t>(stream)>>>(d);
+    else      pfg::kernel_bk64_grouped<false><<<(unsigned) tot, 256, 0, static_cast<hipStream_t>(stream)>>>(d);
     return hipGetLastError() == hipSuccess;
 }
 

@@ -8,6 +8,7 @@
 
 #include <immintrin.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -411,8 +412,17 @@ inline void dot_nt4(const Block* x, int nb, const void* const* act, int nt, floa
     }
 }
 
+#include "kq_lowbit_avx2.inl"
+
+bool lowbit_row_fits(int type, int n, size_t bytes) {
+    if (type != 10 && type != 11) return true;
+    return n % QK_K == 0 && size_t(n/QK_K) <= bytes / (type == 10 ? sizeof(block_q2_K) : sizeof(block_q3_K));
+}
+
 void dot_rows(int type, const uint8_t* row, int n, const void* const* act, int nt, float* res) {
     switch (type) {
+        case 10: kq_lowbit_dot<false>(row, n / QK_K, act, nt, res); break;
+        case 11: kq_lowbit_dot<true>(row, n / QK_K, act, nt, res); break;
         case 12: q4k_dot((const block_q4_K*) row, n / QK_K, act, nt, res); break;
         case 14: q6k_dot((const block_q6_K*) row, n / QK_K, act, nt, res); break;
         case 7: dot_nt4<Q51Dot>((const block_q5_1*) row, n / QK5_1, act, nt, res); break;
@@ -623,7 +633,7 @@ void q4k_dot_2row(const block_q4_K* x0, const block_q4_K* x1, int nb, const void
 
 void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
-    if (!blob || !act || !ff || n <= 0 || nt <= 0 || gu_row == 0) return;
+    if (!blob || !act || !ff || n <= 0 || nt <= 0 || gu_row == 0 || !lowbit_row_fits(type,n,gu_row)) return;
     for (int t = 0; t < nt; ++t) if (!act[t] || !ff[t]) return;
     if (r0 < 0) r0 = 0;
     if (r0 >= r1) return;
@@ -651,7 +661,7 @@ void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 
 void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
-    if (!w || !act || !out || n <= 0 || nt <= 0 || row_bytes == 0) return;
+    if (!w || !act || !out || n <= 0 || nt <= 0 || row_bytes == 0 || !lowbit_row_fits(type,n,row_bytes)) return;
     for (int t = 0; t < nt; ++t) if (!act[t] || !out[t]) return;
     if (r0 < 0) r0 = 0;
     if (r0 >= r1) return;

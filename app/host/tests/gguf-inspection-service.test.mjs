@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { nativeGgufFixture } from './helpers/local-gguf.mjs';
+import { ggufFixture, nativeGgufFixture } from './helpers/local-gguf.mjs';
+import { analyzeGlimmerProfile } from '../server/gguf-native-profile.mjs';
 import { inspectGgufSetAsync,inspectGgufSet } from '../server/local-models.mjs';
 
 test('large cold GGUF scans are asynchronous, coalesced and warm the launcher cache',async t=>{
@@ -30,4 +31,30 @@ test('cancelling one consumer does not poison a coalesced scan',async t=>{
  abort.abort();
  await assert.rejects(cancelled,{name:'AbortError'});
  assert.equal((await survivor).arch,'muse-glimmer');
+});
+
+
+test('local GGUF inspection uses declared wire alignment, not a desktop packing limit',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'gguf-wire-alignment-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ for(const alignment of [24,16384,24576,2**21]){
+   const file=join(dir,`align-${alignment}.gguf`);
+   const opts={arch:'uncatalogued_fixture',extra:[['general.alignment',4,alignment]],paddingAlignment:alignment};
+   ggufFixture(file,opts);
+   const result=await inspectGgufSetAsync(file);
+   assert.equal(result.m['general.alignment'],alignment);
+   assert.equal(result.arch,'uncatalogued_fixture');
+   assert.equal(result.otherWireBytes,64);
+   assert.equal(inspectGgufSet(file).parameters,16);
+   // Non-native alignments remain importable; a native-only probe must not
+   // promise the current Glimmer reader can load them.
+   if(alignment!==16384)assert.match(analyzeGlimmerProfile(result).mismatch,/compatible external engine/);
+   const truncated=join(dir,`truncated-${alignment}.gguf`);
+   ggufFixture(truncated,{...opts,truncate:1});
+   assert.throws(()=>inspectGgufSet(truncated),/incomplete/);
+ }
+ for(const value of [0,7,16385]){
+   const file=join(dir,`invalid-${value}.gguf`);
+   ggufFixture(file,{extra:[['general.alignment',4,value]]});
+   assert.throws(()=>inspectGgufSet(file),/alignment is invalid/);
+ }
 });

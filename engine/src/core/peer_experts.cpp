@@ -1,5 +1,6 @@
 // src/core/peer_experts.cpp - see include/strata/core/peer_experts.hpp.
 #include "strata/core/peer_experts.hpp"
+#include "strata/core/peer_coverage.hpp"
 
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -80,7 +81,7 @@ struct On {
 /// (2x RTX A4000, "PHB" in nvidia-smi topo) `cudaMemcpyPeerAsync` then returned success having moved nothing: the peer's input rows
 /// were zeros and the rows it sent back never arrived, so the first prompt's MoE output was garbage and the logits NaN.  Without
 /// peer access enabled the same copies are right (the driver stages them).  So the pair is asked once, with a small copy each way,
-/// whether the direct path really carries data.  true = both ways exact (or nothing could be tested: the old trust is kept).
+/// whether the direct path really carries data.  true = both directions tested, exact and sufficiently fast.
 /// Returns false when two CUDA GPUs sit behind separate PCIe root ports (PHB / SYS topology) without
 /// NVLink / native P2P atomics. On such boards (e.g. Intel Xeon PHB + ACS, 2x RTX A4000) merely calling
 /// cudaDeviceEnablePeerAccess + cudaMemcpyPeer can fault GPU 1's CUDA context (unspecified launch failure)
@@ -155,11 +156,16 @@ bool p2p_copies_data(int device) {
         const int from = dir == 0 ? 0 : 1, to = 1 - from;
         {
             On on(dev[from]);
-            if (cudaMemcpy(d[from], h.data(), kN * 4, cudaMemcpyHostToDevice) != cudaSuccess) { tested = false; break; }
+            if (cudaMemcpyAsync(d[from], h.data(), kN * 4, cudaMemcpyHostToDevice, st[from]) != cudaSuccess ||
+                cudaStreamSynchronize(st[from]) != cudaSuccess) { tested = false; break; }
         }
         {
             On on(dev[to]);
-            if (cudaMemset(d[to], 0, kN * 4) != cudaSuccess) { tested = false; break; }
+            // Exercise the nonblocking peer path once before measuring it. Clear the
+            // warm-up data on the same stream: a no-op timed copy must still fail.
+            if (cudaMemcpyPeerAsync(d[to], dev[to], d[from], dev[from], kN * 4, st[to]) != cudaSuccess ||
+                cudaMemsetAsync(d[to], 0, kN * 4, st[to]) != cudaSuccess ||
+                cudaStreamSynchronize(st[to]) != cudaSuccess) { tested = false; break; }
             const auto t0 = std::chrono::steady_clock::now();
             if (cudaMemcpyPeerAsync(d[to], dev[to], d[from], dev[from], kN * 4, st[to]) != cudaSuccess ||
                 cudaStreamSynchronize(st[to]) != cudaSuccess) { tested = false; break; }
@@ -239,7 +245,8 @@ void PeerExperts::close() {
 
 bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>>& ranked, const ExpertCache& primary,
                        ExpertSource& src, int64_t n_layers, int64_t n_expert, int reserve_mib, int64_t max_slots,
-                       std::string& err) {
+                       std::string& err, bool* primary_complete) {
+    if (primary_complete) *primary_complete = false;
     close();
     int count = 0;
     if (!ck(cudaGetDeviceCount(&count), "cudaGetDeviceCount", err)) return false;
@@ -259,6 +266,11 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
         (uint64_t) n_layers > (uint64_t) (std::numeric_limits<int32_t>::max)() / (uint64_t) n_expert) {
         err = "peer experts: invalid layer/expert dimensions";
         return false;
+    }
+    if (primary_complete && primary_covers_experts(n_layers, n_expert, primary.slots(),
+            [&](int64_t l, int64_t e) { return primary.slot_of(l, e); })) {
+        *primary_complete = true;
+        return true;
     }
     const auto& lay = strata::kernels::cpu::expert_layout();
     n_layers_ = n_layers;

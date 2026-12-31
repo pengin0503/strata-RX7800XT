@@ -837,7 +837,10 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     const MetaValue* fmt_key = impl_->file->get("strata.ple.format");
     const bool nvfp4x16 = std::strcmp(t->type_name(), "I8") == 0 && fmt_key != nullptr && fmt_key->s == "nvfp4x16";
     const uint64_t want_ne0 = nvfp4x16 ? (uint64_t) PLE_ROW_BYTES_NVFP4 : (uint64_t) PLE_HEAD_DIM;
-    if (t->shape.size() != 2 || t->shape[0] != want_ne0) {
+    // Exporters may pad a matrix to GGUF rank three or four. Singleton outer
+    // axes add no planes: the existing stride, byte bounds and row IDs are exact.
+    if (t->shape.size() < 2 || t->shape[0] != want_ne0 ||
+        !std::all_of(t->shape.begin() + 2, t->shape.end(), [](uint64_t d) { return d == 1; })) {
         err = "per_layer_token_embd.weight has an unexpected shape in " + gguf_path + ": expected ["
               + std::to_string(want_ne0) + ", rows]";
         close();

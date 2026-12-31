@@ -549,7 +549,7 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
   // --------------------------------------------------------------------------
   // Query up to `prompt_len - 1` tokens so at least the final prompt token is
   // forwarded to produce exact next-token logits.
-  if (cfg.enable_prefix_cache && prefix_cache_ != nullptr && prefix_cache_->is_valid() &&
+  if (cfg.enable_prefix_cache && backend_.restore_prefix && prefix_cache_ != nullptr && prefix_cache_->is_valid() &&
       prompt_len > 1U) {
     const uint32_t lookup_len = prompt_len - 1U;
     if (lookup_len >= prefix_cache_->config().page_size_tokens) {
@@ -557,7 +557,7 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
           prompt_tokens.begin(), prompt_tokens.begin() + static_cast<std::ptrdiff_t>(lookup_len));
       auto [match, lease] = prefix_cache_->acquire_prefix(lookup_tokens);
       if (match.hit && match.matched_tokens > 0U) {
-        if (backend_.restore_prefix && !backend_.restore_prefix(match)) {
+        if (!backend_.restore_prefix(match)) {
           return fail("Backend restore_prefix failed on coupled prefix-cache hit.");
         }
         if (!session.checkpoint().advance_commit(match.matched_tokens)) {
@@ -628,7 +628,7 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
   // --------------------------------------------------------------------------
   // Phase 2: Chunked Prefill of Uncached Prompt Tokens + Prefix Cache Commit
   // --------------------------------------------------------------------------
-  const bool should_cache_prefix = cfg.enable_prefix_cache && cfg.cache_prompt_prefix &&
+  const bool should_cache_prefix = cfg.enable_prefix_cache && cfg.cache_prompt_prefix && backend_.save_prefix &&
                                    prefix_cache_ != nullptr && prefix_cache_->is_valid();
   const uint32_t cache_page_size =
       should_cache_prefix ? prefix_cache_->config().page_size_tokens : 0U;
@@ -643,20 +643,17 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
   uint32_t pos = result.cached_prefix_tokens;
 
   while (pos < prompt_len) {
-    uint32_t chunk_end = std::min<uint32_t>(pos + cfg.prefill_chunk_size, prompt_len);
+    uint32_t chunk_end = pos + std::min(cfg.prefill_chunk_size, prompt_len - pos);
 
     // Align chunk end to the next prefix-cache snapshot boundary so backend state
     // matches the exact 64-token page boundary when snapshotting.
     if (should_cache_prefix && cache_page_size > 0U && pos < aligned_prompt_len) {
-      const uint32_t first_page = (pos / cache_page_size) + 1U;
-      const uint32_t total_aligned_pages = aligned_prompt_len / cache_page_size;
-      uint32_t next_snap_pos = aligned_prompt_len;
-      for (uint32_t p = first_page; p <= total_aligned_pages; ++p) {
-        if ((p % cache_stride == 0U) || (p == total_aligned_pages)) {
-          next_snap_pos = p * cache_page_size;
-          break;
-        }
-      }
+      // v0.2.48 NCX: split only for materialized checkpoints. Compute the
+      // next saving boundary directly instead of scanning every future page.
+      const uint32_t page = pos / cache_page_size;
+      const uint32_t total_pages = aligned_prompt_len / cache_page_size;
+      const uint32_t advance = std::min(cache_stride - page % cache_stride, total_pages - page);
+      const uint32_t next_snap_pos = (page + advance) * cache_page_size;
       chunk_end = std::min<uint32_t>(chunk_end, next_snap_pos);
     }
 

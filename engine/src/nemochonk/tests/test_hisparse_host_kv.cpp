@@ -471,6 +471,33 @@ void test_kv_resident_and_grow_plan() {
     const HiSparseGatherPlan plan = attend_paged_hisparse(pool, rows, false);
     assert(plan.valid && plan.total_selected_rows == 48U);
   }
+  // On checkpoint restore retain only whole growth slabs needed by live
+  // rows or the incoming prompt. An ordinary MTP rewind does not churn slabs.
+  for (bool materialize : {false, true}) {
+    HiSparsePoolConfig cfg = base; cfg.kv_grow = true;
+    cfg.allocate_backing_storage = materialize;
+    HiSparseHostKvPool pool(cfg);
+    const size_t rb = static_cast<size_t>(pool.row_bytes_all_layers());
+    std::vector<uint8_t> row(rb, 91U);
+    for (unsigned i=0; i<55; ++i) assert(pool.append_token_row(row));
+    assert(pool.gpu_hot_cache_bytes() == 64U * rb);
+    const auto* first = pool.read_gpu_hot_slot(0).data();
+    assert(pool.rewind_to(24)); // speculative rejection: no premature trim
+    assert(pool.gpu_hot_cache_bytes() == 64U * rb);
+    assert(pool.rewind_to(24,48)); // new prompt will need the 64-slot slab
+    assert(pool.gpu_hot_cache_bytes() == 64U * rb);
+    assert(pool.rewind_to(24,24)); // tail now unneeded; preserve accepted slots
+    assert(pool.gpu_hot_cache_bytes() == 32U * rb);
+    for (unsigned i=0; i<24; ++i) assert(pool.is_token_in_gpu_hot(i));
+    assert(pool.read_gpu_hot_slot(0).data() == first);
+    // No truncated indices left in the free list, even after regrowth.
+    for (unsigned i=24; i<46; ++i) assert(pool.append_token_row(row));
+    for (unsigned i=0; i<46; ++i) assert(pool.is_token_in_gpu_hot(i));
+    assert(pool.gpu_hot_cache_bytes() == 64U * rb);
+    assert(pool.rewind_to(0,0));
+    assert(pool.gpu_hot_cache_bytes() == 16U * rb);
+    assert(pool.allocated_host_pages() == 0U);
+  }
   {
     HiSparsePoolConfig cfg = base;
     cfg.kv_grow = false;

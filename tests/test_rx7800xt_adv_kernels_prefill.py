@@ -84,7 +84,16 @@ class TestTrack02AdversarialKernelsPrefill(unittest.TestCase):
         self.assertRegex(pair, r"if constexpr \(Group == 8\) \{[^}]+n_q >= 256;\s*if \(use_pair\)")
         self.assertIn("prompt_attn_wmma_pair_kernel<Group,", pair)
         q4 = pa.split("bool launch_wmma_q4(", 1)[1]
-        self.assertRegex(q4, r"if constexpr \(Group != 8\) \{\s*return false;")
+        # The board-qualified Q4 path now accepts Group 1..16: only the
+        # smaller groups issue a pair, larger groups issue a single query.
+        # Retain a compile-time fallback outside the actual layout contract.
+        self.assertRegex(q4, r"if constexpr \(Group < 1 \|\| Group > 16\) \{\s*return false;")
+        self.assertIn("constexpr bool kPair = (Group <= 8);", q4)
+        self.assertIn("kPair ? ((nb + 1) / 2) : nb", q4)
+        q4_kernel = pa.split("prompt_attn_wmma_pair_q4_kernel(", 1)[1]
+        self.assertIn("static_assert(Group >= 1 && Group <= 16", q4_kernel)
+        self.assertIn("const int qi0 = kPair ? (2 * (int) blockIdx.x) : (int) blockIdx.x;", q4_kernel)
+        self.assertRegex(q4_kernel, r"const int qi0 =[^;]+;\s*if \(qi0 >= n_q\) return;")
 
         # Pair kernel guards qi0 >= n_q
         self.assertRegex(

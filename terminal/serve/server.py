@@ -3831,6 +3831,7 @@ class Vision:
     lines and writes each image's embeddings; results are cached by the image's hash, so a conversation that
     sends the same picture again (every turn, with most clients) encodes it once."""
 
+    cache_limit = 64    # configurable retained entries; paths held by an active request survive until copied
     cache_batches = 0   # requests inside batch(): their encoded files stay until they copied them
 
     @staticmethod
@@ -3872,6 +3873,11 @@ class Vision:
         self.stopped = True
         self.lock = threading.RLock()
         self.cache: dict[str, tuple[Path, int]] = {}
+        try:
+            self.cache_limit = max(1, int(cfg.get("cache_images", self.cache_limit)))
+        except (TypeError, ValueError, OverflowError):
+            self.cache_limit = 64
+
         # opt-in (the vision section's "elastic": true, with the config's "vram_elastic"): the encoder starts with the
         # first picture and stops after elastic_idle_s without one; while it runs, the engine's expert cache keeps
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
@@ -4309,7 +4315,9 @@ class Vision:
     def _probe_cached(self, sources, strict, collect, cancel=None):
         try:
             with self.lock:
-                self._ensure_dir()
+                # A read-only probe must not hide a deleted cwd from the next encode/restart.
+                if not self.dir.is_dir():
+                    self.cache.clear()
                 ready = True
                 seen = {}
                 keys = [] if collect else None
@@ -4707,8 +4715,8 @@ class Vision:
         return out.getvalue()
 
     def _trim_cache(self):
-        """The caller holds self.lock; keep at most 64 images once no batch still needs their paths."""
-        while len(self.cache) > 64:
+        """The caller holds self.lock; keep the configured number of images once no batch still needs their paths."""
+        while len(self.cache) > self.cache_limit:
             old = next(iter(self.cache))
             self.cache.pop(old)[0].unlink(missing_ok=True)
 
@@ -4805,7 +4813,7 @@ class Vision:
                 # legacy callers may pass strings or a list of paths.
                 held = keep if isinstance(keep, _EmbeddingPaths) else {Path(p) for p in keep}
                 for old in list(self.cache):                           # oldest first, but never one still in use
-                    if len(self.cache) <= 64:
+                    if len(self.cache) <= self.cache_limit:
                         break
                     if self.cache[old][0] != out and self.cache[old][0] not in held:
                         self.cache.pop(old)[0].unlink(missing_ok=True)
@@ -8381,7 +8389,7 @@ class Service:
                             raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                         turn.callback(self.fifo.release)
                     else:
-                        yield "ping", None
+                        yield "ping", "queued"
             with turn:
                 try:
                     with self.status_lock:
@@ -9262,7 +9270,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                 while worker.is_alive():
                     worker.join(1.0)
                     if worker.is_alive():
-                        yield "ping", None
+                        yield "ping", "tool"
             except GeneratorExit:
                 cancel.set()                             # the client is gone: stop the tool too
                 raise
@@ -9398,7 +9406,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         if kind == "ping":
             # a PP line: the prompt is being read and there is nothing to say yet.  It used to be only the SSE comment;
             # now it carries the progress when the client asked, and stays the comment when there is nothing to report.
-            pp = prompt_progress(svc) if want_progress else None
+            pp = prompt_progress(svc) if want_progress and x is None else None
             if pp is not None:
                 if not opened:
                     opened = True
@@ -9548,8 +9556,66 @@ _ANTHROPIC_EVENT_KIND = {"reasoning": "thinking", "content": "text", "tool_call"
 _ANTHROPIC_STOP_REASON = {"stop": "end_turn", "length": "max_tokens", "cancel": "end_turn"}
 
 
+def anthropic_output_format(req: dict):
+    """The schema'd output an Anthropic request asks for, in the shape prepare_format reads."""
+    oc = req.get("output_config")
+    if oc is None:
+        return req.get("response_format")
+    if not isinstance(oc, dict):
+        raise ValueError("output_config must be an object")
+    fmt = oc.get("format")
+    if fmt is None:
+        return None
+    if not isinstance(fmt, dict):
+        raise ValueError("output_config.format must be an object")
+    kind = fmt.get("type")
+    if kind == "json_schema":
+        return {"type": "json_schema", "json_schema": {"name": "output", "schema": fmt.get("schema")}}
+    if kind in ("text", None):
+        return None
+    raise ValueError("output_config.format.type must be text or json_schema")
+
+
+def _anthropic_structured_run(items, validator):
+    """Keepalives and pre-answer reasoning are live. Hold answer/tool blocks until we
+    know if this is a validated final answer or a tool turn; preserve tool block order."""
+    pending = []
+    started, completed = set(), set()
+    for kind, x in items:
+        if kind == "event":
+            if not pending and x.kind == "reasoning":
+                yield kind, x
+                continue
+            pending.append(x)
+            if x.kind == "tool_start":
+                started.add(x.call.id)
+            elif x.kind == "tool_call":
+                completed.add(x.call.id)
+        elif kind == "done":
+            if started - completed:
+                raise StructuredOutputError("the tool call ended before its arguments were complete")
+            if not (completed and x.get("finish") == "stop" and x.get("stop_sequence") is None):
+                canonical = validated_json("".join(e.text for e in pending if e.kind == "content"),
+                                           validator, x["finish"])
+                inserted = False
+                for e in pending:
+                    if e.kind == "content":
+                        if not inserted:
+                            yield "event", Event("content", canonical)
+                            inserted = True
+                    elif e.kind == "reasoning":
+                        yield "event", e
+            else:
+                for e in pending:
+                    yield "event", e
+            yield kind, x
+            return
+        else:
+            yield kind, x
+
+
 def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, deferred=False, *,
-                     final_only=False):
+                     final_only=False, validator=None):
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
         "id": mid, "type": "message", "role": "assistant", "model": svc.model_for(req), "content": [],
@@ -9565,7 +9631,11 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came (#211)
     run = svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True, deferred=deferred)
     answered_done = False
-    for kind, x in _final_reply_runs(run) if final_only else run:
+    if final_only:
+        run = _final_reply_runs(run)
+    if validator is not None:
+        run = _anthropic_structured_run(run, validator)
+    for kind, x in run:
         if kind == "ping":
             yield None
             continue
@@ -11724,19 +11794,26 @@ def make_handler(svc: Service):
         def _count_tokens(self, req):
             """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would
             read for the same request, rendered and tokenized - the model does not run."""
+            fmt = anthropic_output_format(req)
             req = svc.with_shared(req, "anthropic")
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, qwen4_effort=svc.qwen4_effort)
+            if fmt is not None:
+                callable_tools, _ = anthropic_tools(req)
+                messages, _ = prepare_format(fmt, messages, with_tools=bool(callable_tools)
+                                             and tool_choice_of(req.get("tool_choice"))[0] != "none")
             stop_strings(req)                                 # the same 400 as the request itself would get
             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
             self._json(200, {"input_tokens": svc.count_prompt_tokens(messages, tools, kw)})
 
         def _anthropic(self, req):
+            fmt = anthropic_output_format(req)
             req = svc.with_shared(req, "anthropic")
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, qwen4_effort=svc.qwen4_effort)
             self._no_local_images(messages)
             callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
                 callable_tools, deferred = None, False
+            messages, validator = prepare_format(fmt, messages, with_tools=bool(callable_tools))
             force = svc.force_text(forced_call(req.get("tool_choice"), tools, callable_tools))   # "any" / {"type": "tool", "name": N}
             req_max = max_new = token_limit(req.get("max_tokens"), "max_tokens") or 0   # 0/-1: the rest of the context
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
@@ -11768,7 +11845,8 @@ def make_handler(svc: Service):
                     raise ValueError(e.anthropic_text()) from None
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force,
-                                      deferred=deferred, final_only=not req.get("stream") and self.record is None)
+                                      deferred=deferred, final_only=not req.get("stream") and self.record is None,
+                                      validator=validator)
             events = self._capture(events, "anthropic")
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(events))
@@ -11790,6 +11868,8 @@ def make_handler(svc: Service):
                 self._anthropic_failed(died_note(e), "api_error")
             except EngineNonFinite as e:                     # #879, twice: not the request's fault
                 self._anthropic_failed(str(e), "api_error")
+            except StructuredOutputError as e:
+                self._anthropic_failed(str(e), "structured_output_failed")
             except QueueWaitExpired as e:
                 self._anthropic_failed(str(e), "rate_limit_error", code="queue_wait_timeout")
             except ValueError as e:                          # the engine's ERR after the stream started
@@ -12747,6 +12827,15 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         print("[strata] an API key was given but it is empty: set a key, or leave it out", file=sys.stderr)
         return 2
     raw_key = a.api_key or cfg.get("api_key", "")
+    if not raw_key and "api_key_env" in cfg and not a.no_api_key:
+        # A saved config may refer to a secret without persisting its value.
+        name = cfg["api_key_env"]
+        if not isinstance(name, str) or not name.strip() or "\0" in name or "=" in name:
+            ap.error("api_key_env must name an environment variable")
+        raw_key = os.environ.get(name.strip(), "")
+        if not raw_key.strip() or explicit_no_key(raw_key):
+            ap.error("api_key_env did not supply a key; refusing to start without authentication")
+
     no_key_chosen = bool(getattr(a, "no_api_key", False)) or explicit_no_key(raw_key)
     if explicit_no_key(raw_key):
         raw_key = ""

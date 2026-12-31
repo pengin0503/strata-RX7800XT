@@ -53,3 +53,8 @@ test('the Diagnostics card lists openFailures, not every failed job', () => {
   assert.match(card, /openFailures\(jobs\)\.map\(j => <ErrorNotice key=\{j\.id\} message=\{jobErrorText\(j, jobs\)\} detail=\{j\.details\}/);
   assert.doesNotMatch(src, /jobs\.filter\(j => j\.state === 'error'\)\.slice\(-3\)/);
 });
+
+test('dismissing a diagnostic only hides that one failure', () => {
+  const a = job('install','error',{model:'local-A',dismissed:true}), b=job('install','error',{model:'local-B'});
+  assert.deepEqual(ids([a,b]),[b.id]); assert.equal(a.state,'error');
+});

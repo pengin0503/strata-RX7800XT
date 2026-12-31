@@ -28,6 +28,19 @@ bool expect(bool cond, const char* msg) {
     return true;
 }
 
+bool test_mapped_byte_spans() {
+    using strata::core::vmm_detail::covers_bytes;
+    const std::vector<strata::core::VmmChunk> handles{1, 2, 0, 3};
+    return expect(covers_bytes(handles, 6, 1, 11), "span can end exactly at a loan boundary") &&
+           expect(!covers_bytes(handles, 6, 1, 12), "unmapped tail chunk") &&
+           expect(!covers_bytes(handles, 6, 3, 16), "unmapped interior chunk") &&
+           expect(covers_bytes(handles, 6, 18, 6), "mapped tail after a hole") &&
+           expect(!covers_bytes(handles, 6, 18, 7), "past reservation") &&
+           expect(!covers_bytes(handles, 6, UINT64_MAX, 2), "byte-end overflow") &&
+           expect(!covers_bytes(handles, 0, 0, 1), "uninitialized reservation") &&
+           expect(!covers_bytes(handles, 6, 0, 0), "empty slot is not writable");
+}
+
 bool test_granularity_and_chunk_alignment() {
     using namespace strata::core::vmm_detail;
 
@@ -285,6 +298,7 @@ bool test_static_hygiene() {
 }  // namespace
 
 int main() {
+    if (!test_mapped_byte_spans()) return 1;
     if (!test_granularity_and_chunk_alignment()) return 1;
     if (!test_clamp_and_coalesced_runs()) return 1;
     if (!test_access_bitset_dedup_and_boundaries()) return 1;

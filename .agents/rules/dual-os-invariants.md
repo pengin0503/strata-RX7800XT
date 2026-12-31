@@ -42,3 +42,5 @@ description: Pure Ubuntu 24.04.5 LTS + RX 7800 XT (gfx1101, 16 GB) + RTX 3060 (s
   - Primary branch: `rx7800xt-opt`. No GitHub Releases or git tags.
   - **Engine scope**: Zero protected or frozen source paths. Rewrite, replace, or delete any engine path directly for maximum RX 7800 XT (`gfx1101`) + RTX 3060 (`sm_86`) 2-GPU performance.
   - **Protected history**: Never delete `docs/bench-results/`, `docs/history/`, `docs/research/`, or `PROGRESS.md`.
+
+- **Admission discipline:** follow [AGENTS.md — Model openness and meaningful validation](../../AGENTS.md#model-openness-and-meaningful-validation-owner-2026-12-31). A target-specific fast path may decline incompatible geometry; it must not deny valid models just because their names, labels or catalog entries are unfamiliar. The zero-spill invariant concerns actual execution, not configured-but-unused swap.

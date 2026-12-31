@@ -563,8 +563,20 @@ private:
         uint64_t align = 32;
         if (auto it = h.meta.find("general.alignment"); it != h.meta.end()) {
             const MetaValue* a = &it->second;
-            if (!meta_is_int_type(a->type) || !a->u || (a->u & (a->u - 1)) != 0 || a->u > (1ULL << 30))
-                throw std::runtime_error("GGUF: invalid general.alignment");
+            if (!meta_is_int_type(a->type))
+                throw std::runtime_error("GGUF: general.alignment is not an integer");
+            const bool signed_type = a->type == MetaType::I8 || a->type == MetaType::I16 ||
+                                     a->type == MetaType::I32 || a->type == MetaType::I64;
+            if (signed_type && static_cast<int64_t>(a->u) < 0)
+                throw std::runtime_error("GGUF: invalid general.alignment " +
+                                         std::to_string(static_cast<int64_t>(a->u)));
+            // The wire specifies a positive uint32 multiple of eight. Keep the
+            // old 1/2/4-byte inspection compatibility, but don't artificially
+            // cap a valid alignment or use power-of-two rounding for other values.
+            const bool legacy_small = a->u == 1 || a->u == 2 || a->u == 4;
+            if (!a->u || a->u > UINT32_MAX || (!legacy_small && a->u % 8 != 0))
+                throw std::runtime_error("GGUF: invalid general.alignment " + std::to_string(a->u) +
+                                         " (expected a positive uint32 multiple of 8)");
             align = a->u;
         }
         h.alignment = align;

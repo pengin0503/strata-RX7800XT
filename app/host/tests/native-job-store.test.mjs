@@ -118,3 +118,15 @@ test('a job list JSON cannot hold is reported, the last good file stays, and sav
   assert.deepEqual(JSON.parse(fs.readFileSync(f.path)),[{id:'four',state:'done'}],'the next good list is saved');
   f.store.close();
 });
+
+test('dismissed history persists without erasing the error or touching other jobs', async () => {
+  const directory=fs.mkdtempSync(join(root,'dismiss-'));
+  const path=join(directory,'native-jobs.json');
+  fs.writeFileSync(path,JSON.stringify([{id:'e1',state:'error',error:'missing pack'},{id:'e2',state:'error'}]));
+  const first=createNativeControl({directory,defaultRepo:directory});
+  try { first.dismissJob('e1'); first.dismissJob('e1'); assert.throws(()=>first.dismissJob('not-here'),/no longer listed/); }
+  finally { await first.close(); }
+  const second=createNativeControl({directory,defaultRepo:directory});
+  try { const [a,b]=second.state().jobs; assert.equal(a.error,'missing pack'); assert.equal(a.dismissed,true); assert.equal(b.dismissed,undefined); }
+  finally { await second.close(); }
+});

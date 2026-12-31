@@ -43,9 +43,11 @@ public:
 
     /// Opens the tier on `device`: fills it with the first pairs of `ranked` that `primary` does not hold, as many
     /// as fit in the card's free memory minus `reserve_mib` (`max_slots` > 0 caps the count).
+    /// If primary_complete is provided, a fully resident primary needs no peer tier:
+    /// returns true with *primary_complete=true and valid()==false.
     bool open(int device, const std::vector<std::pair<int32_t, int32_t>>& ranked, const ExpertCache& primary,
               ExpertSource& src, int64_t n_layers, int64_t n_expert, int reserve_mib, int64_t max_slots,
-              std::string& err);
+              std::string& err, bool* primary_complete = nullptr);
     void close();
     bool valid() const { return device_ >= 0; }
     int device() const { return device_; }

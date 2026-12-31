@@ -91,7 +91,7 @@ GGUF_LIMITS = {
     "MAX_ARRAY_ITEMS": 2_000_000,
     "MAX_TENSORS": 2_000_000,
     "MAX_TENSOR_DIMS": 8,
-    "MAX_ALIGNMENT": 4096,
+    "MAX_ALIGNMENT": 2**32 - 1,  # wire field is uint32; physical bounds guard tensor payloads
 }
 WIRE_GEOMETRY_BY_ID = {i:(name,*BLOCK_GEOMETRY[name]) for i,name in GGML_TYPES.items() if name in BLOCK_GEOMETRY}
 
@@ -141,17 +141,31 @@ _META_FMT = {"u8": "B", "i8": "b", "u16": "H", "i16": "h", "u32": "I", "i32": "i
 
 
 class GGUFFile:
-    def __init__(self, path: pathlib.Path, *, keep_metadata: Callable[[str], bool] | None = None):
+    def __init__(self, path: pathlib.Path | None = None, *, reader=None, size: int | None = None,
+                 label: str = "source", keep_metadata: Callable[[str], bool] | None = None):
         """Load the tensor directory and, by default, all metadata.
 
         A projection checks the format and bounds of omitted metadata without
         decoding or allocating its values. Alignment is always retained.
         """
-        self.path = pathlib.Path(path)
+        if (reader is None) == (path is None):
+            raise ValueError("provide a local GGUF path or a sequential reader, not both")
+        self.path = pathlib.Path(path) if path is not None else None
+        self._streaming = reader is not None
         self.metadata: dict[str, Any] = {}
         self.tensors: list[TensorInfo] = []
         self.version = 0
         self.alignment = 32
+        if self._streaming:
+            if type(size) is not int or size < 0:
+                raise ValueError("a GGUF stream needs the nonnegative size of the whole source")
+            self._size, self._pos = size, 0
+            try:
+                self._parse(reader, keep_metadata)
+            except (ValueError, EOFError) as e:
+                raise ValueError(f"{label}: {e}") from None
+            self.data_start = self._data_start
+            return
         try:
             with open_regular(self.path) as fh:
                 opened = os.fstat(fh.fileno())
@@ -201,6 +215,15 @@ class GGUFFile:
         if n < 0 or n > left:
             raise ValueError(f"header ends early or exceeds bound: {n:,} bytes needed at offset {self._pos:,}, {left:,} left")
         raw = fh.read(n)
+        if getattr(self, "_streaming", False) and 0 < len(raw) < n:
+            # A sequential/ranged source can return partial chunks, unlike a regular file.
+            buf = bytearray(raw)
+            while len(buf) < n:
+                part = fh.read(n - len(buf))
+                if not part:
+                    break
+                buf.extend(part)
+            raw = bytes(buf)
         self._pos += len(raw)
         if len(raw) != n:
             raise ValueError(f"header ends early at offset {self._pos:,}")
@@ -217,7 +240,12 @@ class GGUFFile:
 
     def _skip(self, fh, n: int) -> None:
         self._count(fh, n, 1, "bytes of omitted metadata")
-        if n:
+        if getattr(self, "_streaming", False):
+            while n:
+                chunk = min(n, 65536)
+                self._read(fh, chunk)
+                n -= chunk
+        elif n:
             fh.seek(n, os.SEEK_CUR)
             self._pos += n
 
@@ -255,7 +283,7 @@ class GGUFFile:
         align = self.metadata.get("general.alignment")
         if align is not None:
             if type(align) is not int or not 8 <= align <= GGUF_LIMITS["MAX_ALIGNMENT"] or align % 8:
-                raise ValueError("general.alignment must be a bounded positive multiple of 8")
+                raise ValueError("general.alignment must be a positive uint32 multiple of 8")
             self.alignment = align
         pos = self._pos
         self._data_start = (pos + self.alignment - 1) // self.alignment * self.alignment
@@ -338,6 +366,8 @@ class GGUFFile:
 
     def current_size(self) -> int:
         """Bind the post-inspection pathname to the opened descriptor."""
+        if self.path is None:
+            raise ValueError("a GGUF stream is not a verified local file")
         s = self.path.stat()
         if self._stamp(s) != self._source_stamp:
             raise ValueError("GGUF changed after metadata inspection")

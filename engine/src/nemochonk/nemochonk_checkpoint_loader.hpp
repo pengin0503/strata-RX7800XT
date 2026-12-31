@@ -1062,7 +1062,8 @@ inline bool parse_safetensors_index_json(std::string_view json_text,
   SafetensorsIndexMetadata staged;
   if (const auto* meta = root.find("metadata")) {
     if (meta->kind != detail::JsonValue::Kind::Object) {
-      if (err) *err="safetensors index metadata must be an object"; return false;
+      if (err) *err = "safetensors index metadata must be an object";
+      return false;
     }
     if (const auto* ts=meta->find("total_size")) {
       const bool ok=ts->kind==detail::JsonValue::Kind::Number
@@ -1158,7 +1159,8 @@ inline bool parse_safetensors_file_header(const std::string& path,
   for (const auto& [name, val] : root.obj_val) {
     if (name == "__metadata__") {
       if (val.kind != detail::JsonValue::Kind::Object) {
-        if (err) *err="invalid safetensors metadata";return false;
+        if (err) *err = "invalid safetensors metadata";
+        return false;
       }
       continue;
     }

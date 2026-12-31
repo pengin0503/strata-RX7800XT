@@ -97,3 +97,10 @@ test('an app update that was found and then fails to install is still a real fai
     assert.equal(job.state, 'error');
   } finally { await f.native.close(); f.cleanup(); }
 });
+
+test('first-time shape installation reports the installed engine instead of already up to date',async()=>{
+  const note='Installed the requested engine.';
+  const f=fixture({results:[{component:'strata-future-engine',shape:'future_engine',status:'installed',note}]});
+  try { await f.native.refresh(true); const result=await finish(f.native,f.native.operation('update-engine',{}).id); assert.equal(result.state,'done',result.error); assert.equal(result.summary,note); }
+  finally {await f.native.close();f.cleanup();}
+});

@@ -46,6 +46,11 @@ def _credential(source_bytes: bytes) -> str | None:
     if not isinstance(cfg, dict):
         raise ValueError("run config must be an object")
     raw = os.environ.get("STRATA_API_KEY") or cfg.get("api_key", "")
+    if not raw and isinstance(cfg.get("api_key_env"), str) and cfg["api_key_env"].strip():
+        env_name = cfg["api_key_env"].strip()
+        raw = os.environ.get(env_name, "")
+        if not raw.strip() or raw.strip().lower() == "none":
+            raise ValueError(f"api_key_env {env_name!r} is empty or not set")
     if str(raw).strip().lower() == "none":               # "api_key": "none" = served without a key on purpose
         return None
     keys = key_list(api_key_of(raw))

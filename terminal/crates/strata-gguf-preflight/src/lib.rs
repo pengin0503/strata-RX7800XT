@@ -15,7 +15,7 @@ pub const MAX_STRING_BYTES: u64 = 8_388_608;
 pub const MAX_ARRAY_ITEMS: u64 = 2_000_000;
 pub const MAX_TENSORS: u64 = 2_000_000;
 pub const MAX_TENSOR_DIMS: u64 = 8;
-pub const MAX_ALIGNMENT: u64 = 4_096;
+pub const MAX_ALIGNMENT: u64 = 4_294_967_295;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreflightError {
@@ -627,7 +627,10 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
     }
     if tensors == 1 && !unknown_geometry {
         let end = data_start.saturating_add(required_payload_bytes);
-        if file_size.saturating_sub(end) >= 64 {
+        // A writer may pad its final tensor to general.alignment. Large
+        // valid alignments can explain more than the historical 64 bytes.
+        let canonical_end = end.checked_add(alignment - 1).map(|v| (v / alignment) * alignment);
+        if file_size.saturating_sub(end) >= 64 && canonical_end != Some(file_size) {
             return Err(PreflightError::new(
                 "single-tensor GGUF shard has unexplained trailing bytes",
             ));
@@ -806,6 +809,39 @@ mod tests {
         let mut dup=b"GGUF".to_vec();dup.extend_from_slice(&3u32.to_le_bytes());dup.extend_from_slice(&0u64.to_le_bytes());dup.extend_from_slice(&2u64.to_le_bytes());
         for _ in 0..2 {push_str(&mut dup,"ignored");dup.extend_from_slice(&4u32.to_le_bytes());dup.extend_from_slice(&0u32.to_le_bytes());}
         fs::write(&p,&dup).unwrap();assert!(inspect_metadata(&p).unwrap_err().message.contains("duplicated"));
+        let _=fs::remove_file(&p);
+    }
+
+    #[test]
+    fn large_alignment_with_canonical_payload_padding() {
+        let p=temp_path("alignment16k");
+        for alignment in [16_384u32, 24_576u32] {
+            let mut data=b"GGUF".to_vec();
+            data.extend_from_slice(&3u32.to_le_bytes());
+            data.extend_from_slice(&1u64.to_le_bytes());
+            data.extend_from_slice(&1u64.to_le_bytes());
+            push_str(&mut data,"general.alignment");
+            data.extend_from_slice(&4u32.to_le_bytes());
+            data.extend_from_slice(&alignment.to_le_bytes());
+            push_str(&mut data,"new_model.weight");
+            data.extend_from_slice(&1u32.to_le_bytes());
+            data.extend_from_slice(&4u64.to_le_bytes());
+            data.extend_from_slice(&0u32.to_le_bytes());
+            data.extend_from_slice(&0u64.to_le_bytes());
+            let data_start=data.len().div_ceil(alignment as usize)*alignment as usize;
+            data.resize(data_start+16,0);
+            fs::write(&p,&data).unwrap();
+            assert_eq!(inspect_metadata(&p).unwrap().payload_bytes_required,16);
+            data.resize(data_start+alignment as usize,0);
+            fs::write(&p,&data).unwrap();
+            assert_eq!(inspect_metadata(&p).unwrap().payload_bytes_required,16);
+            data.push(0);
+            fs::write(&p,&data).unwrap();
+            assert!(inspect_metadata(&p).unwrap_err().message.contains("unexplained trailing bytes"));
+            data.truncate(data_start+15);
+            fs::write(&p,&data).unwrap();
+            assert!(inspect_metadata(&p).unwrap_err().message.contains("shorter"));
+        }
         let _=fs::remove_file(&p);
     }
 

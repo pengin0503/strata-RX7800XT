@@ -3,6 +3,9 @@
 // Synthetic packed blocks only: no GPU, model download or private fixtures.
 #include "ggml.h"
 #include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/kernels/cpu/kq_avx2.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/cpu/pool_quant.hpp"
 #include "strata/kernels/cpu/tq_cpu.hpp"
 #include <cmath>
 #include <cstdio>
@@ -20,6 +23,47 @@ bool equal(const std::vector<float> &actual, const std::vector<float> &expected)
         ++checked;
         if (!std::isfinite(actual[i]) || std::memcmp(&actual[i], &expected[i], sizeof(float)))
             return false;
+    }
+    return true;
+}
+
+// Invoke the candidate directly (not just through a selector that might fall back).
+// Check partial output ranges, row padding, multi-block scales and NT tails.
+bool check_lowbit_rows(int ty) {
+    if (!cpu::cpu_avx2_ok() || !cpu::pq::flavour_avx2()) return true;
+    constexpr int rows=11, tokens=10;
+    std::mt19937 rng(4121+ty);
+    for (const int n : {256,512,2048}) {
+        const auto dot=cpu::pq::traits(ty);
+        if (!dot.has_dot()) return false;
+        const auto quant=cpu::pq::traits(dot.vec_dot_type);
+        if (!quant.has_from_float()) return false;
+        const size_t block=ty==10 ? 84 : 110, stride=block*size_t(n/256)+4;
+        std::vector<uint8_t> w(stride*rows);
+        for (auto& b : w) b=static_cast<uint8_t>(rng());
+        for (int r=0;r<rows;++r) for (int i=0;i<n/256;++i) {
+            const size_t off=r*stride+i*block+(ty==10?80:108);
+            for (int j=0;j<(ty==10?2:1);++j) {
+                const uint16_t h=static_cast<uint16_t>((rng() & 0x83ffu) | ((8+(rng()%12)) << 10));
+                std::memcpy(w.data()+off+2*j,&h,sizeof h);
+            }
+        }
+        std::vector<float> h(n);
+        std::vector<std::vector<uint8_t>> a(tokens,std::vector<uint8_t>(cpu::pq::row_size_of(dot.vec_dot_type,n)));
+        std::vector<std::vector<float>> got(tokens,std::vector<float>(rows)), ref=got;
+        const void* ap[tokens]; float* out[tokens];
+        for (int t=0;t<tokens;++t) {
+            for (float& x:h) x=(static_cast<int>(rng()%5001)-2500)/127.f;
+            quant.from_float(h.data(),a[t].data(),n); ap[t]=a[t].data(); out[t]=got[t].data();
+            for (int r=1;r<rows-1;++r) dot.dot(n,&ref[t][r],w.data()+r*stride,ap[t]);
+        }
+        for (int nt=1;nt<=tokens;++nt) {
+            cpu::kq256_rows(ty,w.data(),stride,n,ap,nt,out,1,rows-1);
+            for (int t=0;t<nt;++t) if (!equal(got[t],ref[t])) {
+                std::fprintf(stderr,"low-bit row mismatch: type=%d n=%d nt=%d t=%d\n",ty,n,nt,t);
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -50,7 +94,12 @@ bool check_format(int gu, int down, int ff, bool folded = false, int hidden = 51
         const size_t block = cpu::tq_supported(type) ? cpu::tq_block_bytes(type) : ggml_type_size(static_cast<ggml_type>(type));
         for (size_t at = first; at < last; at += block) {
             if (type == cpu::kNvfp4Type) std::memset(blob.data() + at, 0x28, 4); // finite UE4M3 sub-block scales
-            else if (type == 29) { // IQ1_M packs d16 in top nibbles of scales[0..3] at +48
+            else if (type == 10) {
+                std::memcpy(blob.data()+at+80, &scale, 2);
+                std::memcpy(blob.data()+at+82, &scale, 2);
+            } else if (type == 11) {
+                std::memcpy(blob.data()+at+108, &scale, 2);
+            } else if (type == 29) { // IQ1_M packs d16 in top nibbles of scales[0..3] at +48
                 uint16_t sc[4];
                 std::memcpy(sc, blob.data() + at + 48, 8);
                 sc[0] = static_cast<uint16_t>((sc[0] & 0x0fffu) | ((scale & 0x000fu) << 12));
@@ -134,7 +183,12 @@ int main() {
     // NVFP4's kernels already preserve singleton arithmetic. Mixed formats also carry scale tails.
     for (auto pair : {std::pair{40, 40}, {40, 20}, {40, 42}, {22, 40}, {23, 40}})
         if (!check_format(pair.first, pair.second, 64)) return 1;
-    // STRATA_KQ256 selects grouped Q4_K/Q5_1/Q8_0 kernels only when their target arithmetic matches.
+    for (int ty : {10, 11}) if (!check_lowbit_rows(ty)) {
+        std::fprintf(stderr,"direct grouped low-bit parity failed, type=%d\n",ty); return 1;
+    }
+    // STRATA_KQ256 selects grouped kernels only when their target arithmetic matches.
+    for (int gu : {10, 11}) for (int down : {10, 11})
+        if (!check_format(gu, down, 256)) return 1;
     if (!check_format(12, 7, 64) || !check_format(12, 8, 64)) return 1;
     // 0.2 adds Trellis formats and folded expert inputs. Exercise both their
     // production singleton dispatch and every grouped width through the new API.

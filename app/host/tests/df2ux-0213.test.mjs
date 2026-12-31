@@ -131,6 +131,7 @@ test('the Models screen own Load keeps its un-throttled fetch and does not fetch
     assert.equal(job.state, 'done', job.error);
     assert.equal(f.state.fetchCalls.length, 1);
     assert.ok(f.state.fetchCalls[0].throttle !== true);
+    assert.ok(f.state.planCalls.length >= 2, 'explicit successful fetch refreshes the plan');
   } finally { await f.native.close(); f.cleanup(); }
 });
 
@@ -250,4 +251,17 @@ test('first API request uses local files without starting a drafter download', a
     assert.deepEqual(f.state.fetchCalls, []);
     assert.equal(f.state.installs, 0);
   } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('a pack arriving outside the host reloads the old instance once, not on each load', async () => {
+  let ready = false;
+  const f = fixture({plan: () => ready ? READY_PLAN : TUNED_PLAN, fetchResult:{skipped:true,pack:null}});
+  try {
+    await f.native.refresh(true);
+    const run = async () => {const j = await finish(f.native,load(f).id); assert.equal(j.state,'done',j.error);};
+    await run(); assert.equal(f.state.starts,1);
+    ready = true;
+    await run(); assert.equal(f.state.starts,2,'the engine predates the pack');
+    await run(); assert.equal(f.state.starts,2,'a matching up-to-date instance is reused');
+  } finally {await f.native.close();f.cleanup();}
 });

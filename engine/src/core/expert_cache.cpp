@@ -468,6 +468,27 @@ bool resolve_slot(uint8_t* base, int64_t live_slots, int64_t blob,
     cap_out = static_cast<size_t>(blob);
     return true;
 }
+// A reservation can contain chunks lent to KV. Check the bytes actually read
+// or written (including the vector-read guard), not an entire possibly padded slot.
+bool backed_dma(const VmmRange* range, const uint8_t* dst, size_t n, std::string& err) {
+    if (!range || !n) return true;
+    const auto addr = reinterpret_cast<std::uintptr_t>(dst);
+    const auto base = reinterpret_cast<std::uintptr_t>(range->base());
+    if (addr >= base && range->covers_bytes(addr-base, n)) return true;
+    err = "ExpertCache: DMA range has no physical VRAM backing";
+    return false;
+}
+bool backed_fill(const VmmRange* range, const uint8_t* dst, size_t n, size_t cap, std::string& err) {
+    return backed_dma(range, dst, n + std::min<size_t>(512, cap-n), err);
+}
+bool backed_parts(const VmmRange* range, const uint8_t* dst, const BlobPart* parts,
+                  int count, size_t end, size_t cap, std::string& err) {
+    if (!range) return true;
+    for (int i = 0; i < count; ++i)
+        if (parts[i].n && !backed_dma(range, dst+parts[i].at, parts[i].n, err)) return false;
+    return backed_dma(range, dst+end, std::min<size_t>(512,cap-end), err);
+}
+
 
 }  // namespace
 
@@ -779,14 +800,30 @@ bool ExpertCache::open_storage(uint64_t want, int64_t n_slots, int64_t n_layers,
         // the elastic K/V: every chunk mapped now; the K/V may later take some of them (and give them back)
         auto r = std::make_unique<VmmRange>();
         if (!r->reserve(want) || !r->map_range(0, r->chunks(), [] { return (VmmChunk) 0; })) {
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+            // .48: a fragmented VMM allocation can fail despite sufficient VRAM.
+            // Release all partially mapped handles before trying the same bytes on
+            // the same device. No host allocation, smaller cache or spill.
+            r.reset();
+            (void) cudaGetLastError();
+            const auto alloc = cudaMalloc(reinterpret_cast<void**>(&base_), static_cast<size_t>(want));
+            if (alloc != cudaSuccess) {
+                base_ = nullptr;
+                err = std::string("ExpertCache: VMM and contiguous VRAM allocation failed: ") + cudaGetErrorString(alloc);
+                return false;
+            }
+            std::fprintf(stderr, "ExpertCache: using contiguous VRAM after VMM allocation failed; KV cannot borrow cache chunks\n");
+#else
             char buf[256];
             std::snprintf(buf, sizeof buf, "ExpertCache: mapping %.2f GiB of VRAM failed: out of memory",
                           (double) want / 1073741824.0);
             err = buf;
             return false;
+#endif
+        } else {
+            base_ = r->base();
+            vmm_ = std::move(r);
         }
-        base_ = r->base();
-        vmm_ = std::move(r);
     } else if (cudaMalloc((void**) &base_, (size_t) want) != cudaSuccess) {
         base_ = nullptr;
         char buf[256];
@@ -1134,6 +1171,7 @@ bool ExpertCache::scrub_loan_boundary(int32_t first_lent_slot, std::string& err,
     if (!resolve_slot(base_, live_slots_, blob_, off_, first_lent_slot, dst, cap) || cap == 0) return true;
     const size_t pad = std::min<size_t>(512, cap);
     if (pad == 0) return true;
+    if (!backed_dma(vmm_.get(), dst, pad, err)) return false;
     const cudaError_t e = cudaMemsetAsync(dst, 0, pad, (cudaStream_t) stream);
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::scrub_loan_boundary: ") + cudaGetErrorString(e);
@@ -1181,6 +1219,7 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
     size_t n = 0;
     if (!validate_slot_fill(dst, cap, slot, slots_, host_blob, bytes, "fill_slot", n, err)) return false;
     if (n == 0) return true;
+    if (!backed_fill(vmm_.get(), dst, n, cap, err)) return false;
     cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice,
                                     (cudaStream_t) stream);
     if (e == cudaSuccess && n < cap) {
@@ -1203,6 +1242,7 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
     size_t n = 0;
     if (!validate_slot_fill(dst, cap, slot, slots_, host_blob, bytes, "fill_slot_blocking", n, err)) return false;
     if (n == 0) return true;
+    if (!backed_fill(vmm_.get(), dst, n, cap, err)) return false;
 #if defined(STRATA_USE_HIP)
     // Bound HIP's pageable-source staging to one expert instead of repeatedly
     // registering regions of the mmap. The blocking copy completes before reuse.
@@ -1275,6 +1315,7 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
     size_t n = 0;
     if (!validate_slot_fill(dst, cap, slot, slots_, host_blob, bytes, "fill_slot_queued", n, err)) return false;
     if (n == 0) return true;
+    if (!backed_fill(vmm_.get(), dst, n, cap, err)) return false;
     const size_t tail_len = (n < cap) ? std::min<size_t>(512, cap - n) : 0;
     const BlobPart part{host_blob, n, 0};
     bool staged = false;
@@ -1324,6 +1365,7 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
         return false;
     }
     if (total == 0) return true;
+    if (!backed_parts(vmm_.get(), dst, parts, n, max_end, cap, err)) return false;
     const size_t tail_len = (max_end < (uint64_t) cap) ? std::min<size_t>(512, cap - (size_t) max_end) : 0;
     bool staged = false;
     if (!submit_universal_h2d(dst, parts, n, (size_t) max_end, cap, staged, err)) return false;
@@ -1403,6 +1445,7 @@ bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::strin
         err = "ExpertCache::verify_slot: invalid host blob or byte count";
         return false;
     }
+    if (!backed_dma(vmm_.get(), src, nb, err)) return false;
     // `cudaMemcpy` and not `cudaMemcpyAsync`: this is a startup check, and a check that can be read before it
     // has happened is not a check.  It also synchronises the fills queued before it, which is what makes the
     // comparison meaningful.

@@ -40,6 +40,22 @@ class RawFrame(unittest.TestCase):
         with mock.patch.object(M,"MAX_MANIFEST",64),self.assertRaises(ValueError):
             M._decompress(frame)
 
+    def test_budget_policy_can_raise_for_valid_unknown_size_manifest(self):
+        data = b'{"arch":"unknown_future"}'
+        frame = bytearray(b"\x28\xb5\x2f\xfd\x00\x38")
+        def block(last,kind,size):
+            return struct.pack("<I",int(last)|(kind<<1)|(size<<3))[:3]
+        frame += block(False,0,len(data)) + data
+        for i in range(16):
+            frame += block(i == 15,1,128<<10) + b" "
+        with mock.patch.dict(os.environ,{"STRATA_MANIFEST_MAX_MIB":"1"}):
+            with self.assertRaisesRegex(ValueError,r"1048576.*STRATA_MANIFEST_MAX_MIB"):
+                M._decompress(frame)
+        with mock.patch.dict(os.environ,{"STRATA_MANIFEST_MAX_MIB":"4"}):
+            self.assertEqual(M._decompress(frame),data + b" "*(2<<20))
+        with mock.patch.dict(os.environ,{"STRATA_MANIFEST_MAX_MIB":"invalid"}):
+            self.assertEqual(M._manifest_limit(),M.MAX_MANIFEST)
+
     def test_real_compressed_and_checksummed_frames_keep_exact_data(self):
         try:
             import zstandard as z

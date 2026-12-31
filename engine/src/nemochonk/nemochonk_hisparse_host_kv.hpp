@@ -851,7 +851,7 @@ class HiSparseHostKvPool {
       return; // explicit cap/context is a limit, not permission to overallocate.
     }
     max_gpu_hot_cache_rows_ = static_cast<uint32_t>(max_gpu_rows);
-    gpu_capacity_rows_ = cfg_.gpu_hot_cache_rows;
+    initial_gpu_rows_ = gpu_capacity_rows_ = cfg_.gpu_hot_cache_rows;
 
     max_host_pages_ = static_cast<uint32_t>(
         std::min<uint64_t>(cfg_.max_host_ram_bytes / effective_page_budget,
@@ -860,9 +860,7 @@ class HiSparseHostKvPool {
     gpu_slot_to_token_.assign(cfg_.gpu_hot_cache_rows, kInvalidToken);
     gpu_slot_lru_it_.resize(cfg_.gpu_hot_cache_rows);
 
-    if (cfg_.allocate_backing_storage) {
-      gpu_slabs_.push_back({0U, std::vector<uint8_t>(static_cast<size_t>(gpu_hot_bytes))});
-    }
+    gpu_slabs_.push_back({0U, std::vector<uint8_t>(cfg_.allocate_backing_storage ? static_cast<size_t>(gpu_hot_bytes) : 0U)});
 
     valid_ = true;
   }
@@ -929,9 +927,12 @@ class HiSparseHostKvPool {
 
   // Discard rejected/replaced rows before their positions are reused (upstream #12303).
   // Keep the accepted prefix hot; slots of discarded rows can immediately be reused.
-  bool rewind_to(uint32_t length) {
+  // keep_for_tokens reserves room for the incoming prompt. Omit it on speculative
+  // rollback to avoid allocation churn. Whole unused growth slabs only; live
+  // slots are never compacted and published pointers are not relocated.
+  bool rewind_to(uint32_t length, uint32_t keep_for_tokens = std::numeric_limits<uint32_t>::max()) {
     if (!valid_ || length > seq_len_) return false;
-    if (length == seq_len_) return true;
+    if (length == seq_len_) { trim_unused_slabs(keep_for_tokens); return true; }
     if (length == 0) {
       host_pages_.clear();
       token_to_gpu_slot_.clear();
@@ -971,6 +972,7 @@ class HiSparseHostKvPool {
       }
     }
     seq_len_ = length;
+    trim_unused_slabs(keep_for_tokens);
     return true;
   }
 
@@ -1147,6 +1149,26 @@ class HiSparseHostKvPool {
     return true;
   }
 
+  // Adapt v0.2.48 ncx_serve/kv_arena restore trimming to RX slab ownership.
+  void trim_unused_slabs(uint32_t keep_for_tokens) {
+    const uint32_t floor = std::max(initial_gpu_rows_, keep_for_tokens);
+    const uint32_t before = gpu_capacity_rows_;
+    while (gpu_slabs_.size() > 1U && gpu_slabs_.back().first >= floor) {
+      const uint32_t first = gpu_slabs_.back().first;
+      if (first < next_free_slot_ && std::any_of(gpu_slot_to_token_.begin() + first,
+          gpu_slot_to_token_.begin() + next_free_slot_, [](uint32_t t) { return t != kInvalidToken; })) break;
+      gpu_slabs_.pop_back();
+      gpu_capacity_rows_ = first;
+      next_free_slot_ = std::min(next_free_slot_, first);
+    }
+    if (before == gpu_capacity_rows_) return;
+    recycled_slots_.erase(std::remove_if(recycled_slots_.begin(), recycled_slots_.end(),
+        [&](uint32_t s) { return s >= gpu_capacity_rows_; }), recycled_slots_.end());
+    gpu_slot_to_token_.resize(gpu_capacity_rows_);
+    gpu_slot_lru_it_.resize(gpu_capacity_rows_);
+    cfg_.gpu_hot_cache_rows = gpu_capacity_rows_;
+  }
+
   bool ensure_gpu_capacity(uint32_t need_rows) {
     if (need_rows <= gpu_capacity_rows_) return true;
     if (!cfg_.kv_grow || need_rows > max_gpu_hot_cache_rows_) return false;
@@ -1159,12 +1181,10 @@ class HiSparseHostKvPool {
     try {
       gpu_slot_to_token_.resize(static_cast<size_t>(target), kInvalidToken);
       gpu_slot_lru_it_.resize(static_cast<size_t>(target));
-      if (cfg_.allocate_backing_storage) {
-        // Keep published slot addresses stable; a grow allocates only the
-        // delta and never simultaneously holds the old and full new arena.
-        const size_t delta = static_cast<size_t>((target-gpu_capacity_rows_) * row_bytes_all_layers_);
-        gpu_slabs_.push_back({gpu_capacity_rows_, std::vector<uint8_t>(delta)});
-      }
+      // Metadata-only runs keep identical slab boundaries without payload.
+      const size_t delta = cfg_.allocate_backing_storage
+          ? static_cast<size_t>((target - gpu_capacity_rows_) * row_bytes_all_layers_) : 0U;
+      gpu_slabs_.push_back({gpu_capacity_rows_, std::vector<uint8_t>(delta)});
     } catch (...) {
       return false;
     }
@@ -1282,6 +1302,7 @@ class HiSparseHostKvPool {
   uint64_t page_bytes_all_layers_ = 0ULL;
   uint32_t max_host_pages_ = 0U;
   uint32_t max_gpu_hot_cache_rows_ = 0U;
+  uint32_t initial_gpu_rows_ = 0U;
   uint32_t gpu_capacity_rows_ = 0U;
   uint32_t seq_len_ = 0U;
   std::vector<uint32_t> recycled_slots_;

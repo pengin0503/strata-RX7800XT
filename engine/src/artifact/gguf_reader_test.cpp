@@ -70,7 +70,7 @@ std::filesystem::path write_gguf(const std::vector<std::string>& names, bool hea
 int main() {
     std::printf("gguf_reader_test\n");
     // An explicit zero is invalid. The default of 32 is for an absent key.
-    for (uint32_t alignment : {0u, 24u, 32u, 16384u}) {
+    for (uint32_t alignment : {0u, 3u, 24u, 32u, 16384u, 1u << 31}) {
         std::vector<uint8_t> data;
         put<uint32_t>(data, 0x46554747u);
         put<uint32_t>(data, 3);
@@ -81,14 +81,71 @@ int main() {
         put<uint32_t>(data, alignment);
         const auto path = std::filesystem::temp_directory_path() / "strata_gguf_alignment_test.gguf";
         std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(data.data()), data.size());
-        const bool valid = alignment == 32 || alignment == 16384;
+        const bool valid = alignment >= 8 && alignment % 8 == 0;
         try {
             strata::GgufFile file(path.string());
-            check(valid && file.alignment() == alignment, "honour power-of-two GGUF alignment");
+            check(valid && file.alignment() == alignment, "honour representable aligned metadata-only shard without allocating padding");
         } catch (const std::runtime_error& e) {
-            check(!valid && std::strstr(e.what(), "general.alignment"), "reject invalid GGUF alignment");
+            check(!valid && std::strstr(e.what(), "general.alignment") &&
+                  std::strstr(e.what(), std::to_string(alignment).c_str()), "report invalid GGUF alignment value");
         }
         std::filesystem::remove(path);
+    }
+    // Real payload: a multiple of 8 need not be a power of two.
+    // GGUF wire inspection uses checked arithmetic, not a bitmask.
+    {
+        std::vector<uint8_t> data;
+        put<uint32_t>(data, 0x46554747u);
+        put<uint32_t>(data, 3);
+        put<uint64_t>(data, 1);
+        put<uint64_t>(data, 1);
+        put_str(data, "general.alignment");
+        put<uint32_t>(data, static_cast<uint32_t>(strata::MetaType::U32));
+        put<uint32_t>(data, 24);
+        put_str(data, "unknown_brand.weight");
+        put<uint32_t>(data, 1);
+        put<uint64_t>(data, 4);
+        put<uint32_t>(data, 0);
+        put<uint64_t>(data, 0);
+        const size_t start = (data.size() + 23) / 24 * 24;
+        data.resize(start + 16, 0);
+        const auto path = std::filesystem::temp_directory_path() / "strata_gguf_alignment_payload_test.gguf";
+        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(data.data()), data.size());
+        try {
+            strata::GgufFile file(path.string());
+            const auto* t = file.find("unknown_brand.weight");
+            check(file.data_start() == start && t && file.tensor_data(*t),
+                  "24-byte aligned real tensor payload stays accessible");
+        } catch (const std::runtime_error& e) {
+            std::printf("  (%s)\n", e.what());
+            check(false, "24-byte alignment is a valid wire layout");
+        }
+        std::filesystem::remove(path);
+    }
+    {
+        for (auto [type, value] : {std::pair{strata::MetaType::U64, UINT64_MAX},
+                                   std::pair{strata::MetaType::I64, UINT64_C(0x8000000000000000)},
+                                   std::pair{strata::MetaType::F32, UINT64_C(0x42000000)}}) {
+            std::vector<uint8_t> data;
+            put<uint32_t>(data, 0x46554747u);
+            put<uint32_t>(data, 3);
+            put<uint64_t>(data, 0);
+            put<uint64_t>(data, 1);
+            put_str(data, "general.alignment");
+            put<uint32_t>(data, static_cast<uint32_t>(type));
+            if (type == strata::MetaType::F32) put<uint32_t>(data, static_cast<uint32_t>(value));
+            else put<uint64_t>(data, value);
+            const auto path = std::filesystem::temp_directory_path() / "strata_gguf_alignment_type_test.gguf";
+            std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(data.data()), data.size());
+            std::string err;
+            try { strata::GgufFile file(path.string()); }
+            catch (const std::runtime_error& e) { err = e.what(); }
+            check(err.find("general.alignment") != std::string::npos &&
+                  err.find(type == strata::MetaType::F32 ? "not an integer" :
+                           type == strata::MetaType::I64 ? "-9223372036854775808" : "18446744073709551615") != std::string::npos,
+                  "invalid alignment errors distinguish type, negative and overflow");
+            std::filesystem::remove(path);
+        }
     }
     // Physical recognition must never imply legacy artifact/GPU admission.
     {

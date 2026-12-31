@@ -194,6 +194,7 @@ class LaunchSettings:
     listen: str | None = None                  # access "address" (#5917): the one address of this computer the server listens on
     port: int = DEFAULT_PORT
     api_key: str | None = None                 # never shown whole; stored only in the private preset file
+    api_key_env: str | None = None             # persist a reference, not its current secret
     no_key: bool = False                       # served beyond this computer without a key, on purpose (--no-api-key); a warning, never a refusal
     extra: dict[str, str] = field(default_factory=dict)    # Advanced: --set key=value (flags and STRATA_* variables)
     set_keys: tuple[str, ...] = ()            # Explicit CLI/TUI overrides only, not internally generated knobs.
@@ -211,8 +212,12 @@ class LaunchSettings:
 
     def to_dict(self, *, with_key: bool = True) -> dict[str, Any]:
         d = {"schema": SCHEMA, **asdict(self)}
+        if self.api_key_env:
+            d.pop("api_key", None)
+        else:
+            d.pop("api_key_env", None)
         if not with_key:
-            d["api_key"] = "set" if self.api_key else None
+            d["api_key"] = "set" if self.api_key or self.api_key_env else None
         return d
 
     @classmethod

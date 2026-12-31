@@ -2750,6 +2750,9 @@ class OutputParser:
                 i += 1
             return n
 
+        # A closing quote after a space still closes the quotation, not the tag.
+        if before == '"' and _count_unescaped(head.rsplit("\n", 1)[-1], before) % 2 == 0:
+            return False
         if before == "`":
             run = len(head) - len(head.rstrip("`"))
             code_closed = after_s.startswith("`" * run) and not after_s.startswith("```")

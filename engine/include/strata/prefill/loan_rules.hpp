@@ -17,6 +17,11 @@
 
 namespace strata::prefill::loan_rules {
 
+// Only nonnegative, still-live slots of this cache can be borrowed/refilled.
+constexpr bool owns_lent_slot(int32_t slot, int32_t first, int64_t live_slots) noexcept {
+    return first >= 0 && slot >= first && slot < live_slots;
+}
+
 /// `tokens`: the piece's real token count; `chunk`: the chunk the caller chose (rounded up to 256, at most the
 /// configured chunk); `floor`: stream_all_min(), the token count from which the streamed walk is taken.  A piece
 /// below the floor whose rounded chunk reaches it gets floor - 1; anything else keeps `chunk`.

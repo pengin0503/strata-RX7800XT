@@ -725,8 +725,27 @@ void test_phase7_wired_snapshot_prefix_cache_and_hisparse_kv() {
       "[THINK]Summarizing hybrid 32 GDP + 8 DSA architecture.[/THINK]"
       "NemoChonk-Nano-95B pairs 32 GDP recurrent layers with 8 DSA sparse-MQA layers.";
 
+  // Snapshot payload must correspond to exactly its own aligned token frontier,
+  // both for a cold request and for one resumed through a coupled cache hit.
+  auto check_frontier = [&](const ChatGenerationRequest& req) {
+    auto opts = req.format_options;
+    opts.effort_hint = req.effort;
+    const auto ids = engine.tokenizer().encode(Mistral5ChatFormatter::format_prompt(req.messages, opts),
+                                               false, false, true);
+    const auto& cache = engine.snapshot_prefix_cache();
+    const auto hashes = compute_chained_prefix_hashes(ids, cache.block_size_tokens());
+    const auto m = cache.index().match(hashes, static_cast<uint32_t>(ids.size()));
+    CHECK(m.hit);
+    CHECK(m.matched_tokens == ids.size() / cache.block_size_tokens() * cache.block_size_tokens());
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (uint32_t i = 0; i < m.matched_tokens; ++i) {
+      h ^= ((static_cast<uint64_t>(i) << 32U) | ids[i]) + 0x9E3779B97F4A7C15ULL + (h << 6U) + (h >> 2U);
+    }
+    CHECK(m.gdp_state_checksum == h);
+  };
   const ChatGenerationResponse resp1 = engine.generate_chat(req1);
   CHECK(resp1.ok);
+  check_frontier(req1);
   CHECK(!resp1.snapshot_prefix_cache_hit);
   CHECK(resp1.hisparse_selected_rows > 0U);
 
@@ -751,6 +770,7 @@ void test_phase7_wired_snapshot_prefix_cache_and_hisparse_kv() {
 
   const ChatGenerationResponse resp2 = engine.generate_chat(req2);
   CHECK(resp2.ok);
+  check_frontier(req2);
   CHECK(resp2.snapshot_prefix_cache_hit);
   CHECK(resp2.snapshot_cached_tokens >= 64U);
   CHECK(resp2.prefix_cache_hit);

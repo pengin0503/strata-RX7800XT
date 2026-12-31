@@ -165,7 +165,7 @@ uint32_t gguf_type_id(const char* name) {
 }
 
 // `claimed_rows` is the row count the header states; `rows` rows are actually written (equal unless a test lies)
-std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f, uint32_t rows, uint64_t claimed_rows = 0) {
+std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f, uint32_t rows, uint64_t claimed_rows = 0, uint32_t singleton_axes = 0) {
     const std::string path = dir + "/ple_format_selftest.gguf";
     std::ofstream out(path, std::ios::binary);
     if (!out) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); return {}; }
@@ -185,8 +185,9 @@ std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f
         head += str("strata.ple.format") + le(8u, 4) + str(f.id == k::PleFormat::NVFP4 ? "nvfp4x16" : "f8_e4m3");
         head += str("strata.ple.scale") + le(6u, 4) + le(sb, 4);       // 6 = FLOAT32
     }
-    head += str("per_layer_token_embd.weight") + le(2u, 4);
+    head += str("per_layer_token_embd.weight") + le(2u + singleton_axes, 4);
     head += le(f.id == k::PleFormat::NVFP4 ? (uint64_t) f.row_bytes : (uint64_t) k::PLE_HEAD_DIM, 8) + le(claimed_rows != 0 ? claimed_rows : (uint64_t) rows, 8);
+    for (uint32_t i = 0; i < singleton_axes; ++i) head += le(1ull, 8);
     head += le(gguf_type_id(f.name), 4) + le(0ull, 8);
     while (head.size() % 32) head += '\0';
     out.write(head.data(), (std::streamsize) head.size());
@@ -247,10 +248,10 @@ void refault_advice_after_denied_lock(const std::string& dir) {
 }
 #endif
 
-void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32_t rows) {
+void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32_t rows, uint32_t singleton_axes = 0) {
     CHECK(gguf_type_id(f.name) != 0xFFFFFFFFu, "%s: no GGUF type id in this test", f.name);
     CHECK(f.row_bytes > 0 && f.row_bytes <= (uint32_t) k::PLE_ROW_BYTES_MAX, "%s: row_bytes %u out of range", f.name, f.row_bytes);
-    const std::string path = write_format_table(dir, f, rows);
+    const std::string path = write_format_table(dir, f, rows, 0, singleton_axes);
     if (path.empty()) { CHECK(false, "%s: no table was written", f.name); return; }
     std::mt19937 rng(13);
     std::vector<uint32_t> want(rows);
@@ -952,6 +953,8 @@ void malformed_ple_is_not_published(const std::string& dir) {
         std::filesystem::remove(path);
         std::filesystem::remove(valid);
     };
+    auto volume = q8; volume.shape.push_back(2); volume.bytes *= 2;
+    test({volume, good}, "shape");
     test({empty, good}, "row count");
     test({huge, good}, "row count");
     test({good, misaligned}, "alignment");
@@ -1301,6 +1304,8 @@ void zen5_avx512_table_lookup_parity() {
 }
 
 void all_formats_round_trip(const std::string& dir) {
+    format_round_trip(dir, k::ple_format_info(k::PleFormat::Q8_0), 512, 1);
+    format_round_trip(dir, k::ple_format_info(k::PleFormat::BF16), 512, 2);
     zen5_avx512_table_lookup_parity();
     contiguous_keys_match_ordered_oracle();
     verifier_ple_window_keys();

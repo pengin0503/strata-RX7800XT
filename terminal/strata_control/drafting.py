@@ -1744,9 +1744,18 @@ def data_dir_of(args: list[Any]) -> Path | None:
         if (flag == "--pack" and path.name == "pack" and len(parents) >= 5
                 and parents[1].name in ("main", "metal") and parents[3].name.lower() == "models"):
             # <data>/models/<family>/<engine>/<tier>/pack versus <data>/packs/<tag>.
-            return parents[4]
-        if len(parents) >= 2:
-            return parents[1]
+            candidate = parents[4]
+        else:
+            candidate = parents[1] if len(parents) >= 2 else None
+        if candidate is not None and candidate != candidate.parent:
+            return candidate
+    # A native model need not have a separate pack/MTP argument.
+    for flag in ("--model", "--native", "--ple-gguf"):
+        value = _flag_value(args, flag)
+        if value and not value.startswith("--"):
+            for parent in Path(value).parents:
+                if parent.name.lower() == "models" and parent.parent != parent.parent.parent:
+                    return parent.parent
     return None
 
 

@@ -48,6 +48,18 @@ inline constexpr uint64_t aligned_reserve_bytes(uint64_t bytes, uint64_t gran) n
     return n * gran;
 }
 
+/// True only for a nonempty byte span whose first, last and intervening chunks exist.
+inline bool covers_bytes(const std::vector<VmmChunk>& handles, uint64_t gran,
+                         uint64_t begin, uint64_t size) noexcept {
+    if (!gran || !size || size - 1 > std::numeric_limits<uint64_t>::max() - begin) return false;
+    const uint64_t first = begin / gran;
+    const uint64_t last = (begin + (size - 1)) / gran;
+    if (last >= handles.size()) return false;
+    for (uint64_t i = first; i <= last; ++i)
+        if (!handles[static_cast<std::size_t>(i)]) return false;
+    return true;
+}
+
 struct ChunkRange {
     int64_t lo = 0;
     int64_t hi = 0;
@@ -247,6 +259,11 @@ public:
     uint8_t* base() const { return (uint8_t*) (std::uintptr_t) base_; }
     int64_t chunks() const { return (int64_t) h_.size(); }
     bool mapped(int64_t i) const { return i >= 0 && i < chunks() && h_[(std::size_t) i] != 0; }
+    /// A borrowed chunk keeps its virtual address but has no physical backing.
+    /// Use the granularity of this reservation, not the thread's current device.
+    bool covers_bytes(uint64_t begin, uint64_t size) const noexcept {
+        return vmm_detail::covers_bytes(h_, gran_, begin, size);
+    }
     int64_t mapped_count() const { return mapped_count_; }
     uint64_t mapped_bytes() const { return (uint64_t) mapped_count_ * gran_; }
     /// Maps chunks [lo, hi) that are not mapped yet, each to `take()` or, when that returns 0, to a new chunk.

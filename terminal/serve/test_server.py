@@ -1086,6 +1086,20 @@ class ConfigApiKey(unittest.TestCase):
         for value in ("   ", "\r\n"):
             self.assertEqual(self.run_main({"api_key": value})[:2], (2, None), repr(value))
 
+    def test_key_from_referenced_environment_reaches_service_but_not_logs(self):
+        with mock.patch.dict(os.environ, {"STRATA_UNIT_KEY": "fixture-only-secret"}):
+            code, key, err = self.run_main({"api_key_env": "STRATA_UNIT_KEY"})
+            self.assertEqual((code, key), (0, "fixture-only-secret"))
+            self.assertNotIn("fixture-only-secret", err)
+            self.assertEqual(self.run_main({"api_key_env": "STRATA_UNIT_KEY", "api_key": "explicit"})[:2],
+                             (0, "explicit"))
+
+    def test_configured_key_reference_never_silently_becomes_an_open_service(self):
+        with mock.patch.dict(os.environ, {"STRATA_UNIT_KEY": "  "}), \
+                self.assertRaises(SystemExit) as fail:
+            self.run_main({"api_key_env": "STRATA_UNIT_KEY"})
+        self.assertEqual(fail.exception.code, 2)
+
     def test_a_key_and_no_key(self):
         code, key, err = self.run_main({"api_key": "cfg"})
         self.assertEqual((code, key), (0, "cfg"))

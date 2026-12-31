@@ -211,7 +211,7 @@ export function createNativeControl({ directory, requests = () => [], changed = 
 
   const autotuner = createAutoTune({ spawnProcess, workDir: join(directory, 'native-tune'), launcher: makeAutotuneLauncher({ packaged, control, python, repo }) });
 
-  function updateSummary(done){const isEngine=c=>c==='engine'||(typeof c==='string'&&c.startsWith('strata-')&&c!=='strata-control');const r=[...new Set((done.results??[]).filter(x=>x.status==='updated').map(x=>isEngine(x.component)?'The engine is updated and ready.':CONTROL_UPDATED))];return r.length?r.join(' '):'Everything is already up to date.';}
+  function updateSummary(done){const isEngine=c=>c==='engine'||(typeof c==='string'&&c.startsWith('strata-')&&c!=='strata-control');const r=[...new Set((done.results??[]).filter(x=>x.status==='updated'||x.status==='installed').map(x=>x.shape&&typeof x.note==='string'&&x.note.trim()?x.note:isEngine(x.component)?'The engine is updated and ready.':CONTROL_UPDATED))];return r.length?r.join(' '):'Everything is already up to date.';}
 
   const updater = createUpdateRunner({
     directory, resumePath, packaged, control, appUpdater,
@@ -538,8 +538,9 @@ export function createNativeControl({ directory, requests = () => [], changed = 
       writeFileSync(probe, JSON.stringify(cfg), { mode: 0o600 });
       job.engineAbort ??= new AbortController();
       if (job.state === 'running') { drafterDownloadStart(job, drafts); emit(); }
-      await control.draftingFetch({ configPath: probe, mode: cfg.drafting ?? 'auto', ...(noSplit ? { noSplit: true } : {}), ...(unloadsRunning(args) ? { unloading: true } : {}), signal: job.engineAbort.signal, onEvent: drafterProgress(job, emit) });
+      const fetched = await control.draftingFetch({ configPath: probe, mode: cfg.drafting ?? 'auto', ...(noSplit ? { noSplit: true } : {}), ...(unloadsRunning(args) ? { unloading: true } : {}), signal: job.engineAbort.signal, onEvent: drafterProgress(job, emit) });
       if (job.state === 'running') { job.summary = 'Loading the model…'; job.details = undefined; emit(); }
+      return fetched?.pack != null && fetched?.skipped !== true;
     }catch(error){if(job.state==='running'){job.drafterNote=error.message;job.summary=drafts.mtp_here===false?'The DFlash2 drafter could not be downloaded, so the model starts without a drafter. Loading the model…':'The DFlash2 drafter could not be downloaded. The model starts with the draft layer instead. Loading the model…';emit();}}
     finally { try { rmSync(probe, { force: true }); } catch {} }
   }
@@ -574,15 +575,24 @@ export function createNativeControl({ directory, requests = () => [], changed = 
       if (job.drafterNote === MTP_OFFLINE_NOTE && typeof drafts?.drafter === 'string' && drafts.drafter !== 'off') { job.drafterNote = undefined; emit(); }
       if (drafts?.split === true && drafts.mtp_needed === true) { noSplit = true; job.drafterNote = job.drafterNote ?? 'The MTP drafter could not be downloaded.'; job.summary = 'Loading the model…'; emit(); drafts = await draftPlan(args, configFile, { noSplit: true }); }
     }
-    if(!onDemand&&args.values?.drafting===undefined&&drafts?.needed===true){const got=await fetchAutoDrafter(job,args,configFile,drafts,{noSplit,after:'Loading the model…'});if(job.state!=='running')return;if(got){drafts=await draftPlan(args,configFile,{noSplit});if(job.drafterNote===MTP_OFFLINE_NOTE){job.drafterNote=undefined;emit();}}}
+    if(!onDemand&&args.values?.drafting===undefined&&drafts?.needed===true){const got=await fetchAutoDrafter(job,args,configFile,drafts,{noSplit,after:'Loading the model…'});if(job.state!=='running')return;if(got){drafts=await draftPlan(args,configFile,{noSplit}) ?? drafts;if(job.drafterNote===MTP_OFFLINE_NOTE){job.drafterNote=undefined;emit();}}}
     const { cfg, resources, visionPreferences, parallelChoice, parallelNote: chosenNote } = buildConfig(args, config, drafts?.choice === 'dflash2' && drafts.needed === true && args.values?.drafting === undefined ? 'mtp' : drafts?.choice ?? null);
     let parallelNote = chosenNote;
-    await prepareDrafter(job,args,cfg,configFile,drafts,{noSplit});if(job.state!=='running')return;
-    const slot = await prepareLoadSlot({ directory, packaged, repo, job, args, cfg, instances, defaultId, findFreePort, modelPort, beforeLoad: () => beforeLoad({ onDemand }), requests, unload });
+    const fetched = await prepareDrafter(job,args,cfg,configFile,drafts,{noSplit});
+    if (job.state !== 'running') return;
+    if (fetched) {
+      drafts = await draftPlan(args, configFile, {noSplit}) ?? drafts;
+      if (job.state !== 'running') return;
+    }
+    // The pack can arrive between identical loads (including via Terminal).
+    // A missing->ready transition cannot be inferred from the config hash.
+    const df2Plan = drafts && (drafts.drafter === 'dflash2' || drafts.choice === 'dflash2');
+    const df2Ready = df2Plan && typeof drafts.needed === 'boolean' ? !drafts.needed : null;
+    const slot = await prepareLoadSlot({ directory, packaged, repo, job, args, cfg, instances, defaultId, findFreePort, modelPort, beforeLoad: () => beforeLoad({ onDemand }), requests, unload, df2Ready });
     if (slot.alreadyReady) return slot.alreadyReady;
     if (slot.cancelled) return;
     const { id, apiModelId, fingerprint, wasDefault, key, work, configPath, py } = slot;
-    const instance={id,apiModelId,fingerprint,loadArgs:normalizeLoadArgs(args,cfg.port),context:entry.context??0,aliases:cfg.aliases??[],arch:isHy4(cfg)?'hy4flash':isInkling(cfg)?'inkling2_loop':(cfg.arch==='plamo3'?'plamo3':(cfg.arch??null)),vision:isHy4(cfg)?!!hy4VisionShard(cfg):isInkling(cfg)?!!inklingVisionShard(cfg):!!cfg.vision,resourceProfile:cfg.ui_resource_profile??null,model:args.model,...(entry.custom===true?{custom:true}:{}),label:((entry.custom===true&&(entry.display_name||entry.model_name))||friendlyModelName(snapshot.catalog,args.model))??entry.model_name??args.model,port:cfg.port,gpus:Array.isArray(cfg.gpu)?cfg.gpu:cfg.gpu===undefined?[]:[cfg.gpu],status:'loading',phase:'loading',parallel:cfg.parallel??1,mcpServers:cfg.mcp_servers??cfg.mcpServers??{},mcpTimeoutS:cfg.mcp_timeout_s??null,key,configPath,loadedAt:new Date().toISOString(),metrics:null,error:null,...(picturesNote?{picturesNote}:{})};
+    const instance={id,apiModelId,fingerprint,df2Ready,loadArgs:normalizeLoadArgs(args,cfg.port),context:entry.context??0,aliases:cfg.aliases??[],arch:isHy4(cfg)?'hy4flash':isInkling(cfg)?'inkling2_loop':(cfg.arch==='plamo3'?'plamo3':(cfg.arch??null)),vision:isHy4(cfg)?!!hy4VisionShard(cfg):isInkling(cfg)?!!inklingVisionShard(cfg):!!cfg.vision,resourceProfile:cfg.ui_resource_profile??null,model:args.model,...(entry.custom===true?{custom:true}:{}),label:((entry.custom===true&&(entry.display_name||entry.model_name))||friendlyModelName(snapshot.catalog,args.model))??entry.model_name??args.model,port:cfg.port,gpus:Array.isArray(cfg.gpu)?cfg.gpu:cfg.gpu===undefined?[]:[cfg.gpu],status:'loading',phase:'loading',parallel:cfg.parallel??1,mcpServers:cfg.mcp_servers??cfg.mcpServers??{},mcpTimeoutS:cfg.mcp_timeout_s??null,key,configPath,loadedAt:new Date().toISOString(),metrics:null,error:null,...(picturesNote?{picturesNote}:{})};
     let sharedWith = null, sharedGpu = null;
     if (instance.gpus.length) {
       const myGpus = new Set(instance.gpus);
@@ -728,6 +738,13 @@ export function createNativeControl({ directory, requests = () => [], changed = 
     plan, settings, settingsFile, openSettingsFile, operation, dismissRestart, cancel, unload, resolveInstance, poll,
     hasPollTimer: () => health.hasPollTimer(), hasMcpClient: () => mcp.hasMcpClient(),
     logs: readLogs, benchmarkReport: () => readJson(join(directory, 'native-benchmark.json'), null),
+    dismissJob(id) {
+      const job = jobs.get(id);
+      if (!job) throw new Error('This operation is no longer listed.');
+      if (job.state === 'running') throw new Error('Stop the operation before dismissing it.');
+      if (!job.dismissed) { job.dismissed = true; emit(); }
+      return publicState();
+    },
     setDefault(id) { defaultId = resolveInstance(id).id; emit(); return publicState(); },
     hasLive: () => health.hasLive(), hasActiveWork: () => health.hasActiveWork(), readyInstances: () => health.readyInstances(),
     defaultInstanceId: () => defaultId, close,

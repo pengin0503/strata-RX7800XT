@@ -780,7 +780,11 @@ def inspect_metadata(path: Path) -> dict:
                     raise ProfileError("GGUF tensor byte ranges overlap", 5)
             if tensors and data_start + required_payload_bytes > details.st_size:
                 raise ProfileError("GGUF tensor payload is shorter than its directory requires", 5)
-            if tensors == 1 and not has_unknown_geometry and details.st_size - (data_start + required_payload_bytes) >= 64:
+            # A one-tensor shard may end on its declared alignment (e.g. 16 KiB);
+            # distinguish actual alignment padding from previously rejected trailing data.
+            payload_end = data_start + required_payload_bytes
+            padded_end = ((payload_end + alignment - 1) // alignment) * alignment
+            if tensors == 1 and not has_unknown_geometry and details.st_size - payload_end >= 64 and details.st_size != padded_end:
                 raise ProfileError("single-tensor GGUF shard has unexplained trailing bytes", 5)
             if (GGUFFile._stamp(os.fstat(stream.fileno()))!=GGUFFile._stamp(details) or
                     GGUFFile._stamp(original.stat())!=GGUFFile._stamp(details)):

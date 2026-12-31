@@ -332,18 +332,18 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     if a.port:
         s.port = a.port
     if a.api_key:
-        s.api_key = a.api_key
+        s.api_key, s.api_key_env = a.api_key, None
     if a.api_key_env:
         val = os.environ.get(a.api_key_env)
-        if not val:
+        if not val or val.strip().lower() in ("", "none"):
             raise ValueError(f"The environment variable {a.api_key_env} is empty or not set.")
-        s.api_key = val
+        s.api_key, s.api_key_env = val, a.api_key_env
     if a.no_api_key:
         if a.api_key or a.api_key_env:
             notices.append(S.Notice("warn", "An API key was given as well as --no-api-key, so the key is kept.", ""))
         else:
-            s.api_key, s.no_key = None, True             # also drops a key a saved preset had
-    elif s.api_key:
+            s.api_key, s.api_key_env, s.no_key = None, None, True             # also drops a key a saved preset had
+    if a.api_key or a.api_key_env:
         s.no_key = False
     if a.set:
         pairs = S.settings_from_pairs(a.set)
@@ -492,6 +492,11 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
                     notices.append(S.Notice("warn", "The engine installed here has no picture reader, so pictures are off.",
                                             "Update the engine to read pictures, or add --vision off to silence this."))
         notices += S.check_context(s, max_fit_tokens=None)
+    if s.api_key_env and not s.no_key:
+        # An env-backed saved preset resolves its reference at launch, never invents a replacement.
+        s.api_key = os.environ.get(s.api_key_env)
+        if not s.api_key or s.api_key.strip().lower() in ("", "none"):
+            raise ValueError(f"The environment variable {s.api_key_env} is empty or not set.")
     if s.access != "local" and not s.api_key and not s.no_key:
         from strata_cli.launch import access
         kept = access.kept_key(s.name or f"{s.model or 'model'} {S.context_label(s.context)}")
@@ -829,7 +834,10 @@ def launch_info(name: str | None = None) -> dict | None:
     if pick is None and preset is None:
         return None
     port = (pick or {}).get("port") or (preset.port if preset else S.DEFAULT_PORT)
-    return {"url": (pick or {}).get("url") or f"http://127.0.0.1:{port}", "key": (cfg.get("api_key") if str(cfg.get("api_key") or "").strip().lower() != "none" else None) or (preset.api_key if preset else None),
+    cfg_key = cfg.get("api_key") or os.environ.get(cfg.get("api_key_env") or "")
+    preset_key = (preset.api_key or os.environ.get(preset.api_key_env or "")) if preset else None
+    raw_key = cfg_key or preset_key
+    return {"url": (pick or {}).get("url") or f"http://127.0.0.1:{port}", "key": raw_key if str(raw_key or "").strip().lower() != "none" else None,
             "model": cfg.get("model_name") or "strata", "context": _cfg_context(cfg), "running": bool(pick), "name": (pick or {}).get("name") or (preset.name if preset else None),
             "port": port, "access": preset.access if preset else None}
 
@@ -851,7 +859,8 @@ def setup_config_keys(wanted: str | None = None) -> list[tuple[str, Path, str]]:
         if wanted and not (model_id.lower() == wanted.lower() or model_id.lower().endswith(wanted.lower())):
             continue
         try:
-            key = str(json.loads(Path(source).read_text(encoding="utf-8-sig")).get("api_key") or "").strip()
+            cfg = json.loads(Path(source).read_text(encoding="utf-8-sig"))
+            key = str(cfg.get("api_key") or os.environ.get(cfg.get("api_key_env") or "") or "").strip()
         except (OSError, ValueError, AttributeError):
             continue
         if key and key.lower() != "none":
@@ -989,6 +998,9 @@ def run_launch(a: argparse.Namespace) -> int:
             runner.check_own_files()                         # the person's own files: a wrong path is said now, and the files name the model
         except LaunchError as e:
             return fail(f"{e.text}" + (f" {e.next}" if e.next else ""), e.code)
+        if a.new_key:
+            from strata_cli.launch import access
+            s.api_key, s.api_key_env, s.no_key = access.new_key(), None, False
         s, notes = apply_defaults(s, catalog)
         notes = [*notices, *notes]                           # what the flags themselves said (a --pool-cores list that could not be read, a key beside --no-api-key)
         held = [n for n in notes if n.after_write]           # "A new API key was made": said when the run config holding it has been written, never in the plan or before a refusal
@@ -997,9 +1009,6 @@ def run_launch(a: argparse.Namespace) -> int:
         errors = [n for n in notes if n.level == "error"]
         if errors:
             return fail(errors[0].line(), 2)
-        if a.new_key:
-            from strata_cli.launch import access
-            s.api_key, s.no_key = access.new_key(), False
         if not s.name:
             s.name = S.unnamed_hy4_gguf_name(s) or f"{s.model or 'model'} {S.context_label(s.context)}"
         move_data = _move_data_choice(a, s, catalog, machine)

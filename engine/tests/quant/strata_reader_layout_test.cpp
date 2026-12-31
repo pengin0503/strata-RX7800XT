@@ -79,6 +79,7 @@ struct Spec {
     uint16_t tile_id = 7;              // 16 KiB layout: the u16 at 0x10
     uint64_t ext0 = 0, ext1 = 0;       // 16 KiB layout: u64 at 0x10 (its low 16 bits replaced by tile_id) and u64 at 0x18, when not 0
     std::vector<uint8_t> manifest_suffix; // alignment or corruption fixture
+    std::vector<uint8_t> manifest_frame;  // exact alternate Zstd frame
     bool truncate_tail = false;        // cut the file inside Section 4
 };
 
@@ -105,7 +106,9 @@ Built build(const char* name, const Spec& sp) {
     const uint64_t s3_entry = sp.order ? 34 : 32;
     place(3, ((sp.k16 && sp.pad_sec3) ? align_up(static_cast<uint64_t>(n) * s3_entry, r.page) : static_cast<uint64_t>(n) * s3_entry) + sp.s3_extra);
     place(5, 83);
-    auto man = zstd_raw_frame(sp.manifest.empty() ? manifest_text("inkling2_loop", sp.experts) : sp.manifest);
+    auto man = sp.manifest_frame.empty()
+        ? zstd_raw_frame(sp.manifest.empty() ? manifest_text("inkling2_loop", sp.experts) : sp.manifest)
+        : sp.manifest_frame;
     man.insert(man.end(),sp.manifest_suffix.begin(),sp.manifest_suffix.end());
     place(0, man.size());
     r.size = cur;
@@ -540,6 +543,60 @@ int main() {
         rd.close();
         std::filesystem::remove(b.path);
     }
+    // Metadata-only resource budget is adjustable; it is not model admission.
+    {
+        std::printf("  Section 0 manifest budget and Zstd declarations\n");
+        Spec sp;
+        sp.k16=true;
+        sp.manifest=manifest_text("future_unlisted_arch");
+        Built b=build("strata_manifest_budget.strata",sp);
+        StrataFileReader rd;
+        std::string err;
+        check(rd.open(b.path.string(),err), "unknown branding does not block structural .strata reading");
+        rd.close();
+        // A lying frame declaring a huge content size must not drive an allocation.
+        {
+            std::fstream f(b.path,std::ios::binary|std::ios::in|std::ios::out);
+            f.seekp(static_cast<std::streamoff>(b.off[0]+5));
+            uint32_t huge=(64U<<20)+1;
+            f.write(reinterpret_cast<const char*>(&huge),sizeof(huge));
+        }
+        check(!rd.open(b.path.string(),err) && has(err,"67108865") && has(err,"67108864"),
+              "oversized manifest declaration reports actual and budget bytes");
+        rd.close();
+        std::filesystem::remove(b.path);
+#if !defined(_WIN32)
+        // Unknown-size frame: 2 MiB of legitimate JSON trailing whitespace
+        // encoded as RLE blocks. A 1 MiB budget rejects it, a deliberate 4 MiB
+        // budget opens the exact same artifact without removing safety checks.
+        const std::string text = manifest_text("future_unlisted_arch");
+        auto& frame = sp.manifest_frame;
+        frame = {0x28,0xb5,0x2f,0xfd,0x00,0x38}; // 128 KiB window, no declared size
+        auto block = [&](bool last, uint32_t type, uint32_t bytes) {
+            const uint32_t h = (last ? 1u : 0u) | (type << 1) | (bytes << 3);
+            for (int i=0;i<3;++i) frame.push_back(static_cast<uint8_t>(h >> (8*i)));
+        };
+        block(false,0,static_cast<uint32_t>(text.size()));
+        frame.insert(frame.end(),text.begin(),text.end());
+        for(int i=0;i<16;++i) {block(i==15,1,128u<<10);frame.push_back(' ');}
+        b=build("strata_manifest_budget_stream.strata",sp);
+        const char* prev=std::getenv("STRATA_MANIFEST_MAX_MIB");
+        const std::string saved=prev?prev:"";
+        ::setenv("STRATA_MANIFEST_MAX_MIB","1",1);
+        check(!rd.open(b.path.string(),err) && has(err,"1048576") && has(err,"STRATA_MANIFEST_MAX_MIB"),
+              "unknown-size output cannot exceed chosen inspection budget");
+        rd.close();
+        ::setenv("STRATA_MANIFEST_MAX_MIB","4",1);
+        check(rd.open(b.path.string(),err) && rd.manifest_json().size()==text.size()+(2u<<20) &&
+              rd.manifest_json().compare(0,text.size(),text)==0,
+              "valid large manifest opens after explicit budget increase; exact bytes preserved");
+        rd.close();
+        if (prev) ::setenv("STRATA_MANIFEST_MAX_MIB",saved.c_str(),1);
+        else ::unsetenv("STRATA_MANIFEST_MAX_MIB");
+        std::filesystem::remove(b.path);
+#endif
+    }
+
     // 6. the manifest walk and the Vision shard --------------------------------------------------------------------------
     {
         std::printf("  manifest keys and the Vision shard\n");

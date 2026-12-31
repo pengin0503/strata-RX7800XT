@@ -1103,6 +1103,14 @@ class FlagsCommand(unittest.TestCase):
         p = self.plan("--model", "q2_0", "--new-key")
         self.assertEqual(p["settings"]["api_key"], "set")
 
+    def test_explicit_rotation_replaces_missing_env_reference(self):
+        store.save(S.LaunchSettings(name="Private", family="qwen", model="Q2_0",
+                                    api_key_env="STRATA_QA_MISSING_ROTATION"))
+        with mock.patch.dict(os.environ, {"STRATA_QA_MISSING_ROTATION": ""}):
+            p = self.plan("--preset","Private","--new-key")
+        self.assertNotIn("api_key_env",p["settings"])
+        self.assertEqual(p["settings"]["api_key"],"set")
+
     def test_no_api_key_flag(self):
         p = self.plan("--model", "q2_0", "--access", "lan", "--no-api-key")
         self.assertIsNone(p["settings"]["api_key"])

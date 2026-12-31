@@ -126,3 +126,13 @@ test('#6619: Big UMA (Strix Halo 8060S 128 GB) vs discrete R9700 (32 GB) picks b
   assert.equal(recRdna3.why, 'only');
   assert.deepEqual(recRdna3.roles, { 0: 'main', 1: 'off' });
 });
+
+test('saved roles mirror the engine selection after a manual edit without hiding conflict or rewriting it', () => {
+  const cards = V.hw.two, saved = {0:'main',1:'helper'};
+  assert.deepEqual(R.savedSelection(saved,cards,[1,0],'as_given'),{roles:saved,conflict:false});
+  assert.deepEqual(R.savedSelection(saved,cards,'0,1','as_given'),{roles:{0:'helper',1:'main'},conflict:true});
+  assert.deepEqual(R.savedSelection(saved,cards,1),{roles:{0:'off',1:'main'},conflict:true});
+  assert.deepEqual(R.savedSelection({0:'off',1:'off'},cards,[],null,true),{roles:{0:'off',1:'off'},conflict:false});
+  for (const ids of [[1,1],[3],[null],['abc']]) assert.equal(R.savedSelection(saved,cards,ids),null);
+  assert.deepEqual(saved,{0:'main',1:'helper'});
+});

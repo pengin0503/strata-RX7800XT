@@ -4,6 +4,7 @@
 // EINTR-safe pread/preadv, single-pass O(1) manifest scalar index, and strictly 0 B SSD writes.
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/artifact/strata_layout.hpp"
+#include "strata/platform/host_helpers.hpp"
 
 #include <zstd.h>
 
@@ -467,12 +468,21 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
     // Release compressed Section 0 before sizing the expert directory.
     std::unique_ptr<ManifestIndex> manifest_idx;
     if (hdr_.sections[0].byte_length) {
-        constexpr uint64_t kMaxManifestBytes = 64ULL << 20;
-        if (hdr_.sections[0].byte_length > kMaxManifestBytes + STRATA_PAGE_SIZE_16K) {
-            err = "Section 0 compressed manifest exceeds size limit";
-            close();
-            return false;
-        }
+        // A bounded metadata inspection protects against compressed bombs.
+        // The default is a budget, not a model/format limit. The operator can
+        // deliberately raise it for larger vocabularies without changing code.
+        constexpr uint64_t kDefaultManifestBytes = 64ULL << 20;
+        const int requested_mib = strata::platform::parse_env_int("STRATA_MANIFEST_MAX_MIB", 0);
+        const uint64_t configured = requested_mib > 0 ? uint64_t(requested_mib) << 20 : kDefaultManifestBytes;
+        const uint64_t max_manifest = std::min<uint64_t>(configured, (std::numeric_limits<size_t>::max)() - STRATA_PAGE_SIZE_16K);
+        const auto budget_error = [&](const char* what, uint64_t bytes, uint64_t budget) {
+            return std::string("Section 0 ") + what + " " + std::to_string(bytes) +
+                   " bytes exceeds inspection budget " + std::to_string(budget) +
+                   " bytes (STRATA_MANIFEST_MAX_MIB)";
+        };
+        const uint64_t compressed_budget = max_manifest + STRATA_PAGE_SIZE_16K;
+        if (hdr_.sections[0].byte_length > compressed_budget)
+            return fail(budget_error("compressed manifest", hdr_.sections[0].byte_length, compressed_budget));
         std::vector<uint8_t> s0;
         if (!read_section(0, s0, err)) {
             close();
@@ -499,7 +509,12 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
         const unsigned long long rsize = ZSTD_getFrameContentSize(s0.data(), s0.size());
         if (rsize == ZSTD_CONTENTSIZE_ERROR) return fail("Section 0 manifest is not valid ZSTD");
         if (rsize != ZSTD_CONTENTSIZE_UNKNOWN) {
-            if (rsize > kMaxManifestBytes) return fail("Section 0 manifest exceeds 64 MiB safety limit");
+            if (rsize > max_manifest) return fail(budget_error("declared manifest", rsize, max_manifest));
+            // Don't reserve a fabricated size beyond currently available physical RAM.
+            const size_t free_ram = strata::platform::host_avail_ram_bytes();
+            if (free_ram && rsize > free_ram)
+                return fail("Section 0 declared manifest " + std::to_string(rsize) +
+                            " bytes exceeds available physical RAM " + std::to_string(free_ram) + " bytes");
             manifest_json_.resize(static_cast<size_t>(rsize));
             const size_t dsize = ZSTD_decompress(manifest_json_.data(), manifest_json_.size(), s0.data(), s0.size());
             if (ZSTD_isError(dsize)) return fail(std::string("ZSTD decompress failed: ") + ZSTD_getErrorName(dsize));
@@ -510,10 +525,17 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
             if (!dctx) return fail("ZSTD_createDCtx failed");
             // An unknown-size frame must not declare a decompression
             // window larger than the manifest safety budget.
-            if (ZSTD_isError(ZSTD_DCtx_setParameter(dctx.get(), ZSTD_d_windowLogMax, 26)))
+            unsigned window_log = 0;
+            for (uint64_t value = max_manifest - 1; value; value >>= 1) ++window_log;
+            const auto bounds = ZSTD_dParam_getBounds(ZSTD_d_windowLogMax);
+            if (ZSTD_isError(bounds.error) ||
+                ZSTD_isError(ZSTD_DCtx_setParameter(dctx.get(), ZSTD_d_windowLogMax,
+                    std::clamp<int>(static_cast<int>(window_log), bounds.lowerBound, bounds.upperBound))))
                 return fail("ZSTD manifest window limit could not be set");
-            const size_t est = s0.size() <= (kMaxManifestBytes / 4u) ? (s0.size() * 4u) : static_cast<size_t>(kMaxManifestBytes);
-            manifest_json_.reserve(std::max<size_t>(est, 4096u));
+            // Reserve a small initial buffer; a file-controlled compressed
+            // size must not eagerly commit most of an explicitly large budget.
+            const size_t est = s0.size() <= (max_manifest / 4u) ? (s0.size() * 4u) : static_cast<size_t>(max_manifest);
+            manifest_json_.reserve(std::min<size_t>(std::max<size_t>(est, 4096u), 1u << 20));
             ZSTD_inBuffer in_b{s0.data(), s0.size(), 0};
             const size_t chunk_sz = ZSTD_DStreamOutSize() ? ZSTD_DStreamOutSize() : (64u << 10);
             std::vector<char> chunk(chunk_sz);
@@ -525,8 +547,8 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
                 if (ZSTD_isError(last_ret)) {
                     return fail(std::string("ZSTD stream decompress failed: ") + ZSTD_getErrorName(last_ret));
                 }
-                if (out_b.pos > kMaxManifestBytes || manifest_json_.size() > kMaxManifestBytes - out_b.pos) {
-                    return fail("Section 0 manifest stream exceeds 64 MiB safety limit");
+                if (out_b.pos > max_manifest || manifest_json_.size() > max_manifest - out_b.pos) {
+                    return fail(budget_error("decoded manifest", uint64_t(manifest_json_.size()) + out_b.pos, max_manifest));
                 }
                 manifest_json_.append(chunk.data(), out_b.pos);
                 if (last_ret == 0) break;

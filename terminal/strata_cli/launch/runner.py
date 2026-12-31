@@ -799,12 +799,38 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
     cfg = json.loads(json.dumps(base))
     cfg["host"] = acc.host_for(s.access, s.listen)
     cfg["port"] = int(s.port)
-    if s.api_key:
+    env_key_var = getattr(s, "api_key_env", None)
+    if env_key_var:
+        # #12675: never persist an env-sourced API key in plaintext inside launch/*.json.
+        cfg["api_key_env"] = env_key_var
+        cfg.pop("api_key", None)
+    elif s.api_key:
         cfg["api_key"] = s.api_key
+        cfg.pop("api_key_env", None)
     elif s.no_key and s.access != "local":
         cfg["api_key"] = "none"                              # served without a key on purpose (the server warns once at start)
-    else:
+        cfg.pop("api_key_env", None)
+    elif s.no_key:
         cfg.pop("api_key", None)
+        cfg.pop("api_key_env", None)
+    else:
+        # #12528 / #12675: preserve a non-empty manual api_key or api_key_env from the source run config.
+        existing_env = base.get("api_key_env")
+        existing_key = base.get("api_key")
+        has_existing_env = isinstance(existing_env, str) and bool(existing_env.strip())
+        has_existing = (
+            (isinstance(existing_key, str) and bool(existing_key.strip()) and existing_key.strip().lower() != "none")
+            or (isinstance(existing_key, list) and any(isinstance(x, str) and bool(x.strip()) for x in existing_key))
+        )
+        if has_existing_env:
+            cfg["api_key_env"] = existing_env.strip()
+            cfg.pop("api_key", None)
+        elif has_existing:
+            cfg["api_key"] = existing_key
+            cfg.pop("api_key_env", None)
+        else:
+            cfg.pop("api_key", None)
+            cfg.pop("api_key_env", None)
     chosen = s.drafting
     if chosen:                                               # strata_control/drafting.py: serve/server.py applies it at every start
         cfg["drafting"] = chosen

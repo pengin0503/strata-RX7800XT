@@ -67,6 +67,26 @@ class MalformedHeader(unittest.TestCase):
         self.path.write_bytes(struct.pack("<IIQQ", 0x46554747, 3, 0, 100001) + kv)
         self.assertEqual(GGUFFile.metadata_prefix(self.path, {key.decode()}, 1024), {})
 
+    def test_sequential_projection_partial_reads_and_physical_extent(self):
+        class Stream:
+            def __init__(self, raw):
+                self.source = io.BytesIO(raw)
+            def read(self, n):
+                return self.source.read(min(n, 3))
+        kv = gstr(b"omit") + struct.pack("<I", 8) + gstr(b"spare-data")
+        raw = pad(header(1, kv, 1) + tensor(b"future", 16, 999999, 0), 1)
+        self.path.write_bytes(raw)
+        local = GGUFFile(self.path, keep_metadata=lambda k: False)
+        g = GGUFFile(reader=Stream(raw), size=len(raw), keep_metadata=lambda k: False)
+        self.assertEqual((g.tensors, g.metadata, g.minimum_payload_extent()),
+                         (local.tensors, local.metadata, local.minimum_payload_extent()))
+        self.assertFalse(g.minimum_payload_extent()[1])  # unknown type is still inspectable
+        with self.assertRaisesRegex(ValueError, "verified local file"):
+            g.current_size()
+        with self.assertRaisesRegex(ValueError, "shard:.*ends early"):
+            GGUFFile(reader=Stream(raw[:52]), size=len(raw), label="shard",
+                     keep_metadata=lambda k: False)
+
     def test_unknown_metadata_value_type(self):
         self.refused(pad(header(0, gstr(b"k") + struct.pack("<I", 99), 1), 0))
 
@@ -211,7 +231,7 @@ class ReaderCompatibility(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), raw)
 
     def test_explicit_alignment_keeps_tensor_offsets(self):
-        for alignment in (24, 64):
+        for alignment in (24, 64, 16_384, 32_776):
             with self.subTest(alignment=alignment):
                 kv = gstr(b'general.alignment') + struct.pack('<II', 4, alignment)
                 raw = header(1, kv, 1) + tensor(b'w', 8, 0, 0)
@@ -220,6 +240,17 @@ class ReaderCompatibility(unittest.TestCase):
                 g = GGUFFile(self.path)
                 self.assertEqual((g.alignment, g.data_start), (alignment, start))
                 S.check_shards([self.path])
+
+    def test_large_alignment_still_requires_real_payload(self):
+        key = gstr(b'general.alignment')
+        raw = header(1, key + struct.pack('<II', 4, 16_384), 1) + tensor(b'w', 8, 0, 0)
+        for length in (len(raw), 16_384, 16_415):
+            with self.subTest(length=length):
+                self.path.write_bytes(raw + bytes(length - len(raw)))
+                self.assertFalse(S.whole_shard(self.path))
+        wide = header(0, key + struct.pack('<IQ', 10, 2**32), 1)
+        with self.assertRaisesRegex(ValueError, 'uint32'):
+            GGUFFile(reader=io.BytesIO(wide), size=len(wide))
 
     def test_setup_reports_malformed_file_without_changing_it(self):
         for raw in (header(0, gstr(b'k') + struct.pack('<I', 99), 1),

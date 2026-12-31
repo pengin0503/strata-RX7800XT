@@ -362,13 +362,13 @@ fn dev_node_candidate(res: &Path) -> PathBuf {
     let root = res.join("..").join("..").join("..").join("toolchain").join("node");
     if cfg!(windows) {
         // the Windows zip has node.exe at the top of the folder, not under bin/
-        root.join("node-v24.12.0-win-x64").join("node.exe")
+        root.join("node-v24.24.0-win-x64").join("node.exe")
     } else if cfg!(target_os = "macos") {
         let arch = if cfg!(target_arch = "aarch64") { "darwin-arm64" } else { "darwin-x64" };
-        root.join(format!("node-v24.12.0-{arch}")).join("bin").join("node")
+        root.join(format!("node-v24.24.0-{arch}")).join("bin").join("node")
     } else {
         let arch = if cfg!(target_arch = "aarch64") { "linux-arm64" } else { "linux-x64" };
-        root.join(format!("node-v24.12.0-{arch}")).join("bin").join("node")
+        root.join(format!("node-v24.24.0-{arch}")).join("bin").join("node")
     }
 }
 

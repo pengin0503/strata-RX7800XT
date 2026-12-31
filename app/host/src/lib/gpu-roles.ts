@@ -267,6 +267,26 @@ export function savedRoles(saved: Record<string, string> | null | undefined, car
   return cards.filter(c => roles[c.index] === 'main').length === 1 ? normalize(roles, cards) : null;
 }
 
+/** Resolve a hand-edited card list without rewriting the saved config. The
+ * effective legacy order may differ from the raw order on unequal cards. */
+export function savedSelection(saved: Record<string,string> | null | undefined, cards: RoleCard[], gpu?: unknown, gpuOrder?: string | null, gpuNone = false) {
+  if (gpuNone && Array.isArray(gpu) && !gpu.length && cards.length && cards.every(c => saved?.[c.index] === 'off')) {
+    return {roles: Object.fromEntries(cards.map(c => [c.index, 'off' as Role])), conflict: false};
+  }
+  const roles = savedRoles(saved, cards);
+  if (!roles) return null;
+  const items = Array.isArray(gpu) ? gpu : String(gpu ?? '').split(',').filter(s => s.trim());
+  if (!items.length) return {roles, conflict: false};
+  if (items.some(v => !(typeof v === 'number' || (typeof v === 'string' && /^\d+$/.test(v.trim()))))) return null;
+  const ids = items.map(Number);
+  if (ids.some(i => !Number.isSafeInteger(i) || !(i in roles)) || new Set(ids).size !== ids.length) return null;
+  const active = on(roles);
+  if (active.length !== ids.length || active.some(i => !ids.includes(i)) || roles[ids[ids.length - 1]] !== 'main') {
+    return {roles: fromLegacy(ids, cards, gpuOrder), conflict: true};
+  }
+  return {roles, conflict: false};
+}
+
 export interface RoleWarning { code: 'igpu_main' | 'cannot_run' | 'low_memory' | 'cpu_only'; card: number | null; text: string; fix: { card: number; role: Role } | null }
 
 /** One short line each, only what a person could not know. Never blocking. */

@@ -1,16 +1,20 @@
 # Strata RX 7800 XT + RTX 3060 (28 GB 2-GPU) Agent Operating Guide
 
 - **Repo / branch**: `pengin0503/strata-RX7800XT` (`~/Strata` on Ubuntu), `rx7800xt-opt`. No Releases or tags.
-- **Target**: Ubuntu 24.04.5 LTS + **AMD Radeon RX 7800 XT (`gfx1101`, 16 GB, KFD Native / ROCm 10.2) + NVIDIA RTX 3060 (`sm_86`, 12 GB, OCuLink Gen3 x4, CUDA FFN/PLE/DFlash2/LM-Head relay)** — Linux-only 28 GB heterogeneous 2-GPU machine. Zero compatibility obligation to Windows/WDDM, SYCL, Metal, non-`gfx1101` AMD archs, portable x86 fallbacks, or C++17. **KEEP and optimize CUDA `sm_86` / `--gpu2` / 2-GPU hetero paths.**
+- **Target**: Ubuntu 24.04.5 LTS, RX 7800 XT (native KFD / ROCm 10.2) + RTX 3060 (CUDA), 28 GB 2-GPU. No obligation to retain non-target backends/architectures or C++17 fallback overhead. **KEEP and optimize CUDA `sm_86` / `--gpu2` / 2-GPU hetero paths.**
 
 ## Mission
 
 - **Primary objective (owner, 2026-12-31): new models, quantizations and techniques should run fast soon after release.** Reuse fast operators by their exact layout, shape, graph semantics and backend; specialize a new kernel only for a measured gap. Match per-role encodings, never just filenames or model-wide quant labels. Preserve measured Swift/Glimmer paths.
-- A trusted, installed local engine is an interim route when the native graph is incompatible. Keep recognized, runnable, correct and measured-fast separate. Use explicit RX/RTX placement, reject unsupported paths, and never silently substitute CPU, swap or SSD.
-- Retain the [performance and quality specification][spec] as the historical stretch target for applicable workloads: **260 tok/s ordinary decode, 1,000 committed tok/s speculative decode, 12,000 tok/s fresh 8K prefill, native 1,048,576-token context**. Do not imply these numbers for new artifacts. Measure short/long quality, reasoning, coding, Japanese and stability independently of speed.
-- Prioritize first valid local inference and first trustworthy benchmark. Reuse incremental Linux builds and checked hardware fixtures; compare identical artifacts and record unavailable metrics as unknown. Prefer native KFD for AMD and CUDA for NVIDIA; do not replace a proven route with an unmeasured generic fallback.
-- **Remote validation (owner, 2026-12-31):** full builds are optional in Dot cloud; prefer affected kernel/TU compilation and focused regression tests. The owner builds and measures on the target board. State any unverified full build or runtime explicitly.
-- Profile, implement, build, measure and iterate autonomously. Reversible in-scope changes, including breaking changes and deletions of superseded paths, need no approval. Escalate only irreversible user data loss or physical hardware damage risks.
+- A trusted, installed local engine is an interim route when the native graph is incompatible. Keep recognized, runnable, correct and measured-fast separate. Use explicit RX/RTX placement; no silent CPU, swap or SSD substitution.
+- Historical [performance/quality stretch targets][spec]: **260 tok/s ordinary decode, 1,000 committed tok/s speculative decode, 12,000 tok/s fresh 8K prefill, native 1,048,576-token context**. Do not promise these for new artifacts. Test short/long quality, reasoning, code, Japanese and stability.
+- Prioritize first valid inference and benchmark. Reuse incremental Linux builds and checked fixtures; compare identical artifacts and mark unavailable metrics unknown. Prefer KFD on AMD, CUDA on NVIDIA and preserve proven paths.
+- **Remote validation (owner, 2026-12-31):** cloud full builds optional; prefer affected kernel/TU compilation and focused regression tests. Owner builds/measures on board; state unverified build/runtime.
+- Iterate autonomously on reversible in-scope changes, including replacing superseded paths; escalate irreversible data loss or hardware damage risks.
+
+## Model openness and meaningful validation (owner, 2026-12-31)
+
+One shared branch: no persistent stable/model/backend branches. No model-name, quant-label, catalog or arbitrary-cap veto. Choose compatible routes by actual metadata, geometry, operators and available resources; record justified constraints, not invented limits. Fast-path refusal is not model refusal. Preserve real no-swap, no unintended spill, quality and safety. Follow the mandatory [model openness rule](.agents/rules/model-openness.md).
 
 ## Target hardware & Ubuntu profile
 
@@ -29,7 +33,7 @@ Stock RX 7800 XT (`gfx1101`, 60 CUs, Wave32, LDS <= 32,768 B, 64 MiB MALL, 16 GB
 
 ## Hard invariants
 
-- On the Linux board, check that the runtime user can open `/dev/kfd` and the RX 7800 XT render node. A cloud compile without these devices verifies the build, not GPU execution.
+- Check access to `/dev/kfd` and the RX render node on board. Cloud compilation is not GPU execution.
 
 - OS swap and unintended SSD spill: **0 B**. Keep `STRATA_DRIVE_TEMP` UNSET. Deliberate RAM/SSD PLE placement is allowed when measured.
 - Adopt reproducible target-hardware gains with **ΔKLD ≤ 0.005 (hard cap 0.006)**, **Needle 3/3**, stability, and zero unintended spill. Delete superseded paths directly after validation; Git history is the rollback mechanism.
@@ -47,6 +51,6 @@ Stock RX 7800 XT (`gfx1101`, 60 CUs, Wave32, LDS <= 32,768 B, 64 MiB MALL, 16 GB
 
 ## Context SSOT maintenance (anti-drift)
 
-- Keep mutable hardware/OS/gate specs centralized in `AGENTS.md`; reference `AGENTS.md` from skills, rules, and guides instead of duplicating values.
+- Keep mutable hardware/OS/gate specs in `AGENTS.md`; link from skills, rules and guides.
 - Whenever hardware, OS, VRAM caps, or policy change: update `AGENTS.md` first, add obsolete terms to `banned` in `tools/check_context_ssot.py`, and run `python3 tools/check_context_ssot.py`.
 - Enforced automatically via GitHub Actions (`.github/workflows/context-ssot.yml`), `tools/test_rx7800xt_invariants.py`, and optional local pre-commit hook (`bash tools/install_context_hooks.sh`).

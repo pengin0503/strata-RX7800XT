@@ -31,7 +31,9 @@ function mismatch(message){return {mismatch:message,experimentalWires:[],experim
 export function analyzeGlimmerProfile({m,arch,version,nativeRoles:roles}) {
  if(version!==2&&version!==3)return mismatch('This GGUF version has not been qualified for native inference.');
  const alignment=m['general.alignment']??32;
- if((alignment&(alignment-1))!==0)return mismatch('This GGUF alignment requires external engine validation.');
+ // The native Glimmer reader currently uses power-of-two offsets up to 1 MiB.
+ // This is a backend capability, not a limit on inspecting or importing a GGUF.
+ if(alignment>2**20||(alignment&(alignment-1))!==0)return mismatch('The native Glimmer reader needs power-of-two alignment up to 1 MiB; use a compatible external engine.');
  if(expected.some(([key,v])=>m[arch+'.'+key]!==v))return mismatch('Glimmer decoder geometry does not match the native 52-layer profile.');
  if(!matchesSlidingPattern(m[arch+'.attention.sliding_window_pattern']))
    return mismatch('Native Glimmer graph mismatch: attention.sliding_window_pattern');

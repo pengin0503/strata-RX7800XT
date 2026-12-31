@@ -545,7 +545,7 @@ bool native_experts_available() noexcept { return true; }
 // Kept out of wide-ISA translation units (#795).
 bool iq512_supported(int type) noexcept { return type == 16 || type == 17 || type == 18 || type == 21 || type == 22; }
 bool iq256_supported(int type) noexcept { return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23; }
-bool kq256_supported(int type) noexcept { return type == 12 || type == 14 || type == 7 || type == 8; }
+bool kq256_supported(int type) noexcept { return type == 10 || type == 11 || type == 12 || type == 14 || type == 7 || type == 8; }
 bool kq512_supported(int type) noexcept { return type == 12 || type == 14 || type == 7 || type == 8; }
 
 namespace {
@@ -836,6 +836,14 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     if (r0 < 0) r0 = 0;
     if (r0 >= r1) return;
     const NativeExpertCfg* const bcfg = native_batch_cfg_ptr();
+    // v0.2.48 low-bit grouped rows: opt-in, no model or microarchitecture label.
+    // This path matches AVX2 single-token arithmetic; all other contracts stay on their normal route.
+    if ((f.gu_type == 10 || f.gu_type == 11) && !f.tail_off && f.n_embd % 256 == 0 && nt >= 2 &&
+        (bcfg ? bcfg->kq256 && bcfg->cpu_avx2 && bcfg->flav_avx2 :
+         env_int("STRATA_KQ256", 0) != 0 && cpu_avx2_ok() && flavour_avx2())) {
+        kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+        return;
+    }
     // Fast-path K-quant (Q4_K=12, Q6_K=14) without parsing 20+ unrelated IQ/NVFP4 env vars per slice.
     if (f.gu_type == 12 || f.gu_type == 14) {
         const bool allow_arith = (Arithmetic == NativeArithmetic::Default || (bcfg ? bcfg->flav_avx2 : flavour_avx2()));
@@ -1029,6 +1037,12 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     }
     const NativeExpertCfg* const bcfg = native_batch_cfg_ptr();
     // Fast-path KQ down types (Q6_K=14, Q5_1=7, Q8_0=8) without parsing unrelated IQ/NVFP4 env vars per slice.
+    if ((f.d_type == 10 || f.d_type == 11) && !f.tail_off && f.n_ff % 256 == 0 && nt >= 2 &&
+        (bcfg ? bcfg->kq256 && bcfg->cpu_avx2 && bcfg->flav_avx2 :
+         env_int("STRATA_KQ256", 0) != 0 && cpu_avx2_ok() && flavour_avx2())) {
+        kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
     if (f.d_type == 14 || f.d_type == 7 || f.d_type == 8) {
         const bool allow_arith = (Arithmetic == NativeArithmetic::Default || (bcfg ? bcfg->flav_avx2 : flavour_avx2()));
         const bool has_512 = bcfg ? bcfg->cpu_avx512 : cpu_avx512_ok();

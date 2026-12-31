@@ -191,7 +191,7 @@ class ReusePool(unittest.TestCase):
         self.assertNotIn(("https", "huggingface.co", None, None, None), pool)
         self.assertTrue(c.closed)
 
-    def test_stale_socket_drops_pool_entry_and_raises_urlerror(self):
+    def test_stale_get_reopens_once_and_post_is_not_replayed(self):
         r = urllib.request.Request("https://huggingface.co/file")
         w, pool = _open(FakeConn, r)
         w.read()
@@ -199,10 +199,18 @@ class ReusePool(unittest.TestCase):
         c = FakeConn.created[-1]
         c.finish()
         c.fail_next = True
-        with self.assertRaises(urllib.error.URLError):
-            _open(FakeConn, r)
-        self.assertNotIn(("https", "huggingface.co", None, None, None), pool)
+        reply, _ = _open(FakeConn, r)
         self.assertTrue(c.closed)
+        self.assertEqual(len(FakeConn.created), 2)
+        self.assertEqual(reply.read(), b"ok")
+        reply.close()
+        second = FakeConn.created[-1]
+        second.finish()
+        second.fail_next = True
+        with self.assertRaises(urllib.error.URLError):
+            _open(FakeConn, urllib.request.Request(r.full_url, data=b"body"))
+        self.assertEqual(len(FakeConn.created), 2)
+        self.assertTrue(second.closed)
 
 
 if __name__ == "__main__":

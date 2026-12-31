@@ -47,6 +47,9 @@ class ThinkEndQuotes(unittest.TestCase):
         self.check("used `x`\n" + END + "\n\n`code` block", "used `x`\n", "`code` block")
         self.check("plan\n" + END + "\n\n`code` block", "plan\n", "`code` block")
 
+    def test_quote_closing_after_trailing_space(self):
+        self.check('say "a " or "b "' + END + 'answer', 'say "a " or "b "', 'answer')
+
     def test_no_quote_at_all(self):
         self.check("plan" + END + "answer", "plan", "answer")
         self.check("Simple.\n" + END + "\n\n2", "Simple.\n", "2")
@@ -58,7 +61,6 @@ if __name__ == "__main__":
 
 def test_fenced_code_block_right_after_think_end_never_swallowed_0238():
     """v0.2.38 (046799b2): a fenced code block right after </think> must transition to content."""
-    from frontend import OutputParser
     raw = "Let me check `foo` and write code `\n</think>\n```python\nprint(1)\n```"
     p = OutputParser(thinking=True)
     evs = []
@@ -71,7 +73,6 @@ def test_fenced_code_block_right_after_think_end_never_swallowed_0238():
 
 def test_qwen4_special_think_end_token_fast_path_0238():
     """v0.2.38 (046799b2): special </think> token closes reasoning even when immediately adjacent to backtick."""
-    from frontend import OutputParser
     p = OutputParser(thinking=True)
     evs = []
     evs.extend(p.feed_token("Think about `", is_special=False))

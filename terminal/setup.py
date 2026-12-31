@@ -4264,14 +4264,13 @@ GGUF_QUANT = re.compile(r"(?<![A-Za-z0-9])((?:UD-)?(?:I?Q\d+(?:_[A-Za-z0-9]+)*|B
                         r"(?=-\d{5}-of-\d{5}\.gguf$|\.gguf$)", re.I)
 SUPPORTED_GGUFS = ("Strata runs ISTA-DASLab's GSQ-RCO files (Qwen3.8-Flash-Next Q2_0, IQ2_XS, IQ3_XXS, IQ3_S; Swift "
                    "1.5's; the Coder's IQ1_M) and Unsloth's UD-IQ1_M, UD-Q2_0, UD-IQ2_XS, UD-Q2_K_XL, UD-IQ3_XXS, UD-Q3_K_XL, "
-                   "UD-IQ4_XS, UD-Q4_K_XL, UD-Q5_K_XL, UD-Q6_K_XL and Q8_0 only: other GGUFs (Unsloth's UD-IQ1_S, other "
-                   "K-quant files) cannot be used")
+                   "UD-IQ4_XS, UD-Q4_K_XL, UD-Q5_K_XL, UD-Q6_K_XL and Q8_0 in the catalog. Other GGUFs are checked by their tensor layout, not their filename.")
 # why a GGUF of a name Strata knows is still refused (said beside SUPPORTED_GGUFS)
-UNSUPPORTED_WHY = {"UD-IQ1_S": "UD-IQ1_S mixes two expert formats in one layer, which Strata cannot load; UD-IQ1_M is the 1-bit choice"}
+UNSUPPORTED_WHY = {"UD-IQ1_S": "The catalog UD-IQ1_S uses mixed expert layouts; this catalog profile expects UD-IQ1_M. A custom file is checked separately."}
 
 
 def gguf_unsupported(name: str) -> str | None:
-    """#444: the quantization a GGUF's name says, when it is one Strata cannot run (not a setup size); else None."""
+    """#444: the quant label in a filename when it is not a setup catalog choice (not an execution verdict); else None."""
     m = GGUF_QUANT.search(name)
     return m.group(1) if m and m.group(1).upper() not in MODELS and not name.lower().startswith("mmproj") else None
 
@@ -4308,8 +4307,13 @@ def gguf_dir_problem(folder: Path, first: Path, fam: dict, model: str) -> tuple 
     folder without GGUFs stays check_shards' "missing")."""
     bad = gguf_unsupported(first.name) if first.exists() and not _CUSTOM else None     # a custom build's file was checked by what is in it (its tensor types), not by what its name says
     if bad:
-        why = UNSUPPORTED_WHY.get(bad.upper())
-        return f"{first.name} is {bad}, a GGUF Strata cannot run", SUPPORTED_GGUFS + (".\n       " + why if why else "")
+        from strata_control import gguf_preflight
+        try:
+            gguf_preflight.inspect_metadata(first)
+        except (OSError, ValueError, gguf_preflight.ProfileError) as exc:
+            why = UNSUPPORTED_WHY.get(bad.upper())
+            return f"{first.name}: GGUF inspection failed ({exc})", SUPPORTED_GGUFS + ("\n       " + why if why else "")
+        return None  # the selected pack reader still checks tensor compatibility
     if first.exists():
         return None
     firsts = sorted(p.name for p in folder.glob("*.gguf")
@@ -4321,7 +4325,7 @@ def gguf_dir_problem(folder: Path, first: Path, fam: dict, model: str) -> tuple 
         return None
     hint = SUPPORTED_GGUFS
     if unusable:
-        hint += ".\n       Not usable here: " + ", ".join(unusable)
+        hint += ".\n       Not a catalog filename: " + ", ".join(unusable)
         for q in dict.fromkeys(gguf_unsupported(n) for n in unusable):
             if q and q.upper() in UNSUPPORTED_WHY:
                 hint += ".\n       " + UNSUPPORTED_WHY[q.upper()]
@@ -8159,6 +8163,20 @@ def carry_over(old: dict, cfg: dict, explicit: list[str] | None = None) -> list[
         if k not in SETUP_KEYS and k not in cfg:
             cfg[k] = v
             kept.append(k)
+    # #12528: NEVER silently blank or drop a non-empty manual api_key during setup/refresh unless explicitly overridden.
+    old_key = old.get("api_key")
+    old_key_nonempty = (
+        (isinstance(old_key, str) and bool(old_key.strip()) and old_key.strip().lower() != "none")
+        or (isinstance(old_key, list) and any(isinstance(x, str) and bool(x.strip()) for x in old_key))
+    )
+    new_key = cfg.get("api_key")
+    new_key_set = (
+        (isinstance(new_key, str) and bool(new_key.strip()))
+        or (isinstance(new_key, list) and any(isinstance(x, str) and bool(x.strip()) for x in new_key))
+    )
+    if old_key_nonempty and not new_key_set and not cfg.get("api_key_env"):
+        cfg["api_key"] = old_key
+        kept.append("api_key")
     mine = SETUP_ENV if "-unsloth-" in str(cfg.get("model_name") or "") else SETUP_ENV - SETUP_ENV_UNSLOTH
     env = {k: v for k, v in (old.get("env") or {}).items() if k not in mine and k not in (cfg.get("env") or {})} \
         if isinstance(old.get("env"), dict) else {}

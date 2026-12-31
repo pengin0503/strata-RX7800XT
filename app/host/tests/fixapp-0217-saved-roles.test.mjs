@@ -33,6 +33,7 @@ test('the installed model carries the roles of its run config', async () => {
     await writeFile(path, JSON.stringify({ ...config, gpu: 1, gpu_roles: { 0: 'off', 1: 'main' } }));
     await f.control.refresh(true);
     const entry = f.control.state().installed.models.find(m => m.model === 'iq2_xs');
+    assert.equal(entry.gpu, 1);
     assert.deepEqual(entry.gpuRoles, { 0: 'off', 1: 'main' });
     await writeFile(path, JSON.stringify({ ...config }));
     await f.control.refresh(true);

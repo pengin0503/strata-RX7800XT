@@ -69,6 +69,7 @@ bool ExpertCache::prepare_pipelined_fill(size_t payload, std::string& err) {
 
 bool ExpertCache::submit_pipelined_fill(uint8_t* dst, size_t cap, const BlobPart* parts, int n,
                                        size_t payload, size_t end, bool adjacent, std::string& err) {
+    if (!backed_parts(vmm_.get(), dst, parts, n, end, cap, err)) return false;
     if (!prepare_pipelined_fill(payload, err)) return false;
     const int b = pipe_idx_;
     auto st = (cudaStream_t) pipe_stream_;

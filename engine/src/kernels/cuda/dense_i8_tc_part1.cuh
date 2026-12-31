@@ -181,7 +181,11 @@ __global__ void __launch_bounds__(256, 4) quantize_f16_to_q8_1_kernel(
         const float v = isfinite(rv) ? rv : 0.0f;
         const float amax = dense_i8_wave_max(fabsf(v));
         const float sum = dense_i8_wave_sum(v);
-        const float d = isfinite(amax) ? (amax * (1.0f / 127.0f)) : 0.0f;
+        // Q8_1 stores d as binary16. For a subnormal activation block the
+        // ideal scale can be smaller than its least positive stored value.
+        // Such FP16 inputs are exact signed multiples of that value and fit int8.
+        const float d = (isfinite(amax) && amax > 0.0f)
+                          ? fmaxf(amax * (1.0f / 127.0f), 0x1p-24f) : 0.0f;
         const float inv_d = (d > 0.0f && isfinite(d)) ? (1.0f / d) : 0.0f;
         const int q = (inv_d > 0.0f) ? __float2int_rn(v * inv_d) : 0;
         const int qc = max(-127, min(127, q));

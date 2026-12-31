@@ -168,7 +168,7 @@ class GgufDirUnsupported(unittest.TestCase):
         gsq = ["Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-%05d-of-00002.gguf" % i for i in (1, 2)]
         msg, hint = self.problem(self.UD + gsq, "unsloth", "UD-Q4_K_XL")
         self.assertEqual(msg, "<D> has no Qwen3.8-Flash-Next (Unsloth) UD-Q4_K_XL file")
-        self.assertIn("Not usable here: Qwen3.8-Flash-Next-BF16-00001-of-00008.gguf, "
+        self.assertIn("Not a catalog filename: Qwen3.8-Flash-Next-BF16-00001-of-00008.gguf, "
                       "Qwen3.8-Flash-Next-UD-IQ1_S-00001-of-00003.gguf", hint)
         self.assertIn("Usable here: --family coder --model IQ1_M", hint)
 

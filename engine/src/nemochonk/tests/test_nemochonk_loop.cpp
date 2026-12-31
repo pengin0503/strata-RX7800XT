@@ -351,6 +351,37 @@ void test_bit_identical_greedy_across_no_mtp_mtp_rollback_and_prefix_cache() {
   assert(prefix_cache.stats().pinned_nodes == 0);
 }
 
+// NCX only cuts read windows where a backend really stores a checkpoint.
+void test_checkpoint_capability_and_large_prefill_window() {
+  const auto prompt = make_prompt(150, 3);
+  PrefixCacheConfig cache_cfg{};
+  CoupledHybridPrefixCache cache(cache_cfg);
+  // Metadata alone does not mean this backend can restore GDP+KV state.
+  assert(cache.insert_prefix(prompt).ok);
+  StatefulHybridMockBackend mock;
+  NemoChonkBackend backend{};
+  unsigned calls = 0;
+  backend.step_forward = [&](uint32_t pos, std::span<const TokenId> t,
+                             bool all, std::vector<std::vector<float>>& out) {
+    ++calls;
+    return mock.step_forward(pos,t,all,out);
+  };
+  NemoChonkLoopConfig cfg{}; cfg.enable_prefix_cache = true;
+  cfg.enable_snapshot_prefix_cache = false; cfg.enable_mtp = false;
+  cfg.sampling.max_tokens = 0;
+  cfg.prefill_chunk_size = std::numeric_limits<uint32_t>::max();
+  NemoChonkLoop loop(backend,&cache);
+  const auto res = loop.run(prompt,cfg);
+  assert(res.ok && !res.prefix_cache_hit && res.prefilled_tokens == prompt.size());
+  assert(calls == 1 && res.prefill_chunks == 1);
+  // Even with actual boundaries at 64 and 128, UINT_MAX can't wrap below pos.
+  mock.reset_runtime(); calls = 0;
+  CoupledHybridPrefixCache cold(cache_cfg);
+  backend.save_prefix = [&](const PrefixInsertResult& r,uint32_t p){return mock.save_prefix(r,p);};
+  NemoChonkLoop collecting(backend,&cold);
+  const auto cut = collecting.run(prompt,cfg);
+  assert(cut.ok && cut.prefilled_tokens == prompt.size() && calls == 3 && mock.save_calls == 2);
+}
 void test_dual_ttft_separation_and_streaming_callback() {
   // Scripted token stream with split [THINK] and [/THINK] tags, whitespace, then answer + EOS.
   const std::vector<std::string> vocab_text = {
@@ -983,6 +1014,7 @@ void test_mistral5_13_mtp_shortcut_pre_norm_ordering_bugfix() {
 
 int main() {
   test_bit_identical_greedy_across_no_mtp_mtp_rollback_and_prefix_cache();
+  test_checkpoint_capability_and_large_prefill_window();
   test_dual_ttft_separation_and_streaming_callback();
   test_budget_exhausted_inside_think_sets_finish_reason_length();
   test_adaptive_mtp_cooldown_reprobe_and_stop_in_drafts();
@@ -992,6 +1024,6 @@ int main() {
   test_phase6_quant_draft_lm_head_live_proposals_and_zero_delta_kld();
   test_phase6_mall_64mib_residency_and_telemetry_bounds();
   test_mistral5_13_mtp_shortcut_pre_norm_ordering_bugfix();
-  std::cout << "test_nemochonk_loop: ALL 10 TESTS PASSED\n";
+  std::cout << "test_nemochonk_loop: ALL 11 TESTS PASSED\n";
   return 0;
 }

@@ -327,6 +327,42 @@ void test_prefill_type(int ggml_type, const char* name, int K, int N, int T, boo
     ck(cudaFree(d_ref), "f"); ck(cudaFree(d_got), "f");
 }
 
+// Exercise the production prefill quantizer for every peak where the ideal
+// Q8_1 scale is at or below the minimum positive binary16 scale. Inspect the
+// actual scratch wire values rather than letting a relative tolerance hide zeros.
+void test_tiny_prefill(cudaStream_t stream) {
+    constexpr int T=128,K=32,N=16;
+    std::vector<uint16_t> x(T*K);
+    std::vector<uint8_t> w(N*34,0);
+    for (int r=0;r<N;++r) { w[34*r+1]=0x3c; w[34*r+2]=1; } // unit first weight
+    for (int t=0;t<T;++t) for (int k=0;k<K;++k) {
+        const int magnitude=(k==0) ? t : t*k/(K-1);
+        x[t*K+k]=static_cast<uint16_t>((k&1 ? 0x8000 : 0) | magnitude);
+    }
+    uint16_t* dx=nullptr; float* dy=nullptr; void* dw=nullptr; void* dq=nullptr;
+    const auto bytes=strata::kernels::dense_i8_tc_prefill_scratch_bytes(T,K);
+    ck(cudaMalloc(&dx,x.size()*sizeof(uint16_t)),"tiny x");
+    ck(cudaMalloc(&dy,T*N*sizeof(float)),"tiny y");
+    ck(cudaMalloc(&dw,w.size()),"tiny w"); ck(cudaMalloc(&dq,bytes),"tiny q");
+    ck(cudaMemcpy(dx,x.data(),x.size()*sizeof(uint16_t),cudaMemcpyHostToDevice),"tiny input");
+    ck(cudaMemcpy(dw,w.data(),w.size(),cudaMemcpyHostToDevice),"tiny weights");
+    if (!strata::kernels::dense_i8_tc_prefill(dx,8,dw,dy,T,N,K,N,0.f,dq,bytes,stream)) std::exit(1);
+    ck(cudaStreamSynchronize(stream),"tiny prefill");
+    std::vector<uint8_t> q(T*36); std::vector<float> y(T*N);
+    ck(cudaMemcpy(q.data(),dq,q.size(),cudaMemcpyDeviceToHost),"tiny packed activation");
+    ck(cudaMemcpy(y.data(),dy,y.size()*sizeof(float),cudaMemcpyDeviceToHost),"tiny output");
+    for (int t=0;t<T;++t) {
+        uint16_t d=0; std::memcpy(&d,q.data()+36*t,2);
+        if (d!=(t?1:0)) { std::fprintf(stderr,"tiny prefill scale row %d: %u\n",t,unsigned(d)); std::exit(1); }
+        for (int k=0;k<K;++k) {
+            const int expected=(x[t*K+k]&0x7fff)*(k&1?-1:1);
+            if (static_cast<int8_t>(q[36*t+4+k])!=expected) std::exit(1);
+        }
+        for (int r=0;r<N;++r) if (y[t*N+r]!=std::ldexp(float(t),-24)) std::exit(1);
+    }
+    ck(cudaFree(dx),"tiny x"); ck(cudaFree(dy),"tiny y"); ck(cudaFree(dw),"tiny w"); ck(cudaFree(dq),"tiny q");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -338,6 +374,7 @@ int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
     cudaStream_t s = nullptr;
     ck(cudaStreamCreate(&s), "stream");
+    test_tiny_prefill(s);
 
     const std::pair<int, const char*> types[] = {
         {8, "Q8_0"}, {10, "Q2_K"}, {11, "Q3_K"}, {12, "Q4_K"}, {13, "Q5_K"},

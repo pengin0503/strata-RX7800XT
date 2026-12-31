@@ -969,48 +969,53 @@ class NemoChonk95BEngine {
     };
 
     // 5. Wire NemoChonkBackend callbacks for NemoChonkLoop.
+    // State before a restored prefix is intentionally unavailable: only the
+    // terminal recurrent state was saved. Store history relative to that base.
+    uint32_t history_base = 0;
+    std::vector<uint64_t> state_hash_history{state_hash};
+    auto state_at = [&](uint32_t pos) -> std::optional<uint64_t> {
+      if (pos < history_base || static_cast<size_t>(pos - history_base) >= state_hash_history.size()) return {};
+      return state_hash_history[pos - history_base];
+    };
     NemoChonkBackend loop_backend{};
     loop_backend.restore_prefix = [&](const PrefixMatchResult& match) -> bool {
       auto it = saved_prefix_states_.find(match.gdp_snapshot_id);
       if (it == saved_prefix_states_.end() || it->second.seq_len != match.matched_tokens ||
-          it->second.gdp_checksum != match.gdp_state_checksum) return false;
+          hash_mix(it->second.recurrent_state, it->second.seq_len) != match.gdp_state_checksum) return false;
       logical_seq_len = it->second.seq_len;
-      state_hash = it->second.gdp_checksum;
+      state_hash = it->second.recurrent_state;
+      history_base = logical_seq_len;
+      state_hash_history.assign(1U, state_hash);
       return true;
     };
     loop_backend.compute_gdp_checksum = [&](uint32_t seq_len) -> uint64_t {
       return hash_mix(state_hash, static_cast<uint64_t>(seq_len));
     };
     loop_backend.save_prefix = [&](const PrefixInsertResult& ins, uint32_t seq_len) -> bool {
-      saved_prefix_states_[ins.gdp_snapshot_id] = SavedPrefixState{seq_len, hash_mix(state_hash, static_cast<uint64_t>(seq_len))};
+      saved_prefix_states_[ins.gdp_snapshot_id] = SavedPrefixState{seq_len, state_hash};
       return true;
     };
     loop_backend.begin_speculative = [](uint32_t, uint32_t) -> bool {
       return true;
     };
-    std::vector<uint64_t> state_hash_history;
-    state_hash_history.push_back(state_hash);
     loop_backend.rollback_state = [&](uint32_t target_seq_len) -> bool {
-      if (target_seq_len > logical_seq_len) return false;
+      const auto h = state_at(target_seq_len);
+      if (!h || target_seq_len > logical_seq_len) return false;
       if (!config_.kv_host_kv_disabled && hisparse_kv_pool_ && hisparse_kv_pool_->is_valid() &&
           hisparse_kv_pool_->seq_len() > target_seq_len && !hisparse_kv_pool_->rewind_to(target_seq_len)) return false;
       logical_seq_len = target_seq_len;
-      if (static_cast<size_t>(target_seq_len) < state_hash_history.size()) {
-        state_hash_history.resize(static_cast<size_t>(target_seq_len) + 1U);
-        state_hash = state_hash_history.back();
-      }
+      state_hash_history.resize(static_cast<size_t>(target_seq_len - history_base) + 1U);
+      state_hash = *h;
       return true;
     };
     loop_backend.step_forward = [&](uint32_t start_pos, std::span<const TokenId> tokens, bool return_all_logits,
                                     std::vector<std::vector<float>>& out_logits) -> bool {
       if (tokens.empty()) return false;
       out_logits.clear();
-      if (static_cast<size_t>(start_pos) < state_hash_history.size()) {
-        state_hash_history.resize(static_cast<size_t>(start_pos) + 1U);
-        state_hash = state_hash_history.back();
-      } else if (static_cast<size_t>(start_pos) >= state_hash_history.size()) {
-        state_hash_history.resize(static_cast<size_t>(start_pos) + 1U, state_hash);
-      }
+      const auto initial = state_at(start_pos);
+      if (!initial) return false;
+      state_hash_history.resize(static_cast<size_t>(start_pos - history_base) + 1U);
+      state_hash = *initial;
       for (size_t i = 0; i < tokens.size(); ++i) {
         state_hash = hash_mix(state_hash, (static_cast<uint64_t>(start_pos + static_cast<uint32_t>(i)) << 32U) | tokens[i]);
         state_hash_history.push_back(state_hash);
@@ -1019,7 +1024,7 @@ class NemoChonk95BEngine {
 
       if (!config_.kv_host_kv_disabled && hisparse_kv_pool_ && hisparse_kv_pool_->is_valid()) {
         // Rewrites (including a new request at position zero) invalidate the old suffix.
-        if (hisparse_kv_pool_->seq_len() > start_pos && !hisparse_kv_pool_->rewind_to(start_pos)) return false;
+        if (hisparse_kv_pool_->seq_len() > start_pos && !hisparse_kv_pool_->rewind_to(start_pos, std::max(prompt_len, logical_seq_len))) return false;
         if (logical_seq_len > hisparse_kv_pool_->seq_len() &&
             !hisparse_kv_pool_->append_bulk_rows(logical_seq_len - hisparse_kv_pool_->seq_len(), true)) return false;
         const uint32_t pool_len = hisparse_kv_pool_->seq_len();
@@ -1166,7 +1171,7 @@ class NemoChonk95BEngine {
     if (use_prefix_cache && snapshot_prefix_cache_ && snapshot_prefix_cache_->is_valid()) {
       bool pin_transferred = false;
       commit_request_snapshot_cache(prompt_tokens, loop_res.output_tokens, snap_match,
-                                    pinned_snap_node_id, state_hash, &pin_transferred);
+                                    pinned_snap_node_id, state_at, &pin_transferred);
       if (pin_transferred) {
         snap_pin_guard.dismiss();
       }
@@ -1260,7 +1265,7 @@ class NemoChonk95BEngine {
  private:
   struct SavedPrefixState {
     uint32_t seq_len = 0;
-    uint64_t gdp_checksum = 0;
+    uint64_t recurrent_state = 0;
   };
 
   void configure_sam_cascade_defaults() {
@@ -1416,10 +1421,11 @@ class NemoChonk95BEngine {
     return delta_kld;
   }
 
+  template <typename StateAt>
   void commit_request_snapshot_cache(const std::vector<TokenId>& prompt_tokens,
                                      const std::vector<TokenId>& output_tokens,
                                      const SnapshotMatchResult& snap_match,
-                                     NodeId pinned_snap_node_id, uint64_t gdp_checksum,
+                                     NodeId pinned_snap_node_id, const StateAt& state_at,
                                      bool* pin_transferred_out = nullptr) {
     if (!snapshot_prefix_cache_ || !snapshot_prefix_cache_->is_valid()) return;
     const uint32_t block_sz = snapshot_prefix_cache_->block_size_tokens();
@@ -1456,7 +1462,11 @@ class NemoChonk95BEngine {
       req_snap.active_kv_blocks.push_back(bid);
     }
 
-    if (alloc_ok && prompt_aligned_blocks > 0U && prompt_aligned_blocks <= full_kv_blocks.size() &&
+    // The sampled last token need not have been forwarded yet. Never attach
+    // another position's recurrent state to an aligned prefix in that case.
+    const auto prefill_state = state_at(prompt_aligned_blocks * block_sz);
+    const auto decode_state = state_at(total_aligned_blocks * block_sz);
+    if (alloc_ok && prefill_state && prompt_aligned_blocks > 0U && prompt_aligned_blocks <= full_kv_blocks.size() &&
         prompt_aligned_blocks <= req_snap.prefix_hashes.size()) {
       if (const BlockId st_id = snapshot_prefix_cache_->allocate_state_block(); st_id != kInvalidBlockId) {
         req_snap.active_state_blocks.push_back(st_id);
@@ -1466,12 +1476,12 @@ class NemoChonk95BEngine {
         req_snap.prefill_snapshot.full_kv_blocks.assign(
             full_kv_blocks.begin(), full_kv_blocks.begin() + static_cast<std::ptrdiff_t>(prompt_aligned_blocks));
         req_snap.prefill_snapshot.gdp_state_block = st_id;
-        req_snap.prefill_snapshot.gdp_state_checksum = gdp_checksum;
+        req_snap.prefill_snapshot.gdp_state_checksum = *prefill_state;
         req_snap.prefill_snapshot.parent_hint_id = pinned_snap_node_id;
       }
     }
 
-    if (alloc_ok && config_.prefix_caching_mode == PrefixCachingMode::Snapshot &&
+    if (alloc_ok && decode_state && config_.prefix_caching_mode == PrefixCachingMode::Snapshot &&
         total_aligned_blocks > prompt_aligned_blocks && total_aligned_blocks <= full_kv_blocks.size() &&
         total_aligned_blocks <= req_snap.prefix_hashes.size()) {
       if (const BlockId dec_st_id = snapshot_prefix_cache_->allocate_state_block(); dec_st_id != kInvalidBlockId) {
@@ -1481,7 +1491,7 @@ class NemoChonk95BEngine {
         req_snap.decode_candidate.token_pos = total_aligned_blocks * block_sz;
         req_snap.decode_candidate.full_kv_blocks = full_kv_blocks;
         req_snap.decode_candidate.gdp_state_block = dec_st_id;
-        req_snap.decode_candidate.gdp_state_checksum = gdp_checksum ^ static_cast<uint64_t>(total_aligned_blocks);
+        req_snap.decode_candidate.gdp_state_checksum = *decode_state;
       }
     }
     if (pin_transferred_out) *pin_transferred_out = true;

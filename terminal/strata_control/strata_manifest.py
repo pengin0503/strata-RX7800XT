@@ -21,6 +21,20 @@ from pathlib import Path
 
 MAGIC = b"STRATA\x00\x01"
 MAX_MANIFEST = 64 * 1024 * 1024
+
+def _manifest_limit() -> int:
+    """Metadata inspection budget; a deliberate local override is not a model whitelist."""
+    raw = os.environ.get("STRATA_MANIFEST_MAX_MIB", "")
+    # Same explicit positive int32 MiB convention as the native reader.
+    if re.fullmatch(r"[+]?[0-9]{1,10}", raw):
+        mib = int(raw)
+        if 0 < mib <= 2**31 - 1:
+            return mib << 20
+    return MAX_MANIFEST
+
+def _budget_error(what: str, actual: int, maximum: int) -> ValueError:
+    return ValueError(f"Section 0 {what} {actual} bytes exceeds inspection budget {maximum} bytes (STRATA_MANIFEST_MAX_MIB)")
+
 INKLING = "inkling-2-mini"
 HY4 = "hy4-flash"
 _INKLING_WORDS = re.compile(r"inkling")
@@ -69,8 +83,10 @@ def _scan_frame(raw: bytes):
         content+=256
     if single:
         window=content
-    if (window is not None and window>MAX_MANIFEST) or (content is not None and content>MAX_MANIFEST):
-        raise ValueError("Section 0 exceeds the bounded Zstd content/window size")
+    maximum = _manifest_limit()
+    for what, amount in (("Zstd window", window), ("declared manifest", content)):
+        if amount is not None and amount > maximum:
+            raise _budget_error(what, amount, maximum)
     out=bytearray()
     block_limit=min(128<<10,window) if window is not None else 128<<10
     for _ in range(65536):
@@ -84,8 +100,8 @@ def _scan_frame(raw: bytes):
         if kind==2:
             out=None
         elif out is not None:
-            if size>MAX_MANIFEST-len(out):
-                raise ValueError("Section 0 is larger than Strata reads")
+            if size > maximum - len(out):
+                raise _budget_error("decoded manifest", len(out) + size, maximum)
             if kind==0:
                 out.extend(memoryview(raw)[pos:pos+size])
             else:
@@ -121,13 +137,14 @@ def _raw_frame(raw: bytes) -> bytes:
 
 
 def _bounded_stream(reader):
+    maximum = _manifest_limit()
     out=bytearray()
     while True:
-        part=reader.read(min(1<<20,MAX_MANIFEST-len(out)+1))
+        part=reader.read(min(1<<20,maximum-len(out)+1))
         if not part:
             return bytes(out)
-        if len(part)>MAX_MANIFEST-len(out):
-            raise ValueError("Section 0 is larger than Strata reads")
+        if len(part) > maximum - len(out):
+            raise _budget_error("decoded manifest", len(out) + len(part), maximum)
         out.extend(part)
 
 
@@ -216,8 +233,9 @@ def read_manifest(path: Path, header: dict | None = None) -> dict:
             if any(header.get(k)!=head[k] for k in ("section0","size","layout")):
                 raise ValueError("the supplied .strata header no longer matches Section 0")
         offset,length=head["section0"]
-        if length>MAX_MANIFEST:
-            raise ValueError("the manifest is larger than Strata reads")
+        maximum = _manifest_limit() + 16384
+        if length > maximum:
+            raise _budget_error("compressed manifest", length, maximum)
         stream.seek(offset)
         raw=stream.read(length)
         if len(raw)!=length or not _current(path,stream,head["_source_stamp"]):

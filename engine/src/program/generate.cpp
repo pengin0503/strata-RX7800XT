@@ -67,6 +67,7 @@
 #include "strata/core/auto_cache.hpp"
 #include "strata/core/ple_residency.hpp"
 #include "strata/core/resident_ram_copy.hpp"
+#include "strata/program/warmup_thread.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/expert_source.hpp"
@@ -2985,10 +2986,6 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
                  kExperts, kTok, (long long) nl, n_workers[0], a, n_workers[1], p, kBlocks, take_p ? "p-cores" : "all");
     return take_p ? cpu::PoolAffinity::PCores : cpu::PoolAffinity::All;
 }
-
-// HIP: the thread that warms hipBLAS's libraries while the expert arena loads (see warm_gemm_libraries); joined at exit.
-std::thread g_warm_thr;
-struct WarmJoin { ~WarmJoin() { if (g_warm_thr.joinable()) g_warm_thr.join(); } } g_warm_join;
 
 /// The ceiling of the CPU/PCIe miss share the auto rules use (PcieAuto, its start value and the later stages of a layer split) and the pool factor k
 /// of the rule (strata/core/pcie_share_rule.hpp).  0.2.10.1 defaults on a discrete card: ceiling 0.95 and k falling with the pool rate (2 workers
@@ -9380,6 +9377,7 @@ int main(int argc, char** argv) {
     // CUDA error left set by the failed `cudaHostRegister` and read later by `gr_read`'s launch check.  See the
     // note in `pinned.cu`.
     strata::core::FileExpertSource src;
+    strata::program::warmup::Scope warmup_scope;  // wait before tearing down the driver on early returns
     bool io_pf_by_default = false;   // the Linux file-tier defaults turned io prefetch on (no STRATA_IO_PREFETCH given)
     {   // the card, and whether this build has code for it (a binary built for other GPUs fails at its first kernel
         // otherwise, after the whole expert arena has loaded) - before the arena starts loading
@@ -9404,7 +9402,7 @@ int main(int argc, char** argv) {
 #if defined(_WIN32)
         if (named) strata::prefill::warm_gemm_libraries(dev);
 #else
-        if (named) g_warm_thr = std::thread([dev] { strata::prefill::warm_gemm_libraries(dev); });
+        if (named) warmup_scope.start([dev] { strata::prefill::warm_gemm_libraries(dev); });
 #endif
         // (RDNA4's matrix-core prompt attention is the default since 148-amd: the engine says so once, at its first prompt;
         // STRATA_HIP_WMMA=0 turns it off.)
@@ -9466,7 +9464,7 @@ int main(int argc, char** argv) {
         }
         // Pre-warm cuBLAS BF16 & FP16 modules on a background thread while the expert arena loads
         // (eliminates ~210-490 ms of cold layer-0 cuBLAS load latency on the first prompt; STRATA_PREFILL_WARM=0 skips).
-        if (named) g_warm_thr = std::thread([dev] { strata::prefill::warm_gemm_libraries(dev); });
+        if (named) warmup_scope.start([dev] { strata::prefill::warm_gemm_libraries(dev); });
 #endif
 #endif
         const std::string e = strata::core::device_code_error();
@@ -9986,7 +9984,7 @@ int main(int argc, char** argv) {
     int64_t post_cache_late_b = 0;    // the late_alloc_b part of it (0 when it was not priced)
     if (o.expert_cache < 0) {
         // Ensure background GEMM library warm-up finished before measuring free VRAM (avoids racing cuBLAS/hipBLAS init).
-        if (g_warm_thr.joinable()) g_warm_thr.join();
+        warmup_scope.wait();
         size_t free_b = 0, total_b = 0;
         free_b = strata::core::device_free_bytes(); (void) total_b;
         if (free_b == 0 && o.prefill_head_alias) {
@@ -11398,12 +11396,15 @@ int main(int argc, char** argv) {
             return 1;
         }
         const auto tp0 = Clock::now();
+        bool primary_complete = false;
         if (!peer.open(o.peer_device, profile, xcache, *srcp, g.n_layers, g.n_expert, o.peer_reserve_mib, o.peer_slots,
-                       err)) {
+                       err, &primary_complete)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
-        std::fprintf(stderr, "strata generate: peer GPU %d: %lld experts, %.2f GiB (filled in %.1f s); with the primary's "
+        if (primary_complete)
+            std::fprintf(stderr, "strata generate: all experts are resident on the primary GPU; peer GPU %d needs no expert cache\n", o.peer_device);
+        else std::fprintf(stderr, "strata generate: peer GPU %d: %lld experts, %.2f GiB (filled in %.1f s); with the primary's "
                              "%lld that is %lld of %lld on the GPUs\n", o.peer_device, (long long) peer.resident(), peer.gib(),
                      std::chrono::duration<double>(Clock::now() - tp0).count(), (long long) xcache.slots(),
                      (long long) (peer.resident() + xcache.slots()), (long long) (g.n_layers * g.n_expert));
@@ -14282,7 +14283,8 @@ int main(int argc, char** argv) {
         // pf_parts is empty when there is no VRAM expert tier (no --expert-profile, or no VRAM left for it): the alias has
         // nothing to borrow then, and the verifier below stops the start with its own "--expert-profile" error.  It read
         // pf_parts[0] before and ended in a SIGSEGV instead (found on p2003 with #5188's gate).
-        if (o.prefill_head_alias && !pf_parts.empty()) {
+        bool head_alias_needs_rebuild = false;
+        auto refresh_head_alias_loan = [&] {
             for (PfPart& p : pf_parts) {
                 p.first = p.cache->slots() > 1 ? 1 : -1;
                 p.first_now = p.first;
@@ -14290,6 +14292,9 @@ int main(int argc, char** argv) {
             lend_first = pf_parts[0].first;
             borrow = lend_first >= 0 ? xcache.device_slot(lend_first) : nullptr;
             borrow_bytes = lend_first >= 0 ? part_bytes(pf_parts[0], lend_first) : 0;
+        };
+        if (o.prefill_head_alias && !pf_parts.empty()) {
+            refresh_head_alias_loan();
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
                 (void) cudaGetLastError();
@@ -18821,6 +18826,13 @@ int main(int argc, char** argv) {
         const int64_t chunk_full = o.prefill_chunk;              // the loan's chunk with the whole cache
         auto relend = [&]() {   // the prompt path's loan: one chunk that fits every card, each part ending at its own slots left.
             if (pf_parts.empty()) return;
+            if (o.prefill_head_alias) {
+                // The fixed hybrid layout borrows [1, live_slots). Updating the
+                // ordinary tail-loan marker does not rebuild this layout.
+                refresh_head_alias_loan();
+                head_alias_needs_rebuild = true;
+                return;
+            }
             bool any_loan = false;
             for (const PfPart& p : pf_parts) if (p.first >= 0) any_loan = true;
             if (!any_loan) return;
@@ -21632,14 +21644,27 @@ int main(int argc, char** argv) {
                 return 0;
             };
             if (mtp_room_open && room_close("left open") != 0) return 1;
-            if (o.prefill_head_alias && native_head.loaded()) {
+            if (o.prefill_head_alias && (native_head.loaded() || head_alias_needs_rebuild)) {
                 const auto head_t0 = Clock::now();
-                native_head.unload();
+                if (native_head.loaded()) native_head.unload();
                 sp.reset();
-                if (init_prompt_paths() != 0) {
+                // A shrink/grow can change both the mapped bytes and the chunk
+                // that fits. Retry only a genuine no-fit result, never a backend error.
+                if (head_alias_needs_rebuild) o.prefill_chunk = chunk_full;
+                int rc = init_prompt_paths();
+                while (rc == 2 && o.prefill_chunk > 256) {
+                    sp.reset();
+                    for (const auto& stage : stages) stage->sp.reset();
+                    (void) cudaGetLastError();
+                    o.prefill_chunk = std::max<int64_t>(256, o.prefill_chunk / 2 / 256 * 256);
+                    err.clear();
+                    rc = init_prompt_paths();
+                }
+                if (rc != 0) {
                     std::printf("ERR rebuilding the head-alias prompt path failed: %s\n", err.c_str());
                     return 1;
                 }
+                head_alias_needs_rebuild = false;
                 arm_prompt_helpers();   // the rebuild above dropped them (they live inside the layout)
                 std::fprintf(stderr, "strata serve: --prefill-head-alias: prompt workspace rebuilt in %.1f ms\n",
                              std::chrono::duration<double, std::milli>(Clock::now() - head_t0).count());
@@ -23181,7 +23206,7 @@ int main(int argc, char** argv) {
                     for (int64_t l = p.lb; l < p.le; ++l)              // THIS participant's layers only
                         for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                             const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) ex;
-                            if (host_res[i] >= first) {
+                            if (lr::owns_lent_slot(host_res[i], first, p.cache->slots())) {
                                 p.lent.emplace_back((int32_t) i, host_res[i]);
                                 host_res[i] = strata::core::kNotResident;
                                 any = true;
@@ -26796,7 +26821,7 @@ int main(int argc, char** argv) {
                 kvg_start(first);
                 if (!kvg_ensure(n_prompt + o.max_new + 64, [] { return tier_ok(cudaDeviceSynchronize(), "K/V growth fence"); })) return 1;
                 for (size_t i = 0; i < host_res.size(); ++i)
-                    if (host_res[i] >= first) {
+                    if (strata::prefill::loan_rules::owns_lent_slot(host_res[i], first, xcache.slots())) {
                         lent.emplace_back((int32_t) i, host_res[i]);
                         host_res[i] = strata::core::kNotResident;
                     }

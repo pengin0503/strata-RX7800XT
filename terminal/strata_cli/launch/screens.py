@@ -2254,11 +2254,11 @@ class AccessScreen(Base):
 
     def refresh_body(self) -> None:
         s = self.ctx.settings
-        on = bool(s.api_key)
+        on = bool(s.api_key or s.api_key_env)
         beyond = s.access != "local"
         t = Text()
         t.append(f"\n   Port      [ {s.port} ]   press p to change\n")
-        t.append(f"   API key   [ {'on' if on else 'off'} ]   {acc.mask_key(s.api_key)}  ", style=FG if on else WARN)
+        t.append(f"   API key   [ {'on' if on else 'off'} ]   {acc.mask_key(s.api_key) if s.api_key else (s.api_key_env or "off")}  ", style=FG if on else WARN)
         # #5948: a key that is on is checked on this computer too, so a local launch with one does not say it is not needed
         t.append(("(recommended for anything beyond this computer; t = no key)" if on else "(t = make a key)") if beyond else
                  "(apps on this computer must send it too; t = no key)" if on else "(not needed on this computer)", style=MUTE)
@@ -2298,7 +2298,7 @@ class AccessScreen(Base):
             s.listen = found[0] if found else None
         if kind == "local" and self.drop_cursor_key():
             self.say("")
-        elif kind != "local" and not s.api_key and not s.no_key:
+        elif kind != "local" and not s.api_key and not s.api_key_env and not s.no_key:
             s.api_key = acc.kept_key() or acc.new_key()
             self._cursor_key = s.api_key
             self.say("An API key was made for you (recommended beyond this computer). Press t if you want no key.")
@@ -2324,16 +2324,16 @@ class AccessScreen(Base):
         self.paint()
 
     def action_newkey(self) -> None:
-        self.ctx.settings.api_key = acc.new_key()
+        self.ctx.settings.api_key, self.ctx.settings.api_key_env = acc.new_key(), None
         self.ctx.settings.no_key = False
         self.say("A new API key was made. Apps that used the old one need the new one (strata connect shows it).")
         self.paint()
 
     def action_keytoggle(self) -> None:
         s = self.ctx.settings
-        if s.api_key:
-            s.api_key = None
-            s.no_key = s.access != "local"
+        if s.api_key or s.api_key_env:
+            s.api_key, s.api_key_env = None, None
+            s.no_key = True
             self.say("The API key is off." + ((" " + (S.NO_KEY_PUBLIC if s.access == "cloudflare" else S.NO_KEY_NETWORK)) if s.access != "local" else ""), s.access != "local")
         else:
             s.api_key, s.no_key = acc.new_key(), False
@@ -2370,7 +2370,7 @@ class AccessScreen(Base):
             s.listen = found[0] if found else None
         if s.access == "local":
             self.drop_cursor_key()
-        elif not s.api_key and not s.no_key:
+        elif not s.api_key and not s.api_key_env and not s.no_key:
             s.api_key = acc.kept_key() or acc.new_key()
 
     def action_back(self) -> None:
@@ -2438,7 +2438,7 @@ class SaveScreen(Base):
                      ("Parallel", f"{s.parallel} at a time" if s.parallel else f"fit to your card ({fit_parallel_for(self.ctx.catalog, s, self.ctx.computer.main_vram_gb)})"),
                      ("Tuning", {"quick": "quick (about 20 min)", "thorough": "thorough (up to 2 h)", "skip": "skipped"}[s.tune]),
                  ]),
-                 ("Access", f"{S.ACCESS_WORDS[s.access]}, port {s.port}" + (", API key on" if s.api_key else ", no API key")),
+                 ("Access", f"{S.ACCESS_WORDS[s.access]}, port {s.port}" + (", API key on" if s.api_key or s.api_key_env else ", no API key")),
                  # S9: with the person's own files, "Storage" was the folder ABOVE their model files and read like where the model is kept
                  *([("Your files", f"{s.model_path} (used where they are)")] if s.model_path else []),
                  # 0217 item 8: one name for the folder, with and without the person's own files; the note names the drafter this launch uses (item 10)

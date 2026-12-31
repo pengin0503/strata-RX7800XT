@@ -388,6 +388,7 @@ export function inspectInstalledEntry(entry, cfg, info, instances) {
     visionPrepared: visionReady,
     images: visionReady ? 'yes' : 'off',
     draftLayer: cfg.mtp !== false,
+    gpu: cfg.gpu, gpuOrder: cfg.gpu_order, gpuNone: cfg.gpu_none === true,
     gpuRoles: cfg.gpu_roles && typeof cfg.gpu_roles === 'object' && !Array.isArray(cfg.gpu_roles) ? { ...cfg.gpu_roles } : undefined,
     visionChosen: cfg.ui_vision_chosen === true,
     visionEnabled,
@@ -962,7 +963,7 @@ export async function readDraftingNote(fetcher, job, instance, key, splitFellBac
 
 export async function prepareLoadSlot({
   directory, packaged, repo, job, args, cfg, instances, defaultId,
-  findFreePort, modelPort, beforeLoad, requests, unload,
+  findFreePort, modelPort, beforeLoad, requests, unload, df2Ready = null,
 }) {
   const fingerprint = createHash('sha256').update(JSON.stringify({ ...cfg, api_key: undefined, port: undefined })).digest('hex');
   const placement = Array.isArray(cfg.gpu) ? cfg.gpu : cfg.gpu === undefined ? [] : [cfg.gpu];
@@ -970,7 +971,8 @@ export async function prepareLoadSlot({
   for (const inst of instances.values()) {
     if (inst.model === args.model && sameGpuPlacement(inst.gpus, placement)) { matching = inst; break; }
   }
-  if (matching?.status === 'ready' && matching.fingerprint === fingerprint && (args.multiple || instances.size === 1)) {
+  const gainedDrafter = matching?.df2Ready === false && df2Ready === true;
+  if (!gainedDrafter && matching?.status === 'ready' && matching.fingerprint === fingerprint && (args.multiple || instances.size === 1)) {
     return { alreadyReady: { summary: `${matching.label} is already ready.`, instanceId: matching.id } };
   }
   const wasDefault = matching?.id === defaultId;

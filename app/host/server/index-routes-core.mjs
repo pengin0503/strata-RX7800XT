@@ -47,6 +47,7 @@ const DESKTOP_LOG_RE = /^desktop-.*\.log$/;
 const ISO_COLON_DOT_RE = /[:.]/g;
 const LOCAL_MODEL_EXT_RE = /\.(gguf|strata|mix1?)$/i;
 const TUNE_PRESET_RE = /^\/api\/native\/tune\/presets\/([0-9a-f]{8,32})\/(apply|rename|delete|undo)$/;
+const NATIVE_OP_DISMISS_RE = /^\/api\/native\/operations\/([a-z0-9-]+)\/dismiss$/;
 const NATIVE_OP_CANCEL_RE = /^\/api\/native\/operations\/([a-z0-9-]+)\/cancel$/;
 const NATIVE_INSTANCE_RE = /^\/api\/native\/instances\/([a-z0-9-]+)\/(unload|default)$/;
 const NATIVE_SETTINGS_RE = /^\/api\/native\/models\/([a-z0-9_.-]+)\/settings$/;
@@ -945,6 +946,8 @@ export function createCoreApiRoutes(ctx) {
           if (tunePreset) return json(res, 200, await native.tunePresets.action(tunePreset[2], tunePreset[1], await readJsonObject(req)));
         }
         if (method === 'POST' && path.startsWith('/api/native/operations/')) {
+          const dismissal = NATIVE_OP_DISMISS_RE.exec(path);
+          if (dismissal) return json(res, 200, native.dismissJob(dismissal[1]));
           const nativeOperation = NATIVE_OP_CANCEL_RE.exec(path);
           if (nativeOperation) return json(res, 200, await native.cancel(nativeOperation[1]));
         }

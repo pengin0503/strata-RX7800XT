@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -67,7 +68,13 @@ static bool resolve_slot(uint8_t* base,int64_t live,int64_t blob,const std::vect
 static bool validate_slot_fill(uint8_t* dst,size_t cap,int32_t,int64_t,const uint8_t* src,int64_t bytes,const char*,size_t& n,std::string&){
     if(!dst||!src||bytes>(int64_t)cap)return false;n=bytes>0?(size_t)bytes:cap;return true;
 }
+struct VmmRange {};
+static bool backed_parts(const VmmRange* vmm,const uint8_t*,const BlobPart*,int,size_t,size_t,std::string&){
+    check(vmm==nullptr,"ordinary arena fixture (no VMM)");
+    return true;
+}
 struct ExpertCache {
+    std::unique_ptr<VmmRange> vmm_;
     static constexpr int kPipeRing=8;
     void* pipe_stream_=nullptr;
     void* pipe_ev_[kPipeRing]={};
@@ -112,6 +119,18 @@ int main(){
         for(const auto& p:parts)if(p.n)std::memcpy(expected.data()+p.at,p.p,(size_t)p.n);
         std::memset(expected.data()+108,0,512);
         check(dst==expected,"untouched holes remain untouched");
+        dst.fill(0xee);
+        const BlobPart runs[]={{src.data(),7,100},{nullptr,0,~uint64_t{0}},
+                               {src.data()+9,13,107},{src.data()+25,3,300},
+                               {src.data()+29,9,303}};
+        const int before_runs=copies;
+        check(cache.fill_slot_pipelined_parts(0,runs,5,err)&&copies==before_runs+2,
+              "packed staging coalesces adjacent destination ranges even after a hole");
+        check(cache.drain_pipelined_fills(err),"coalesced parts drain");
+        expected.fill(0xee);
+        for(const auto& p:runs) if(p.n)std::memcpy(expected.data()+p.at,p.p,(size_t)p.n);
+        std::memset(expected.data()+312,0,512);
+        check(dst==expected,"coalesced runs exact extents");
     }
     {
         ExpertCache cache(dst.data(),dst.size());

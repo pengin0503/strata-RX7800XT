@@ -1070,6 +1070,61 @@ static void test_hetero_relay_boundary_safety() {
     KFD_CHECK(!HeteroGttLayout::compute(4096,0,512).total_bytes);
     KFD_CHECK(!HeteroGttLayout::compute(INT32_MAX-255,INT32_MAX,INT32_MAX).total_bytes);
     KFD_CHECK(HeteroGttLayout::compute(6656,32,512).total_bytes>0);
+    // Actual combined-prefill final-tail recipe: preserve the physical
+    // AMD tile and every original live CUDA chunk's size and ordering.
+    constexpr auto full_gtt=HeteroGttLayout::compute(4096,32,512);
+    constexpr auto compact_gtt=HeteroGttLayout::compute(4096,32,512,true);
+    static_assert(full_gtt.return_capacity_bytes==8ull*1024*1024);
+    static_assert(compact_gtt.return_capacity_bytes==4ull*1024*1024);
+    static_assert(full_gtt.total_bytes-compact_gtt.total_bytes==8ull*1024*1024);
+    static_assert(trimmed_prefill_relay_rows(512,365,64,false)==384);
+    static_assert(trimmed_prefill_relay_rows(512,275,64,false)==320);
+    static_assert(trimmed_prefill_relay_rows(512,275,128,true)==384);
+    static_assert(trimmed_prefill_relay_rows(128,33,64,false)==128);
+    static_assert(omitted_relay_bytes(4096,512,320,HeteroStepMode::I8_F16)==2457600);
+    int reaches=0;
+    for (int max_tile:{64,128,256,512})
+      for (int batch:{64,128,256})
+        for (int live=33;live<=max_tile;++live)
+          for (bool pf384:{false,true}) {
+            const auto tail=dual_prefill_tail(live,max_tile,max_tile,pf384);
+            if(tail.live!=live)continue;
+            const int physical=pf64_tile_width(live,max_tile,pf384);
+            const int r=trimmed_prefill_relay_rows(physical,live,batch,batch>64);
+            KFD_CHECK(r>=live&&r<=physical);
+            if(r==physical)continue;
+            ++reaches;
+            const CudaRelayChunkPlan a(physical,batch,batch>64),b(r,batch,batch>64);
+            KFD_CHECK(b.count()>=2&&b.count()<a.count());
+            for(int i=0;i<b.count();++i)
+              KFD_CHECK(a.chunk(i).offset==b.chunk(i).offset&&a.chunk(i).rows==b.chunk(i).rows);
+          }
+    KFD_CHECK(reaches>0);
+    {
+        ScopedHeteroLayerUpload upload;
+        std::string err;
+        std::atomic<bool> started{false},allow{false};
+        KFD_CHECK(upload.start(true,[&](std::string&) {
+            started.store(true,std::memory_order_release);
+            while(!allow.load(std::memory_order_acquire))std::this_thread::yield();
+            return true;
+        },err));
+        while(!started.load(std::memory_order_acquire))std::this_thread::yield();
+        KFD_CHECK(!upload.start(true,[](std::string&){return true;},err));
+        allow.store(true,std::memory_order_release);
+        KFD_CHECK(upload.finish(err));
+        KFD_CHECK(upload.start(true,[](std::string& e){e="injected upload failure";return false;},err));
+        KFD_CHECK(!upload.finish(err)&&err=="injected upload failure");
+        KFD_CHECK(!upload.start(false,[](std::string& e){e="serial failure";return false;},err)&&err=="serial failure");
+        std::atomic<bool> drained{false};
+        {
+            ScopedHeteroLayerUpload early;
+            KFD_CHECK(early.start(true,[&](std::string&){drained.store(true);return true;},err));
+        }
+        KFD_CHECK(drained.load());
+    }
+
+
     std::vector<uint8_t> raw(256*2,7),a{1,2},b{3,4};
     const auto af=a,bf=b;
     KFD_CHECK(!slice_ffn_down_raw(raw.data(),12,1,512,256,a,a));

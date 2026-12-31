@@ -84,6 +84,7 @@ std::vector<int> node_physical_cores(int node) {
 }
 
 void pin_this_thread(int cpu) {
+    if (cpu < 0 || cpu >= CPU_SETSIZE) return;
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(cpu, &set);
@@ -136,7 +137,7 @@ double now_ms() {
 }
 
 void node_compute_jobs(NumaNodePool& pool, int tid, int& sense) {
-    const int T = std::max(1, static_cast<int>(pool.threads.size()));
+    const int T = pool.bar.n_threads; // immutable before spawning; no vector mutation race
     const int l = pool.layer;
     const int nj = pool.nj;
     // Partition jobs across threads in the NUMA node (for nj >= 2, job-level parallelism avoids barrier overhead;
@@ -293,7 +294,8 @@ __global__ void k_doorbell_plan_and_ring(
             bells.b[nd]->n_jobs = s_nj;
         }
         __threadfence_system();
-        const uint32_t s = ++(*seq_dev);
+        uint32_t s = ++(*seq_dev);
+        if (s == 0) s = ++(*seq_dev);
         for (int nd = 0; nd < n_nodes; ++nd) bells.b[nd]->ring = s;
         __threadfence_system();
         *cur_dev = s;
@@ -544,6 +546,7 @@ int numa_node_count() {
 }
 
 void* numa_alloc(size_t bytes, int node) {
+    if (bytes > SIZE_MAX - 4095u || node < 0 || node >= kMaxNumaNodes) return nullptr;
     bytes = (bytes + 4095u) & ~size_t(4095u);
     if (bytes == 0) bytes = 4096;
 #if defined(INK_LINUX_X86_NUMA)
@@ -560,9 +563,10 @@ void* numa_alloc(size_t bytes, int node) {
         for (int t = 0; t < nt; ++t) {
             th.emplace_back([&, t]() {
                 if (!cores.empty()) pin_this_thread(cores[t % cores.size()]);
-                size_t a = (bytes / nt) * t;
-                size_t b = (t == nt - 1) ? bytes : (bytes / nt) * (t + 1);
-                for (size_t i = a & ~size_t(4095); i < b; i += 4096) static_cast<volatile uint8_t*>(p)[i] = 0;
+                const size_t pages = bytes / 4096u;
+                size_t a = (pages*t/nt)*4096u;
+                size_t b = (pages*(t+1)/nt)*4096u;
+                for (size_t i = a; i < b; i += 4096) static_cast<volatile uint8_t*>(p)[i] = 0;
             });
         }
         for (auto& x : th) x.join();
@@ -603,8 +607,11 @@ void eval_host_expert_f32(const HostExpertDesc& desc, const float* x, int hidden
 
 bool start_doorbell_pool(const DoorbellPoolConfig& cfg) {
     stop_doorbell_pool();
-    g_cfg = cfg;
     const int nn = numa_node_count();
+    if (!cfg.experts || cfg.hidden < 1 || cfg.hidden > kDoorbellHidden || cfg.inter < 1 ||
+        cfg.n_layers < 1 || cfg.n_experts < 1) return false;
+    for (int nd=nn;nd<kMaxNumaNodes;++nd) if(cfg.bells[nd]) return false;
+    g_cfg = cfg;
     g_stop.store(false, std::memory_order_release);
     g_ready.store(0, std::memory_order_release);
 
@@ -615,6 +622,7 @@ bool start_doorbell_pool(const DoorbellPoolConfig& cfg) {
         p->node_id = nd;
 #if defined(INK_LINUX_X86_NUMA)
         auto cores = node_physical_cores(nd);
+        if (cores.empty()) cores.push_back(-1); // a master must exist even if sysfs lacks CPU topology
         if (nd == 0 && cores.size() > 1) cores.erase(cores.begin());  // reserve core 0 for GPU launch loop
         int want = (cfg.threads_per_node > 0) ? std::min<int>(cfg.threads_per_node, static_cast<int>(cores.size()))
                                               : std::max(1, static_cast<int>(cores.size()));

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "sota_common_primitives.hpp"
+#include "hetero_link_cost.hpp"
 
 #include <algorithm>
 #include <array>
@@ -60,6 +61,15 @@ struct HeteroDeviceSpec {
     double throttle_temp_c = 85.0;
     std::uint64_t vram_or_ram_bytes = 0u;
     std::uint64_t max_work_units = std::numeric_limits<std::uint64_t>::max();
+    // Explicit per-device live allocations and indivisible resident unit
+    // footprint; zero retains callers' previous abstract-unit policy.
+    std::uint64_t resident_bytes_per_unit = 0;
+    std::uint64_t live_reserved_bytes = 0;
+    constexpr std::uint64_t capacity_units() const noexcept {
+        if(!resident_bytes_per_unit)return max_work_units;
+        if(live_reserved_bytes>=vram_or_ram_bytes)return 0;
+        return std::min(max_work_units,(vram_or_ram_bytes-live_reserved_bytes)/resident_bytes_per_unit);
+    }
 
     static constexpr HeteroDeviceSpec rx7800xt_gfx1101() noexcept {
         return {HeteroDeviceTier::PrimaryAmdGpu, "AMD Radeon RX 7800 XT", "gfx1101", true,
@@ -91,7 +101,18 @@ struct HeteroBalancerConfig {
     double thermal_recovery_step = 0.05;
     double min_thermal_scale = 0.20;
 
+    HeteroTransferProfile transfer{};
+    // Explicit residency policy; execution scheduling remains free to use
+    // CPU for throughput unless requested. When true, cold RAM work exists
+    // only after both GPU resident budgets are exhausted.
+    bool resident_gpu_first=false;
     static constexpr HeteroBalancerConfig dual_gpu_zen5() noexcept { return {}; }
+    static constexpr HeteroBalancerConfig dual_gpu_zen5_oculink_gen3x4() noexcept {
+        HeteroBalancerConfig c{};
+        c.transfer=HeteroTransferProfile::gen3x4();
+        c.nvidia.pcie_bw_gbs=kPcieGen3x4ObservedLowGBps;
+        return c;
+    }
 
     static constexpr HeteroBalancerConfig single_gpu_rx7800xt_zen5() noexcept {
         HeteroBalancerConfig cfg{};
@@ -106,6 +127,7 @@ struct DeviceStepMeasurement {
     double pcie_transfer_bytes_per_unit = 0.0;
     double temperature_c = 0.0;
     bool thermal_throttled = false;
+    double pcie_return_bytes_per_unit = 0;
 };
 
 struct StepTelemetry {
@@ -192,7 +214,8 @@ class HeteroZeroBubbleBalancer {
     }
 
     HeteroStepPlan plan_hetero_step(std::uint64_t total_work_units,
-                                    double pcie_transfer_bytes_per_unit = 0.0) const noexcept {
+                                    double pcie_transfer_bytes_per_unit = 0.0,
+                                    double pcie_return_bytes_per_unit = 0.0) const noexcept {
         using namespace hetero_zerobubble_detail;
         HeteroStepPlan plan{};
         plan.total_work_units = total_work_units;
@@ -201,8 +224,11 @@ class HeteroZeroBubbleBalancer {
             return plan;
         }
 
-        const bool pcie_usable = !(std::isnan(pcie_transfer_bytes_per_unit) ||
-                                   (std::isinf(pcie_transfer_bytes_per_unit) && pcie_transfer_bytes_per_unit > 0.0));
+        const bool profile=config_.transfer.enabled && config_.transfer.valid();
+        const bool pcie_usable = profile?
+            is_finite_nonneg(pcie_transfer_bytes_per_unit)&&is_finite_nonneg(pcie_return_bytes_per_unit):
+            !(std::isnan(pcie_transfer_bytes_per_unit) ||
+              (std::isinf(pcie_transfer_bytes_per_unit) && pcie_transfer_bytes_per_unit > 0.0));
         const double safe_pcie_bytes = (pcie_usable && pcie_transfer_bytes_per_unit > 0.0)
                                            ? pcie_transfer_bytes_per_unit
                                            : 0.0;
@@ -216,12 +242,12 @@ class HeteroZeroBubbleBalancer {
         std::array<std::uint64_t, kHeteroNumTiers> cap{0u, 0u, 0u};
         const std::array<const HeteroDeviceSpec*, kHeteroNumTiers> specs = {
             &config_.amd, &config_.nvidia, &config_.cpu};
-        double nvidia_pcie_cost_per_unit = 0.0;
+        double nvidia_pcie_cost_per_unit = 0.0, nvidia_wire_fixed_us=0;
 
         for (std::size_t i = 0u; i < kHeteroNumTiers; ++i) {
             const HeteroDeviceSpec& sp = *specs[i];
             const double eff_bw = state_[i].effective_bw_gbs();
-            if (!sp.present || sp.max_work_units == 0u || !is_finite_positive(sp.peak_bw_gbs) ||
+            if (!sp.present || sp.capacity_units() == 0u || !is_finite_positive(sp.peak_bw_gbs) ||
                 !is_finite_positive(eff_bw) || !is_finite_nonneg(sp.launch_overhead_us) ||
                 !is_finite_nonneg(sp.pcie_roundtrip_latency_us)) {
                 continue;
@@ -230,20 +256,37 @@ class HeteroZeroBubbleBalancer {
             double l_fixed = sp.launch_overhead_us;
             if (i == tier_index_(HeteroDeviceTier::SecondaryNvidiaGpu)) {
                 if (!pcie_usable) continue;
-                l_fixed += sp.pcie_roundtrip_latency_us;
-                if (safe_pcie_bytes > 0.0) {
+                nvidia_wire_fixed_us=sp.pcie_roundtrip_latency_us;
+                if(profile) {
+                    const auto& tr=config_.transfer;
+                    const double back=pcie_return_bytes_per_unit;
+                    nvidia_pcie_cost_per_unit=(safe_pcie_bytes/tr.nv_h2d_gbs+back/tr.nv_d2h_gbs+
+                        (tr.amd_d2h_gbs?safe_pcie_bytes/tr.amd_d2h_gbs:0)+
+                        (tr.amd_h2d_gbs?back/tr.amd_h2d_gbs:0))/1000.;
+                    nvidia_wire_fixed_us=tr.relay_fence_us+
+                        (safe_pcie_bytes?(tr.nv_h2d_us?tr.nv_h2d_us:tr.nv_copy_us):0)+
+                        (back?(tr.nv_d2h_us?tr.nv_d2h_us:tr.nv_copy_us):0);
+                    c_unit+=nvidia_pcie_cost_per_unit;
+                } else if (safe_pcie_bytes > 0.0) {
                     if (!is_finite_positive(sp.pcie_bw_gbs)) continue;
                     nvidia_pcie_cost_per_unit = (safe_pcie_bytes / sp.pcie_bw_gbs) / 1000.0;
                     c_unit += nvidia_pcie_cost_per_unit;
                 }
+                l_fixed+=nvidia_wire_fixed_us;
             }
             if (!is_finite_positive(c_unit) || !is_finite_nonneg(l_fixed)) continue;
             eligible[i] = true;
             fixed_lat[i] = l_fixed;
             cost_per_unit[i] = c_unit;
-            cap[i] = sp.max_work_units;
+            cap[i] = sp.capacity_units();
         }
 
+        if(config_.resident_gpu_first) {
+            const uint64_t gpu_cap=sota_common::saturating_add_u64(cap[0],cap[1]);
+            const uint64_t cold=total_work_units>gpu_cap?total_work_units-gpu_cap:0;
+            cap[2]=std::min(cap[2],cold);
+            if(!cap[2])eligible[2]=false;
+        }
         std::uint64_t total_cap = 0u;
         for (std::size_t i = 0u; i < kHeteroNumTiers; ++i) {
             if (eligible[i]) total_cap = sota_common::saturating_add_u64(total_cap, cap[i]);
@@ -306,7 +349,9 @@ class HeteroZeroBubbleBalancer {
                 for (std::size_t i = 0u; i < kHeteroNumTiers; ++i) {
                     if ((mask & (1u << i)) == 0u || locked[i]) continue;
                     const double w_cont = (t_star - fixed_lat[i]) / cost_per_unit[i];
-                    if (w_cont <= 0.0) { subset_ok = false; break; }
+                    // Clamp saturated fast tiers FIRST. An initially
+                    // negative slow-tier share may become mandatory once
+                    // the other GPUs reach their resident capacity.
                     if (w_cont >= static_cast<double>(cap[i])) {
                         const std::uint64_t take = std::min(cap[i], remaining);
                         w[i] = take;
@@ -317,6 +362,13 @@ class HeteroZeroBubbleBalancer {
                 }
                 if (!subset_ok) break;
                 if (!any_clamped) {
+                    for(std::size_t i=0;i<kHeteroNumTiers;++i) {
+                        if((mask&(1u<<i)) && !locked[i] &&
+                           (t_star-fixed_lat[i])/cost_per_unit[i]<=0.0) {
+                            subset_ok=false;break;
+                        }
+                    }
+                    if(!subset_ok)break;
                     constexpr double kTwoTo64 = 18446744073709551616.0;
                     std::uint64_t assigned_free = 0u;
                     for (std::size_t i = 0u; i < kHeteroNumTiers; ++i) {
@@ -418,13 +470,14 @@ class HeteroZeroBubbleBalancer {
         plan.amd_est_us = eval_tier_time(0u, best_w[0]);
         plan.nvidia_est_us = eval_tier_time(1u, best_w[1]);
         plan.nvidia_pcie_est_us = (best_w[1] > 0u)
-                                      ? (config_.nvidia.pcie_roundtrip_latency_us +
+                                      ? (nvidia_wire_fixed_us +
                                          nvidia_pcie_cost_per_unit * static_cast<double>(best_w[1]))
                                       : 0.0;
         plan.cpu_est_us = eval_tier_time(2u, best_w[2]);
         plan.estimated_makespan_us = best_makespan;
         plan.active_tier_count = best_active_count;
-        plan.amd_only_est_us = eligible[0] ? eval_tier_time(0u, total_work_units) : best_makespan;
+        plan.amd_only_est_us = config_.amd.resident_bytes_per_unit && total_work_units>cap[0] ? 0.0 :
+                               eligible[0] ? eval_tier_time(0u,total_work_units) : best_makespan;
 
         if (best_active_count >= 2u) {
             double min_active = std::numeric_limits<double>::infinity(), max_active = 0.0;
@@ -526,10 +579,24 @@ class HeteroZeroBubbleBalancer {
         double fixed_lat = sp.launch_overhead_us, pcie_transfer_us = 0.0;
         if (tier == HeteroDeviceTier::SecondaryNvidiaGpu) {
             if (!is_finite_nonneg(m.pcie_transfer_bytes_per_unit)) return;
-            fixed_lat += sp.pcie_roundtrip_latency_us;
-            if (is_finite_positive(m.pcie_transfer_bytes_per_unit) && is_finite_positive(sp.pcie_bw_gbs)) {
+            const auto& tr=config_.transfer;
+            if(tr.enabled&&tr.valid()) {
+                if(!is_finite_nonneg(m.pcie_return_bytes_per_unit))return;
+                const double send=m.pcie_transfer_bytes_per_unit,back=m.pcie_return_bytes_per_unit;
+                fixed_lat+=tr.relay_fence_us+
+                    (send?(tr.nv_h2d_us?tr.nv_h2d_us:tr.nv_copy_us):0)+
+                    (back?(tr.nv_d2h_us?tr.nv_d2h_us:tr.nv_copy_us):0);
+                const double per=(send/tr.nv_h2d_gbs+back/tr.nv_d2h_gbs+
+                    (tr.amd_d2h_gbs?send/tr.amd_d2h_gbs:0)+
+                    (tr.amd_h2d_gbs?back/tr.amd_h2d_gbs:0))/1000.;
+                pcie_transfer_us=double(m.work_units)*per;
+                if(!std::isfinite(pcie_transfer_us))return;
+            } else {
+              fixed_lat += sp.pcie_roundtrip_latency_us;
+              if (is_finite_positive(m.pcie_transfer_bytes_per_unit) && is_finite_positive(sp.pcie_bw_gbs)) {
                 pcie_transfer_us = (static_cast<double>(m.work_units) * (m.pcie_transfer_bytes_per_unit / sp.pcie_bw_gbs)) / 1000.0;
                 if (!std::isfinite(pcie_transfer_us)) return;
+              }
             }
         }
         const double net_compute_us = std::max(m.measured_time_us * 0.10, m.measured_time_us - fixed_lat - pcie_transfer_us);

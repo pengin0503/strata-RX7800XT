@@ -1348,7 +1348,8 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
     }
     uint64_t total = 0, max_end = 0;
     for (int i = 0; i < n; ++i) {
-        if (parts[i].n > 0 && parts[i].p == nullptr) {
+        if (!parts[i].n) continue; // an empty range owns no destination extent
+        if (parts[i].p == nullptr) {
             err = "ExpertCache::fill_slot_queued_parts: null part pointer";
             return false;
         }

@@ -166,3 +166,28 @@ test('a remote-console chip with no memory is not a GPU; an unnamed card with me
   assert.equal(isComputeAdapter('intel',null),true);
   assert.equal(isComputeAdapter('amd',34208743424),true);
 });
+
+test('PCIe path encoding bandwidth uses each actual hop, not independent min gen/width', async () => {
+  const {readPciePath,pcieEncodingCeiling,normalizePciBus,parsePcieDirections}=await import('../server/device-probes.mjs');
+  const bridge='/sys/devices/pci0000:00/0000:00:02.1';
+  const card=bridge+'/0000:0b:00.0';
+  const attrs=new Map();
+  for(const [p,gen,width,maxGen,maxWidth] of [[bridge,'16','4','16','4'],[card,'8','16','16','16']]){
+    for(const [name,val] of [['current_link_speed',gen+'.0 GT/s PCIe'],['max_link_speed',maxGen+'.0 GT/s PCIe'],['current_link_width',width],['max_link_width',maxWidth]])attrs.set(p+'/'+name,val);
+  }
+  const path=await readPciePath(card,{resolve:async p=>p,attr:async p=>attrs.get(p)??''});
+  assert.equal(path.hops.length,2);
+  assert.equal(path.ceilingGBs,pcieEncodingCeiling(4,4));
+  assert.notEqual(path.ceilingGBs,pcieEncodingCeiling(3,4));
+  attrs.set(card+'/current_link_width','4');
+  assert.equal((await readPciePath(card,{resolve:async p=>p,attr:async p=>attrs.get(p)??''})).ceilingGBs,pcieEncodingCeiling(3,4));
+  attrs.delete(bridge+'/max_link_width');
+  assert.equal((await readPciePath(card,{resolve:async p=>p,attr:async p=>attrs.get(p)??''})).maxCeilingGBs,null);
+  assert.equal(normalizePciBus('00000000:0B:00.0'),'0000:0b:00.0');
+  assert.equal(normalizePciBus('../0000:0b:00.0'),null);
+  assert.equal(pcieEncodingCeiling(6,16),null,'do not apply legacy encoding to FLIT');
+  const rates=parsePcieDirections('0 3 9\n1 - 10\n2 7 8\n2 1 2');
+  assert.deepEqual(rates.get(0),{rx:3,tx:9});
+  assert.deepEqual(rates.get(1),{rx:null,tx:10});
+  assert.equal(rates.has(2),false);
+});

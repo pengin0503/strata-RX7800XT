@@ -76,6 +76,15 @@ int strata_ple_cuda_gather_raw(
 // Optional capability symbol; old libraries may not provide it.
 int strata_ple_cuda_host_locked(const void* handle);
 
+// Optional ABI: actual completed gather wire bytes; excludes startup uploads.
+struct StrataPleCudaTransferStats {
+    uint64_t gather_h2d_bytes;
+    uint64_t gather_d2h_bytes;
+    uint64_t f32_raw_rows;
+    uint32_t f32_raw_enabled;
+};
+void strata_ple_cuda_get_transfer_stats(const void* handle,struct StrataPleCudaTransferStats* out);
+
 void strata_ple_cuda_get_stats(const void* handle, struct StrataPleCudaStats* out);
 void strata_ple_cuda_close(void* handle);
 

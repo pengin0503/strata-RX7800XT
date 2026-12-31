@@ -67,13 +67,26 @@ template<class Fn> constexpr bool visit_block32(uint32_t qt,Fn&& run) {
 [[nodiscard]] constexpr int ampere_m_tiles(int rows,bool tail48) noexcept {
     return rows<=16?1:rows<=32?2:tail48&&rows<=48?3:4;
 }
+// Split host input and device input lifetimes in a two-slot asynchronous
+// relay. Host staging is free once H2D completes, device input once GU
+// completes; the disjoint output slot stays owned until D2H completes.
+struct AmpereRelayReuse {
+    bool reuse{}, early{};
+    constexpr AmpereRelayReuse(int index,int chunks,bool opt_in) noexcept
+        :reuse(index>=2),early(opt_in&&chunks>2){}
+    template<class WaitDma,class WaitGuOnDevice,class WaitCompute>
+    bool await_input(WaitDma dma,WaitGuOnDevice gu,WaitCompute full) const {
+        return !reuse || (early ? dma()&&gu() : full());
+    }
+};
 // Local receipt belongs to an actual launch or a graph's capture recipe.
 // Capture itself is never a successful execution. Merge only after the
 // output DMA/fence completes. Counts are independent of row/condition counts.
 struct AmpereExecutionReceipt {
     bool active{};
     uint64_t mixed_selected{},mixed_eligible{},cp_selected{},cp_eligible{},q6_selected{},q6_eligible{},row_selected{},row_eligible{},graph_selected{},graph_eligible{},tail_selected{},tail_eligible{},
-        block32_m1_selected{},block32_m1_eligible{},block32_mma_selected{},block32_mma_eligible{};
+        block32_m1_selected{},block32_m1_eligible{},block32_mma_selected{},block32_mma_eligible{},
+        early_input_selected{},early_input_eligible{};
     constexpr explicit AmpereExecutionReceipt(bool enabled=false) noexcept:active(enabled){}
     constexpr void note_mixed(bool eligible,bool selected) noexcept {
         if(active && eligible){++mixed_eligible;if(selected)++mixed_selected;}
@@ -99,6 +112,9 @@ struct AmpereExecutionReceipt {
     constexpr void note_block32_mma(bool eligible,bool selected) noexcept {
         if(active&&eligible){++block32_mma_eligible;if(selected)++block32_mma_selected;}
     }
+    constexpr void note_early_input(bool eligible,bool selected) noexcept {
+        if(active&&eligible){++early_input_eligible;if(selected)++early_input_selected;}
+    }
     constexpr void add_if_complete(const AmpereExecutionReceipt& r,bool completed) noexcept {
         if(active && r.active && completed){mixed_selected+=r.mixed_selected;mixed_eligible+=r.mixed_eligible;
             cp_selected+=r.cp_selected;cp_eligible+=r.cp_eligible;
@@ -107,7 +123,8 @@ struct AmpereExecutionReceipt {
             graph_selected+=r.graph_selected;graph_eligible+=r.graph_eligible;
             tail_selected+=r.tail_selected;tail_eligible+=r.tail_eligible;
             block32_m1_selected+=r.block32_m1_selected;block32_m1_eligible+=r.block32_m1_eligible;
-            block32_mma_selected+=r.block32_mma_selected;block32_mma_eligible+=r.block32_mma_eligible;}
+            block32_mma_selected+=r.block32_mma_selected;block32_mma_eligible+=r.block32_mma_eligible;
+            early_input_selected+=r.early_input_selected;early_input_eligible+=r.early_input_eligible;}
     }
 };
 #if defined(__CUDACC__)

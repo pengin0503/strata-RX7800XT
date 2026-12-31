@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <cstdint>
 
 #include "strata/kernels/gfx_arch.hpp"
 
@@ -97,9 +98,40 @@ inline bool pcie_fast_link_on(bool discrete, bool v026, const char* env) {
 }
 
 inline double pcie_share_for_fast(double link, double r, double ceiling, bool k_rule, bool fast_link) {
-    if (fast_link && link >= kPcieFastLinkMinGbps && (r <= 0.0 || link >= kPcieFastLinkRatio * r))
+    if (fast_link && std::isfinite(link) && std::isfinite(r) && link >= kPcieFastLinkMinGbps && (r <= 0.0 || link >= kPcieFastLinkRatio * r))
         return 1.0;
     return pcie_share_for(link, r, ceiling, k_rule);
+}
+
+// Exact discrete miss split for callers that know the number/size of jobs.
+// Unlike a rounded fractional rule, zero link jobs is a viable choice.
+// Models serialized PCIe upload and independent CPU service, with fixed
+// per-upload latency. A result is a cost estimate, never a residency promise.
+struct PcieMissAssignment {
+    bool valid{};
+    uint32_t link_jobs{}, host_jobs{};
+    double predicted_us{};
+};
+inline PcieMissAssignment pcie_share_for_jobs(double link,double pool,uint32_t jobs,
+    uint64_t bytes_per_job,double ceiling,bool k_rule,double upload_us) noexcept {
+    if(!jobs)return {true,0,0,0};
+    if(!bytes_per_job || !std::isfinite(upload_us) || upload_us<0 || !std::isfinite(ceiling))return {};
+    const bool have_link=std::isfinite(link)&&link>0;
+    const bool have_pool=std::isfinite(pool)&&pool>0;
+    uint32_t cap=have_link?static_cast<uint32_t>(std::floor(std::clamp(ceiling,0.,1.)*jobs)):0;
+    const uint32_t low=have_pool?0:jobs;
+    if(low>cap)return {};
+    const double p=have_pool?double(bytes_per_job)/(pcie_pool_k(pool,k_rule)*pool*1e3):0;
+    const double q=have_link?double(bytes_per_job)/(link*1e3)+upload_us:0;
+    if(!std::isfinite(p)||!std::isfinite(q))return {};
+    const double ideal=(!have_pool)?double(jobs):(!have_link)?0:double(jobs)*(p/(p+q));
+    if(!std::isfinite(ideal))return {};
+    const uint32_t a=static_cast<uint32_t>(std::clamp(ideal,double(low),double(cap)));
+    const uint32_t b=a<cap?a+1:a;
+    auto score=[&](uint32_t n){return std::max(double(n)*q,double(jobs-n)*p);};
+    const auto n=score(b)<score(a)?b:a;
+    const double t=score(n);
+    return std::isfinite(t)?PcieMissAssignment{true,n,jobs-n,t}:PcieMissAssignment{};
 }
 
 inline double pcie_start_frac_fast(double gbps, double base, bool fast_link) {

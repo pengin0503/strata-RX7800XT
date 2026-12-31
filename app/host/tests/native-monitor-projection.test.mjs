@@ -35,3 +35,17 @@ test('a request reading of 0 stays 0; a missing, null or not-a-number reading st
  assert.equal(data.requests[0].finishReason,'length','the OpenAI spelling wins when a row carries both');
  assert.equal(data.requests[2].finishReason,undefined);
 });
+
+test('Control GPU index is matched to physical bus, not sorted host array positions',()=>{
+ const actual={...inventory,gpus:[
+   {id:'amd',index:0,busId:'0000:23:00.0',vramGb:16,unified:false},
+   {id:'nv',index:1,busId:'0000:0b:00.0',vramGb:12,unified:false}]};
+ const control={gpus:[{index:0,bus:'00000000:0B:00.0'},{index:1,bus:'0000:23:00.0'}]};
+ const row={...instance,gpus:[0],metrics:{...instance.metrics,hardware:{gpus:[{index:0,util:77,pcie_tx_mb:95}]}}};
+ const data=nativeMonitorData({instances:[row],hardware:control},actual);
+ assert.deepEqual(data.hardware.gpus.map(g=>g.utilizationPct),[null,77]);
+ assert.equal(data.hardware.gpus[1].pcieTxMbs,95);
+ assert.deepEqual(data.history[0].gpuIds,['nv']);
+ control.gpus[0].bus='0000:09:00.0';
+ assert.equal(nativeMonitorData({instances:[row],hardware:control},actual).hardware.gpus[0].utilizationPct,null);
+});

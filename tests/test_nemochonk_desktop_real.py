@@ -143,6 +143,36 @@ class DesktopLaunch(unittest.TestCase):
         self.assertEqual(invalid.returncode,2)
         self.assertIn("missing selected device",invalid.stderr)
 
+    def test_asymmetric_reservations_preserve_device_order_and_budget(self):
+        self.server.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "assert sys.argv[1:] == ['--list-devices']\n"
+            "print('CUDA0: NVIDIA RTX 3060 (12288 MiB, 9900 MiB free)')\n"
+            "print('ROCm0: AMD RX 7800 XT (16384 MiB, 15200 MiB free)')\n")
+        opts = ("--plan","--device","ROCm0","--device","CUDA0","--auto-split")
+        result = self.launch(None,*opts,"--device-reserve","ROCm0=3072","--device-reserve","CUDA0=512")
+        self.assertEqual(result.returncode,0,result.stderr)
+        plan=json.loads(result.stdout)
+        argv=plan["argv"]
+        self.assertEqual(argv[argv.index("--tensor-split")+1],"12128,9388")
+        self.assertEqual(plan["resident_capacity"]["gpu_resident_budget_bytes"],(12128+9388)*1024**2)
+        for extra in (("CUDA1=512",),("CUDA0=512","CUDA0=1024"),("CUDA0=9900",)):
+            args=[x for item in extra for x in ("--device-reserve",item)]
+            self.assertEqual(self.launch(None,*opts,*args).returncode,2)
+
+    def test_resident_footprint_estimate_no_implicit_spill_or_fit_claim(self):
+        spec=importlib.util.spec_from_file_location("launch",REAL)
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        mib=1024**2
+        rows=[{"resident_budget_mib":14*1024},{"resident_budget_mib":11*1024}]
+        model={"file_bytes":56*1024*mib}
+        report=module.resident_capacity_report(model,rows,"MemAvailable:  33554432 kB\n",2048)
+        self.assertEqual(report["serialized_bytes_beyond_gpu_budget"],31*1024*mib)
+        self.assertEqual(report["serialized_bytes_beyond_combined_budget"],1024*mib)
+        unknown=module.resident_capacity_report(model,rows,"",2048)
+        self.assertIsNone(unknown["serialized_bytes_beyond_combined_budget"])
+
     def test_swap_configuration_is_not_usage(self):
         spec=importlib.util.spec_from_file_location("launch",REAL)
         module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)

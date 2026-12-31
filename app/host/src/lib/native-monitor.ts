@@ -1,6 +1,6 @@
 import type {NativeState} from './native';
 import type {Hardware,MonitorState,MonitorSample,GpuReading,ServeRequest} from './types';
-import {gpuId,gpuCapacity,hasReading} from './monitor-hardware';
+import {gpuId,gpuCapacity,hasReading,nativeGpuIndex} from './monitor-hardware';
 const value=(n:unknown)=>hasReading(n)?n:null;
 const bytes=(n:unknown)=>hasReading(n)&&n>=0?n/1024**3:null;
 const positiveBytes=(n:unknown)=>hasReading(n)&&n>0?n/1024**3:null;
@@ -32,11 +32,13 @@ export function nativeMonitorData(native:NativeState,inventory:Hardware|null,sel
   }else{
    const instGpus=Array.isArray(instance.gpus)?instance.gpus:[];
    const index=instGpus.length===1?instGpus[0]:native.hardware?.gpus?.length===1?native.hardware.gpus[0].index:null;
-   if(index!==null&&Number.isInteger(index)&&index>=0)devices.set(index,{util:h.gpu_util,mem_used:h.gpu_mem_used,mem_total:h.gpu_mem_total,temp:h.gpu_temp,power:h.gpu_power,power_limit:h.gpu_power_limit,pcie_rx_mb:h.gpu_pcie_rx_mb,pcie_gen:h.gpu_pcie_gen,pcie_gen_max:h.gpu_pcie_gen_max,pcie_width:h.gpu_pcie_width});
+   if(index!==null&&Number.isInteger(index)&&index>=0)devices.set(index,{util:h.gpu_util,mem_used:h.gpu_mem_used,mem_total:h.gpu_mem_total,temp:h.gpu_temp,power:h.gpu_power,power_limit:h.gpu_power_limit,pcie_rx_mb:h.gpu_pcie_rx_mb,pcie_gen:h.gpu_pcie_gen,pcie_gen_max:h.gpu_pcie_gen_max,pcie_width:h.gpu_pcie_width,pcie_width_max:h.gpu_pcie_width_max,pcie_tx_mb:h.gpu_pcie_tx_mb});
   }
  }
  const sampledAtIso=safeIso((hasReading(raw?.time)?raw.time:Date.now()/1000)*1000);
- const gpus:GpuReading[]=(inventory?.gpus??[]).map(gpu=>{const r=devices.get(gpu.index);return{id:gpuId(gpu),utilizationPct:value(r?.util),memoryUsedGb:bytes(r?.mem_used),memoryTotalGb:positiveBytes(r?.mem_total),temperatureC:value(r?.temp),powerW:value(r?.power),powerLimitW:value(r?.power_limit),pcieRxMbs:value(r?.pcie_rx_mb),pcieGen:value(r?.pcie_gen),pcieGenMax:value(r?.pcie_gen_max),pcieWidth:value(r?.pcie_width),source:r?'sensor':'unavailable',sampledAt:sampledAtIso};});
+ const hostDevices=new Map<string,Record<string,any>>();
+ for(const [index,row] of devices){const gpu=nativeGpuIndex(index,native.hardware?.gpus,inventory?.gpus);if(gpu)hostDevices.set(gpuId(gpu),row);}
+ const gpus:GpuReading[]=(inventory?.gpus??[]).map(gpu=>{const r=hostDevices.get(gpuId(gpu));return{id:gpuId(gpu),utilizationPct:value(r?.util),memoryUsedGb:bytes(r?.mem_used),memoryTotalGb:positiveBytes(r?.mem_total),temperatureC:value(r?.temp),powerW:value(r?.power),powerLimitW:value(r?.power_limit),pcieRxMbs:value(r?.pcie_rx_mb),pcieGen:value(r?.pcie_gen),pcieGenMax:value(r?.pcie_gen_max),pcieWidth:value(r?.pcie_width),pcieWidthMax:value(r?.pcie_width_max),pcieTxMbs:value(r?.pcie_tx_mb),source:r?'sensor':'unavailable',sampledAt:sampledAtIso};});
  const requests:ServeRequest[]=scoped.flatMap(instance=>(instance.metrics?.requests??[]).map((r:Record<string,any>,index:number)=>({id:String(r.id??`${instance.id}:${r.time}:${index}`),instanceId:instance.id,at:safeIso((hasReading(r.time)?r.time:0)*1000),client:'Native engine',endpoint:'/v1/chat/completions',state:r.error?'error' as const:'done' as const,tokensIn:value(r.prompt_tokens),tokensOut:value(r.output_tokens),cachedTokens:value(r.reused),hitRate:value(r.hit_rate),pcieShare:value(r.pcie_share),durationMs:reading(r.duration_s)*1000,model:instance.label,tps:value(r.decode_tok_s),promptTps:hasReading(r.prompt_ms)&&r.prompt_ms>0&&hasReading(r.prompt_tokens)&&hasReading(r.reused)?Math.max(0,r.prompt_tokens-r.reused)/(r.prompt_ms/1000):null,usageSource:'reported' as const,finishReason:r.finish_reason??r.finish}))).sort((a,b)=>(Number.isFinite(Date.parse(b.at))?Date.parse(b.at):0)-(Number.isFinite(Date.parse(a.at))?Date.parse(a.at):0));
  const last=requests[0],phase=selected?.phase??'idle',active=['reading','thinking','generating'].includes(phase);
  const used=active?hasReading(live?.prompt_tokens)&&hasReading(live?.generated)?live.prompt_tokens+live.generated:NaN:last&&hasReading(last.tokensIn)&&hasReading(last.tokensOut)?last.tokensIn+last.tokensOut:NaN;
@@ -47,7 +49,8 @@ export function nativeMonitorData(native:NativeState,inventory:Hardware|null,sel
  const history:MonitorSample[]=Array.from({length:count},(_,index)=>({t:(baseTimeSec-(count-index-1))*1000,outputTps:selected?at('tok_s',index):null,promptTps:selected?at('prefill_tok_s_mean',index):null,cpuLoad:at('cpu',index),ramUsedGb:bytes(at('ram_used',index)),gpuLoad:at('gpu_util',index),vramUsedGb:bytes(at('gpu_mem_used',index)),gpuTempC:at('gpu_temp',index),powerW:at('gpu_power',index),pcieRxMbs:at('gpu_pcie_rx_mb',index),diskReadGbs:hasReading(at('disk_read_mb',index))?at('disk_read_mb',index)!/1024:null}));
  const metricInstance=selected??scoped.filter(instance=>instance.metrics).sort((a,b)=>(hasReading(b.metrics?.time)?b.metrics!.time:0)-(hasReading(a.metrics?.time)?a.metrics!.time:0))[0];
  const historyIndices=Array.isArray(raw?.hardware?.gpus)?raw.hardware.gpus.map((gpu:Record<string,any>)=>gpu.index):(metricInstance?.gpus?.length?metricInstance.gpus:native.hardware?.gpus?.length===1?[native.hardware.gpus[0].index]:[]);
- const historyDevices=(inventory?.gpus??[]).filter(gpu=>historyIndices.includes(gpu.index));
+ const historyIds=new Set(historyIndices.flatMap((i:number)=>{const g=nativeGpuIndex(i,native.hardware?.gpus,inventory?.gpus);return g?[gpuId(g)]:[];}));
+ const historyDevices=(inventory?.gpus??[]).filter(gpu=>historyIds.has(gpuId(gpu)));
  for(const sample of history){
   sample.gpuIds=historyDevices.map(gpuId);
   if(historyDevices.length===1)sample.gpus=[{id:gpuId(historyDevices[0]),source:'sensor',sampledAt:safeIso(sample.t),utilizationPct:sample.gpuLoad,memoryUsedGb:sample.vramUsedGb,temperatureC:sample.gpuTempC,powerW:sample.powerW,pcieRxMbs:sample.pcieRxMbs}];
@@ -69,17 +72,17 @@ export function nativeMonitorData(native:NativeState,inventory:Hardware|null,sel
 }
 
 /** The readings of a GPU tile the host's own sensors may fill where the engine has none. */
-const SENSOR_FIELDS=['utilizationPct','memoryUsedGb','temperatureC','powerW','powerLimitW','pcieRxMbs','pcieGen','pcieGenMax','pcieWidth'] as const satisfies readonly (keyof GpuReading)[];
+const SENSOR_FIELDS=['utilizationPct','memoryUsedGb','temperatureC','powerW','powerLimitW','pcieRxMbs','pcieTxMbs','pcieGen','pcieGenMax','pcieWidth','pcieWidthMax','memoryFreeGb','memoryTotalGb'] as const satisfies readonly (keyof GpuReading)[];
 
 /** GPU temperature, load, VRAM, power and PCIe come from the engine's metrics while a model runs. With no model loaded (or an engine that
  *  reports none of them) the host's own sensors fill in: nvidia-smi, or the AMD/Intel sysfs readings the host probes itself. */
 export function withHostSensors(live:MonitorState,host:MonitorState|null):MonitorState{
  const s=host?.hardware,h=live.hardware;if(!s||!h)return live;
- const empty=(g:GpuReading)=>![g.utilizationPct,g.temperatureC,g.memoryUsedGb,g.powerW].some(hasReading);
+
  const pick=<T,>(a:T,b:T)=>hasReading(a as unknown)?a:b;
- const mergedGpus=h.gpus?.length?h.gpus.map(g=>{const sensor=s.gpus?.find(x=>x.id===g.id);if(!sensor)return g;if(empty(g))return {...g,...sensor,fanPct:g.fanPct??sensor.fanPct,clockMhz:g.clockMhz??sensor.clockMhz};
+ const mergedGpus=h.gpus?.length?h.gpus.map(g=>{const sensor=s.gpus?.find(x=>x.id===g.id);if(!sensor)return g;
   const merged:GpuReading={...g};for(const key of SENSOR_FIELDS)if(!hasReading(g[key] as unknown)&&hasReading(sensor[key] as unknown))(merged as any)[key]=sensor[key];
-  return {...merged,fanPct:g.fanPct??sensor.fanPct,clockMhz:g.clockMhz??sensor.clockMhz};}):(s.gpus??[]);
+  return {...merged,busId:sensor.busId??g.busId,pciePath:sensor.pciePath??g.pciePath,source:g.source==='unavailable'?sensor.source:g.source,fanPct:g.fanPct??sensor.fanPct,clockMhz:g.clockMhz??sensor.clockMhz};}):(s.gpus??[]);
  return {...live,hardware:{...h,
   // The fan and the clock are the host's own readings; the engine's metrics do not carry them (#3628).
   // Field by field, not card by card (#5946 #4660 #3727): an engine that reports one reading of an AMD card on Windows (its memory in use,

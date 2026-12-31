@@ -120,9 +120,8 @@ def verify_amd_gpu(amd: str) -> str:
     selected = [row for row in rows if row.get("Uuid", "").strip().lower() == amd.lower()]
     require(len(selected) == 1, "ROCm UUID is stale, missing or duplicated")
     card = selected[0]
-    require(card.get("Name", "").strip() == "gfx1101" and card.get("Device Type", "").strip() == "GPU"
-            and bool(re.search(r"\b7800\s+XT\b", card.get("Marketing Name", ""), re.I)),
-            "ROCm UUID does not name the RX 7800 XT gfx1101; iGPU or another board refused")
+    require(card.get("Name", "").strip() == "gfx1101" and card.get("Device Type", "").strip() == "GPU",
+            "ROCm UUID does not name a GPU with the compiled gfx1101 instruction set")
     return "GPU-" + card["Uuid"][4:]
 
 
@@ -133,10 +132,13 @@ def verify_nv_gpu(nv: str) -> tuple[str,str]:
     selected_nv = [[field.strip() for field in row] for row in table if row and row[0].strip().lower() == nv.lower()]
     require(len(selected_nv) == 1, "CUDA UUID is stale, missing or duplicated")
     row = selected_nv[0]
-    require(len(row) == 5 and row[2] == "8.6" and re.search(r"\bRTX 3060\s*$", row[1], re.I) is not None,
-            "CUDA UUID does not name the desktop RTX 3060 sm_86")
-    require(re.fullmatch(r"[0-9]{1,7}", row[3]) is not None and int(row[3]) >= 11 * 1024,
-            "mixed Swift expects the RTX 3060 12 GB, not the 8 GB model or an unknown memory size")
+    require(len(row) == 5 and row[2] == "8.6",
+            "CUDA UUID does not name a GPU with the compiled sm_86 instruction set")
+    require(re.fullmatch(r"[0-9]{1,7}", row[3]) is not None and int(row[3]) > 0,
+            "CUDA device memory report is unavailable")
+    if int(row[3]) < 11 * 1024:
+        print(f"Selected CUDA GPU reports {row[3]} MiB: smaller than the measured 12 GiB board. "
+              "Choose a cut using actual placement and scratch budgets; no fit guarantee.", file=sys.stderr)
     return "GPU-" + row[0][4:], row[4]
 
 
@@ -194,6 +196,24 @@ def link_row(role: str, device: Path) -> str:
             f"max={rate('max')} {width('max')}")
 
 
+def encoding_ceiling(rate: str, width: str) -> float | None:
+    # PCIe generations 1-5 only, encoding ceiling (decimal GB/s).
+    rate_match = re.fullmatch(r"(2\.5|5(?:\.0)?|8(?:\.0)?|16(?:\.0)?|32(?:\.0)?) GT/s(?: PCIe)?", rate)
+    if not rate_match or not re.fullmatch(r"[1-9][0-9]?", width) or int(width) > 32:
+        return None
+    gt = float(rate_match[1])
+    return gt * int(width) / 8 * (0.8 if gt <= 5 else 128 / 130)
+
+
+def path_ceiling(device: Path) -> tuple[float | None, float | None]:
+    hops = [device] + [hop for hop in device.parents if pcie_address(hop.name) == hop.name]
+    def minimum(which):
+        caps = [encoding_ceiling(read_sys_attr(h, which + "_link_speed"),
+                                 read_sys_attr(h, which + "_link_width")) for h in hops]
+        return min(caps) if all(c is not None for c in caps) else None
+    return minimum("current"), minimum("max")
+
+
 def pcie_report(amd_uuid: str, nv_bus_id: str) -> list[str]:
     address = pcie_address(nv_bus_id)
     nv_dev = PCI_DEVICES / address if address is not None else None
@@ -212,6 +232,9 @@ def pcie_report(amd_uuid: str, nv_bus_id: str) -> list[str]:
         for hop in device.parents:
             if pcie_address(hop.name) == hop.name:
                 result.append(link_row("upstream", hop))
+        current, maximum = path_ceiling(device)
+        fmt = lambda n: "unknown" if n is None else f"{n:.3f} GB/s"
+        result.append(f"  {role} path encoding-only ceilings, directional: current={fmt(current)} max={fmt(maximum)}")
     return result
 
 

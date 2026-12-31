@@ -304,6 +304,18 @@ __global__ void __launch_bounds__(256) quant_rows_kernel(const float* __restrict
     quant_block(x[(size_t) col * K + blk * 32 + lane], blk, col, K, xq, xd);
 }
 
+// Exact wire-unpack candidate: binary16-high bits were admitted on host only
+// if the original FP32 low 16 bits were zero. Same quant_block, same F32 bits.
+#if !defined(__HIPCC__)
+__global__ void __launch_bounds__(256) quant_rows_bf16_bits_kernel(
+    const uint16_t* __restrict__ x,int K,int8_t* __restrict__ xq,float* __restrict__ xd) {
+    const int blk=blockIdx.x*8+(threadIdx.x>>5),col=blockIdx.y,lane=threadIdx.x&31;
+    if(blk*32>=K)return;
+    const uint32_t bits=uint32_t(x[(size_t)col*K+blk*32+lane])<<16;
+    quant_block(__uint_as_float(bits),blk,col,K,xq,xd);
+}
+#endif
+
 __global__ void __launch_bounds__(256) rms_quant_kernel(const float* __restrict__ h, const float* __restrict__ gamma, float* __restrict__ xn, int N, float eps,
                                  int8_t* __restrict__ xq, float* __restrict__ xd) {
     const int col = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -1168,6 +1180,16 @@ void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void*
     quant_rows_kernel<<<dim3((unsigned) gx, (unsigned) ncols), 256, 0, (cudaStream_t) stream>>>(x, K, static_cast<int8_t*>(xq), xd);
     check("quant_rows");
 }
+
+#if !defined(__HIPCC__)
+void df2_quant_rows_bf16_bits(const uint16_t* x,int K,int ncols,void* xq,float* xd,void* stream) {
+    const int gx=(K/32+7)/8;
+    if(K<=0||(K&31)!=0||ncols<=0||gx<=0||!x||!xq||!xd)return;
+    quant_rows_bf16_bits_kernel<<<dim3((unsigned)gx,(unsigned)ncols),256,0,(cudaStream_t)stream>>>(
+        x,K,static_cast<int8_t*>(xq),xd);
+    check("quant_rows_bf16_bits");
+}
+#endif
 
 #if defined(__HIP_PLATFORM_AMD__) && defined(__linux__)
 void df2_mask_rms_quant(float* h, const float* gamma, float* xn, float eps, void* xq, float* xd, void* stream) {

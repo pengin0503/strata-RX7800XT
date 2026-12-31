@@ -96,10 +96,21 @@ bool ExpertCache::submit_pipelined_fill(uint8_t* dst, size_t cap, const BlobPart
     if (adjacent) e = cudaMemcpyAsync(dst, pipe_buf_[b], payload, cudaMemcpyHostToDevice, st);
     else {
         packed = 0;
-        for (int i = 0; i < n && e == cudaSuccess; ++i) {
-            if (!parts[i].n) continue;
-            e = cudaMemcpyAsync(dst + parts[i].at, pipe_buf_[b] + packed, (size_t) parts[i].n, cudaMemcpyHostToDevice, st);
-            packed += (size_t) parts[i].n;
+        // Every source part is packed consecutively. Merge only adjacent
+        // destination runs, leaving holes and overlapping writes untouched.
+        for (int i = 0; i < n && e == cudaSuccess;) {
+            if (!parts[i].n) { ++i; continue; }
+            size_t run = (size_t) parts[i].n;
+            const size_t at = (size_t) parts[i].at;
+            int j = i + 1;
+            for (; j < n; ++j) {
+                if (!parts[j].n) continue;
+                if (parts[j].at != at + run) break;
+                run += (size_t) parts[j].n;
+            }
+            e = cudaMemcpyAsync(dst + at, pipe_buf_[b] + packed, run, cudaMemcpyHostToDevice, st);
+            packed += run;
+            i = j;
         }
     }
     if (e == cudaSuccess && end < cap)

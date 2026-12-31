@@ -123,3 +123,11 @@ test('#4661: only the Monitor screen asks for the drives; the start-up fetch and
   assert.equal(typeof monitor.watchDrives, 'function');
   assert.ok(monitor.DRIVES_AFTER_MS >= 60000);
 });
+
+test('dmon traffic follows current UUID-to-index mapping and retains free VRAM',async ()=>{
+ const inventory=[{id:'GPU-1',vendor:'nvidia',index:0,sensorIndex:0}];
+ const result=await readGpuTelemetry(inventory,{run:async (_,args)=>args[0]==='dmon'
+  ?'0 100 200\n2 300 400':'GPU-1, 41, 5, 1024, 30.5, 200, 3, 4, 4, 35, 1800, 16, 2, 11264, 12288'});
+ assert.equal(result[0].pcieRxMbs,300);assert.equal(result[0].pcieTxMbs,400);
+ assert.equal(result[0].memoryFreeGb,11);assert.equal(result[0].memoryTotalGb,12);
+});

@@ -20,6 +20,14 @@ set_target_properties(test_kfd_native_cxx23 PROPERTIES
 )
 target_link_libraries(test_kfd_native_cxx23 PRIVATE strata_kfd_native)
 
+add_executable(test_cuda_ple_raw_wire tests/test_cuda_ple_raw_wire.cpp)
+target_link_libraries(test_cuda_ple_raw_wire PRIVATE strata_kfd_native)
+target_compile_options(test_cuda_ple_raw_wire PRIVATE -UNDEBUG)
+
+add_executable(test_hetero_gen3_resident_cost "../../tests/hetero_gen3_resident_cost_test.cpp")
+target_link_libraries(test_hetero_gen3_resident_cost PRIVATE strata_kfd_native)
+target_compile_options(test_hetero_gen3_resident_cost PRIVATE -UNDEBUG)
+
 # Hardware-free C++23 Wave A-D & RDNA3 port verification suite (0 HIP, 0 ROCr)
 add_executable(test_kfd_wave_abcd_ports tests/test_kfd_wave_abcd_ports.cpp)
 set_target_properties(test_kfd_wave_abcd_ports PROPERTIES
@@ -165,6 +173,8 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_test(NAME kfd_q8_projection_fixture_ref COMMAND test_kfd_q8_projection_fixture_ref)
     add_test(NAME kfd_v247_host COMMAND test_v247_host_ports)
     add_test(NAME kfd_native_host COMMAND test_kfd_native_cxx23)
+    add_test(NAME kfd_cuda_ple_raw_wire COMMAND test_cuda_ple_raw_wire)
+    add_test(NAME kfd_hetero_gen3_resident_cost COMMAND test_hetero_gen3_resident_cost)
     add_test(NAME kfd_wave_host COMMAND test_kfd_wave_abcd_ports)
     add_test(NAME kfd_citri_host COMMAND test_citri_ports_cxx23)
     find_package(Python3 QUIET COMPONENTS Interpreter)
@@ -175,7 +185,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     endif()
     add_custom_target(check-kfd-host
       COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure -R "^kfd_"
-      DEPENDS test_kfd_topology_bounds test_kfd_resource_retirement test_kfd_queue_submission test_kfd_sdma_safety test_kfd_dispatch_bounds test_hsaco_bounds test_kfd_q8_projection_fixture_ref test_shared_row_combine test_shared_row_m1 test_scoria_sorted_merge test_generic_projection_contract test_v247_host_ports test_kfd_native_cxx23 test_kfd_wave_abcd_ports test_citri_ports_cxx23 strata-glimmer-kfd
+      DEPENDS test_kfd_topology_bounds test_kfd_resource_retirement test_kfd_queue_submission test_kfd_sdma_safety test_kfd_dispatch_bounds test_hsaco_bounds test_kfd_q8_projection_fixture_ref test_shared_row_combine test_shared_row_m1 test_scoria_sorted_merge test_generic_projection_contract test_v247_host_ports test_kfd_native_cxx23 test_cuda_ple_raw_wire test_hetero_gen3_resident_cost test_kfd_wave_abcd_ports test_citri_ports_cxx23 strata-glimmer-kfd
       USES_TERMINAL VERBATIM)
   endif()
 endif()

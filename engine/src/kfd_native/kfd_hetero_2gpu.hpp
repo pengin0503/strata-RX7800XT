@@ -30,6 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <mutex>
 #include <span>
@@ -133,6 +134,14 @@ struct HeteroSplitPlan {
             // Monotone in k: each extra block adds resident weights and
             // intermediates. Find the true contiguous feasible range in O(log I).
             uint32_t low=0, high=std::min(max_blocks_for_nv,execution.max_nv_blocks());
+            if(requested_blocks) {
+                // Explicit splits only need one geometry/residency check.
+                const uint64_t reserve=execution.cuda_reserve(requested_blocks<=high?
+                    requested_blocks*kQkBlockSize:0);
+                if(requested_blocks>high || reserve>nv_free_vram_bytes ||
+                   requested_blocks>(nv_free_vram_bytes-reserve)/bytes_per_blk)return plan;
+                low=high=requested_blocks;
+            }
             while (low < high) {
                 const uint32_t mid = low + (high - low + 1u)/2u;
                 const uint64_t reserve = execution.cuda_reserve(mid * kQkBlockSize);
@@ -161,7 +170,7 @@ struct HeteroSplitPlan {
                 : (dflash2_on ? (verify_fp16_d2h ? 17u : 16u) : 26u);
             // k was measured at 78 blocks. Other widths inherit a starting
             // fraction, not a measured optimum or an absolute block count.
-            const auto k_speed = (total_blocks != 78u && !dflash2_on && execution.valid())
+            const auto k_speed = ((total_blocks != 78u || execution.profile_usable()) && !dflash2_on && execution.valid())
                 ? execution.decode_seed(total_blocks, total_ffn_bytes)
                 : static_cast<uint32_t>((uint64_t{total_blocks} * reference_blocks + 39u) / 78u);
             chosen = std::min(std::max(k_speed, min_blocks_for_vram), max_blocks_for_nv);
@@ -305,6 +314,68 @@ static_assert(sizeof(GttHeteroSyncBlock) == (kMaxHeteroLayers + 1) * 128);
 // relay selects a single stream or pipelined chunks from the live row count.
 enum class HeteroStepMode : uint8_t { I8_F32, I8_F16 };
 
+// Only whole suffix chunks containing no live prompt rows may be omitted.
+// Both old and new calls stay on the same multi-stream CUDA recipe; there
+// is no switch to single-chunk graph capture and no changed GEMM shape.
+[[nodiscard]] constexpr int32_t trimmed_prefill_relay_rows(
+    int32_t physical, int32_t live, int32_t cuda_batch, bool preserve_tail) noexcept {
+    const CudaRelayChunkPlan full(physical,cuda_batch,preserve_tail);
+    if (!full.valid() || live <= 0 || live >= physical || full.count() < 3) return physical;
+    int32_t last = 0;
+    while (last < full.count() && full.chunk(last).offset + full.chunk(last).rows < live) ++last;
+    if (last < 1 || last >= full.count()-1) return physical;
+    const auto c = full.chunk(last);
+    const int32_t trimmed = c.offset+c.rows;
+    const CudaRelayChunkPlan prefix(trimmed,cuda_batch,preserve_tail);
+    if (!prefix.valid() || prefix.count() != last+1) return physical;
+    for (int32_t i=0;i<prefix.count();++i) {
+        const auto a=prefix.chunk(i), b=full.chunk(i);
+        if (a.offset!=b.offset || a.rows!=b.rows) return physical;
+    }
+    return trimmed;
+}
+
+[[nodiscard]] constexpr uint64_t omitted_relay_bytes(uint32_t hidden,int32_t physical,
+    int32_t relayed,HeteroStepMode mode) noexcept {
+    if (!hidden || hidden%32 || relayed<=0 || physical<=relayed) return 0;
+    return HeteroExecutionShape::sat_mul(uint64_t(physical-relayed),
+        uint64_t(hidden)*(mode==HeteroStepMode::I8_F16?3:5)+hidden/8);
+}
+
+// Optional startup overlap. The caller owns both immutable GGUF views
+// until this scope completes; the CUDA upload is the only job touching its
+// engine. A destructor waits on every early AMD failure path as well.
+class ScopedHeteroLayerUpload {
+    using Result=std::pair<bool,std::string>;
+    std::future<Result> pending_;
+public:
+    ScopedHeteroLayerUpload()=default;
+    ScopedHeteroLayerUpload(const ScopedHeteroLayerUpload&)=delete;
+    ScopedHeteroLayerUpload& operator=(const ScopedHeteroLayerUpload&)=delete;
+    template<class Upload>
+    bool start(bool overlap,Upload upload,std::string& err) {
+        if(pending_.valid()) {err="A CUDA weight upload is still running";return false;}
+        try {
+            if(!overlap) return upload(err);
+            pending_=std::async(std::launch::async,[upload=std::move(upload)]() mutable {
+                Result r{};
+                r.first=upload(r.second);
+                return r;
+            });
+            return true;
+        } catch(const std::exception& e) {err=e.what();return false;}
+    }
+    bool finish(std::string& err) {
+        try {
+            if(!pending_.valid())return true;
+            auto r=pending_.get();
+            if(!r.first)err=std::move(r.second);
+            return r.first;
+        } catch(const std::exception& e) {err=e.what();return false;}
+    }
+    ~ScopedHeteroLayerUpload() {if(pending_.valid())pending_.wait();}
+};
+
 // Weight upload mutates graph pointers and CUDA stream/event ownership.
 // Once the dedicated relay worker exists, those operations are no longer
 // allowed through the coordinator's loading API.
@@ -331,8 +402,10 @@ struct HeteroGttLayout {
     uint64_t off_x_sc[2]{};
     uint64_t off_y_f32[2]{};
     uint64_t off_y_f16[2]{};
+    uint64_t return_capacity_bytes{};
 
-    [[nodiscard]] static constexpr HeteroGttLayout compute(int32_t H, int32_t max_i8_m, int32_t max_pf_m) noexcept {
+    [[nodiscard]] static constexpr HeteroGttLayout compute(int32_t H, int32_t max_i8_m, int32_t max_pf_m,
+                                                            bool compact_fp16_return=false) noexcept {
         HeteroGttLayout L{};
         if(H<=0||H%256||max_i8_m<=0||max_pf_m<=0)return {};
         constexpr uint64_t limit=uint64_t(std::numeric_limits<ptrdiff_t>::max());
@@ -351,10 +424,14 @@ struct HeteroGttLayout {
         const uint64_t xi8_b  = max_m * static_cast<uint64_t>(H) * sizeof(int8_t);
         const uint64_t xsc_b  = max_m * static_cast<uint64_t>(H >> 5) * sizeof(float);
         const uint64_t yf32_b = max_m * static_cast<uint64_t>(H) * sizeof(float);
+        // Opt-in: FP32 scalar/narrow paths fit independently; wide prefill
+        // and the final LM mirror use FP16. Still allocate both parity slots.
+        L.return_capacity_bytes = compact_fp16_return ?
+            std::max(uint64_t(max_i8_m)*H*sizeof(float), max_m*H*sizeof(uint16_t)) : yf32_b;
         for (int s = 0; s < 2; ++s) {
             L.off_x_i8[s]  = alloc(xi8_b);
             L.off_x_sc[s]  = alloc(xsc_b);
-            L.off_y_f32[s] = alloc(yf32_b);
+            L.off_y_f32[s] = alloc(L.return_capacity_bytes);
             // One return format per step. Adjacent layers retain distinct slots.
             L.off_y_f16[s] = L.off_y_f32[s];
         }
@@ -399,7 +476,8 @@ public:
 
     bool init(KfdDriver& drv, int cuda_dev, uint32_t num_layers, int32_t H, int32_t I_nv,
               int32_t max_i8_m, int32_t max_pf_m, bool verify_fp16_d2h,
-              std::string* err = nullptr,bool zero_init=true,int32_t cuda_batch=kCudaFfnBatch) {
+              std::string* err = nullptr,bool zero_init=true,int32_t cuda_batch=kCudaFfnBatch,
+              bool compact_fp16_return=false) {
         destroy();
         if (!num_layers || num_layers > kMaxHeteroLayers || max_pf_m <= 0 || max_i8_m <= 0 ||
             cuda_batch<=0||effective_cuda_relay_batch(cuda_batch,max_pf_m)!=cuda_batch) {
@@ -411,7 +489,13 @@ public:
         num_layers_ = num_layers;
         H_          = H;
         I_nv_       = I_nv;
-        layout_     = HeteroGttLayout::compute(H,max_i8_m,max_pf_m);
+        cuda_batch_ = cuda_batch;
+        layout_     = HeteroGttLayout::compute(H,max_i8_m,max_pf_m,compact_fp16_return);
+        omitted_bytes_.store(0,std::memory_order_relaxed);
+        omitted_layers_.store(0,std::memory_order_relaxed);
+        nv_h2d_bytes_.store(0,std::memory_order_relaxed);
+        nv_d2h_bytes_.store(0,std::memory_order_relaxed);
+        completed_jobs_.store(0,std::memory_order_relaxed);
         if(!layout_.total_bytes){if(err)*err="Invalid or overflowing GTT relay layout";return false;}
         total_layers_run_.store(0,std::memory_order_relaxed);
         total_nv_ms_.store(0,std::memory_order_relaxed);
@@ -498,22 +582,28 @@ public:
     // When lm_rows > 0 and n_layers == num_layers_ and LM-Head split is active, the worker
     // also waits on in_ready[num_layers_] and computes the 30% NV LM-Head in parallel with RX 7800 XT.
     [[nodiscard]] bool arm_step(HeteroStepMode mode, int32_t M, uint32_t n_layers,
-                                int32_t lm_rows = 0, int32_t lm_row_offset = 0) noexcept {
+                                int32_t lm_rows = 0, int32_t lm_row_offset = 0,
+                                int32_t live_causal_prefill_rows = 0) noexcept {
         if(!active_||!worker_.joinable()||stop_req_.load(std::memory_order_acquire)||
            !valid_hetero_step(mode,M,n_layers,num_layers_,max_rows_,lm_rows,lm_row_offset,
                               cuda_eng_.lm_head_ready()))return false;
+        const uint64_t result_bytes=uint64_t(M)*uint64_t(H_)*
+            (mode==HeteroStepMode::I8_F16?sizeof(uint16_t):sizeof(float));
+        if(result_bytes>layout_.return_capacity_bytes || live_causal_prefill_rows<0 ||
+           live_causal_prefill_rows>M ||
+           (live_causal_prefill_rows && lm_rows && lm_rows+lm_row_offset>live_causal_prefill_rows))return false;
         // A host fence timeout may return before the worker. Never reset
         // live flags, overwrite its job, or reuse a failed CUDA stream.
         const auto previous = job_seq_.load(std::memory_order_relaxed);
         if(previous==UINT64_MAX||done_seq_.load(std::memory_order_acquire)!=previous||!pending_ok_)return false;
         const bool run_lm = (lm_rows > 0) && (n_layers == num_layers_) && cuda_eng_.lm_head_ready();
-        sync_->reset_round(n_layers);
-        if (run_lm) {
-            __atomic_store_n(&sync_->in_ready[num_layers_].seq, 0u, __ATOMIC_RELAXED);
-            __atomic_store_n(&sync_->out_ready[num_layers_].seq, 0u, __ATOMIC_RELAXED);
-        }
+        // A split head owns the line immediately after the last FFN.
+        // Include it in the single ordered reset/fence, not after the fence.
+        sync_->reset_round(n_layers+unsigned(run_lm));
         pending_mode_          = mode;
         pending_m_             = M;
+        pending_relay_m_       = live_causal_prefill_rows ?
+            trimmed_prefill_relay_rows(M,live_causal_prefill_rows,cuda_batch_,cuda_batch_>kCudaFfnBatch) : M;
         pending_layers_        = n_layers;
         pending_lm_rows_       = run_lm ? lm_rows : 0;
         pending_lm_row_offset_ = run_lm ? lm_row_offset : 0;
@@ -588,6 +678,12 @@ public:
 
     [[nodiscard]] uint64_t nv_vram_used_bytes() const noexcept { return cuda_eng_.vram_used_bytes(); }
     [[nodiscard]] double   nv_repack_ms() const noexcept       { return cuda_eng_.repack_ms(); }
+    // Logical accepted-step CUDA payloads, not link counters or throughput.
+    [[nodiscard]] uint64_t completed_jobs() const noexcept {return completed_jobs_.load(std::memory_order_relaxed);}
+    [[nodiscard]] uint64_t nv_h2d_bytes_completed() const noexcept {return nv_h2d_bytes_.load(std::memory_order_relaxed);}
+    [[nodiscard]] uint64_t nv_d2h_bytes_completed() const noexcept {return nv_d2h_bytes_.load(std::memory_order_relaxed);}
+    [[nodiscard]] uint64_t omitted_relay_bytes_completed() const noexcept { return omitted_bytes_.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint64_t omitted_relay_layers_completed() const noexcept { return omitted_layers_.load(std::memory_order_relaxed); }
     [[nodiscard]] uint64_t total_layers_run() const noexcept   { return total_layers_run_.load(std::memory_order_relaxed); }
     [[nodiscard]] double   total_nv_ms() const noexcept        { return total_nv_ms_.load(std::memory_order_relaxed); }
     [[nodiscard]] double   total_wait_in_ms() const noexcept   { return total_wait_in_ms_.load(std::memory_order_relaxed); }
@@ -644,6 +740,7 @@ private:
 
             const HeteroStepMode mode      = pending_mode_;
             const int32_t        M         = pending_m_;
+            const int32_t        relay_m   = pending_relay_m_;
             const uint32_t       L         = pending_layers_;
             const int32_t        lm_rows   = pending_lm_rows_;
             const int32_t        lm_offset = pending_lm_row_offset_;
@@ -687,7 +784,7 @@ private:
                 const auto* xsc = reinterpret_cast<const float*>(base + layout_.off_x_sc[s]);
                 const bool fp16 = mode == HeteroStepMode::I8_F16;
                 void* y = base + (fp16 ? layout_.off_y_f16[s] : layout_.off_y_f32[s]);
-                ok = cuda_eng_.run_layer_i8_batched(l, M, xi8, xsc, /*sc_row_major=*/true, fp16, y);
+                ok = cuda_eng_.run_layer_i8_batched(l, relay_m, xi8, xsc, /*sc_row_major=*/true, fp16, y);
                 auto tn1 = std::chrono::steady_clock::now();
 
                 if (!ok) {
@@ -697,6 +794,13 @@ private:
                     break;
                 }
 
+                if (relay_m < M) {
+                    // AMD's physical tile still reads all output rows. Define
+                    // the dead suffix locally; never expose stale relay bytes.
+                    const size_t row_bytes=static_cast<size_t>(H_)*(fp16?sizeof(uint16_t):sizeof(float));
+                    std::memset(static_cast<uint8_t*>(y)+size_t(relay_m)*row_bytes,0,
+                        size_t(M-relay_m)*row_bytes);
+                }
                 ++layers_done;wait_ms+=waited;
                 nv_ms+=std::chrono::duration<double,std::milli>(tn1-tn0).count();
                 // 3. Release memory fence & signal RX 7800 XT WAIT_REG_MEM(out_ready[l] >= 1)!
@@ -733,6 +837,20 @@ private:
                 }
             }
 
+            // Aggregate once per fully completed job, not in the per-layer
+            // handoff critical path. An unsuccessful job has no speed receipt.
+            if (ok) {
+                completed_jobs_.fetch_add(1,std::memory_order_relaxed);
+                const uint64_t elements=layers_done*uint64_t(relay_m)*uint64_t(H_);
+                const uint64_t lm_elements=uint64_t(lm_rows)*uint64_t(H_);
+                nv_h2d_bytes_.fetch_add(elements+elements/8+lm_elements*2,std::memory_order_relaxed);
+                nv_d2h_bytes_.fetch_add(elements*(mode==HeteroStepMode::I8_F16?2:4)+
+                    uint64_t(lm_rows)*sizeof(cuda_ffn::LmHeadArgmaxPair),std::memory_order_relaxed);
+                if (relay_m<M) {
+                    omitted_bytes_.fetch_add(layers_done*omitted_relay_bytes(H_,M,relay_m,mode),std::memory_order_relaxed);
+                    omitted_layers_.fetch_add(layers_done,std::memory_order_relaxed);
+                }
+            }
             total_layers_run_.fetch_add(layers_done,std::memory_order_relaxed);
             total_nv_ms_.fetch_add(nv_ms,std::memory_order_relaxed);
             total_wait_in_ms_.fetch_add(wait_ms,std::memory_order_relaxed);
@@ -752,6 +870,7 @@ private:
     int32_t  max_rows_{0};
     int32_t  H_{0};
     int32_t  I_nv_{0};
+    int32_t  cuda_batch_{kCudaFfnBatch};
     bool     active_{false};
 
     std::thread             worker_;
@@ -764,12 +883,15 @@ private:
 
     HeteroStepMode pending_mode_{HeteroStepMode::I8_F32};
     int32_t        pending_m_{1};
+    int32_t        pending_relay_m_{1};
     uint32_t       pending_layers_{0};
     int32_t        pending_lm_rows_{0};
     int32_t        pending_lm_row_offset_{0};
     bool           pending_ok_{true};
     std::array<cuda_ffn::LmHeadArgmaxPair, 32> nv_lm_out_{};
 
+    std::atomic<uint64_t> omitted_bytes_{0},omitted_layers_{0};
+    std::atomic<uint64_t> nv_h2d_bytes_{0},nv_d2h_bytes_{0},completed_jobs_{0};
     std::atomic<uint64_t> total_layers_run_{0};
     std::atomic<double> total_nv_ms_{0.0};
     std::atomic<double> total_wait_in_ms_{0.0};

@@ -5,9 +5,9 @@
 // Copyright (c) 2026 Peasant Smith, OscarSheng, alesha-pro, cobra91 and the Project Maya contributors
 // Copyright (c) 2026 Baptiste Rajaut, merbanan, and the Strata contributors
 #include "ep_dual_gpu.h"
+#include "ink_ep_transport.hpp"
 #include "hybrid_doorbell.h"
 
-#include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -697,7 +697,7 @@ public:
             }
         }
         if (n_gpus_ >= 2) {
-            info += " [EP-2GPU split=" + std::to_string(ep_split_) + ", p2p=" + (p2p_ok_ ? "on" : "pinned") +
+            info += " [EP-2GPU split=" + std::to_string(ep_split_) + ", transport=host-staged" +
                     ", vram_exp=" + std::to_string(vram_experts_total_) + "/" + std::to_string(total_experts_) + "]";
         } else if (doorbell_active_) {
             info += " [Graph-Doorbell NUMA=" + std::to_string(db_.n_nodes) +
@@ -732,74 +732,22 @@ public:
             err = "cuda-ep: no CUDA devices visible";
             return false;
         }
-        n_gpus_ = (opts.gpus >= 2 && dev_count >= 2) ? 2 : 1;
-        gpu_ids_[0] = std::max(0, std::min(opts.gpu_index, dev_count - 1));
-        gpu_ids_[1] = (n_gpus_ >= 2) ? ((gpu_ids_[0] == 0) ? 1 : 0) : gpu_ids_[0];
+        if (!ep_transport::select_devices(opts.gpus, dev_count, opts.gpu_index, opts.gpu_ids, gpu_ids_)) {
+            err = "cuda-ep: cannot provide selected CUDA device count and distinct ordinals"; return false;
+        }
+        n_gpus_ = opts.gpus;
+        const char* batch_env = std::getenv("STRATA_INK_EP_SINGLE_BATCH");
+        single_batch_ = batch_env && std::strcmp(batch_env,"1")==0;
+        single_batch_receipt_ = false;
         ep_split_ = std::clamp(opts.ep_split, 0.1, 0.9);
 
-        // Setup streams & P2P across GPUs
+        // This host-orchestrated fallback sends expert input directly
+        // from host to each CUDA device and returns results to host. It
+        // has no peer-memory operation, so probing/enabling P2P adds no
+        // value and can consume peer BAR resources on x4 links.
         for (int g = 0; g < n_gpus_; ++g) {
             EP_CK(cudaSetDevice(gpu_ids_[g]));
             EP_CK(cudaStreamCreate(&streams_[g]));
-        }
-        p2p_ok_ = false;
-        if (n_gpus_ >= 2) {
-            int p01 = 0, p10 = 0;
-            cudaDeviceCanAccessPeer(&p01, gpu_ids_[0], gpu_ids_[1]);
-            cudaDeviceCanAccessPeer(&p10, gpu_ids_[1], gpu_ids_[0]);
-            if (p01 && p10) {
-                cudaSetDevice(gpu_ids_[0]);
-                cudaError_t e1 = cudaDeviceEnablePeerAccess(gpu_ids_[1], 0);
-                if (e1 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
-                cudaSetDevice(gpu_ids_[1]);
-                cudaError_t e2 = cudaDeviceEnablePeerAccess(gpu_ids_[0], 0);
-                if (e2 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
-                p2p_ok_ = ((e1 == cudaSuccess || e1 == cudaErrorPeerAccessAlreadyEnabled) &&
-                           (e2 == cudaSuccess || e2 == cudaErrorPeerAccessAlreadyEnabled));
-            }
-            // Hardware 16-byte roundtrip P2P probe: some AMD Threadripper/EPYC/Xeon
-            // PCIe root complexes with IOMMU/ACS report CanAccessPeer=1 and EnablePeerAccess=ok
-            // yet silently transfer all zeroes on BAR-to-BAR cudaMemcpyPeer.
-            if (p2p_ok_) {
-                uint32_t h_tx[4] = {0x12345678u, 0xCAFEBABEu, 0xA5A55A5Au, 0xDEADBEEFu};
-                uint32_t h_rx01[4] = {0, 0, 0, 0};
-                uint32_t h_rx10[4] = {0, 0, 0, 0};
-                uint32_t *d_p0 = nullptr, *d_p1 = nullptr;
-                cudaSetDevice(gpu_ids_[0]);
-                cudaError_t pa0 = cudaMalloc(&d_p0, sizeof(h_tx));
-                cudaSetDevice(gpu_ids_[1]);
-                cudaError_t pa1 = cudaMalloc(&d_p1, sizeof(h_tx));
-                bool hw_ok = false;
-                if (pa0 == cudaSuccess && pa1 == cudaSuccess) {
-                    cudaSetDevice(gpu_ids_[0]);
-                    cudaMemcpy(d_p0, h_tx, sizeof(h_tx), cudaMemcpyHostToDevice);
-                    cudaSetDevice(gpu_ids_[1]);
-                    cudaMemset(d_p1, 0, sizeof(h_tx));
-                    cudaError_t ep01 = cudaMemcpyPeer(d_p1, gpu_ids_[1], d_p0, gpu_ids_[0], sizeof(h_tx));
-                    cudaMemcpy(h_rx01, d_p1, sizeof(h_tx), cudaMemcpyDeviceToHost);
-                    cudaSetDevice(gpu_ids_[0]);
-                    cudaMemset(d_p0, 0, sizeof(h_tx));
-                    cudaError_t ep10 = cudaMemcpyPeer(d_p0, gpu_ids_[0], d_p1, gpu_ids_[1], sizeof(h_tx));
-                    cudaMemcpy(h_rx10, d_p0, sizeof(h_tx), cudaMemcpyDeviceToHost);
-                    hw_ok = (ep01 == cudaSuccess && ep10 == cudaSuccess &&
-                             std::memcmp(h_tx, h_rx01, sizeof(h_tx)) == 0 &&
-                             std::memcmp(h_tx, h_rx10, sizeof(h_tx)) == 0);
-                }
-                if (d_p0) { cudaSetDevice(gpu_ids_[0]); cudaFree(d_p0); }
-                if (d_p1) { cudaSetDevice(gpu_ids_[1]); cudaFree(d_p1); }
-                if (!hw_ok) {
-                    std::fprintf(stderr,
-                                 "[inkling2-ep] Hardware P2P roundtrip probe FAILED "
-                                 "(rx01=0x%08x rx10=0x%08x, expected 0x%08x); "
-                                 "disabling peer access and using pinned-host async DMA fallback\n",
-                                 h_rx01[0], h_rx10[0], h_tx[0]);
-                    cudaSetDevice(gpu_ids_[0]);
-                    if (cudaDeviceDisablePeerAccess(gpu_ids_[1]) != cudaSuccess) cudaGetLastError();
-                    cudaSetDevice(gpu_ids_[1]);
-                    if (cudaDeviceDisablePeerAccess(gpu_ids_[0]) != cudaSuccess) cudaGetLastError();
-                    p2p_ok_ = false;
-                }
-            }
         }
         EP_CK(cudaSetDevice(gpu_ids_[0]));
 
@@ -1029,6 +977,7 @@ public:
             EP_CK(cudaMalloc(&d_x_buf_[g], max_tok * c_.hidden * sizeof(float)));
             EP_CK(cudaMalloc(&d_act_buf_[g], max_tok * c_.inter * sizeof(float)));
             EP_CK(cudaMalloc(&d_y_buf_[g], max_tok * c_.hidden * sizeof(float)));
+            if (single_batch_) EP_CK(cudaHostAlloc(&h_single_[g], (max_tok+1)*c_.hidden*sizeof(float), cudaHostAllocPortable));
         }
         EP_CK(cudaSetDevice(gpu_ids_[0]));
         const size_t max_dense_k = static_cast<size_t>(std::max(c_.hidden, c_.n_head * c_.head_dim));
@@ -1058,15 +1007,18 @@ public:
             pcfg.experts = host_descs_.data();
             for (int nd = 0; nd < n_numa; ++nd) pcfg.bells[nd] = db_.h_bells[nd];
             pcfg.threads_per_node = opts.cpu_threads;
-            hybrid::start_doorbell_pool(pcfg);
+            if (!hybrid::start_doorbell_pool(pcfg)) {
+                err = "cuda-ep: NUMA doorbell pool could not be started";
+                return false;
+            }
         }
 
         const int n_slots = std::max(1, std::min(kMaxParallelSlots, opts.parallel));
         slots_.resize(n_slots);
 
         std::fprintf(stderr,
-            "[inkling2-ep] Loaded %s (%s) | gpus=%d (p2p=%s, ep_split=%.2f) | experts: %zu VRAM (GPU0=%.2f GiB, GPU1=%.2f GiB), %zu host (doorbell=%s, numa=%d, thr=%d) | kv=%s\n",
-            source_kind_name(model.kind), model.m.build.c_str(), n_gpus_, p2p_ok_ ? "on" : "pinned", ep_split_,
+            "[inkling2-ep] Loaded %s (%s) | gpus=%d (transport=host-staged, ep_split=%.2f) | experts: %zu VRAM (GPU0=%.2f GiB, GPU1=%.2f GiB), %zu host (doorbell=%s, numa=%d, thr=%d) | kv=%s\n",
+            source_kind_name(model.kind), model.m.build.c_str(), n_gpus_, ep_split_,
             vram_experts_total_, cur_off[0] / 1073741824.0, cur_off[1] / 1073741824.0, host_experts_total_,
             doorbell_active_ ? "on" : "off", n_numa, opts.cpu_threads, kv_dtype_name(default_kv_dtype_));
         return true;
@@ -1630,8 +1582,10 @@ private:
     int n_gpus_ = 1;
     int gpu_ids_[2] = {0, 0};
     double ep_split_ = 0.5;
-    bool p2p_ok_ = false;
     bool doorbell_active_ = false;
+    bool single_batch_ = false, single_batch_receipt_ = false;
+    uint32_t host_bell_counter_ = 0;
+    float* h_single_[2] = {nullptr,nullptr};
     cudaStream_t streams_[2] = {nullptr, nullptr};
 
     uint8_t* d_expert_pool_[2] = {nullptr, nullptr};
@@ -1685,6 +1639,7 @@ private:
             if (d_act_buf_[g]) { cudaSetDevice(gpu_ids_[g]); cudaFree(d_act_buf_[g]); d_act_buf_[g] = nullptr; }
             if (d_y_buf_[g]) { cudaSetDevice(gpu_ids_[g]); cudaFree(d_y_buf_[g]); d_y_buf_[g] = nullptr; }
             if (streams_[g]) { cudaSetDevice(gpu_ids_[g]); cudaStreamDestroy(streams_[g]); streams_[g] = nullptr; }
+            if (h_single_[g]) { cudaFreeHost(h_single_[g]); h_single_[g]=nullptr; }
         }
         vram_used_bytes_ = 0;
     }
@@ -1774,7 +1729,8 @@ private:
     }
 
     // Launch one resident GPU expert on `g` (GPU 0 or GPU 1)
-    void launch_gpu_expert(int g, const DevExpert& de, int m) {
+    void launch_gpu_expert(int g, const DevExpert& de, int m, float* output = nullptr) {
+        if (!output) output=d_y_buf_[g];
         const int D = c_.hidden, F = c_.inter;
         cudaStream_t st = streams_[g];
         dim3 g_gu((F + 7) / 8, m);
@@ -1791,14 +1747,14 @@ private:
         }
 
         if (de.dn_code == static_cast<uint8_t>(SkCode::SF4)) {
-            k_expert_sf4_dn<<<g_dn, 256, 0, st>>>(de.body, de.dn_off, d_act_buf_[g], d_y_buf_[g], D, F);
+            k_expert_sf4_dn<<<g_dn, 256, 0, st>>>(de.body, de.dn_off, d_act_buf_[g], output, D, F);
         } else if (de.dn_code == static_cast<uint8_t>(SkCode::MX8)) {
-            k_expert_mx8_dn<<<g_dn, 256, 0, st>>>(de.body, de.dn_off, d_act_buf_[g], d_y_buf_[g], D, F);
+            k_expert_mx8_dn<<<g_dn, 256, 0, st>>>(de.body, de.dn_off, d_act_buf_[g], output, D, F);
         } else if (de.dn_code == static_cast<uint8_t>(SkCode::GGUF_RAW)) {
-            k_expert_gguf_dn<<<g_dn, 256, 0, st>>>(de.body, de.dn_off, d_act_buf_[g], d_y_buf_[g], D, F);
+            k_expert_gguf_dn<<<g_dn, 256, 0, st>>>(de.body, de.dn_off, d_act_buf_[g], output, D, F);
         } else {
             dim3 g_dn2((D / 2 + 7) / 8, m);
-            k_expert_sk_dn_paired2<<<g_dn2, 256, 0, st>>>(de.body, de.dn_off, de.dn_code, d_act_buf_[g], d_y_buf_[g], D, F);
+            k_expert_sk_dn_paired2<<<g_dn2, 256, 0, st>>>(de.body, de.dn_off, de.dn_code, d_act_buf_[g], output, D, F);
         }
     }
 
@@ -1812,6 +1768,7 @@ private:
             int m;
             std::vector<float> xe;
             std::vector<float> ye;
+            const float* completed = nullptr; // borrowed pinned single-token output after fence
         };
         std::vector<Job> gpu_jobs[2], host_jobs;
 
@@ -1835,6 +1792,16 @@ private:
             }
         }
 
+        struct FenceOnFailure {
+            EpDualGpuCudaBackend* self;
+            bool complete=false;
+            ~FenceOnFailure() {
+                if (!complete) for(int g=0;g<self->n_gpus_;++g) {
+                    if (cudaSetDevice(self->gpu_ids_[g])==cudaSuccess) (void)cudaStreamSynchronize(self->streams_[g]);
+                }
+            }
+        } fence{this};
+
         // Ring NUMA Doorbell CPU workers BEFORE GPU launch when B=1 decode has missed experts (#6520 overlap!)
         bool used_doorbell = false;
         uint32_t bell_seq[hybrid::kMaxNumaNodes] = {};
@@ -1851,8 +1818,8 @@ private:
             }
             if (all_single) {
                 used_doorbell = true;
-                static uint32_t host_bell_counter = 1;
-                const uint32_t seq = ++host_bell_counter;
+                if (++host_bell_counter_ == 0) ++host_bell_counter_; // 0 means no outstanding ring
+                const uint32_t seq = host_bell_counter_;
                 int node_cnt[hybrid::kMaxNumaNodes] = {};
                 for (size_t ji = 0; ji < host_jobs.size(); ++ji) {
                     const int key = ip * c_.n_experts + host_jobs[ji].eid;
@@ -1881,12 +1848,35 @@ private:
             }
         }
 
+        // For one identical token on a GPU, all resident experts consume
+        // exactly the same x. Keep it until every expert runs, use distinct
+        // slices of existing output scratch, and return all rows in one DMA.
+        bool batched[2] = {};
+        size_t batched_jobs=0;
+        for (int g=0; g<n_gpus_; ++g) {
+            auto& jobs=gpu_jobs[g];
+            if (!single_batch_ || !ep_transport::single_input(jobs,exp_tokens,kMaxParallelSlots)) continue;
+            const int token=exp_tokens[jobs[0].eid][0].first;
+            batched[g]=true;
+            batched_jobs += jobs.size();
+            EP_CK(cudaSetDevice(gpu_ids_[g]));
+            float* pinned=h_single_[g];
+            std::memcpy(pinned, mlp_in.data()+static_cast<size_t>(token)*D, static_cast<size_t>(D)*sizeof(float));
+            EP_CK(cudaMemcpyAsync(d_x_buf_[g],pinned,static_cast<size_t>(D)*sizeof(float),cudaMemcpyHostToDevice,streams_[g]));
+            for (size_t i=0;i<jobs.size();++i) {
+                auto& jb=jobs[i];
+                launch_gpu_expert(g,experts_[ip*c_.n_experts+jb.eid],1,d_y_buf_[g]+i*D);
+                EP_CK(cudaGetLastError());
+                jb.completed = pinned+(i+1)*D;
+            }
+            EP_CK(cudaMemcpyAsync(pinned+D,d_y_buf_[g],jobs.size()*D*sizeof(float),cudaMemcpyDeviceToHost,streams_[g]));
+        }
         // Launch GPU 0 and GPU 1 jobs concurrently (each GPU runs its own experts in VRAM, chunked to kMaxParallelSlots)
         size_t max_jobs = std::max(gpu_jobs[0].size(), gpu_jobs[1].size());
         for (size_t idx = 0; idx < max_jobs; ++idx) {
             int max_chunks = 0;
             for (int g = 0; g < n_gpus_; ++g) {
-                if (idx < gpu_jobs[g].size()) {
+                if (!batched[g] && idx < gpu_jobs[g].size()) {
                     const int nc = (gpu_jobs[g][idx].m + kMaxParallelSlots - 1) / kMaxParallelSlots;
                     if (nc > max_chunks) max_chunks = nc;
                 }
@@ -1894,7 +1884,7 @@ private:
             for (int ci = 0; ci < max_chunks; ++ci) {
                 const int off = ci * kMaxParallelSlots;
                 for (int g = 0; g < n_gpus_; ++g) {
-                    if (idx >= gpu_jobs[g].size()) continue;
+                    if (batched[g] || idx >= gpu_jobs[g].size()) continue;
                     auto& jb = gpu_jobs[g][idx];
                     if (off >= jb.m) continue;
                     const int cm = std::min(kMaxParallelSlots, jb.m - off);
@@ -1907,12 +1897,22 @@ private:
                                           static_cast<size_t>(cm) * D * sizeof(float), cudaMemcpyDeviceToHost, streams_[g]));
                 }
                 for (int g = 0; g < n_gpus_; ++g) {
-                    if (idx < gpu_jobs[g].size() && off < gpu_jobs[g][idx].m) {
+                    if (!batched[g] && idx < gpu_jobs[g].size() && off < gpu_jobs[g][idx].m) {
                         EP_CK(cudaSetDevice(gpu_ids_[g]));
                         EP_CK(cudaStreamSynchronize(streams_[g]));
                     }
                 }
             }
+        }
+
+        for(int g=0;g<n_gpus_;++g) if (batched[g]) {
+            EP_CK(cudaSetDevice(gpu_ids_[g]));
+            EP_CK(cudaStreamSynchronize(streams_[g]));
+        }
+        fence.complete=true;
+        if (batched_jobs && !single_batch_receipt_) {
+            single_batch_receipt_=true;
+            std::fprintf(stderr,"[inkling2-ep] single-input batch completed expert_jobs=%zu\n",batched_jobs);
         }
 
         // Collect NUMA Doorbell results (or run direct SIMD for multi-token prefill host experts)
@@ -1957,7 +1957,7 @@ private:
                     const int b = tl[t].first;
                     const float w = tl[t].second;
                     float* dst = moe_out.data() + static_cast<size_t>(b) * D;
-                    const float* src = jb.ye.data() + static_cast<size_t>(t) * D;
+                    const float* src = (jb.completed ? jb.completed : jb.ye.data()) + static_cast<size_t>(t) * D;
                     for (int d = 0; d < D; ++d) dst[d] += src[d] * w;
                 }
             }

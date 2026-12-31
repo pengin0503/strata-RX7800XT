@@ -115,6 +115,8 @@ inline constexpr int df2_selector_offset(bool enabled, bool final_ready, int wid
 
 /// Planar quantization of rows x[ncols][K].
 void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream);
+/// CUDA-only: reconstruct exact original F32 words from admitted high halves, then use identical quant_block.
+void df2_quant_rows_bf16_bits(const uint16_t* x,int K,int ncols,void* xq,float* xd,void* stream);
 /// RMS norm (weights gamma) of `rows` rows of N, written to xn (optional) and quantized.
 void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int N, float eps, void* xq, float* xd, void* stream);
 /// Native CUDA SM86 exact RMS and quantization reuse for seven identical masks.

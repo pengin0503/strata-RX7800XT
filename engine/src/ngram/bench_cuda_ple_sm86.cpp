@@ -48,6 +48,7 @@ int main(int argc, char** argv) {
     auto fn_f32    = reinterpret_cast<decltype(&strata_ple_cuda_gather_f32)>(dlsym(dl, "strata_ple_cuda_gather_f32"));
     auto fn_raw    = reinterpret_cast<decltype(&strata_ple_cuda_gather_raw)>(dlsym(dl, "strata_ple_cuda_gather_raw"));
     auto fn_stats  = reinterpret_cast<decltype(&strata_ple_cuda_get_stats)>(dlsym(dl, "strata_ple_cuda_get_stats"));
+    auto fn_transfer = reinterpret_cast<decltype(&strata_ple_cuda_get_transfer_stats)>(dlsym(dl,"strata_ple_cuda_get_transfer_stats"));
     auto fn_close  = reinterpret_cast<decltype(&strata_ple_cuda_close)>(dlsym(dl, "strata_ple_cuda_close"));
     if (!fn_open || !fn_f32 || !fn_raw || !fn_stats || !fn_close) {
         std::fprintf(stderr, "[FAIL] missing symbols in %s\n", lib_path);
@@ -168,16 +169,41 @@ int main(int argc, char** argv) {
         std::vector<float> out(nrows * dim);
         const int iters = (n_tok <= 6) ? 200 : (n_tok <= 1024 ? 20 : 5);
         // Warmup
-        for (int w = 0; w < 3; ++w) fn_f32(h, ids.data(), nrows, out.data(), err, sizeof(err));
+        for (int w = 0; w < 3; ++w) {
+            if(!fn_f32(h,ids.data(),nrows,out.data(),err,sizeof(err))) {
+                std::fprintf(stderr,"[FAIL] warmup: %s\n",err);fn_close(h);return 1;
+            }
+        }
+        StrataPleCudaTransferStats before{},after{};
+        if(fn_transfer)fn_transfer(h,&before);
         const auto bt0 = std::chrono::steady_clock::now();
-        for (int it = 0; it < iters; ++it) fn_f32(h, ids.data(), nrows, out.data(), err, sizeof(err));
+        for (int it = 0; it < iters; ++it) {
+            if(!fn_f32(h,ids.data(),nrows,out.data(),err,sizeof(err))) {
+                std::fprintf(stderr,"[FAIL] timed gather: %s\n",err);fn_close(h);return 1;
+            }
+        }
         const auto bt1 = std::chrono::steady_clock::now();
         const double avg_us = std::chrono::duration<double, std::micro>(bt1 - bt0).count() / iters;
         const double out_mb = static_cast<double>(nrows * dim * sizeof(float)) / (1024.0 * 1024.0);
-        std::printf("[BENCH f32] T=%4zu (%6zu rows, %6.2f MiB D2H): %8.1f us/call (%.2f GB/s eff D2H)\n",
-                    n_tok, nrows, out_mb, avg_us, (out_mb / 1024.0) / (avg_us * 1e-6));
+        std::printf("[BENCH f32] T=%4zu (%6zu rows, %6.2f MiB logical output): %8.1f us/call",
+                    n_tok,nrows,out_mb,avg_us);
+        if(fn_transfer) {
+            fn_transfer(h,&after);
+            const double h2d=double(after.gather_h2d_bytes-before.gather_h2d_bytes)/iters;
+            const double d2h=double(after.gather_d2h_bytes-before.gather_d2h_bytes)/iters;
+            std::printf(" H2D %.0f B/call D2H %.0f B/call (%.2f GB/s effective round-trip D2H)",h2d,d2h,d2h/(avg_us*1000.));
+        }
+        std::puts("");
     }
 
+    if(fn_transfer) {
+        StrataPleCudaTransferStats traffic{};
+        fn_transfer(h,&traffic);
+        std::printf("[CUDA PLE TRANSFER] f32_raw_enabled=%u f32_raw_rows=%llu h2d_bytes=%llu d2h_bytes=%llu\n",
+            traffic.f32_raw_enabled,static_cast<unsigned long long>(traffic.f32_raw_rows),
+            static_cast<unsigned long long>(traffic.gather_h2d_bytes),
+            static_cast<unsigned long long>(traffic.gather_d2h_bytes));
+    }
     fn_close(h);
     dlclose(dl);
     return 0;

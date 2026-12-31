@@ -230,8 +230,8 @@ bool send_frame_raw(int fd, Op op, uint64_t seq, int64_t a, int64_t b, int64_t c
     return d.check(err);
 }
 
-bool send_reply(int fd, uint64_t seq, bool ok, const std::string& text, std::string& err) {
-    return send_frame_raw(fd, Op::Reply, seq, ok ? 0 : 1, 0, 0,
+bool send_reply(int fd, uint64_t seq, bool ok, const std::string& text, std::string& err, uint32_t features = 0) {
+    return send_frame_raw(fd, Op::Reply, seq, ok ? 0 : 1, ok ? features : 0, 0,
                           reinterpret_cast<const uint8_t*>(text.data()), text.size(), -1, -1, err);
 }
 
@@ -253,7 +253,7 @@ bool send_frame(int fd, const Frame& f, int pass_fd, int timeout_ms, std::string
 
 namespace {
 bool is_token_op(Op op) {
-    return op == Op::Run || op == Op::PlRun || op == Op::Prefill || op == Op::PfStart || op == Op::PfSync;
+    return op == Op::Run || op == Op::PlRun || op == Op::Prefill || op == Op::PfStart || op == Op::PfSync || op == Op::PfWaitStart;
 }
 
 bool valid_token_range(int64_t n, int64_t pos, int64_t limit, size_t bytes) {
@@ -336,7 +336,7 @@ bool parse_hello(const Frame& f, int got, LinkIdentity& id, SharedRegion& region
     constexpr size_t fixed = 4 + 4 + 8 + 4 * 6 + 8 + 8;
     if (f.payload.size() < fixed) return drop("short hello");
     id.protocol = get<uint32_t>(p);
-    (void) get<uint32_t>(p);
+    id.features = get<uint32_t>(p) & kLinkFeatures;
     id.model_fingerprint = get<uint64_t>(p);
     id.n_layers = get<int32_t>(p);
     id.front_end = get<int32_t>(p);
@@ -512,7 +512,7 @@ int serve_loop(int fd, FrontBackend& backend, std::string& err, bool greeted, Li
             if (!parse_hello(f, got, id, region, e)) return fatal(e);
             if (!backend.attach(id, std::move(region), e)) return fatal("refused: " + e);
             greeted = true;
-            if (!send_reply(fd, f.seq, true, "", err)) return 1;
+            if (!send_reply(fd, f.seq, true, "", err, id.features)) return 1;
             continue;
         }
         if (!greeted) return fatal("an operation before the hello");
@@ -521,7 +521,7 @@ int serve_loop(int fd, FrontBackend& backend, std::string& err, bool greeted, Li
             // An interleaved request cannot resume an earlier partial image.
             images = {};
         }
-        if (f.op != Op::PfStart && f.op != Op::PfWait && f.op != Op::PfSync) pf_pending = -1;   // (the backend waits for the chunk first)
+        if (f.op != Op::PfStart && f.op != Op::PfWait && f.op != Op::PfSync && f.op != Op::PfWaitStart) pf_pending = -1;   // (the backend waits for the chunk first)
         switch (f.op) {
         case Op::Run: {
             const int64_t T = f.a, pos0 = f.b;
@@ -602,6 +602,21 @@ int serve_loop(int fd, FrontBackend& backend, std::string& err, bool greeted, Li
             }
             break;
         }
+        case Op::PfWaitStart: {
+            const int64_t n = f.a, pos0 = f.b, buf = f.c;
+            if (!(id.features & kLinkPfWaitStart)) return fatal("prompt wait/start was not negotiated");
+            if (!valid_token_range(n, pos0, id.max_context, payload_len) || buf < 0 || buf > 1 ||
+                window != 0 || pf_pending != buf) {
+                e = "bad prompt wait/start"; break;
+            }
+            pf_pending = -1;
+            // Do not launch the next chunk until the previous fence has
+            // passed; failure leaves no next chunk in flight.
+            if (!backend.prefill_wait((int)buf, e)) break;
+            ok = backend.prefill_start(tok.data(), n, pos0, 1 - (int)buf, e);
+            if (ok) pf_pending = 1 - (int)buf;
+            break;
+        }
         case Op::PfWait: {
             if (f.c < 0 || f.c > 1 || pf_pending != (int) f.c) { e = "no prompt chunk in flight in that buffer"; pf_pending = -1; break; }
             pf_pending = -1;
@@ -676,8 +691,8 @@ Recv front_accept(int fd, LinkIdentity& id, SharedRegion& region, uint64_t& seq,
     return Recv::Error;
 }
 
-bool front_accept_reply(int fd, uint64_t seq, bool ok, const std::string& why, std::string& err) {
-    return send_reply(fd, seq, ok, ok ? "" : "refused: " + why, err);
+bool front_accept_reply(int fd, uint64_t seq, bool ok, const std::string& why, std::string& err, uint32_t features) {
+    return send_reply(fd, seq, ok, ok ? "" : "refused: " + why, err, features & kLinkFeatures);
 }
 
 uint64_t model_fingerprint(const std::string& pack_dir, const std::vector<std::string>& files,
@@ -747,12 +762,12 @@ size_t images_prefix_size(const FrontImages& im) {
     return kImagesHeader + im.images.size() * 24;
 }
 
-void write_images_prefix(uint8_t* p, const FrontImages& im) {
+void write_images_prefix(uint8_t* p, const FrontImages& im, size_t positions) {
     put<uint32_t>(p, kImagesMagic);
     put<uint32_t>(p, 0);
     put<int64_t>(p, im.n);
     put<uint64_t>(p, (uint64_t) im.images.size());
-    put<uint64_t>(p, (uint64_t) im.mrope.size());
+    put<uint64_t>(p, (uint64_t) positions);
     put<uint64_t>(p, (uint64_t) im.rows.size());
     for (const ImageSpan& s : im.images) {
         put<int64_t>(p, s.start);
@@ -766,7 +781,7 @@ std::vector<uint8_t> encode_images(const FrontImages& im) {
     const size_t prefix = images_prefix_size(im);
     std::vector<uint8_t> out(prefix + im.mrope.size() * sizeof(int32_t) +
                             im.rows.size() * sizeof(float));
-    write_images_prefix(out.data(), im);
+    write_images_prefix(out.data(), im, im.mrope.size());
     uint8_t* p = out.data() + prefix;
     if (!im.mrope.empty()) { std::memcpy(p, im.mrope.data(), im.mrope.size() * sizeof(int32_t)); p += im.mrope.size() * sizeof(int32_t); }
     if (!im.rows.empty()) std::memcpy(p, im.rows.data(), im.rows.size() * sizeof(float));
@@ -810,7 +825,7 @@ bool RemoteFrontStage::call_raw(Op op, int64_t a, int64_t b, int64_t c,
     if (r == Recv::Eof) return broke("front link: the front stage worker closed the socket");
     if (r == Recv::Error) return broke(e);
     if (reply_.op != Op::Reply || reply_.seq != seq) return broke("front link: a reply out of order");
-    if ((reply_.a!=0 && reply_.a!=1) || reply_.b!=0 || reply_.c!=0 ||
+    if ((reply_.a!=0 && reply_.a!=1) || (reply_.b!=0 && (op!=Op::Hello || reply_.a!=0)) || reply_.c!=0 ||
         (reply_.a==0 && !reply_.payload.empty())) return broke("front link: invalid reply fields");
     if (reply_.a != 0) {
         err.assign(reply_.payload.begin(), reply_.payload.end());
@@ -837,7 +852,7 @@ bool RemoteFrontStage::hello(const LinkIdentity& id, const SharedRegion& region,
     f.payload.resize(4 + 4 + 8 + 4 * 6 + 8 + 8 + n * 8);
     uint8_t* p = f.payload.data();
     put<uint32_t>(p, id.protocol);
-    put<uint32_t>(p, 0);
+    put<uint32_t>(p, id.features);
     put<uint64_t>(p, id.model_fingerprint);
     put<int32_t>(p, id.n_layers);
     put<int32_t>(p, id.front_end);
@@ -852,6 +867,15 @@ bool RemoteFrontStage::hello(const LinkIdentity& id, const SharedRegion& region,
         if (!broken_) { broken_ = true; broken_why_ = "front link: the front stage refused the hello: " + err; err = broken_why_; }
         return false;
     }
+    if (reply_.b != id.features || (id.features & ~kLinkFeatures)) {
+        broken_ = true;
+        broken_why_ = (uint64_t(reply_.b) & ~uint64_t(id.features))
+            ? "front link: invalid reply fields"
+            : "front link: requested features were not negotiated";
+        err = broken_why_;
+        return false;
+    }
+    features_ = id.features;
     greeted_ = true;
     return true;
 }
@@ -882,11 +906,15 @@ bool RemoteFrontStage::session(SessionOp op, int64_t a, int64_t b, std::string& 
 }
 
 bool RemoteFrontStage::images(FrontImages& im, std::string& err) {
+    return images_with_positions(im, im.mrope, err);
+}
+
+bool RemoteFrontStage::images_with_positions(const FrontImages& im, const std::vector<int32_t>& positions, std::string& err) {
     if (!greeted_) { err = "front link: no hello yet"; return false; }
     // Send the prefix and typed position/row data without a copy even when
     // they share one frame. The old chunk boundaries and RPC count remain.
     const size_t prefix_size = images_prefix_size(im);
-    const size_t pos_bytes = im.mrope.size() * sizeof(int32_t);
+    const size_t pos_bytes = positions.size() * sizeof(int32_t);
     const size_t row_bytes = im.rows.size() * sizeof(float);
     if (prefix_size > size_t(INT64_MAX) || pos_bytes > size_t(INT64_MAX) - prefix_size ||
         row_bytes > size_t(INT64_MAX) - prefix_size - pos_bytes) {
@@ -895,8 +923,8 @@ bool RemoteFrontStage::images(FrontImages& im, std::string& err) {
     }
     const size_t total = prefix_size + pos_bytes + row_bytes;
     std::vector<uint8_t> prefix(prefix_size);
-    write_images_prefix(prefix.data(), im);
-    const uint8_t* segs[] = {prefix.data(), reinterpret_cast<const uint8_t*>(im.mrope.data()),
+    write_images_prefix(prefix.data(), im, positions.size());
+    const uint8_t* segs[] = {prefix.data(), reinterpret_cast<const uint8_t*>(positions.data()),
                             reinterpret_cast<const uint8_t*>(im.rows.data())};
     const size_t sizes[] = {prefix.size(), pos_bytes, row_bytes};
     size_t seg = 0, within = 0;
@@ -942,6 +970,16 @@ bool RemoteFrontStage::prefill_start(const int32_t* tokens, int64_t n, int64_t p
         return false;
     }
     return call_raw(Op::PfStart, n, pos0, buf, tokens, (size_t) n * sizeof(int32_t), -1, err);
+}
+
+bool RemoteFrontStage::prefill_wait_start(const int32_t* tokens, int64_t n, int64_t pos0, int buf, std::string& err) {
+    if (!greeted_ || !(features_ & kLinkPfWaitStart)) {
+        err = "front link: prompt wait/start was not negotiated"; return false;
+    }
+    if (n < 1 || tokens == nullptr || buf < 0 || buf > 1 || uint64_t(n) > kLinkMaxPayload / sizeof(int32_t)) {
+        err = "front link: bad prompt wait/start"; return false;
+    }
+    return call_raw(Op::PfWaitStart, n, pos0, buf, tokens, (size_t)n * sizeof(int32_t), -1, err);
 }
 
 bool RemoteFrontStage::prefill_sync_slot(const int32_t* tokens, int64_t n, int64_t pos0, int buf, std::string& err) {

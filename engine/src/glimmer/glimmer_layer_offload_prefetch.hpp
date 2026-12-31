@@ -1,6 +1,7 @@
 #pragma once
 
 #include "glimmer_config.hpp"
+#include "../../include/strata/common/pcie_prefetch_budget.hpp"
 
 #if defined(__has_include)
 #if __has_include("strata/quant/fp16.hpp")
@@ -82,6 +83,10 @@ struct StepTelemetry {
   double ema_cpu_ms_m1 = 4.29;
   double ema_cpu_ms_m16 = 9.23;
   double alpha = 0.20;
+  // Opt-in planning only. Stage capacity is determined by actual VRAM
+  // margin, not assumed unlimited lookahead behind resident GPU compute.
+  bool bounded_dma_timeline = false;
+  uint32_t staging_slots = 2;
 
   [[nodiscard]] double safe_alpha() const noexcept {
     if (!std::isfinite(alpha) || alpha < 0.0) return 0.0;
@@ -115,6 +120,7 @@ struct DispatchPlan {
   uint32_t dma_count = 0;
   uint32_t cpu_count = 0;
   double est_step_ms = 0.0;
+  double exposed_dma_ms = 0.0;
 };
 
 [[nodiscard]] inline DispatchPlan build_hybrid_dispatch_plan(
@@ -140,6 +146,30 @@ struct DispatchPlan {
 
   if (k_off == 0) {
     plan.est_step_ms = t_res_total;
+    return plan;
+  }
+
+  if (tel.bounded_dma_timeline) {
+    const uint32_t slots = std::min(2U,tel.staging_slots);
+    auto best = strata::common::estimate_serial_dma_pipeline(k_res,0,k_off,slots,t_gpu,t_h2d,t_cpu);
+    uint32_t best_count=0;
+    // Enumerate every possible prefix of staged layers. Shorter transfers
+    // win ties so a capacity-only benefit is not claimed as a speedup.
+    if (slots && std::isfinite(raw_h2d) && raw_h2d > 0.0) {
+      for(uint32_t k=1;k<=k_off;++k) {
+        const auto x=strata::common::estimate_serial_dma_pipeline(k_res,k,k_off-k,slots,t_gpu,raw_h2d,t_cpu);
+        if(x.valid && (!best.valid || x.step_ms < best.step_ms)) {
+          best=x;
+          best_count=k;
+        }
+      }
+    }
+    plan.dma_count=best_count;
+    plan.cpu_count=k_off-best_count;
+    plan.est_step_ms=best.step_ms;
+    plan.exposed_dma_ms=best.exposed_dma_ms;
+    for(uint32_t i=0;i<k_off;++i)
+      plan.route[k_res+i]=(i<best_count)?LayerBackend::kAsyncDmaToGpu:LayerBackend::kZen5Cpu;
     return plan;
   }
 
@@ -187,6 +217,7 @@ enum class SlotState : uint8_t {
   kIdle = 0,
   kDmaInFlight = 1,
   kComputeInFlight = 2,
+  kReady = 3,
 };
 
 struct StagingSlot {
@@ -200,7 +231,7 @@ public:
   static constexpr size_t kNumSlots = 2;
 
   bool issue_prefetch(uint32_t slot, uint32_t layer_idx, size_t nbytes) noexcept {
-    if (slot >= kNumSlots || slots_[slot].state == SlotState::kComputeInFlight) {
+    if (slot >= kNumSlots || slots_[slot].state != SlotState::kIdle || nbytes == 0) {
       return false;
     }
     slots_[slot].loaded_layer = layer_idx;
@@ -210,8 +241,16 @@ public:
     return true;
   }
 
+  // Caller must observe DMA completion before marking a slot ready.
+  bool mark_dma_ready(uint32_t slot, uint32_t expected_layer) noexcept {
+    if(slot>=kNumSlots || slots_[slot].state!=SlotState::kDmaInFlight ||
+       slots_[slot].loaded_layer!=expected_layer) return false;
+    slots_[slot].state=SlotState::kReady;
+    return true;
+  }
+
   bool acquire_compute(uint32_t slot, uint32_t expected_layer) noexcept {
-    if (slot >= kNumSlots || slots_[slot].state != SlotState::kDmaInFlight ||
+    if (slot >= kNumSlots || slots_[slot].state != SlotState::kReady ||
         slots_[slot].loaded_layer != expected_layer) {
       return false;
     }
@@ -219,11 +258,12 @@ public:
     return true;
   }
 
+  // A real caller must wait for the consumer fence before release.
   bool release_compute(uint32_t slot) noexcept {
     if (slot >= kNumSlots || slots_[slot].state != SlotState::kComputeInFlight) {
       return false;
     }
-    slots_[slot].state = SlotState::kIdle;
+    slots_[slot] = StagingSlot{};
     return true;
   }
 

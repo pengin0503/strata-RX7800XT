@@ -17,6 +17,7 @@
 #include "ink_kernels.cuh"
 #include "ink_manifest.hpp"
 #include "ink_moe_cuda.cuh"
+#include "ink_ep_mapped_return.cuh"
 #include "ink_rtx5090_kernels.cuh"
 #include "ink_rtx5090_fp8.cuh"
 #include "ink_rtx5090_bspec_kernels.cuh"
@@ -36,6 +37,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <stdexcept>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -2648,6 +2650,8 @@ struct InkCudaRunner {
     InkMoeWorkspace peer_ws;
     float *d_peer_x = nullptr, *d_peer_y = nullptr, *d_peer_y_rx = nullptr;
     float *h_ep_x = nullptr, *h_ep_w = nullptr, *h_ep_y = nullptr;
+    float* d_ep_y_mapped = nullptr; // opt-in non-P2P return, primary's mapped host address
+    bool ep_mapped_return_receipt = false;
     int32_t *h_ep_idx = nullptr;
 
     // 48-Visit CUDA Graph cache (keyed by M, is_tree, capture_taps)
@@ -3471,7 +3475,16 @@ struct InkCudaRunner {
             use_cuda_graph = false;
             INK_CK(cudaSetDevice(m.primary_gpu));
             INK_CK(cudaEventCreateWithFlags(&ev_moe_ready, cudaEventDisableTiming));
-            d_peer_y_rx = dalloc<float>(MB * kInkHidden);
+            const char* ep_map = std::getenv("STRATA_INK_EP_MAPPED_RETURN");
+            const bool mapped_return = !m.ep2_p2p && ep_map && std::strcmp(ep_map, "1") == 0;
+            if (mapped_return) {
+                cudaDeviceProp prop{};
+                INK_CK(cudaGetDeviceProperties(&prop, m.primary_gpu));
+                // Explicit request, real capability failure is visible.
+                if (!prop.canMapHostMemory) throw std::runtime_error("Ink EP mapped return requires host mapping support");
+            } else {
+                d_peer_y_rx = dalloc<float>(MB * kInkHidden);
+            }
             INK_CK(cudaSetDevice(m.peer_gpu));
             INK_CK(cudaStreamCreateWithFlags(&peer_st, cudaStreamNonBlocking));
             INK_CK(cudaEventCreateWithFlags(&ev_peer_done, cudaEventDisableTiming));
@@ -3483,7 +3496,9 @@ struct InkCudaRunner {
                 INK_CK(cudaHostAlloc(&h_ep_x,   MB * kInkHidden * sizeof(float),   cudaHostAllocPortable));
                 INK_CK(cudaHostAlloc(&h_ep_idx, MB * kInkTopK   * sizeof(int32_t), cudaHostAllocPortable));
                 INK_CK(cudaHostAlloc(&h_ep_w,   MB * kInkTopK   * sizeof(float),   cudaHostAllocPortable));
-                INK_CK(cudaHostAlloc(&h_ep_y,   MB * kInkHidden * sizeof(float),   cudaHostAllocPortable));
+                INK_CK(cudaHostAlloc(&h_ep_y,   MB * kInkHidden * sizeof(float),
+                                    cudaHostAllocPortable | (mapped_return ? cudaHostAllocMapped : 0)));
+                if (mapped_return) INK_CK(cudaHostGetDevicePointer(&d_ep_y_mapped, h_ep_y, 0));
             }
         }
     }
@@ -5621,11 +5636,23 @@ struct InkCudaRunner {
             k_ink_moe_reduce8_tier0<<<dim3((kInkHidden + 255) / 256, M), 256, 0, st>>>(
                 m.d_experts[ip], moe_ws.topk_idx, moe_ws.y_pair, d_moe_raw, M);
             INK_CK(cudaStreamWaitEvent(st, ev_peer_done, 0));
-            if (!m.ep2_p2p) {
-                INK_CK(cudaMemcpyAsync(d_peer_y_rx, h_ep_y, x_bytes, cudaMemcpyHostToDevice, st));
-            }
             const size_t n_add = (size_t)M * kInkHidden;
-            k_ink_add_f32<<<(n_add + 255) / 256, 256, 0, st>>>(d_moe_raw, d_peer_y_rx, n_add);
+            if (d_ep_y_mapped) {
+                // ev_peer_done fences peer D2H before this read; all calls
+                // reuse the slot only after this stream's next readiness event.
+                k_ink_add_f32_mapped<<<(n_add + 255) / 256, 256, 0, st>>>(d_moe_raw, d_ep_y_mapped, n_add);
+                if (!ep_mapped_return_receipt) {
+                    INK_CK(cudaGetLastError());
+                    INK_CK(cudaStreamSynchronize(st));
+                    ep_mapped_return_receipt = true;
+                    std::fprintf(stderr, "[InkCUDA] EP mapped return completed bytes=%zu (no staged H2D)\n", x_bytes);
+                }
+            } else {
+                if (!m.ep2_p2p) {
+                    INK_CK(cudaMemcpyAsync(d_peer_y_rx, h_ep_y, x_bytes, cudaMemcpyHostToDevice, st));
+                }
+                k_ink_add_f32<<<(n_add + 255) / 256, 256, 0, st>>>(d_moe_raw, d_peer_y_rx, n_add);
+            }
             prof_mark_end(5); prof_mark_start();
             run_sconv_uniform(d_moe_raw, m.d_sconv_mlp[ip], nullptr, d_cur, kInkHidden, 2 * kInkKVDim + kInkHidden, 0, true);
         } else if (m.layer_has_host[ip] && m.hybrid.active && cur_stage == 0) {
@@ -7233,6 +7260,15 @@ struct InkCudaRunner {
     }
 
     void free_all() {
+        if (d_ep_y_mapped) {
+            // The host mapping is read by the primary and written by the
+            // peer. Drain both before any teardown can release its storage.
+            INK_CK(cudaSetDevice(m.primary_gpu));
+            INK_CK(cudaStreamSynchronize(st));
+            INK_CK(cudaSetDevice(m.peer_gpu));
+            INK_CK(cudaStreamSynchronize(peer_st));
+            INK_CK(cudaSetDevice(m.primary_gpu));
+        }
         hs.free_all();
         fp8_sm.free_all();
         fp8_eng.free_all();
@@ -7299,6 +7335,8 @@ struct InkCudaRunner {
         if (h_ep_idx) { cudaFreeHost(h_ep_idx); h_ep_idx = nullptr; }
         if (h_ep_w)   { cudaFreeHost(h_ep_w); h_ep_w = nullptr; }
         if (h_ep_y)   { cudaFreeHost(h_ep_y); h_ep_y = nullptr; }
+        d_ep_y_mapped = nullptr;
+        ep_mapped_return_receipt = false;
         moe_ws.free_all();
         const bool had_kv_slab = (d_kv_slab != nullptr);
         if (d_kv_slab) { cudaFree(d_kv_slab); d_kv_slab = nullptr; }

@@ -42,6 +42,7 @@ sys.path.insert(0, str(REPO_ROOT / "tools"))
 from artifact_fingerprint import DEFAULT_CACHE, fingerprint, open_regular, stat_identity
 import kfd_placement_screen as placement
 import kfd_flag_screen as flag_screen
+from gen3_cuda_link_probe import CudaDriver, ProbeError, profile_env as gen3_profile_env
 from kfd_quick_search import screen_cases, long_cases
 
 try:
@@ -514,6 +515,37 @@ def parse_gpu2_plan(stdout: str) -> str | None:
     return None
 
 
+RELAY_RECEIPT_RE = re.compile(
+    r"^\[HETERO 2GPU RECEIPT\] scope=(batch|single|serve)"
+    r" completed_steps=([0-9]{1,20})"
+    r" completed_nv_h2d_bytes=([0-9]{1,20}) completed_nv_d2h_bytes=([0-9]{1,20})"
+    r" omitted_tail_layers=([0-9]{1,20}) omitted_relay_bytes=([0-9]{1,20})$", re.M
+)
+
+
+def parse_relay_receipt(stderr: str, scope: str, output_tokens: int | None) -> dict[str, Any] | None:
+    """One successful post-fence receipt per process. Never infer wire bytes from stdout."""
+    markers = [line for line in stderr.splitlines() if line.startswith("[HETERO 2GPU RECEIPT]")]
+    if len(markers) != 1:
+        return None
+    match = RELAY_RECEIPT_RE.fullmatch(markers[0])
+    if not match or match[1] != scope:
+        return None
+    counts = list(map(int, match.groups()[1:]))
+    if not counts[0] or any(n >= 1 << 64 for n in counts):
+        return None
+    steps, tx, rx, omitted, saved = counts
+    if tx + rx == 0 or (omitted == 0 and saved != 0):
+        return None
+    result = dict(scope=scope, completed_steps=steps, completed_nv_h2d_bytes=tx,
+                  completed_nv_d2h_bytes=rx, omitted_tail_layers=omitted,
+                  omitted_relay_bytes=saved, measurement="logical_completed_payload_not_physical_link",
+                  output_tokens=output_tokens if type(output_tokens) is int and output_tokens > 0 else None)
+    result["logical_relay_bytes_per_output_token_whole_process"] = (
+        (tx + rx) / output_tokens if type(output_tokens) is int and output_tokens > 0 else None)
+    return result
+
+
 def parse_stats(stdout: str) -> dict[str, Any]:
     out: dict[str, Any] = {}
     marker = re.search(r"(?m)^[ \t]*Output[ \t]*: ?", stdout)
@@ -945,12 +977,44 @@ def compare_ab_reports(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, 
         delta = pct(b, c) if same_mode and parity and b is not None and c is not None else None
         return {"base": b, "cand": c, "delta_pct": delta}
 
+    def relay_total(report: dict[str, Any], key: str) -> float | None:
+        receipts = report.get("relay_receipts")
+        mode = report.get("execution_mode")
+        if mode not in ("single_load", "isolated") or not isinstance(receipts,dict):
+            return None
+        cases = [r for suite in RUN_SUITES for r in report.get(suite,[])]
+        ids = {"batch"} if mode == "single_load" else {r["id"] for r in cases}
+        if not ids or ids != receipts.keys() or not cases or not all(complete_timings(r) for r in cases):
+            return None
+        scope = "batch" if mode == "single_load" else "single"
+        total_bytes = total_tokens = 0
+        for name, r in receipts.items():
+            if (not isinstance(r,dict) or r.get("measurement") != "logical_completed_payload_not_physical_link"
+                    or r.get("scope") != scope):
+                return None
+            count = r.get("output_tokens")
+            value = r.get(key)
+            expected_tokens = sum(row["decode_tok"] + 1 for row in cases if mode == "single_load" or row["id"] == name)
+            if (type(count) is not int or count <= 0 or count != expected_tokens
+                    or type(value) is not int or not 0 < value < (1 << 64)):
+                return None
+            total_tokens += count
+            total_bytes += value
+        return total_bytes / total_tokens if total_tokens else None
+
+    def relay_metric(key: str) -> dict[str, float | None]:
+        b,c = relay_total(base,key),relay_total(cand,key)
+        delta = pct(b,c) if same_mode and parity and b is not None and c is not None else None
+        return {"base":b, "cand":c, "delta_pct":delta}
+
     return {
         "base_label": label(base, "base"),
         "cand_label": label(cand, "cand"),
         "execution_mode_match": same_mode,
         "process_gpu_j": energy_metric("gpu_energy_j_estimate"),
         "process_output_tok_per_gpu_j": energy_metric("output_tokens_per_gpu_joule_estimate"),
+        "logical_nv_h2d_bytes_per_output_token": relay_metric("completed_nv_h2d_bytes"),
+        "logical_nv_d2h_bytes_per_output_token": relay_metric("completed_nv_d2h_bytes"),
         "median_load_repack_ib_s": {"base": median_load_repack_ib_s(base), "cand": median_load_repack_ib_s(cand)},
         "fixed_prefill_tok_s": {
             "base": float(bf.get("prefill_summed_tok_s", 0.0)),
@@ -1037,6 +1101,8 @@ def format_ab_markdown(diff: dict[str, Any]) -> str:
         vram_row("NV", diff["sampled_nv_vram_mib"]),
         energy_row("Whole-process GPU energy estimate (J)", diff["process_gpu_j"]),
         energy_row("Output tokens per GPU joule (whole process)", diff["process_output_tok_per_gpu_j"]),
+        energy_row("Logical NV H2D bytes/output token (whole timed workload)", diff["logical_nv_h2d_bytes_per_output_token"]),
+        energy_row("Logical NV D2H bytes/output token (whole timed workload)", diff["logical_nv_d2h_bytes_per_output_token"]),
         f"| Matching Output Hashes | - | `{diff['hash_parity']}` | {parity_status} |",
         "",
         f"Workloads {match_status[diff['workload_match']]}. Model hashes {match_status[diff['model_hashes_match']]}.",
@@ -1473,6 +1539,8 @@ def main() -> int:
     ap.add_argument("--ffn-split-nv", type=int, default=0, help="FFN intermediate 256-blocks to offload to RTX 3060 (0=auto)")
     ap.add_argument("--gpu2-fp32-d2h", action="store_true", help="Use exact FP32 D2H instead of FP16 D2H on --gpu2")
     ap.add_argument("--gpu2-no-graph", action="store_true", help="Disable CUDA Graph replay for a direct-launch baseline")
+    ap.add_argument("--gen3-profile",type=pathlib.Path,default=None,
+                    help="Explicitly use a verified model-free CUDA H2D/D2H link calibration for placement cost")
     ap.add_argument("--isolated", action="store_true", help="Run each prompt in a separate process")
     ap.add_argument("--serve-bench", action="store_true", help="Also benchmark multi-turn --serve Prefix KV Reuse & SSE latency")
     ap.add_argument("--serve-url", default=None, help="Connect --serve-bench to an already-running server URL instead of spawning")
@@ -1596,6 +1664,27 @@ def main() -> int:
     env["STRATA_HIP_SAFE_CAP_MIB"] = env["STRATA_VRAM_CAP_MIB"] = str(args.max_vram_mib)
     env.pop("STRATA_BENCH_FLAG_RECEIPT",None)
     env.pop("STRATA_CUDA_SM86_RECEIPTS",None)
+    gen3_calibration=None
+    if args.gen3_profile is not None:
+        if args.gpu2=="off":
+            ap.error("--gen3-profile is a CUDA placement cost option; use --gpu2 cuda or auto")
+        try:
+            measured=load_stable_json(args.gen3_profile)
+            # Driver enumeration honors CUDA_VISIBLE_DEVICES and avoids applying
+            # an external-link profile to a different physical GPU.
+            device_ids=[d["pci_bdf"] for d in CudaDriver().devices()]
+            opts=gen3_profile_env(measured,device_ids)
+            # Avoid combining an explicit measured profile with stale
+            # manually exported directional constants.
+            conflicts=[k for k,v in opts.items() if k in env and env[k]!=v]
+            if conflicts:
+                raise ValueError("conflicting directional options: "+", ".join(conflicts))
+            env.update(opts)
+            gen3_calibration={"sha256":hashlib.sha256(json.dumps(measured,sort_keys=True,allow_nan=False).encode()).hexdigest(),
+                              "identity":measured["identity"],"profile":measured["profile"],
+                              "transport":"pinned_host_cuda", "scope":"cost estimate, not model throughput"}
+        except (OSError,ValueError,TypeError,OverflowError,ProbeError) as exc:
+            ap.error(f"Gen3 calibration: {exc}")
     flag_trials={}
     active_trial=None
     if observed_flags:
@@ -1621,6 +1710,7 @@ def main() -> int:
     zero_swap_start = placement.zero_swap_used()
     run_pswp_start=read_pswp()
     host_context = placement.placement_context(args.card, common_options, env)
+
 
     if len(NEEDLE_CASES) != 3:
         raise RuntimeError("Expected all three Needle cases")
@@ -1766,6 +1856,7 @@ def main() -> int:
 
     load_repack_ib_s: dict[str, float | None] = {}
     gpu2_plans: dict[str, str | None] = {}
+    relay_receipts: dict[str, dict[str, Any] | None] = {}
     process_energy_records: list[dict[str, Any]] = []
     if not args.isolated:
         # Load and repack once for the entire suite.
@@ -1808,6 +1899,8 @@ def main() -> int:
             output_n = (sum(r["decode_tok"] + 1 for r in all_parsed)
                         if all_parsed and all(r["timings_ok"] for r in all_parsed) else None)
             process_energy_records.append(process_energy_record(peak, output_n, "batch"))
+            if sample_nv:
+                relay_receipts["batch"] = parse_relay_receipt(stderr, "batch", output_n)
         by_id = {r["id"]: r for r in all_parsed}
         if len(by_id) != len(all_parsed):
             raise ValueError("Batch output contains duplicate case IDs")
@@ -1834,13 +1927,15 @@ def main() -> int:
             if case["chat"]:
                 cmd.append("--chat")
             before_gpu()
-            stdout, _, peak = run_with_telemetry(cmd, env=env, card=args.card, sample_nv=sample_nv)
+            stdout, stderr, peak = run_with_telemetry(cmd, env=env, card=args.card, sample_nv=sample_nv)
             stats = parse_stats(stdout)
             load_repack_ib_s[cid] = stats.pop("load_repack_ib_s")
             if sample_nv:
                 gpu2_plans[cid] = parse_gpu2_plan(stdout)
             output_n = stats["decode_tok"] + 1 if complete_timings(stats) else None
             process_energy_records.append(process_energy_record(peak, output_n, cid))
+            if sample_nv:
+                relay_receipts[cid] = parse_relay_receipt(stderr, "single", output_n)
             rec: dict[str, Any] = {
                 "id": cid,
                 **{k: v for k, v in stats.items() if k != "output_text"},
@@ -1955,6 +2050,8 @@ def main() -> int:
         report["flag_trial"]=flag_trials[args.observe_flag]
         report["gates"]["flag_adoption_ok"]=bool(flag_trials[args.observe_flag]["observed_processes"])
     report["placement_context"] = host_context
+    if gen3_calibration is not None:
+        report["gen3_calibration"]=gen3_calibration
     report["artifact_set_stable"] = artifacts_current()
     report["gates"]["artifact_set_stable"] = report["artifact_set_stable"]
     report["process_energy"] = summarize_process_energy(process_energy_records)
@@ -1963,6 +2060,8 @@ def main() -> int:
     if args.fit_batch_kv:
         report["batch_kv"] = batch_kv
     report["load_repack_ib_s"] = load_repack_ib_s
+    if relay_receipts:
+        report["relay_receipts"] = relay_receipts
     if gpu2_plans:
         report["gpu2_plans"] = gpu2_plans
         report["gpu2_graph_disabled"] = args.gpu2_no_graph

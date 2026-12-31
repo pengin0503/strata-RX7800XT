@@ -21,6 +21,14 @@ struct GenericLmPartition {
         const double n=double(nv)*double(row)/360e9+(2.0*hidden+8.0)/3.19e9;
         return std::max(a,n);
     }
+    static constexpr double unsplit_seconds(int32_t vocab,uint64_t row,HeteroExecutionShape shape) noexcept {
+        return double(vocab)*double(row)/shape.amd_weight_bw();
+    }
+    static constexpr double split_seconds(int32_t amd,int32_t nv,uint64_t row,HeteroExecutionShape shape) noexcept {
+        const double a=double(amd)*double(row)/shape.amd_weight_bw();
+        const double n=double(nv)*double(row)/shape.nv_weight_bw()+shape.lm_wire_seconds();
+        return std::max(a,n);
+    }
     static constexpr uint64_t reserve_nv(HeteroExecutionShape shape,uint32_t nv,uint64_t row) noexcept {
         return HeteroExecutionShape::sat_add(HeteroExecutionShape::sat_mul(nv,row),
             std::max<uint64_t>(32ull<<20,shape.lm_device_extra_bytes(nv,row)));
@@ -54,9 +62,17 @@ struct GenericLmPartition {
         // For any fixed FFN k, feasible prefixes are an interval: moving a
         // vocabulary row to AMD consumes AMD headroom but monotonically
         // frees CUDA weight, partials and pinned input/upload reservation.
-        for(uint32_t k=first;k<=last;++k) {
-            const uint32_t kd=distance(k,preferred);
-            if((!requested_amd_rows && baseline.enabled && kd>base_distance) || kd>best_distance)continue;
+        // Probe the best distance first, then its two nearest neighbours.
+        // Once an aligned FFN block distance is feasible all farther options
+        // lose the existing lexicographic objective, no extra search needed.
+        const uint32_t max_distance=std::max(distance(first,preferred),distance(last,preferred));
+        const uint32_t search_limit=(!requested_amd_rows && baseline.enabled)
+            ? std::min(max_distance,base_distance):max_distance;
+        for(uint32_t kd=0;kd<=search_limit;++kd) {
+          const uint32_t choices[2]={preferred>=kd?preferred-kd:0, preferred+kd};
+          for(uint32_t side=0;side<(kd?2u:1u);++side) {
+            const uint32_t k=choices[side];
+            if(k<first||k>last)continue;
             const uint64_t aw=HeteroExecutionShape::sat_mul(total-k,per);
             const uint64_t nw=HeteroExecutionShape::sat_mul(k,per);
             const uint64_t nr=shape.cuda_reserve(k*kQkBlockSize);
@@ -78,16 +94,16 @@ struct GenericLmPartition {
             // Balance nominal bandwidth plus one PCIe activation and result.
             // At most the adjacent two aligned rows can minimize max() on
             // this feasible interval; no sampling/rounding gaps.
-            const double wire=(2.0*shape.hidden+8.0)/3.19e9;
-            const double ideal=(double(vocab)*double(row_bytes)/360e9+wire)/(double(row_bytes)*(1.0/624e9+1.0/360e9))/128.0;
+            const double wire=shape.lm_wire_seconds();
+            const double ideal=(double(vocab)*double(row_bytes)/shape.nv_weight_bw()+wire)/(double(row_bytes)*(1.0/shape.amd_weight_bw()+1.0/shape.nv_weight_bw()))/128.0;
             const int32_t floor=ideal<=low?low:ideal>=high?high:static_cast<int32_t>(ideal);
             const int32_t candidates[2]={requested_amd_rows?requested_amd_rows/128:floor,
                                         requested_amd_rows?requested_amd_rows/128:std::min(high,floor+1)};
             for(int32_t unit:candidates) {
                 if(unit<low || unit>high)continue;
                 const int32_t a=unit*128,n=vocab-a;
-                const double estimate=split_seconds(a,n,row_bytes,shape.hidden);
-                if(!requested_amd_rows && baseline.enabled && estimate>=unsplit_seconds(vocab,row_bytes))continue;
+                const double estimate=split_seconds(a,n,row_bytes,shape);
+                if(!requested_amd_rows && baseline.enabled && estimate>=unsplit_seconds(vocab,row_bytes,shape))continue;
                 const uint64_t reserve=reserve_nv(shape,static_cast<uint32_t>(n),row_bytes);
                 const auto ffn=HeteroSplitPlan::compute(intermediate,k,false,ffn_bytes,
                     amd_base_without_lm+uint64_t(a)*row_bytes,amd_cap,nv_free-reserve,fp16_return,shape);
@@ -97,6 +113,8 @@ struct GenericLmPartition {
                     best_distance=kd;
                 }
             }
+          }
+          if(best.ffn.enabled)break;
         }
         return best;
     }

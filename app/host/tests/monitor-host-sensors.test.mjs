@@ -45,3 +45,12 @@ test('the host fills each reading the engine has not got, field by field, and ne
   const other = withHostSensors({ hardware: { ...live.hardware, gpus: [{ ...none, id: 'GPU-2', memoryUsedGb: 1 }] } }, host).hardware.gpus[0];
   assert.equal(other.utilizationPct, null, 'another card is not filled from this one');
 });
+
+test('host telemetry fills missing directions without overwriting engine link fields',()=>{
+ const g={...none,pcieGen:3,pcieWidth:4,pcieRxMbs:0};
+ const s={...host.hardware.gpus[0],pcieGen:4,pcieWidth:16,pcieTxMbs:21,memoryFreeGb:8,busId:'0000:0b:00.0'};
+ const out=withHostSensors({hardware:{...live.hardware,gpus:[g]}},{hardware:{...host.hardware,gpus:[s]}}).hardware.gpus[0];
+ assert.equal(out.pcieGen,3);assert.equal(out.pcieWidth,4);
+ assert.equal(out.pcieRxMbs,0);assert.equal(out.pcieTxMbs,21);
+ assert.equal(out.memoryFreeGb,8);assert.equal(out.busId,'0000:0b:00.0');
+});

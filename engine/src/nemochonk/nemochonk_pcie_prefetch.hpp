@@ -2,6 +2,7 @@
 
 #include "nemochonk_config.hpp"
 #include "nemochonk_moe_scheduler.hpp"
+#include "../../include/strata/common/pcie_prefetch_budget.hpp"
 
 #if defined(__has_include)
 #if __has_include("strata/common/prefetch_nta.hpp")
@@ -51,7 +52,8 @@ inline constexpr CpuExpertCalibDecision decide_cpu_expert_policy(
     double measured_h2d_gbps,
     bool cpu_explicit,
     bool env_disable_calib) noexcept {
-  if (cpu_explicit || measured_h2d_gbps < kFastPcieLinkThresholdGBps) {
+  if (cpu_explicit || !(measured_h2d_gbps >= kFastPcieLinkThresholdGBps) ||
+      measured_h2d_gbps > std::numeric_limits<double>::max()) {
     return CpuExpertCalibDecision{false, false};
   }
   if (!env_disable_calib) {
@@ -175,6 +177,9 @@ struct PciePrefetchConfig {
 
   // Toggle router-logit lookahead prefetching (layer L -> layer L+1).
   bool enable_lookahead_prefetch = true;
+  // Opt-in. Size the staging pool for complete units hiding within the
+  // configured windows, and do not prefetch past each operation's deadline.
+  bool deadline_limited_prefetch = false;
 };
 
 struct alignas(kZen5CacheLineBytes) PingPongSlot {
@@ -224,8 +229,8 @@ struct PciePrefetchStats {
   uint64_t prefetch_hits = 0;
   uint64_t demand_misses = 0;
 
-  uint64_t dma_bytes_transferred = 0;
-  uint64_t prefetch_dma_bytes = 0;
+  uint64_t dma_bytes_transferred = 0; // Completed model traffic incl. ready discards and demand.
+  uint64_t prefetch_dma_bytes = 0;    // Bytes of acquired prefetch slots (legacy statistic).
   uint64_t demand_dma_bytes = 0;
 
   double hidden_dma_us = 0.0;
@@ -236,6 +241,12 @@ struct PciePrefetchStats {
   uint64_t rejected_transitions = 0;
   uint64_t prefetches_scheduled = 0;
   uint64_t prefetches_cancelled = 0;
+  // Model accounting, not hardware counters. A cancelled in-flight transfer
+  // has unknown actual bytes. Ready discards did complete and are not free.
+  uint64_t completed_prefetch_dma_bytes = 0;
+  uint64_t discarded_ready_dma_bytes = 0;
+  uint64_t unused_consumed_prefetch_bytes = 0;
+  uint64_t cancelled_inflight_planned_bytes = 0;
   uint64_t nta_staged_bytes = 0;
   uint64_t nta_prefetched_lines = 0;
 
@@ -269,6 +280,8 @@ struct PciePrefetchStats {
 //
 // Hot-path allocation guarantee:
 //   All metadata tables are allocated once at construction inside a fixed-capacity block.
+//   Simulation metadata is owned by one scheduler/coordinator; atomic slot
+//   transitions do not make concurrent routing/cache/staging operations safe.
 //   Zero dynamic heap allocations occur during lookahead prefetch, slot transitions,
 //   layer dispatch, or frequency-decayed LRU promotion/eviction.
 class PciePrefetchEngine {
@@ -286,7 +299,15 @@ class PciePrefetchEngine {
 
     // Reserve ping-pong staging slots (up to top_k per slot), leaving room for hot cache
     // whenever possible, and never exceeding vram_budget_bytes.
-    uint32_t desired_staging_per_slot = cfg_.top_k;
+    uint32_t desired_staging_per_slot = cfg_.enable_lookahead_prefetch ? cfg_.top_k : 0U;
+    if (cfg_.deadline_limited_prefetch) {
+      double longest = 0.0;
+      for (uint32_t l = 0; l < cfg_.num_moe_layers; ++l)
+        longest = std::max(longest, compute_hide_window_us(l));
+      desired_staging_per_slot = strata::common::pcie_complete_units(
+          cfg_.expert_bytes, desired_staging_per_slot, cfg_.pcie_bandwidth_gbps,
+          cfg_.dma_launch_overhead_us, longest);
+    }
     while (desired_staging_per_slot > 0 &&
            static_cast<uint64_t>(desired_staging_per_slot) * kPingPongSlotCount >
                max_total_experts_in_vram) {
@@ -328,6 +349,10 @@ class PciePrefetchEngine {
     snap.rejected_transitions = rejected_transitions_atomic_.load(std::memory_order_acquire);
     snap.prefetches_scheduled = prefetches_scheduled_atomic_.load(std::memory_order_acquire);
     snap.prefetches_cancelled = prefetches_cancelled_atomic_.load(std::memory_order_acquire);
+    snap.completed_prefetch_dma_bytes = completed_prefetch_dma_bytes_.load(std::memory_order_relaxed);
+    snap.discarded_ready_dma_bytes = discarded_ready_dma_bytes_.load(std::memory_order_relaxed);
+    snap.cancelled_inflight_planned_bytes = cancelled_inflight_planned_bytes_.load(std::memory_order_relaxed);
+    snap.dma_bytes_transferred = snap.demand_dma_bytes + snap.completed_prefetch_dma_bytes;
     return snap;
   }
 
@@ -365,8 +390,7 @@ class PciePrefetchEngine {
   // Estimates PCIe Gen4 x16 H2D DMA duration (microseconds) for `bytes`.
   double estimate_dma_us(uint64_t bytes) const noexcept {
     if (bytes == 0) return 0.0;
-    const double bytes_per_us = cfg_.pcie_bandwidth_gbps * 1000.0; // GB/s * 1e9 / 1e6 = 1e3 B/us
-    return cfg_.dma_launch_overhead_us + (static_cast<double>(bytes) / bytes_per_us);
+    return strata::common::pcie_transfer_us(bytes, cfg_.pcie_bandwidth_gbps, cfg_.dma_launch_overhead_us);
   }
 
   // Strict race-free CAS transition on a ping-pong slot.
@@ -402,19 +426,25 @@ class PciePrefetchEngine {
       return -1;
     }
 
-    // Pre-check if any predicted expert is cold before claiming a ping-pong slot.
-    bool any_cold = false;
-    for (uint32_t i = 0; i < count; ++i) {
+    if (cfg_.deadline_limited_prefetch && !std::isfinite(custom_hide_window_us)) return -1;
+    const double window = std::isfinite(custom_hide_window_us) && custom_hide_window_us >= 0.0
+        ? custom_hide_window_us : compute_hide_window_us(next_moe_layer);
+    uint32_t limit = staging_experts_per_slot_;
+    if (cfg_.deadline_limited_prefetch) {
+      limit = strata::common::pcie_complete_units(cfg_.expert_bytes, limit,
+                                      cfg_.pcie_bandwidth_gbps, cfg_.dma_launch_overhead_us, window);
+    }
+    if (!limit) return -1;
+    std::array<uint16_t, kMoeTopK> cold{};
+    uint32_t picked = 0;
+    for (uint32_t i = 0; i < count && picked < limit; ++i) {
       const uint16_t eid = predicted_experts[i];
-      if (eid < cfg_.num_experts_per_layer &&
-          storage_->experts[flat_index(next_moe_layer, eid)].tier != ExpertResidencyTier::VramHot) {
-        any_cold = true;
-        break;
-      }
+      if (eid >= cfg_.num_experts_per_layer ||
+          storage_->experts[flat_index(next_moe_layer, eid)].tier == ExpertResidencyTier::VramHot) continue;
+      if (std::find(cold.begin(), cold.begin()+picked, eid) != cold.begin()+picked) continue;
+      cold[picked++] = eid;
     }
-    if (!any_cold) {
-      return -1;
-    }
+    if (!picked) return -1;
 
     // Acquire an IDLE ping-pong slot exclusively via IDLE -> CLAIMING before mutating fields.
     int32_t chosen_slot = -1;
@@ -443,25 +473,10 @@ class PciePrefetchEngine {
     s.nta_staged_bytes = 0;
     s.nta_prefetched_lines = 0;
     s.sequence_id = prefetch_seq_.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
-    s.hide_window_us = (custom_hide_window_us >= 0.0) ? custom_hide_window_us
-                                                      : compute_hide_window_us(next_moe_layer);
-
-    const uint32_t limit = std::min(count, staging_experts_per_slot_);
-    for (uint32_t i = 0; i < count && s.expert_count < limit; ++i) {
-      const uint16_t eid = predicted_experts[i];
-      if (eid >= cfg_.num_experts_per_layer) continue;
-      if (storage_->experts[flat_index(next_moe_layer, eid)].tier == ExpertResidencyTier::VramHot) {
-        continue;
-      }
-      if (s.contains_expert(eid)) continue;
-      s.expert_ids[s.expert_count++] = eid;
-      s.dma_bytes += cfg_.expert_bytes;
-    }
-
-    if (s.expert_count == 0) {
-      s.state.store(PingPongSlotState::IDLE, std::memory_order_release);
-      return -1;
-    }
+    s.hide_window_us = window;
+    s.expert_ids = cold;
+    s.expert_count = picked;
+    s.dma_bytes = static_cast<uint64_t>(picked) * cfg_.expert_bytes;
 
     s.dma_duration_us = estimate_dma_us(s.dma_bytes);
     // Publish populated metadata with release semantics (CLAIMING -> PREFETCHING).
@@ -497,7 +512,9 @@ class PciePrefetchEngine {
         slots_[slot_idx].load_state() != PingPongSlotState::PREFETCHING) {
       return 0U;
     }
-    const std::size_t lines = prefetch_cold_expert_block_nta(src_cold_ddr5, byte_size, max_bytes_hint);
+    const uint64_t planned = slots_[slot_idx].dma_bytes;
+    const std::size_t bounded = static_cast<std::size_t>(std::min<uint64_t>(byte_size, planned));
+    const std::size_t lines = prefetch_cold_expert_block_nta(src_cold_ddr5, bounded, max_bytes_hint);
     slots_[slot_idx].nta_prefetched_lines += static_cast<uint64_t>(lines);
     stats_.nta_prefetched_lines += static_cast<uint64_t>(lines);
     return lines;
@@ -515,6 +532,8 @@ class PciePrefetchEngine {
         slots_[slot_idx].load_state() != PingPongSlotState::PREFETCHING) {
       return 0U;
     }
+    const PingPongSlot& s = slots_[slot_idx];
+    if (s.nta_staged_bytes > s.dma_bytes || byte_size > s.dma_bytes-s.nta_staged_bytes) return 0;
     const std::size_t staged =
         stage_cold_expert_block_nta(dst_pinned_dma, src_cold_ddr5, byte_size, lookahead_lines);
     if (staged > 0U) {
@@ -528,13 +547,28 @@ class PciePrefetchEngine {
     return staged;
   }
 
-  // Marks async DMA transfer finished on `slot_idx` (PREFETCHING -> READY).
+  // Models a completion; any future GPU caller must fence its DMA before
+  // invoking this function. CLAIMING keeps accounting and publication atomic.
   bool complete_prefetch_slot(uint32_t slot_idx) noexcept {
-    return try_transition_slot(
-        slot_idx, PingPongSlotState::PREFETCHING, PingPongSlotState::READY, false);
+    if (slot_idx >= kPingPongSlotCount) {
+      rejected_transitions_atomic_.fetch_add(1ULL, std::memory_order_relaxed);
+      return false;
+    }
+    PingPongSlot& s = slots_[slot_idx];
+    PingPongSlotState expected = PingPongSlotState::PREFETCHING;
+    if (!s.state.compare_exchange_strong(expected,PingPongSlotState::CLAIMING,
+                                      std::memory_order_acq_rel,std::memory_order_acquire)) {
+      rejected_transitions_atomic_.fetch_add(1ULL,std::memory_order_relaxed);
+      return false;
+    }
+    completed_prefetch_dma_bytes_.fetch_add(s.dma_bytes,std::memory_order_relaxed);
+    s.state.store(PingPongSlotState::READY,std::memory_order_release);
+    return true;
   }
 
-  // Cancels an unused prefetch slot (PREFETCHING or READY -> IDLE).
+  // Cancels an unused simulated prefetch (PREFETCHING or READY -> IDLE).
+  // A real DMA submission would first need cancellation/fencing; unknown
+  // in-flight bytes are not counted as completed or as definitely avoided.
   bool cancel_prefetch_slot(uint32_t slot_idx) noexcept {
     if (slot_idx >= kPingPongSlotCount) {
       rejected_transitions_atomic_.fetch_add(1ULL, std::memory_order_relaxed);
@@ -545,6 +579,10 @@ class PciePrefetchEngine {
       if (slots_[slot_idx].state.compare_exchange_strong(
               cur, PingPongSlotState::CLAIMING,
               std::memory_order_acq_rel, std::memory_order_acquire)) {
+        if(cur == PingPongSlotState::READY)
+          discarded_ready_dma_bytes_.fetch_add(slots_[slot_idx].dma_bytes,std::memory_order_relaxed);
+        else
+          cancelled_inflight_planned_bytes_.fetch_add(slots_[slot_idx].dma_bytes,std::memory_order_relaxed);
         slots_[slot_idx].expert_count = 0;
         slots_[slot_idx].dma_bytes = 0;
         slots_[slot_idx].dma_duration_us = 0.0;
@@ -601,7 +639,6 @@ class PciePrefetchEngine {
             res.hidden_dma_us += hidden;
             res.exposed_stall_us += exposed;
             stats_.prefetch_dma_bytes += s.dma_bytes;
-            stats_.dma_bytes_transferred += s.dma_bytes;
           }
         }
       }
@@ -624,6 +661,10 @@ class PciePrefetchEngine {
     }
 
     uint64_t demand_bytes = 0;
+    std::array<uint16_t,kMoeTopK> demanded{};
+    uint32_t demand_n=0;
+    std::array<uint16_t,kMoeTopK> used_prefetch{};
+    uint32_t used_prefetch_count=0;
     for (uint32_t i = 0; i < bounded_count; ++i) {
       const uint16_t eid = actual_experts[i];
       if (eid >= cfg_.num_experts_per_layer) continue;
@@ -648,10 +689,16 @@ class PciePrefetchEngine {
         if (in_prefetch_slot) {
           ++res.prefetch_hits;
           ++stats_.prefetch_hits;
+          if(std::find(used_prefetch.begin(),used_prefetch.begin()+used_prefetch_count,eid)==
+              used_prefetch.begin()+used_prefetch_count) used_prefetch[used_prefetch_count++]=eid;
         } else {
           ++res.demand_misses;
           ++stats_.demand_misses;
-          demand_bytes += cfg_.expert_bytes;
+          if (std::find(demanded.begin(),demanded.begin()+demand_n,eid)==demanded.begin()+demand_n) {
+            demanded[demand_n++]=eid;
+            demand_bytes = cfg_.expert_bytes>std::numeric_limits<uint64_t>::max()-demand_bytes
+                ? std::numeric_limits<uint64_t>::max() : demand_bytes+cfg_.expert_bytes;
+          }
         }
 
         // Frequency-decayed LRU promotion into Hot VRAM cache (strictly bounded by cap).
@@ -687,9 +734,12 @@ class PciePrefetchEngine {
       res.hidden_dma_us += demand_hidden;
       res.exposed_stall_us += demand_exposed;
       stats_.demand_dma_bytes += demand_bytes;
-      stats_.dma_bytes_transferred += demand_bytes;
     }
 
+    if(res.acquired_slot>=0){
+      const uint64_t useful=static_cast<uint64_t>(used_prefetch_count)*cfg_.expert_bytes;
+      stats_.unused_consumed_prefetch_bytes += res.prefetch_dma_bytes-useful;
+    }
     stats_.hidden_dma_us += res.hidden_dma_us;
     stats_.exposed_stall_us += res.exposed_stall_us;
 
@@ -779,6 +829,9 @@ class PciePrefetchEngine {
     if (!std::isfinite(c.dma_launch_overhead_us) || c.dma_launch_overhead_us < 0.0) {
       c.dma_launch_overhead_us = 0.0;
     }
+    for (double* us : {&c.gdp_sublayer_compute_us,&c.dsa_sublayer_compute_us,
+                       &c.dense_sublayer_compute_us,&c.moe_shared_expert_compute_us})
+      if (!std::isfinite(*us) || *us < 0.0) *us=0.0;
     if (!std::isfinite(c.decay_factor) || c.decay_factor <= 0.0f || c.decay_factor > 1.0f) {
       c.decay_factor = 0.92f;
     }
@@ -895,6 +948,8 @@ class PciePrefetchEngine {
   std::atomic<uint64_t> rejected_transitions_atomic_{0};
   std::atomic<uint64_t> prefetches_scheduled_atomic_{0};
   std::atomic<uint64_t> prefetches_cancelled_atomic_{0};
+  std::atomic<uint64_t> completed_prefetch_dma_bytes_{0},discarded_ready_dma_bytes_{0},
+                        cancelled_inflight_planned_bytes_{0};
   PciePrefetchStats stats_{};
 };
 

@@ -165,8 +165,7 @@ class Config(unittest.TestCase):
                          (AMD_PROBE.replace(AMD, "GPU-XX"), NV_PROBE),
                          ((AMD_PROBE+AMD_PROBE), NV_PROBE),
                          (AMD_PROBE, NV_PROBE+NV_PROBE),
-                         (AMD_PROBE, NV_PROBE.replace("8.6", "7.5")),
-                         (AMD_PROBE, NV_PROBE.replace("3060", "3060 Ti"))):
+                         (AMD_PROBE, NV_PROBE.replace("8.6", "7.5"))):
             with self.subTest(rocm=rocm, nv=nv):
                 rc, out, _ = self.run_main(rocm=rocm, nv=nv)
                 self.assertEqual(rc, 2)
@@ -204,11 +203,13 @@ class Config(unittest.TestCase):
         self.write_base()
         self.assertIn("unsplit", self.run_main()[2])
 
-    def test_8g_3060_rejected_before_launch(self):
+    def test_sm86_memory_and_marketing_name_are_advisory_not_admission(self):
         rc, stdout, stderr = self.run_main(nv=NV_PROBE.replace("12288", "8192"))
-        self.assertEqual(rc, 2)
-        self.assertFalse(stdout)
-        self.assertIn("12 GB", stderr)
+        self.assertEqual(rc, 0)
+        self.assertTrue(stdout)
+        self.assertIn("no fit guarantee", stderr)
+        self.assertEqual(self.run_main(rocm=AMD_PROBE.replace("RX 7800 XT","RX 7700 XT"),
+                                      nv=NV_PROBE.replace("RTX 3060","RTX 3060 Ti"))[0],0)
 
     def test_optional_pcie_report_exact_cards_and_bridge_chain(self):
         pci = self.root / "bus" / "devices"
@@ -237,6 +238,9 @@ class Config(unittest.TestCase):
             self.assertIn("NVIDIA 0000:0b:00.0 current=8.0 GT/s x4 max=16.0 GT/s x16", stderr)
             self.assertIn("upstream 0000:00:02.1 current=8.0 GT/s x4 max=16.0 GT/s x4", stderr)
             self.assertIn("not a throughput measurement", stderr)
+            self.assertIn("NVIDIA path encoding-only ceilings, directional: current=3.938 GB/s max=7.877 GB/s",stderr)
+            (bridge / m).unlink()
+            self.assertIn("current=3.938 GB/s max=unknown",self.run_main(self.argv+["--pcie-report"])[2])
             # Missing or ambiguous on AMD must not switch to an ordinal.
             (amd / "unique_id").unlink()
             rc, _, stderr = self.run_main(self.argv + ["--pcie-report"])

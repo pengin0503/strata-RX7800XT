@@ -23,6 +23,37 @@ class CompareReportsTest(unittest.TestCase):
             "fixed_aggregate": {"decode_summed_tok_s": 100},
         }
 
+    def test_completed_gen3_relay_receipt(self):
+        line = ("[HETERO 2GPU RECEIPT] scope=batch completed_steps=20 "
+                "completed_nv_h2d_bytes=1024 completed_nv_d2h_bytes=2048 "
+                "omitted_tail_layers=2 omitted_relay_bytes=512")
+        r = bench.parse_relay_receipt("other diagnostic\n" + line + "\n", "batch", 12)
+        self.assertEqual(r["logical_relay_bytes_per_output_token_whole_process"],256)
+        self.assertEqual(r["omitted_relay_bytes"],512)
+        self.assertIsNone(bench.parse_relay_receipt(line,"batch",None)["logical_relay_bytes_per_output_token_whole_process"])
+        for invalid in ("",line+"\n"+line,line+" trailing",line.replace("steps=20","steps=0"),
+                        line.replace("layers=2","layers=0"),
+                        line.replace("bytes=1024","bytes=18446744073709551616")):
+            self.assertIsNone(bench.parse_relay_receipt(invalid,"batch",12))
+        self.assertIsNone(bench.parse_relay_receipt(line,"single",12))
+
+    def test_relay_ab_only_compares_complete_matched_workload(self):
+        line = ("[HETERO 2GPU RECEIPT] scope=batch completed_steps=20 "
+                "completed_nv_h2d_bytes={} completed_nv_d2h_bytes=2048 "
+                "omitted_tail_layers=0 omitted_relay_bytes=0")
+        case = {**self.report["fixed"][0], "prefill_tok":4,"prefill_ms":2,"prefill_tok_s":2000,
+                "decode_tok":7,"decode_ms":7,"decode_tok_s":1000}
+        def report(n):
+            return {**self.report,"fixed":[case],"execution_mode":"single_load",
+                    "relay_receipts":{"batch":bench.parse_relay_receipt(line.format(n),"batch",8)}}
+        base,cand=report(1024),report(512)
+        diff=bench.compare_ab_reports(base,cand)
+        self.assertEqual(diff["logical_nv_h2d_bytes_per_output_token"],{"base":128,"cand":64,"delta_pct":-50})
+        self.assertEqual(diff["logical_nv_d2h_bytes_per_output_token"]["delta_pct"],0)
+        for mismatch in ({"workload_sha256":"f"*64},{"relay_receipts":{"batch":None}},
+                         {"relay_receipts":{"batch":{**cand["relay_receipts"]["batch"],"output_tokens":7}}}):
+            self.assertIsNone(bench.compare_ab_reports(base,{**cand,**mismatch})["logical_nv_h2d_bytes_per_output_token"]["delta_pct"])
+
     def test_gpu2_plan_uses_only_startup_log(self):
         log = ("[HETERO 2GPU] Primary=RX 7800 XT (gfx1101) | Secondary=RTX 3060 sm_86 "
                "| FFN split: I_amd=14336 (71.8%) / I_nv=5632 (28.2%, 22/78 blks) | verify_d2h=fp16\n")

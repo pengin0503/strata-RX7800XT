@@ -1680,6 +1680,7 @@ int main(int argc, char** argv) {
     uint64_t total_weight_bytes = tok_embd_buf->size;
 
     hetero::HeteroSplitPlan hetero_plan{};
+    bool hetero_trim_causal_tail = false;
     std::string nv_gpu_name;
     uint64_t nv_vram_total_bytes = 0ull;
     bool    lm_split_on = false;
@@ -1688,6 +1689,8 @@ int main(int argc, char** argv) {
 #ifdef STRATA_KFD_HAS_CUDA_SM86
     hetero::Hetero2GpuRuntime hetero_rt{};
     cuda_ffn::DeviceInfo nv_dev{};
+    bool hetero_overlap_load=false;
+    uint64_t overlapped_layers=0;
     if (gpu2_cuda) {
         if (!k_post_f16_i8_h1 || !k_post_f16_i8_h2 || !k_post_f16_i8_h4 ||
             !k_post_f16_h1 || !k_post_f16_h2 || !k_post_f16_h4 || !k_post_b_f16_h) {
@@ -1779,9 +1782,33 @@ int main(int argc, char** argv) {
         const char* no_lm_split_env = std::getenv("STRATA_KFD_NO_LM_SPLIT");
         const bool force_no_lm_split = no_lm_split_env && no_lm_split_env[0] == '1';
         const bool lm_stage_pipe=cuda_ffn::ampere_opt_in(std::getenv("STRATA_CUDA_SM86_LM_STAGE_PIPE"));
+        auto transfer = hetero::HeteroTransferProfile{};
+        if (cuda_ffn::ampere_opt_in(std::getenv("STRATA_KFD_HETERO_GEN3_COST"))) {
+            transfer = hetero::HeteroTransferProfile::gen3x4();
+            auto read_rate = [](const char* name, double& dest) {
+                const char* raw=std::getenv(name);
+                if (!raw) return true;
+                const std::string_view v(raw);
+                const auto parsed=std::from_chars(v.data(),v.data()+v.size(),dest);
+                if (parsed.ec==std::errc{} && parsed.ptr==v.data()+v.size()) return true;
+                std::cerr<<"[FAIL] malformed directional cost setting "<<name<<"\n";
+                return false;
+            };
+            if (!read_rate("STRATA_KFD_HETERO_NV_H2D_GBS",transfer.nv_h2d_gbs) ||
+                !read_rate("STRATA_KFD_HETERO_NV_D2H_GBS",transfer.nv_d2h_gbs) ||
+                !read_rate("STRATA_KFD_HETERO_AMD_D2H_GBS",transfer.amd_d2h_gbs) ||
+                !read_rate("STRATA_KFD_HETERO_AMD_H2D_GBS",transfer.amd_h2d_gbs) ||
+                !read_rate("STRATA_KFD_HETERO_NV_H2D_US",transfer.nv_h2d_us) ||
+                !read_rate("STRATA_KFD_HETERO_NV_D2H_US",transfer.nv_d2h_us) ||
+                !read_rate("STRATA_KFD_HETERO_FENCE_US",transfer.relay_fence_us) ||
+                !transfer.valid()) {
+                std::cerr<<"[FAIL] invalid directional link cost; rates must be positive finite, latencies >=0; AMD rate 0 = unmeasured\n";
+                return 1;
+            }
+        }
         const hetero::HeteroExecutionShape exec_shape{
             static_cast<uint32_t>(H),static_cast<uint32_t>(L),static_cast<uint32_t>(cuda_batch),
-            compact_scratch,generic_gu,lm_stage_pipe};
+            compact_scratch,generic_gu,lm_stage_pipe,transfer};
         uint64_t nv_lm_host_bytes = 0;
         uint64_t nv_lm_reserve_bytes = 0ull;
         if (!force_no_lm_split && dump_logits_path.empty() &&
@@ -1851,7 +1878,11 @@ int main(int argc, char** argv) {
             amd_cap, nv_free_for_ffn, gpu2_fp16_d2h, exec_shape);
         hetero_plan = plan_hs.plan;
         if (!plan_hs.use_head_screen) disable_head_screen = true;
-        const auto relay_layout=hetero::HeteroGttLayout::compute(H,32,std::max<int32_t>(max_prefill_m,64));
+        const bool compact_relay = gpu2_fp16_d2h && has_wmma_pf_kernels &&
+            cuda_ffn::ampere_opt_in(std::getenv("STRATA_KFD_HETERO_COMPACT_GTT"));
+        hetero_trim_causal_tail = cuda_ffn::ampere_opt_in(std::getenv("STRATA_KFD_HETERO_TRIM_CAUSAL_TAIL"));
+        hetero_overlap_load = cuda_ffn::ampere_opt_in(std::getenv("STRATA_KFD_HETERO_OVERLAP_LOAD"));
+        const auto relay_layout=hetero::HeteroGttLayout::compute(H,32,std::max<int32_t>(max_prefill_m,64),compact_relay);
         const auto host_budget=probe_host_ram_budget();
         const uint64_t host_base=Shape::sat_add(exec_shape.cuda_host_bytes(),relay_layout.total_bytes);
         // Other vocab sizes reuse the Q6_K argmax primitive with exact physical
@@ -1918,11 +1949,22 @@ int main(int argc, char** argv) {
                   << (exec_shape.cuda_scratch_bytes(hetero_plan.I_nv) >> 20) << " MiB; host pin +"
                   << (additional_pin >> 20) << " MiB; CUDA relay batch requested="<<requested_batch
                   <<" effective="<<cuda_batch<<" PF chunks="<<exec_shape.cuda_chunks(max_prefill_m)
-                  <<" compact="<<(compact_scratch?"yes":"no")<<"\n";
+                  <<" compact="<<(compact_scratch?"yes":"no")
+                  <<" compact_gtt="<<(compact_relay?"yes":"no")
+                  <<" trim_causal_tail="<<(hetero_trim_causal_tail?"yes":"no")
+                  <<" overlap_load="<<(hetero_overlap_load?"yes":"no")<<"\n";
+        if (exec_shape.profile_usable()) {
+            const auto wire=exec_shape.wire_cost(static_cast<uint32_t>(max_prefill_m),gpu2_fp16_d2h);
+            std::cout<<"[HETERO GEN3 COST] NV H2D/D2H rate="<<transfer.nv_h2d_gbs<<"/"<<transfer.nv_d2h_gbs
+                <<" GB/s, AMD D2H/H2D rate="<<transfer.amd_d2h_gbs<<"/"<<transfer.amd_h2d_gbs
+                <<" GB/s (0=unmeasured), live PF NV bytes H2D/D2H="<<wire.nv_h2d_bytes<<"/"<<wire.nv_d2h_bytes
+                <<", calls="<<wire.nv_h2d_calls<<"/"<<wire.nv_d2h_calls
+                <<", estimate="<<wire.ms(transfer)<<" ms (not GPU benchmark)\n";
+        }
         std::string herr;
         if (!hetero_rt.init(drv, nv_dev.device_index, L, H, hetero_plan.I_nv, /*max_i8_m=*/32,
                             std::max<int32_t>(max_prefill_m, 64), hetero_plan.verify_fp16_d2h,
-                            &herr,zero_init,cuda_batch)) {
+                            &herr,zero_init,cuda_batch,compact_relay)) {
             std::cerr << "[FAIL] Hetero2GpuRuntime init: " << herr << "\n";
             return 1;
         }
@@ -2129,6 +2171,7 @@ int main(int argc, char** argv) {
 
         const auto* fd_raw = static_cast<const uint8_t*>(t_fd->host_ptr);
 #ifdef STRATA_KFD_HAS_CUDA_SM86
+        hetero::ScopedHeteroLayerUpload nv_upload;
         if (hetero_on) {
             // Shapes and byte lengths for every layer were checked before CUDA init.
             cuda_ffn::LayerUploadDesc udesc{};
@@ -2144,7 +2187,9 @@ int main(int argc, char** argv) {
             udesc.bytes_down = t_fd->byte_size - sz_fd_amd;
             udesc.down_stride = t_fd->byte_size / H;
             std::string uerr;
-            if (!hetero_rt.upload_layer(udesc, &uerr)) {
+            if (!nv_upload.start(hetero_overlap_load,[&hetero_rt,udesc](std::string& e) {
+                return hetero_rt.upload_layer(udesc,&e);
+            },uerr)) {
                 std::cerr << "[FAIL] RTX 3060 upload layer " << l << ": " << uerr << "\n";
                 return 1;
             }
@@ -2232,6 +2277,16 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (direct_slab_host) flush_cpu_vram_writes(slab->host_ptr);
+#ifdef STRATA_KFD_HAS_CUDA_SM86
+        if (hetero_on) {
+            std::string uerr;
+            if (!nv_upload.finish(uerr)) {
+                std::cerr<<"[FAIL] RTX 3060 overlapping upload layer "<<l<<": "<<uerr<<"\n";
+                return 1;
+            }
+            overlapped_layers+=uint64_t(hetero_overlap_load);
+        }
+#endif
 
         auto& lv = layers[l];
         lv.slab           = *slab;
@@ -2319,7 +2374,8 @@ int main(int argc, char** argv) {
         }
         std::cout << "[HETERO 2GPU] RTX 3060 uploaded "
                   << (static_cast<double>(hetero_rt.nv_vram_used_bytes()) / (1024.0 * 1024.0))
-                  << " MiB (repack=" << hetero_rt.nv_repack_ms() << " ms), relay thread active"
+                  << " MiB (repack=" << hetero_rt.nv_repack_ms() << " ms), overlapped_upload_layers="
+                  << overlapped_layers << ", relay thread active"
                   << " graph_rows=" << replay_rows << "\n";
     }
 #endif
@@ -4771,14 +4827,15 @@ int main(int argc, char** argv) {
         return true;
     };
     auto hetero_arm = [&](hetero::HeteroStepMode mode, int32_t M, uint32_t n_layers,
-                          int32_t lm_rows = 0, int32_t lm_row_offset = 0) {
+                          int32_t lm_rows = 0, int32_t lm_row_offset = 0,
+                          int32_t causal_rows = 0) {
 #ifdef STRATA_KFD_HAS_CUDA_SM86
-        if (hetero_on && !hetero_rt.arm_step(mode, M, n_layers, lm_rows, lm_row_offset)) {
+        if (hetero_on && !hetero_rt.arm_step(mode, M, n_layers, lm_rows, lm_row_offset, causal_rows)) {
             std::cerr << "[FAIL] Cannot arm 2-GPU relay. Check the previous step and batch size.\n";
             return false;
         }
 #else
-        (void)mode; (void)M; (void)n_layers; (void)lm_rows; (void)lm_row_offset;
+        (void)mode; (void)M; (void)n_layers; (void)lm_rows; (void)lm_row_offset; (void)causal_rows;
 #endif
         return true;
     };
@@ -5214,7 +5271,12 @@ int main(int argc, char** argv) {
                 const auto pf_hetero_mode = tile_uses_wmma_pf ? verify_hetero_mode : hetero::HeteroStepMode::I8_F32;
                 const int32_t pf_lm_rows = !last ? 0 : (tile <= 16 ? tile : 1);
                 const int32_t pf_lm_off  = !last ? 0 : (tile <= 16 ? 0 : ((combine_tail && tile >= 64) ? (rows - 1) : (tile - 1)));
-                if (!hetero_arm(pf_hetero_mode, tile, last ? L : (L - 1u), pf_lm_rows, pf_lm_off)) return out;
+                // The combined final causal tile uses only its live-prefix
+                // outputs. Keep all AMD rows and accepted draft/history rows;
+                // the relay may omit whole, unchanged CUDA suffix chunks.
+                const int32_t relay_live = (hetero_trim_causal_tail && last && tile_uses_wmma_pf &&
+                    combine_tail && !tree32_mode && rows<tile) ? rows : 0;
+                if (!hetero_arm(pf_hetero_mode, tile, last ? L : (L - 1u), pf_lm_rows, pf_lm_off, relay_live)) return out;
                 ++tap_seq;
                 std::span<const pm4::IbRange> skips;
                 const bool full_tile =
@@ -6245,6 +6307,10 @@ int main(int argc, char** argv) {
             std::cout << "  [HETERO 2GPU STATS] layers=" << nl
                       << " | nv_avg=" << (nl ? hetero_rt.total_nv_ms() / static_cast<double>(nl) : 0.0) << " ms/layer"
                       << " | wait_in_avg=" << (nl ? hetero_rt.total_wait_in_ms() / static_cast<double>(nl) : 0.0) << " ms/layer"
+                      << " | completed_nv_h2d_bytes=" << hetero_rt.nv_h2d_bytes_completed()
+                      << " | completed_nv_d2h_bytes=" << hetero_rt.nv_d2h_bytes_completed()
+                      << " | omitted_tail_layers=" << hetero_rt.omitted_relay_layers_completed()
+                      << " | omitted_relay_bytes=" << hetero_rt.omitted_relay_bytes_completed()
                       << " | amd_vram=" << (static_cast<double>(drv.vram_used_bytes()) / (1024.0 * 1024.0)) << " MiB"
                       << " | nv_vram=" << (static_cast<double>(hetero_rt.nv_vram_used_bytes()) / (1024.0 * 1024.0)) << " MiB\n";
         }
@@ -6292,6 +6358,11 @@ int main(int argc, char** argv) {
     // the buffers they reference (including checkpoint and shared layers).
     const bool snapshot_idle=snapshot_worker.wait_idle();
     if(!snapshot_idle)park_error=true;
+#ifdef STRATA_KFD_HAS_CUDA_SM86
+    // Final fence for all modes, including batch/server, before publishing
+    // a cumulative logical-payload receipt. Do not certify a failed run.
+    if (hetero_on && !hetero_rt.wait_step_done()) park_error=true;
+#endif
     if(!drv.destroy_queue(*sq_res))park_error=true;
     if(!drv.destroy_queue(*cq_res))park_error=true;
     df2_engine.destroy();
@@ -6316,6 +6387,16 @@ int main(int argc, char** argv) {
     if (snapshot_idle&&parked_kv.size)drv.free_buffer(parked_kv);
     arena.destroy(drv);
     reg.destroy(drv);
+#ifdef STRATA_KFD_HAS_CUDA_SM86
+    if (hetero_on && !park_error && !drv.cleanup_failed() && hetero_rt.completed_jobs()>0) {
+        std::cerr<<"[HETERO 2GPU RECEIPT] scope="<<(serve_mode?"serve":!batch_jsonl_path.empty()?"batch":"single")
+                 <<" completed_steps="<<hetero_rt.completed_jobs()
+                 <<" completed_nv_h2d_bytes="<<hetero_rt.nv_h2d_bytes_completed()
+                 <<" completed_nv_d2h_bytes="<<hetero_rt.nv_d2h_bytes_completed()
+                 <<" omitted_tail_layers="<<hetero_rt.omitted_relay_layers_completed()
+                 <<" omitted_relay_bytes="<<hetero_rt.omitted_relay_bytes_completed()<<"\n";
+    }
+#endif
     return park_error||drv.cleanup_failed()?1:0;
 #endif
 }

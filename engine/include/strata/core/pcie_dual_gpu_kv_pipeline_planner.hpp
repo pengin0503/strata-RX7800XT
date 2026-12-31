@@ -20,6 +20,7 @@
 // ============================================================================
 
 #include "strata/core/sota_common_primitives.hpp"
+#include "strata/core/hetero_link_cost.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -73,7 +74,8 @@ struct DualGpuKvPipeDevice {
   std::uint64_t non_layer_vram_bytes = 0u;  // Embeddings, lm_head, or scratch buffers
   double mem_bw_gbps = 0.0;
   double compute_tflops = 0.0;
-  double pcie_bw_gbps = 24.0;  // Effective PCIe 4.0 x16 unidirectional throughput
+  double pcie_bw_gbps = 24.0;  // legacy effective rate; explicit directional profile overrides
+  std::uint64_t live_scratch_bytes_per_token = 0; // extra scratch at actual micro-batch size
 
   static constexpr DualGpuKvPipeDevice rx7800xt_default() noexcept {
     DualGpuKvPipeDevice d{};
@@ -104,6 +106,8 @@ struct DualGpuKvPipeTopology {
   DualGpuKvPipeDevice gpu1 = DualGpuKvPipeDevice::absent();
   std::uint64_t host_pinned_cap_bytes = sota_common::kHostPinnedSafeCapBytes;  // 20 GiB cap
   double pcie_hop_overhead_us = 18.0;  // D2H + H2D event sync & bounce overhead
+  HeteroTransferProfile transfer{};
+  std::uint64_t host_other_live_pinned_bytes = 0;
 
   static constexpr DualGpuKvPipeTopology rx7800xt_solo() noexcept {
     return DualGpuKvPipeTopology{};
@@ -113,6 +117,12 @@ struct DualGpuKvPipeTopology {
     DualGpuKvPipeTopology t{};
     t.gpu_count = 2u;
     t.gpu1 = DualGpuKvPipeDevice::rtx3060_default();
+    return t;
+  }
+  static constexpr DualGpuKvPipeTopology rx7800xt_plus_rtx3060_oculink_gen3x4() noexcept {
+    auto t=rx7800xt_plus_rtx3060();
+    t.transfer=HeteroTransferProfile::gen3x4();
+    t.gpu1.pcie_bw_gbps=kPcieGen3x4ObservedLowGBps;
     return t;
   }
 };
@@ -133,6 +143,7 @@ struct DualGpuKvPipeWorkload {
   std::uint32_t max_micro_batches = 16u;
   std::uint32_t bounce_ring_depth = 2u;  // Double-buffered ping-pong staging
   bool allow_ssd_spill = false;          // Hard invariant: must remain false (0-SSD PASS)
+  std::uint64_t return_bytes_per_mb = 0; // explicit return payload, not implied full logits
 };
 
 struct DualGpuKvPipePlan {
@@ -161,6 +172,11 @@ struct DualGpuKvPipePlan {
   double bubble_fraction = 0.0;
   double effective_speedup = 1.0;
   double naive_50_50_speedup = 1.0;
+  std::uint64_t nv_h2d_bytes = 0,nv_d2h_bytes = 0;
+  std::uint64_t amd_d2h_bytes = 0,amd_h2d_bytes = 0;
+  std::uint64_t host_handoffs = 0;
+  bool directional_profile = false;
+  bool amd_leg_unmeasured = false;
 };
 
 class DualGpuKvPipePlanner {
@@ -240,6 +256,19 @@ class DualGpuKvPipePlanner {
         out.status = DualGpuKvPipeStatus::InvalidConfig;
         return out;
       }
+      const auto batch=std::max<uint32_t>(1u,work.batch_tokens);
+      std::uint64_t scratch=0,required=0;
+      if(!sota_common::checked_mul_u64(batch,topo.gpu0.live_scratch_bytes_per_token,scratch) ||
+         !sota_common::checked_add_u64(used0,scratch,used0) ||
+         !sota_common::checked_add_u64(used0,topo.gpu0.vram_headroom_bytes,required) ||
+         required>topo.gpu0.vram_bytes) {
+        // No actual split exists. Report a capacity deficit rather than an
+        // impossible speed estimate; caller may use its explicit RAM path.
+        out.status=DualGpuKvPipeStatus::InsufficientDualVram;
+        out.gpu0_vram_used_bytes=used0;
+        out.combined_vram_capacity_bytes=topo.gpu0.vram_bytes;
+        return out;
+      }
       out.status = DualGpuKvPipeStatus::SingleGpuBypass;
       out.single_gpu_bypass = true;
       out.layers_gpu0 = work.num_layers;
@@ -314,11 +343,11 @@ class DualGpuKvPipePlanner {
     const auto cand_b = std::clamp(static_cast<std::uint32_t>(std::ceil(ideal_l0)), lo_l0, hi_l0);
     const double bottleneck_a = (std::max)(cand_a * layer_ms_gpu0, (work.num_layers - cand_a) * layer_ms_gpu1);
     const double bottleneck_b = (std::max)(cand_b * layer_ms_gpu0, (work.num_layers - cand_b) * layer_ms_gpu1);
-    const std::uint32_t best_l0 = (bottleneck_b <= bottleneck_a) ? cand_b : cand_a;
-    const std::uint32_t best_l1 = work.num_layers - best_l0;
+    std::uint32_t best_l0 = (bottleneck_b <= bottleneck_a) ? cand_b : cand_a;
+    std::uint32_t best_l1 = work.num_layers - best_l0;
 
-    const double stage0_ms = static_cast<double>(best_l0) * layer_ms_gpu0;
-    const double stage1_ms = static_cast<double>(best_l1) * layer_ms_gpu1;
+    double stage0_ms = static_cast<double>(best_l0) * layer_ms_gpu0;
+    double stage1_ms = static_cast<double>(best_l1) * layer_ms_gpu1;
     const double baseline_gpu0_ms = static_cast<double>(work.num_layers) * layer_ms_gpu0;
     if (!std::isfinite(layer_ms_gpu0) || !std::isfinite(layer_ms_gpu1) ||
         !std::isfinite(stage0_ms) || !std::isfinite(stage1_ms) || !std::isfinite(baseline_gpu0_ms)) {
@@ -333,35 +362,98 @@ class DualGpuKvPipePlanner {
                                                         pcie1 > 0.0 ? pcie1 : 24.0));
     const double hop_ms =
         (std::max)(0.0, sota_common::sanitize_finite_f64(topo.pcie_hop_overhead_us, 18.0)) * 1.0e-3;
-    const std::uint64_t pinned_cap =
-        (std::min)(topo.host_pinned_cap_bytes, sota_common::kHostPinnedSafeCapBytes);
+    const bool directional=topo.transfer.enabled&&topo.transfer.valid();
+    const auto& tr=topo.transfer;
+    const std::uint64_t total_pin_cap=(std::min)(topo.host_pinned_cap_bytes,sota_common::kHostPinnedSafeCapBytes);
+    const std::uint64_t pinned_cap=total_pin_cap>topo.host_other_live_pinned_bytes?
+        total_pin_cap-topo.host_other_live_pinned_bytes:0;
+    out.directional_profile=directional;
+    out.amd_leg_unmeasured=directional&&(!tr.amd_d2h_gbs||(work.return_bytes_per_mb&&!tr.amd_h2d_gbs));
     const std::uint32_t ring_depth = std::clamp(work.bounce_ring_depth, 2u, 4u);
     const std::uint32_t eff_batch = std::max<std::uint32_t>(1u, work.batch_tokens);
     const std::uint32_t max_m =
         std::min<std::uint32_t>(std::clamp(work.max_micro_batches, 1u, 64u), eff_batch);
 
-    bool found_valid_m = false;
+    bool found_valid_m = false, found_capacity = false;
+    uint64_t best_scratch0=0,best_scratch1=0;
+    std::uint32_t selected_l0=best_l0;
+    HeteroWireCost best_wire{};
     std::uint32_t best_m = 1u, best_tok_mb = eff_batch;
     std::uint64_t best_act_bytes = 0u, best_bounce_bytes = 0u;
     double best_tc_ms = 0.0, best_pipe_ms = (std::numeric_limits<double>::max)();
 
     for (std::uint32_t m = 1u; m <= max_m; ++m) {
       const std::uint32_t tok_mb = (eff_batch / m) + ((eff_batch % m) != 0u ? 1u : 0u);
+      uint64_t sc0=0,sc1=0;
+      if(!sota_common::checked_mul_u64(tok_mb,topo.gpu0.live_scratch_bytes_per_token,sc0) ||
+         !sota_common::checked_mul_u64(tok_mb,topo.gpu1.live_scratch_bytes_per_token,sc1) ||
+         sc0>usable0 || sc1>usable1)continue;
+      const auto cap0=uint32_t(std::min<uint64_t>(work.num_layers,(usable0-sc0)/per_layer_bytes));
+      const auto cap1=uint32_t(std::min<uint64_t>(work.num_layers,(usable1-sc1)/per_layer_bytes));
+      const auto lo=std::max<uint32_t>(1,work.num_layers-cap1);
+      const auto hi=std::min<uint32_t>(work.num_layers-1,cap0);
+      if(lo>hi)continue;
+      found_capacity=true;
+      const auto candidate_l0=std::clamp(best_l0,lo,hi);
+      const auto candidate_l1=work.num_layers-candidate_l0;
+      const double cstage0=candidate_l0*layer_ms_gpu0, cstage1=candidate_l1*layer_ms_gpu1;
       std::uint64_t act_elems = 0u, act_bytes = 0u, payload_mb = 0u, bounce_slots = 0u, bounce_bytes = 0u;
       if (!sota_common::checked_mul_u64(tok_mb, work.hidden_dim, act_elems) ||
           !sota_common::checked_mul_u64(act_elems, work.activation_dtype_bytes, act_bytes) ||
           !sota_common::checked_add_u64(act_bytes, work.extra_kv_xfer_bytes_per_mb, payload_mb) ||
-          !sota_common::checked_mul_u64(ring_depth, 2u, bounce_slots) ||
+          !sota_common::checked_mul_u64(ring_depth, directional?1u:2u, bounce_slots) ||
+          !sota_common::checked_add_u64(payload_mb,directional?work.return_bytes_per_mb:0,payload_mb) ||
           !sota_common::checked_mul_u64(payload_mb, bounce_slots, bounce_bytes) ||
           bounce_bytes > pinned_cap) {
         continue;
       }
 
-      const double t0_mb = stage0_ms / static_cast<double>(m);
-      const double t1_mb = stage1_ms / static_cast<double>(m);
-      const double tc_mb = (2.0 * static_cast<double>(payload_mb)) / (eff_pcie_gbps * 1.0e6) + hop_ms;
-      const double step_ms = (std::max)(std::max(t0_mb, t1_mb), tc_mb);
-      const double pipe_ms = t0_mb + tc_mb + t1_mb + static_cast<double>(m - 1u) * step_ms;
+      const double t0_mb = cstage0 / static_cast<double>(m);
+      const double t1_mb = cstage1 / static_cast<double>(m);
+      double tc_mb = (2.0 * static_cast<double>(payload_mb)) / (eff_pcie_gbps * 1.0e6) + hop_ms;
+      double step_ms = (std::max)(std::max(t0_mb, t1_mb), tc_mb);
+      double pipe_ms = t0_mb + tc_mb + t1_mb + static_cast<double>(m - 1u) * step_ms;
+      HeteroWireCost total_wire{};
+      if(directional) {
+        // Balanced integer micro-batches: exactly eff_batch live rows, not
+        // ceil(eff_batch/m)*m padded rows. Three serial resources with
+        // between-batch overlap only. Return payload is charged on the
+        // link and host ring too, without assuming P2P or duplex.
+        double end0=0,end_link=0,end1=0,serial_return=0;
+        tc_mb=0;
+        total_wire.valid=true;
+        for(uint32_t j=0;j<m;++j) {
+          const uint32_t n=eff_batch/m+(j<eff_batch%m);
+          uint64_t input=0;
+          if(!sota_common::checked_mul_u64(n,work.hidden_dim,input)||
+             !sota_common::checked_mul_u64(input,work.activation_dtype_bytes,input)||
+             !sota_common::checked_add_u64(input,work.extra_kv_xfer_bytes_per_mb,input)||
+             !sota_common::checked_add_u64(total_wire.nv_h2d_bytes,input,total_wire.nv_h2d_bytes)||
+             !sota_common::checked_add_u64(total_wire.nv_d2h_bytes,work.return_bytes_per_mb,total_wire.nv_d2h_bytes)) {
+            total_wire.valid=false;break;
+          }
+          HeteroWireCost one{input,0,input,0,1,0,1,true};
+          const double tc=one.ms(tr);
+          // Returns happen only AFTER their GPU1 compute. Conservatively
+          // expose the reverse traffic as serial work; no unverified
+          // full-duplex overlap between the two directions.
+          if(work.return_bytes_per_mb) {
+            HeteroWireCost back{0,work.return_bytes_per_mb,0,work.return_bytes_per_mb,0,1,0,true};
+            serial_return+=back.ms(tr);
+          }
+          tc_mb=std::max(tc_mb,tc);
+          end0+=cstage0*n/eff_batch;
+          end_link=std::max(end_link,end0)+tc;
+          end1=std::max(end1,end_link)+cstage1*n/eff_batch;
+          ++total_wire.nv_h2d_calls;
+          total_wire.nv_d2h_calls+=work.return_bytes_per_mb?1u:0u;
+          ++total_wire.layer_fences;
+        }
+        if(!total_wire.valid)continue;
+        total_wire.amd_d2h_bytes=total_wire.nv_h2d_bytes;
+        total_wire.amd_h2d_bytes=total_wire.nv_d2h_bytes;
+        pipe_ms=end1+serial_return;
+      }
       if (!std::isfinite(tc_mb) || !std::isfinite(pipe_ms)) {
         continue;
       }
@@ -369,6 +461,9 @@ class DualGpuKvPipePlanner {
       if (!found_valid_m || pipe_ms < best_pipe_ms) {
         found_valid_m = true;
         best_m = m;
+        selected_l0=candidate_l0;
+        best_scratch0=sc0;best_scratch1=sc1;
+        best_wire=total_wire;
         best_tok_mb = tok_mb;
         best_act_bytes = act_bytes;
         best_bounce_bytes = bounce_bytes;
@@ -378,11 +473,16 @@ class DualGpuKvPipePlanner {
     }
 
     if (!found_valid_m) {
-      out.status = DualGpuKvPipeStatus::HostBounceCapExceeded;
+      out.status = found_capacity?DualGpuKvPipeStatus::HostBounceCapExceeded:DualGpuKvPipeStatus::InsufficientDualVram;
       out.combined_vram_capacity_bytes = combined_vram;
       return out;
     }
 
+    best_l0=selected_l0;best_l1=work.num_layers-best_l0;
+    stage0_ms=best_l0*layer_ms_gpu0;stage1_ms=best_l1*layer_ms_gpu1;
+    out.nv_h2d_bytes=best_wire.nv_h2d_bytes;out.nv_d2h_bytes=best_wire.nv_d2h_bytes;
+    out.amd_d2h_bytes=best_wire.amd_d2h_bytes;out.amd_h2d_bytes=best_wire.amd_h2d_bytes;
+    out.host_handoffs=best_wire.layer_fences;
     const double t0_best = stage0_ms / static_cast<double>(best_m);
     const double t1_best = stage1_ms / static_cast<double>(best_m);
     const std::uint32_t naive_l0 = work.num_layers / 2u;
@@ -393,15 +493,16 @@ class DualGpuKvPipePlanner {
 
     out.status = DualGpuKvPipeStatus::PlannedDualGpu;
     out.dual_gpu_active = true;
-    out.pcie_overlap_hidden = (best_tc_ms <= (std::max)(t0_best, t1_best));
+    out.pcie_overlap_hidden = (best_tc_ms <= (std::max)(t0_best, t1_best)) &&
+        (!directional||!work.return_bytes_per_mb);
     out.layers_gpu0 = best_l0;
     out.layers_gpu1 = best_l1;
     out.micro_batch_count = best_m;
     out.tokens_per_micro_batch = best_tok_mb;
     out.gpu0_vram_used_bytes = sota_common::saturating_add_u64(
-        sota_common::saturating_mul_u64(per_layer_bytes, best_l0), topo.gpu0.non_layer_vram_bytes);
+        sota_common::saturating_mul_u64(per_layer_bytes,best_l0),topo.gpu0.non_layer_vram_bytes+best_scratch0);
     out.gpu1_vram_used_bytes = sota_common::saturating_add_u64(
-        sota_common::saturating_mul_u64(per_layer_bytes, best_l1), topo.gpu1.non_layer_vram_bytes);
+        sota_common::saturating_mul_u64(per_layer_bytes,best_l1),topo.gpu1.non_layer_vram_bytes+best_scratch1);
     out.combined_vram_capacity_bytes = combined_vram;
     out.activation_bytes_per_mb = best_act_bytes;
     out.host_bounce_bytes = best_bounce_bytes;

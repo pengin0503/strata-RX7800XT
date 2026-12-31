@@ -36,8 +36,8 @@ public:
 private:
     friend class RemoteExperts;
     static size_t metadata_bytes();
-    bool active() const { return weights_ != nullptr; }
-    void prepare(const RemoteExperts& remote, void* metadata) const;
+    bool active() const { return weights_ != nullptr && tokens_ > 0; }
+    size_t prepare(RemoteExperts& remote, void* metadata, bool compact, int64_t n_tok) const;
     bool reduce(RemoteExperts& remote, const void* metadata, std::string& err);
     void accumulate(const RemoteExperts& remote);
 

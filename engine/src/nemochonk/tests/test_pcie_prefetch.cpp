@@ -28,6 +28,7 @@
 namespace {
 std::atomic<bool> g_track_hot_allocs{false};
 std::atomic<uint64_t> g_hot_alloc_count{0};
+
 } // namespace
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -645,6 +646,60 @@ void test_zen5_nta_streaming_prefetch_and_staging_boundaries() {
   check(engine.verify_invariants(), "invariants hold after Zen 5 NTA staging test");
 }
 
+void test_gen3_deadline_budget_and_transfer_accounting() {
+  using strata::common::pcie_complete_units;
+  using strata::common::pcie_transfer_us;
+  // A 2.681 MB expert takes ~818 us at 3.3 GB/s; a 200 us window cannot
+  // hide it. Unknown rates and nonfinite windows do not admit transfers.
+  check(pcie_complete_units(kDefaultExpertBytesMxfp4,10,3.3,4.0,200.0)==0,"Gen3 tight window admits no speculative payload");
+  check(pcie_complete_units(kDefaultExpertBytesMxfp4,10,3.3,4.0,1700.0)==2,"Gen3 admits two complete experts");
+  check(pcie_complete_units(64,10,0.0,4.0,1000.0)==0,"unknown link admits no transfer");
+  check(pcie_complete_units(64,10,3.3,4.0,std::numeric_limits<double>::infinity())==0,"unknown window admits no transfer");
+  check(pcie_complete_units(UINT64_MAX,10,3.3,4.0,1000.0)==0,"no unit-byte overflow");
+  const auto timeline=strata::common::estimate_serial_dma_pipeline(44,8,0,2,0.59,11.54,4.29);
+  check(timeline.valid && timeline.exposed_dma_ms>0.0,"two slots cannot hide unlimited DMA before resident compute");
+  check(!strata::common::estimate_serial_dma_pipeline(44,8,0,0,.59,11.54,4.29).valid,"no staging slots no full-layer DMA");
+  PciePrefetchConfig cfg{};
+  cfg.pcie_bandwidth_gbps=3.3;
+  cfg.deadline_limited_prefetch=true;
+  cfg.promote_threshold=100.0f;
+  PciePrefetchEngine budgeted(cfg);
+  PciePrefetchConfig legacy=cfg;
+  legacy.deadline_limited_prefetch=false;
+  PciePrefetchEngine baseline(legacy);
+  check(budgeted.vram_used_bytes()<baseline.vram_used_bytes(),"deadline-sized staging avoids reserving permanently unusable slots");
+  const std::array<uint16_t,10> pred={1,1,999,2,3,4,5,6,7,8};
+  check(budgeted.schedule_lookahead_prefetch(0,pred.data(),10,200.0)==-1,"no partial expert issued on missed deadline");
+  const auto chosen=baseline.schedule_lookahead_prefetch(0,pred.data(),10,2000.0);
+  check(chosen>=0,"cold distinct expert plan exists");
+  check(baseline.slot(static_cast<uint32_t>(chosen)).expert_count==8,"duplicate and invalid predictions do not occupy slot");
+  const uint64_t dma=baseline.slot(static_cast<uint32_t>(chosen)).dma_bytes;
+  std::array<uint8_t,16> src{},dst{};
+  check(baseline.stage_slot_cold_expert_nta(static_cast<uint32_t>(chosen),dst.data(),src.data(),
+                                          static_cast<std::size_t>(dma)+1)==0,"refuse staging beyond promised extent");
+  check(baseline.complete_prefetch_slot(static_cast<uint32_t>(chosen)),"model completed prefetch");
+  check(baseline.cancel_prefetch_slot(static_cast<uint32_t>(chosen)),"discard completed prefetch");
+  const auto after=baseline.stats();
+  check(after.completed_prefetch_dma_bytes==dma && after.discarded_ready_dma_bytes==dma &&
+        after.dma_bytes_transferred==dma,"discarded completed prefetch still consumes link traffic");
+  const std::array<uint16_t,3> repetition={21,21,22};
+  const auto demand=baseline.begin_moe_layer(0,repetition.data(),3);
+  check(demand.demand_dma_bytes==2*cfg.expert_bytes,"duplicate route IDs transfer each weight once per layer");
+  const auto slot2=baseline.schedule_lookahead_prefetch(0,pred.data(),10);
+  check(slot2>=0&&baseline.complete_prefetch_slot(static_cast<uint32_t>(slot2)),"next prefetch completes");
+  const std::array<uint16_t,2> actual={1,99};
+  const auto use=baseline.begin_moe_layer(0,actual.data(),2,slot2);
+  check(use.prefetch_hits==1 && baseline.stats().unused_consumed_prefetch_bytes==7*cfg.expert_bytes,
+        "consumed slot reports overfetch that actual router did not use");
+  check(baseline.end_moe_layer(use.acquired_slot),"release consumed slot");
+  PciePrefetchConfig disabled=cfg;
+  disabled.enable_lookahead_prefetch=false;
+  PciePrefetchEngine no_lookahead(disabled);
+  check(no_lookahead.vram_used_bytes()==0,"disabled lookahead reserves no staging memory");
+  check(!strata::nemochonk::decide_cpu_expert_policy(std::numeric_limits<double>::quiet_NaN(),false,true).disable_cpu_pool,
+        "invalid PCIe calibration does not disable CPU fallback");
+}
+
 } // namespace
 
 static_assert(strata::nemochonk::decide_cpu_expert_policy(24.0, false, false).calibrate_against_pcie);
@@ -664,6 +719,7 @@ int main() {
   test_zero_heap_allocation_on_hot_decode_path();
   test_zen5_cacheline_alignment_of_ping_pong_slots();
   test_zen5_nta_streaming_prefetch_and_staging_boundaries();
+  test_gen3_deadline_budget_and_transfer_accounting();
 
   if (g_failures > 0) {
     std::cerr << "[SUMMARY] FAILED with " << g_failures << " failure(s).\n";

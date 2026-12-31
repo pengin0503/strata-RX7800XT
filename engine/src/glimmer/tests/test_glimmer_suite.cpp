@@ -749,6 +749,24 @@ void test_offload_scheduler_and_qad_dot() {
   // Bounds-checked slot()
   DoubleBufferedPrefetchTracker tracker;
   assert(tracker.slot(99).state == SlotState::kIdle);
+  assert(tracker.issue_prefetch(0,44,4096));
+  assert(!tracker.issue_prefetch(0,45,4096)); // no overwrite while DMA pending
+  assert(!tracker.acquire_compute(0,44)); // no consume before fenced completion
+  assert(!tracker.mark_dma_ready(0,45));
+  assert(tracker.mark_dma_ready(0,44));
+  assert(tracker.acquire_compute(0,44));
+  assert(tracker.release_compute(0));
+  assert(tracker.slot(0).last_bytes==0 && tracker.slot(0).state==SlotState::kIdle);
+  StepTelemetry measured{};
+  measured.bounded_dma_timeline=true;
+  measured.ema_h2d_ms_per_layer=100.0;
+  measured.staging_slots=2;
+  const auto slow=build_hybrid_dispatch_plan(44,16,measured);
+  assert(slow.dma_count==0 && slow.cpu_count==8);
+  measured.ema_h2d_ms_per_layer=0.1;
+  assert(build_hybrid_dispatch_plan(44,16,measured).dma_count==8);
+  measured.staging_slots=0;
+  assert(build_hybrid_dispatch_plan(44,16,measured).dma_count==0);
 }
 
 void test_perception_encoder_guardrails() {

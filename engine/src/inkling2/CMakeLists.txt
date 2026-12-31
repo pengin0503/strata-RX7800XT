@@ -188,6 +188,8 @@ if(STRATA_BUILD_TESTS)
   add_executable(ink_host_sk_test ${_ink_engine_root}/tests/core/ink_host_sk_test.cpp)
   target_link_libraries(ink_host_sk_test PRIVATE strata_inkling_core)
   add_test(NAME ink_host_sk_test COMMAND ink_host_sk_test)
+  add_executable(ink_ep_transport_test tests/test_ep_transport.cpp)
+  add_test(NAME ink_ep_transport_test COMMAND ink_ep_transport_test)
 endif()
 
 # Optional GPU backend plug-ins (automatically wired when backend lane lands its subfolder!)
@@ -224,7 +226,7 @@ if(STRATA_ENABLE_CUDA)
     target_compile_definitions(strata_inkling_ep_cuda PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
   endif()
   set_target_properties(strata_inkling_ep_cuda PROPERTIES
-    CUDA_STANDARD 17
+    CUDA_STANDARD 20
     CUDA_STANDARD_REQUIRED ON
     CUDA_ARCHITECTURES "${STRATA_INK_CUDA_ARCHS}"
     CUDA_SEPARABLE_COMPILATION OFF

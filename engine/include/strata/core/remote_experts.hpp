@@ -102,6 +102,11 @@ private:
     std::vector<int32_t> group_of_, group_id_;
     std::vector<int32_t> start_, dst_, tok_, original_row_;
     std::vector<unsigned long long> ptr_;
+    // Ordered original token rows for the current compact remote sum.
+    std::vector<int32_t> reduce_tokens_;
+    bool reduce_compact_ = false;
+    bool compute_pending_ = false;
+    bool launched_reduce_ = false;
 };
 
 /// STRATA_PREFILL_HELPER_SOURCE (opt-in): the prompt path's view of the expert tiers, where a blob a helper
@@ -120,7 +125,8 @@ public:
 
     /// Whether any helper's VRAM cache holds (layer, expert) right now.
     bool from_helper(int64_t layer, int64_t expert) const {
-        if (layer < 0 || expert < 0 || expert > INT32_MAX) return false;
+        if (layer < 0 || expert < 0 || expert > INT32_MAX || fallback_.pinned(layer, expert)) return false;
+        // Existing host replica is already at the transfer source; avoid the helper→host hop.
         for (const RemoteExperts* h : helpers_) {
             if (h != nullptr && h->holds(layer, (int32_t) expert)) return true;
         }

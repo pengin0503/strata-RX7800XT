@@ -6,8 +6,11 @@
 #include <limits>
 #include <cstring>
 #include <string_view>
+#include "strata/core/hetero_link_cost.hpp"
 
 namespace strata::kfd::hetero {
+using strata::core::HeteroTransferProfile;
+using strata::core::HeteroWireCost;
 
 // An argmax identity must belong to its physical vocabulary slice.
 // Use raw float bits for NaN rejection (safe even with fast-math).
@@ -134,6 +137,7 @@ struct CudaFfnIntermediateLayout {
 struct HeteroExecutionShape {
     uint32_t hidden{}, layers{}, cuda_batch{};
     bool compact_scratch{false}, generic_gu{true}, lm_upload_pipe{false};
+    HeteroTransferProfile transfer{};
 
     [[nodiscard]] constexpr bool valid() const noexcept {
         return layers&&layers<=64&&cuda_ffn_axis_valid(hidden,cuda_batch)&&
@@ -190,16 +194,48 @@ struct HeteroExecutionShape {
         if(!upload.valid())return UINT64_MAX;
         return sat_add(cuda_lm_live_device_bytes(hidden,vocab_nv),upload.device_bytes());
     }
-    // Optimistic serial wire-time estimate using measured stable Gen3 x4
-    // host relay bandwidth (3.19 GB/s), not Gen4 or full-duplex peak claims.
+    // The real batched I8 relay copies the packed input (weights + scale
+    // plane) and output once per chunk; no assumed direct GPU-to-GPU path.
+    [[nodiscard]] constexpr HeteroWireCost wire_cost(uint32_t rows, bool fp16_return) const noexcept {
+        const int32_t chunks=cuda_chunks(rows);
+        if(!chunks)return {};
+        const uint64_t elements=sat_mul(sat_mul(rows,layers),hidden);
+        const uint64_t h2d=sat_add(elements,elements/8);
+        const uint64_t d2h=sat_mul(elements,fp16_return?2u:4u);
+        const uint64_t calls=sat_mul(layers,uint32_t(chunks));
+        const bool ok=elements!=UINT64_MAX&&h2d!=UINT64_MAX&&d2h!=UINT64_MAX;
+        return {h2d,d2h,h2d,d2h,calls,calls,layers,ok};
+    }
+    // LM head's F16 activation goes AMD->host->NV; only the argmax pair
+    // (float+int) returns to the host, not the full vocabulary logits.
+    [[nodiscard]] constexpr HeteroWireCost lm_wire_cost(uint32_t rows=1) const noexcept {
+        if(!valid()||!rows)return {};
+        const uint64_t x=sat_mul(sat_mul(rows,hidden),2);
+        const uint64_t y=sat_mul(rows,8);
+        const uint64_t chunks=1+(rows-1)/kCudaLmMaxRows;
+        return {x,y,x,0,chunks,chunks,chunks,x!=UINT64_MAX&&y!=UINT64_MAX};
+    }
+    // Legacy measured-rate estimate remains unchanged unless explicitly
+    // requesting directional modeling; no claim about link overlap.
+    [[nodiscard]] constexpr bool profile_usable() const noexcept { return transfer.enabled&&transfer.valid(); }
     [[nodiscard]] constexpr double relay_ms(uint32_t rows, bool fp16_return) const noexcept {
+        if(profile_usable())return wire_cost(rows,fp16_return).ms(transfer);
         return double(relay_bytes(rows, fp16_return)) / 3.19e6;
+    }
+    [[nodiscard]] constexpr double amd_weight_bw() const noexcept {
+        return profile_usable() ? transfer.amd_memory_gbs*1e9 : 624e9;
+    }
+    [[nodiscard]] constexpr double nv_weight_bw() const noexcept {
+        return profile_usable() ? transfer.nv_memory_gbs*1e9 : 360e9;
+    }
+    [[nodiscard]] constexpr double lm_wire_seconds() const noexcept {
+        return profile_usable() ? lm_wire_cost().ms(transfer)*1e-3 : (2.0*hidden+8.0)/3.19e9;
     }
     [[nodiscard]] constexpr uint32_t decode_seed(uint32_t blocks, uint64_t ffn_bytes) const noexcept {
         if (!blocks || !ffn_bytes || !valid()) return 0;
         // AR memory-only roofline: min max(AMD weight read, NV weight read +
         // two serialized relay copies). No claim about overlap, compute or MT.
-        constexpr double amd_bw = 624e9, nv_bw = 360e9;
+        const double amd_bw=amd_weight_bw(), nv_bw=nv_weight_bw();
         const double total = double(ffn_bytes);
         const double share = (total/amd_bw - relay_ms(1, false)/1000.0)
                              / (total/amd_bw + total/nv_bw);

@@ -1179,7 +1179,9 @@ void test_images_link() {
     FrontImages big = picture(4000, 10, 3400, 0x1234, id.n_embd, 0.25f);
     const FrontImages sent = big;
     CHECK(encode_images(sent).size() > 2 * kLinkMaxPayload);
-    CHECK(front.images(big, err));
+    const auto positions=std::move(big.mrope);
+    CHECK(big.mrope.empty());
+    CHECK(front.images_with_positions(big, positions, err));
     CHECK(backend.last_images.n == 4000 && backend.last_images.images.size() == 1);
     CHECK(backend.last_images.images[0].start == 10 && backend.last_images.images[0].rows == 3400 &&
           backend.last_images.images[0].hash == 0x1234);
@@ -1608,6 +1610,92 @@ void test_prefill_sync_slot() {
     peer.join();
 }
 
+void test_prefill_wait_start() {
+    struct Backend : test::BookBackend {
+        int pending=-1; float value=0;
+        bool prefill_start(const int32_t* ids, int64_t n, int64_t pos, int buf, std::string& e) override {
+            if (!test::BookBackend::prefill_start(ids,n,pos,buf,e)) return false;
+            pending=buf; value=(float)ids[n-1]+.75f;
+            static_cast<float*>(region.slot(buf?5:2))[0]=-999.f;
+            return true;
+        }
+        bool prefill_wait(int buf, std::string& e) override {
+            if (!test::BookBackend::prefill_wait(buf,e)) { pending=-1; return false; }
+            if (pending!=buf) { e="wrong pending slot"; return false; }
+            static_cast<float*>(region.slot(buf?5:2))[0]=value;
+            pending=-1; return true;
+        }
+    } backend;
+    Pair s;
+    SharedRegion region; std::string err,serr;
+    CHECK(SharedRegion::create({512,64,4096,512,64,4096},region,err));
+    int rc=-1;
+    std::thread worker([&] { rc=serve_front(s.worker,backend,serr); });
+    RemoteFrontStage front(s.host,5000);
+    auto id=test_identity(); id.features=kLinkPfWaitStart;
+    CHECK(front.hello(id,region,err));
+    const int32_t a[]={1,2,3}, b[]={4,5}, c[]={6,7};
+    CHECK(!front.prefill_wait_start(b,2,3,0,err));
+    CHECK(front.prefill_start(a,3,0,0,err));
+    CHECK(!front.prefill_wait_start(b,2,3,1,err));
+    CHECK(front.prefill_wait_start(b,2,3,0,err));
+    CHECK(static_cast<float*>(region.slot(2))[0]==3.75f && static_cast<float*>(region.slot(5))[0]==-999.f);
+    CHECK(front.prefill_wait_start(c,2,5,1,err));
+    CHECK(static_cast<float*>(region.slot(2))[0]==-999.f && static_cast<float*>(region.slot(5))[0]==5.75f);
+    CHECK(front.prefill_wait(0,err));
+    CHECK(static_cast<float*>(region.slot(2))[0]==7.75f);
+    CHECK(front.session(SessionOp::Reset,0,0,err));
+    backend.fail_next_pf=true;
+    CHECK(front.prefill_start(a,3,0,1,err));
+    CHECK(!front.prefill_wait_start(b,2,3,1,err)); // old chunk failed, next never launched
+    CHECK(err=="stub prompt failure");
+    CHECK(!front.prefill_wait(0,err));
+    CHECK(front.shutdown(err));
+    worker.join();
+    CHECK(rc==0 && backend.pending==-1);
+    CHECK(backend.book.history()==std::vector<int32_t>({1,2,3}));
+
+    // A legacy v6 peer acknowledges the hello, but does not acknowledge the
+    // optional feature. The configured host may not launch an unnegotiated op.
+    Pair wire;
+    std::thread peer([&] {
+        Frame f; int got=-1; std::string e;
+        CHECK(recv_frame(wire.worker,f,&got,1000,e)==Recv::Ok && f.op==Op::Hello);
+        if(got>=0) ::close(got);
+        Frame reply; reply.op=Op::Reply; reply.seq=f.seq;
+        CHECK(send_frame(wire.worker,reply,-1,1000,e));
+        CHECK(recv_frame(wire.worker,f,nullptr,1000,e)==Recv::Eof);
+    });
+    RemoteFrontStage remote(wire.host,1000);
+    CHECK(!remote.hello(id,region,err));
+    CHECK(remote.broken());
+    CHECK(!remote.prefill_wait_start(a,3,0,0,err));
+    wire.close_host(); peer.join();
+
+    // A feature-enabled wire peer sees one frame for the combined operation.
+    Pair combined;
+    std::thread peer2([&] {
+        Frame f; int got=-1; std::string e;
+        CHECK(recv_frame(combined.worker,f,&got,1000,e)==Recv::Ok && f.op==Op::Hello);
+        if(got>=0) ::close(got);
+        Frame reply; reply.op=Op::Reply; reply.seq=f.seq; reply.b=kLinkPfWaitStart;
+        CHECK(send_frame(combined.worker,reply,-1,1000,e));
+        CHECK(recv_frame(combined.worker,f,nullptr,1000,e)==Recv::Ok && f.op==Op::PfWaitStart);
+        CHECK(f.a==2 && f.b==3 && f.c==1 && f.payload.size()==sizeof b &&
+              std::memcmp(f.payload.data(),b,sizeof b)==0);
+        reply.seq=f.seq; reply.b=0;
+        CHECK(send_frame(combined.worker,reply,-1,1000,e));
+        CHECK(recv_frame(combined.worker,f,nullptr,1000,e)==Recv::Ok && f.op==Op::Shutdown);
+        reply.seq=f.seq;
+        CHECK(send_frame(combined.worker,reply,-1,1000,e));
+    });
+    RemoteFrontStage negotiated(combined.host,1000);
+    CHECK(negotiated.hello(id,region,err));
+    CHECK(negotiated.prefill_wait_start(b,2,3,1,err));
+    CHECK(negotiated.shutdown(err));
+    peer2.join();
+}
+
 void test_position_delta() {
     std::vector<int32_t> base(32769*3), next;
     for(size_t i=0;i<base.size();++i)base[i]=static_cast<int32_t>(i/3);
@@ -1665,6 +1753,7 @@ int main(int argc, char** argv) {
     test_pipelined_link();
     test_prefill_ahead();
     test_prefill_sync_slot();
+    test_prefill_wait_start();
     test_position_delta();
     test_window_runner();
     test_session_ops();

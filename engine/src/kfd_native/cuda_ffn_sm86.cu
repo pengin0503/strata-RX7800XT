@@ -51,7 +51,8 @@ namespace {
 
 struct AmpereProcessReceipt {
     std::atomic<uint64_t> mixed_selected{0},mixed_eligible{0},cp_selected{0},cp_eligible{0},q6_selected{0},q6_eligible{0},row_selected{0},row_eligible{0},graph_selected{0},graph_eligible{0},tail_selected{0},tail_eligible{0},
-        block32_m1_selected{0},block32_m1_eligible{0},block32_mma_selected{0},block32_mma_eligible{0};
+        block32_m1_selected{0},block32_m1_eligible{0},block32_mma_selected{0},block32_mma_eligible{0},
+        early_input_selected{0},early_input_eligible{0};
 };
 AmpereProcessReceipt process_receipt;
 void print_ampere_receipts() noexcept {
@@ -80,6 +81,9 @@ void print_ampere_receipts() noexcept {
     std::fprintf(stderr,"[STRATA FLAG] STRATA_CUDA_SM86_BLOCK32_MMA_SHARE_X selected=%llu eligible=%llu\n",
         static_cast<unsigned long long>(process_receipt.block32_mma_selected.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(process_receipt.block32_mma_eligible.load(std::memory_order_relaxed)));
+    std::fprintf(stderr,"[STRATA FLAG] STRATA_CUDA_SM86_RELAY_EARLY_INPUT selected=%llu eligible=%llu\n",
+        static_cast<unsigned long long>(process_receipt.early_input_selected.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(process_receipt.early_input_eligible.load(std::memory_order_relaxed)));
 }
 bool register_ampere_receipts() noexcept {
     static const bool ok=std::atexit(print_ampere_receipts)==0;
@@ -103,6 +107,8 @@ void commit_ampere_receipt(const AmpereExecutionReceipt& r) noexcept {
     if(r.block32_m1_selected)process_receipt.block32_m1_selected.fetch_add(r.block32_m1_selected,std::memory_order_relaxed);
     if(r.block32_mma_eligible)process_receipt.block32_mma_eligible.fetch_add(r.block32_mma_eligible,std::memory_order_relaxed);
     if(r.block32_mma_selected)process_receipt.block32_mma_selected.fetch_add(r.block32_mma_selected,std::memory_order_relaxed);
+    if(r.early_input_eligible)process_receipt.early_input_eligible.fetch_add(r.early_input_eligible,std::memory_order_relaxed);
+    if(r.early_input_selected)process_receipt.early_input_selected.fetch_add(r.early_input_selected,std::memory_order_relaxed);
 }
 
 static std::string cuda_err_str(cudaError_t e, const char* ctx) {
@@ -2896,6 +2902,7 @@ struct CudaFfnEngine::Impl {
     bool     collect_receipts{false};
     bool     lm_upload_pipe{false};
     bool     layer_upload_pipe{false};
+    bool     early_input_relay{false};
     bool     native_row_scales{false};
     bool     dual_shape_graph{false};
     bool     tail48{false};
@@ -2912,6 +2919,7 @@ struct CudaFfnEngine::Impl {
     cudaStream_t stream_d2h{nullptr};
     cudaEvent_t  ev_h2d_done[2]{nullptr, nullptr};
     cudaEvent_t  ev_comp_done[2]{nullptr, nullptr};
+    cudaEvent_t  ev_gu_done[2]{nullptr,nullptr};
     cudaEvent_t  ev_d2h_done[2]{nullptr, nullptr};
     cudaEvent_t  ev_t0{nullptr}, ev_t1{nullptr}, ev_t15{nullptr}, ev_t2{nullptr}, ev_t3{nullptr};
 
@@ -3409,8 +3417,14 @@ struct CudaFfnEngine::Impl {
 
     void destroy() noexcept {
         if (!initialized) return;
-        (void)cudaSetDevice(device_index);
-        (void)cudaDeviceSynchronize();
+        // An error does not prove that outstanding DMA retired. Preserve
+        // resources and poison the handle rather than freeing pinned sources.
+        // A caller may retry destroy if the device becomes synchronizable.
+        if(cudaSetDevice(device_index)!=cudaSuccess || cudaDeviceSynchronize()!=cudaSuccess) {
+            execution_fault.poison();
+            std::fprintf(stderr,"CUDA FFN teardown: unable to retire CUDA DMA; resources retained\n");
+            return;
+        }
         clear_graphs();
         for (auto& lv : layers) {
             if (lv.d_gate) (void)cudaFree(lv.d_gate);
@@ -3428,6 +3442,7 @@ struct CudaFfnEngine::Impl {
             free_pin(h_y_f32[s]); free_pin(h_y_f16[s]);
             if (ev_h2d_done[s])  { (void)cudaEventDestroy(ev_h2d_done[s]);  ev_h2d_done[s]  = nullptr; }
             if (ev_comp_done[s]) { (void)cudaEventDestroy(ev_comp_done[s]); ev_comp_done[s] = nullptr; }
+            if (ev_gu_done[s]) { (void)cudaEventDestroy(ev_gu_done[s]); ev_gu_done[s]=nullptr; }
             if (ev_d2h_done[s])  { (void)cudaEventDestroy(ev_d2h_done[s]);  ev_d2h_done[s]  = nullptr; }
         }
         if (d_h_storage) {
@@ -3524,6 +3539,10 @@ bool CudaFfnEngine::init(int device_index,uint32_t num_layers,int32_t H,int32_t 
 bool CudaFfnEngine::init(int device_index,uint32_t num_layers,int32_t H,int32_t I_nv,
                          int32_t max_batch,bool use_fp16_d2h,std::string* err,bool preserve_legacy_tail) {
     destroy();
+    if(impl_->initialized) {
+        if(err)*err="Previous CUDA FFN resources remain in use; cannot reinitialize before teardown fence";
+        return false;
+    }
     if(!valid_cuda_ffn_geometry(num_layers,H,I_nv,max_batch)||
        (preserve_legacy_tail&&max_batch!=128&&max_batch!=256)) {
         if(err)*err="Invalid CUDA FFN geometry: require aligned H/I, bounded grid and signed kernel indices";
@@ -3555,6 +3574,7 @@ bool CudaFfnEngine::init(int device_index,uint32_t num_layers,int32_t H,int32_t 
     d.collect_receipts=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_RECEIPTS")) && register_ampere_receipts();
     d.lm_upload_pipe=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_LM_STAGE_PIPE"));
     d.layer_upload_pipe=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_LAYER_UPLOAD_PIPE"));
+    d.early_input_relay=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_RELAY_EARLY_INPUT"));
     d.native_row_scales=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_ROW_SCALE_NATIVE"));
     d.dual_shape_graph=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_DUAL_SHAPE_GRAPH"));
     d.tail48=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_TAIL48"));
@@ -3583,6 +3603,7 @@ bool CudaFfnEngine::init(int device_index,uint32_t num_layers,int32_t H,int32_t 
     for (int s = 0; s < 2; ++s) {
         if (!check(cudaEventCreateWithFlags(&d.ev_h2d_done[s],  cudaEventDisableTiming), "ev_h2d_done"))  return false;
         if (!check(cudaEventCreateWithFlags(&d.ev_comp_done[s], cudaEventDisableTiming), "ev_comp_done")) return false;
+        if(d.early_input_relay && !check(cudaEventCreateWithFlags(&d.ev_gu_done[s],cudaEventDisableTiming),"ev_gu_done"))return false;
         if (!check(cudaEventCreateWithFlags(&d.ev_d2h_done[s],  cudaEventDisableTiming), "ev_d2h_done"))  return false;
     }
     if (!check(cudaEventCreate(&d.ev_t0), "ev_t0")) return false;
@@ -4252,7 +4273,12 @@ bool CudaFfnEngine::run_layer_i8_batched(uint32_t layer_idx, int32_t M,
 
         // The previous compute consumed both input arrays. Its return copy
         // uses separate buffers, so H2D(ci) can overlap D2H(ci - 2).
-        if (ci >= 2 && cudaEventSynchronize(d.ev_comp_done[s]) != cudaSuccess) return false;
+        const AmpereRelayReuse reuse(ci,nchunks,d.early_input_relay);
+        if(!reuse.await_input(
+            [&]{return cudaEventSynchronize(d.ev_h2d_done[s])==cudaSuccess;},
+            [&]{return cudaStreamWaitEvent(d.stream_h2d,d.ev_gu_done[s],0)==cudaSuccess;},
+            [&]{return cudaEventSynchronize(d.ev_comp_done[s])==cudaSuccess;}))return false;
+        receipt.note_early_input(reuse.reuse,reuse.early);
 
         const I8RelayChunk chunk{mc, d.H};
         const bool keep_rows = chunk.stage(d.h_x_i8[s], host_x_i8, host_x_sc, M, m0, sc_row_major,
@@ -4269,6 +4295,7 @@ bool CudaFfnEngine::run_layer_i8_batched(uint32_t layer_idx, int32_t M,
         if (cudaStreamWaitEvent(d.stream_comp, d.ev_h2d_done[s], 0) != cudaSuccess) return false;
         d.launch_gu(lv,mc,false,s,d.stream_comp,receipt,keep_rows);
         if(cudaGetLastError()!=cudaSuccess)return false;
+        if(reuse.early&&cudaEventRecord(d.ev_gu_done[s],d.stream_comp)!=cudaSuccess)return false;
         // Gate/up only touches shared intermediates. Down is the first
         // writer to this output slot; order it on the GPU stream without stalling the host.
         if (ci >= 2 && cudaStreamWaitEvent(d.stream_comp, d.ev_d2h_done[s], 0) != cudaSuccess) return false;
@@ -4328,6 +4355,35 @@ bool CudaFfnEngine::run_layer_f16(uint32_t layer_idx, int32_t M,
     if(!chunks.valid())return false;
     const int32_t nchunks=chunks.count();
     ExecutionAttempt attempt(d.execution_fault);
+    auto gu=[&](int slot,int32_t mc) {
+        const bool need_x_i8=ffn_quant::format(lv.qt_gate).uses_i8()||ffn_quant::format(lv.qt_up).uses_i8();
+        if(need_x_i8) {
+            quantize_f16_to_i8_sm86_kernel<<<dim3(static_cast<uint32_t>((nb32+3)/4),static_cast<uint32_t>(mc)),
+                dim3(32,4),0,d.stream_comp>>>(d.d_x_f16[slot],d.d_x_i8[slot],d.device_scales(slot,mc),mc,d.H);
+            if(cudaGetLastError()!=cudaSuccess)return false;
+        }
+        d.launch_gu(lv,mc,true,slot,d.stream_comp,receipt);
+        return cudaGetLastError()==cudaSuccess;
+    };
+    // The same single-chunk recipe as the I8 relay needs no other stream,
+    // owner event, or cross-engine synchronization. Opt-in together with
+    // the early-input candidate before real hardware A/B.
+    if(nchunks==1&&d.early_input_relay) {
+        const size_t elements=static_cast<size_t>(M)*d.H;
+        const size_t xb=elements*sizeof(uint16_t),yb=elements*sizeof(float);
+        std::memcpy(d.h_x_f16[0],host_x_f16,xb);
+        if(cudaMemcpyAsync(d.d_x_f16[0],d.h_x_f16[0],xb,cudaMemcpyHostToDevice,d.stream_comp)!=cudaSuccess ||
+           !gu(0,M))return false;
+        d.launch_down(lv,M,0,d.stream_comp,receipt);
+        if(cudaGetLastError()!=cudaSuccess ||
+           cudaMemcpyAsync(d.h_y_f32[0],d.d_y_f32[0],yb,cudaMemcpyDeviceToHost,d.stream_comp)!=cudaSuccess ||
+           cudaStreamSynchronize(d.stream_comp)!=cudaSuccess)return false;
+        std::memcpy(host_y_f32,d.h_y_f32[0],yb);
+        if(stats)stats->total_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tw0).count();
+        receipt.note_early_input(true,true);
+        commit_ampere_receipt(receipt);attempt.complete();return true;
+    }
+    if(nchunks==1)receipt.note_early_input(true,false);
     struct PendingChunk { int32_t m0{0}; int32_t mc{0}; bool active{false}; };
     PendingChunk slot_state[2]{};
 
@@ -4336,12 +4392,19 @@ bool CudaFfnEngine::run_layer_f16(uint32_t layer_idx, int32_t M,
         const auto c=chunks.chunk(ci);
         const int32_t m0=c.offset,mc=c.rows;
 
-        if (slot_state[s].active) {
-            if (cudaEventSynchronize(d.ev_d2h_done[s]) != cudaSuccess) return false;
-            const size_t py_b = static_cast<size_t>(slot_state[s].mc) * d.H * sizeof(float);
-            std::memcpy(host_y_f32 + static_cast<size_t>(slot_state[s].m0) * d.H, d.h_y_f32[s], py_b);
-            slot_state[s].active = false;
-        }
+        const AmpereRelayReuse reuse(ci,nchunks,d.early_input_relay);
+        auto retire=[&]() {
+            if(!slot_state[s].active)return true;
+            if(cudaEventSynchronize(d.ev_d2h_done[s])!=cudaSuccess)return false;
+            const size_t py_b=static_cast<size_t>(slot_state[s].mc)*d.H*sizeof(float);
+            std::memcpy(host_y_f32+static_cast<size_t>(slot_state[s].m0)*d.H,d.h_y_f32[s],py_b);
+            slot_state[s].active=false;return true;
+        };
+        if(!reuse.await_input(
+            [&]{return cudaEventSynchronize(d.ev_h2d_done[s])==cudaSuccess;},
+            [&]{return cudaStreamWaitEvent(d.stream_h2d,d.ev_gu_done[s],0)==cudaSuccess;},
+            retire))return false;
+        receipt.note_early_input(reuse.reuse,reuse.early);
 
         const size_t x_b = static_cast<size_t>(mc) * d.H * sizeof(uint16_t);
         const size_t y_b = static_cast<size_t>(mc) * d.H * sizeof(float);
@@ -4351,19 +4414,13 @@ bool CudaFfnEngine::run_layer_f16(uint32_t layer_idx, int32_t M,
         if (cudaEventRecord(d.ev_h2d_done[s], d.stream_h2d) != cudaSuccess) return false;
 
         if (cudaStreamWaitEvent(d.stream_comp, d.ev_h2d_done[s], 0) != cudaSuccess) return false;
-        const bool need_x_i8 = (lv.qt_gate == kGgmlIq3Xxs || lv.qt_gate == kGgmlIq3S ||
-                                lv.qt_up   == kGgmlIq3Xxs || lv.qt_up   == kGgmlIq3S);
-        if (need_x_i8) {
-            quantize_f16_to_i8_sm86_kernel<<<dim3(static_cast<uint32_t>((nb32 + 3) / 4), static_cast<uint32_t>(mc)),
-                                             dim3(32, 4), 0, d.stream_comp>>>(
-                d.d_x_f16[s], d.d_x_i8[s], d.device_scales(s, mc), mc, d.H);
-            if(cudaGetLastError()!=cudaSuccess)return false;
-        }
-        d.launch_gu(lv,mc,true,s,d.stream_comp,receipt);
-        if(cudaGetLastError()!=cudaSuccess)return false;
+        if(!gu(s,mc))return false;
+        if(reuse.early&&cudaEventRecord(d.ev_gu_done[s],d.stream_comp)!=cudaSuccess)return false;
+        if(reuse.early&&reuse.reuse&&cudaStreamWaitEvent(d.stream_comp,d.ev_d2h_done[s],0)!=cudaSuccess)return false;
         d.launch_down(lv, mc, s, d.stream_comp, receipt);
         if(cudaGetLastError()!=cudaSuccess)return false;
         if (cudaEventRecord(d.ev_comp_done[s], d.stream_comp) != cudaSuccess) return false;
+        if(reuse.early&&!retire())return false;
 
         if (cudaStreamWaitEvent(d.stream_d2h, d.ev_comp_done[s], 0) != cudaSuccess) return false;
         if (cudaMemcpyAsync(d.h_y_f32[s], d.d_y_f32[s], y_b, cudaMemcpyDeviceToHost, d.stream_d2h) != cudaSuccess) return false;

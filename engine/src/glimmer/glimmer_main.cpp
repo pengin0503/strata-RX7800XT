@@ -103,6 +103,7 @@ struct CliOptions {
   bool help = false;
   bool self_test = false;
   bool plan_only = false;
+  double pcie_plan_gbps = 0.0;
   bool strata_manifest = false;
   bool serve = false;
   bool bench = false;
@@ -197,6 +198,7 @@ void print_help() {
       << "strata-glimmer — Muse Glimmer 1.5 30B Inference & 0-SSD Optimization CLI\n"
       << "Targets: AMD RX 7800 XT (gfx1101, 16 GiB, 64 MiB MALL) | NVIDIA RTX 3060 (sm_86, 12 GiB)\n\n"
       << "Usage: strata-glimmer [options]\n"
+      << "  --pcie-plan-gbps RATE                 Opt-in estimated staging timeline from measured effective H2D GB/s (planning only)\n"
       << "  --plan-only                          Print 0-SSD VRAM/RAM residency & 64 MiB MALL plan\n"
       << "  --self-test                          Run built-in C++20 verification suite\n"
       << "  --run-gpu --direct-answer            Format --prompt as one ATEM user turn and start a direct reply\n"
@@ -319,6 +321,12 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
       opts.self_test = true;
     } else if (arg == "--plan-only") {
       opts.plan_only = true;
+    } else if (arg == "--pcie-plan-gbps" && i+1<argc) {
+      if(!strata::common::parse_f64_strict(argv[++i],0.0,std::numeric_limits<double>::max(),opts.pcie_plan_gbps) ||
+         opts.pcie_plan_gbps<=0.0) {
+        err="invalid --pcie-plan-gbps (positive measured effective GB/s)";
+        return false;
+      }
     } else if (arg == "--strata-manifest") {
       opts.strata_manifest = true;
     } else if (arg == "--serve") {
@@ -1641,8 +1649,15 @@ int main(int argc, char** argv) {
   }
 
   const auto plan = strata::glimmer::mem::plan_0ssd(hw, req);
-  const auto m1_sched = strata::glimmer::offload::build_hybrid_dispatch_plan(plan.gpu_layers, 1);
-  const auto m16_sched = strata::glimmer::offload::build_hybrid_dispatch_plan(plan.gpu_layers, 16);
+  strata::glimmer::offload::StepTelemetry step_tel{};
+  if(opts.pcie_plan_gbps>0.0) {
+    const uint64_t layer_bytes=strata::glimmer::mem::layer_bytes_exact(req.quant);
+    step_tel.bounded_dma_timeline=true;
+    step_tel.ema_h2d_ms_per_layer=strata::common::pcie_transfer_us(layer_bytes,opts.pcie_plan_gbps,4.0)/1000.0;
+    step_tel.staging_slots=layer_bytes?static_cast<uint32_t>(std::min<uint64_t>(2U,plan.vram_margin/layer_bytes)):0U;
+  }
+  const auto m1_sched = strata::glimmer::offload::build_hybrid_dispatch_plan(plan.gpu_layers, 1,step_tel);
+  const auto m16_sched = strata::glimmer::offload::build_hybrid_dispatch_plan(plan.gpu_layers, 16,step_tel);
 
   if (opts.strata_manifest || opts.serve) {
     strata::glimmer::ServeConfig scfg;
@@ -1689,6 +1704,11 @@ int main(int argc, char** argv) {
       : (req.global_kv_fmt == strata::glimmer::mem::KvFormat::kQ4_1) ? "Q4_1"
                                                                      : "FP16";
 
+  if(opts.pcie_plan_gbps>0.0)
+    std::cout << "[plan-only] H2D input=" << opts.pcie_plan_gbps << " GB/s, stage_slots=" << step_tel.staging_slots
+              << ", est_layer_ms=" << step_tel.ema_h2d_ms_per_layer
+              << ", M1 estimated step ms=" << m1_sched.est_step_ms
+              << ", M16 estimated step ms=" << m16_sched.est_step_ms << " (not a GPU measurement)\n";
   std::cout << "Muse Glimmer 1.5 30B 0-SSD Plan (" << hw.name << ", " << hw.arch << ")\n"
             << "  Preset/Mode:  " << strata::glimmer::preset_name(active_preset)
             << " / " << strata::glimmer::mode_name(opts.mode)

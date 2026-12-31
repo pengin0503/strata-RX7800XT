@@ -12,6 +12,7 @@
 
 #include "strata/core/cuda_dflash2_sm86.h"
 #include "strata/core/cuda_dflash2_packet.hpp"
+#include "strata/core/df2_lossless_taps.hpp"
 #include "strata/core/cuda_dflash2_index.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/df2_sm86_work_plan.hpp"
@@ -915,6 +916,8 @@ struct CudaDf2Engine {
     bool topk_lane_winners = false;
     bool reuse_masks = false, reuse_selector = false, terminal_prefix = false, skip_rope_gap = false;
     bool context_pipe = false;
+    bool exact_bf16_taps=false;
+    uint64_t exact_bf16_tiles=0, scanned_tap_tiles=0, context_h2d_bytes=0;
     bool skip_empty_attn = false, general_tc_attn = false, bf16_ring = false;
 
 
@@ -1398,10 +1401,20 @@ void host_free(T*& ptr) {
 
 void cleanup_engine(CudaDf2Engine* eng) {
     if (!eng) return;
-    (void)cudaSetDevice(eng->device_id);
-    if (eng->cs) (void)cudaStreamSynchronize(eng->cs);
-    if (eng->cs2) (void)cudaStreamSynchronize(eng->cs2);
-    if (eng->ctx_copy) (void)cudaStreamSynchronize(eng->ctx_copy);
+    if(cudaSetDevice(eng->device_id)!=cudaSuccess) {eng->faulted=true;return;}
+    bool safe=true;
+    for(auto stream : {eng->cs,eng->cs2,eng->ctx_copy})
+        if(stream&&cudaStreamSynchronize(stream)!=cudaSuccess)safe=false;
+    if(!safe) {
+        eng->faulted=true;
+        std::fprintf(stderr,"CUDA DFlash2: unable to fence outstanding DMA; resources retained\n");
+        return;
+    }
+    if(eng->ctx_calls)
+        std::fprintf(stderr,"[CUDA DF2 TRANSFER] exact_bf16_tiles=%llu scanned_tiles=%llu context_H2D_bytes=%llu\n",
+            static_cast<unsigned long long>(eng->exact_bf16_tiles),
+            static_cast<unsigned long long>(eng->scanned_tap_tiles),
+            static_cast<unsigned long long>(eng->context_h2d_bytes));
     eng->destroy_graphs();
 
     dev_free(eng->blob);
@@ -1606,6 +1619,7 @@ static void* df2_cuda_open_impl(
     eng->terminal_prefix = on_sm86("STRATA_CUDA_SM86_DF2_TERMINAL_PREFIX");
     eng->skip_rope_gap = on_sm86("STRATA_CUDA_SM86_DF2_LIVE_ROPE");
     eng->context_pipe = on_sm86("STRATA_CUDA_SM86_DF2_CONTEXT_PIPE");
+    eng->exact_bf16_taps=on_sm86("STRATA_CUDA_SM86_DF2_EXACT_BF16_TAPS");
     eng->skip_empty_attn = is_sm86 && on_sm86("STRATA_CUDA_SM86_DF2_SKIP_EMPTY_ATTN");
     eng->general_tc_attn = is_sm86 && on_sm86("STRATA_CUDA_SM86_DF2_GENERAL_TC_ATTN");
     eng->bf16_ring = is_sm86 && attn_tc_on && on_sm86("STRATA_CUDA_SM86_DF2_BF16_RING");
@@ -2356,6 +2370,7 @@ int strata_df2_cuda_context(
     }
 
     const bool pipe=eng->context_pipe && n_rows>kCtxBatchRows;
+    uint64_t packed_tiles=0,tile_count=0,wire_bytes=sizeof(int32_t);
     auto fail_context=[&](const char* what) {
         // Partial ring writes cannot be rolled back. Quarantine all later
         // launches even if draining the in-flight DMA itself succeeds.
@@ -2382,9 +2397,14 @@ int strata_df2_cuda_context(
             } else if (r0>0 && cudaStreamSynchronize(eng->cs)!=cudaSuccess) {
                 return fail_context("cuda_df2: context tile sync failed");
             }
-            std::memcpy(eng->h_ctx_taps_pin[slot],base_taps+(size_t)r0*tap_n,bytes);
+            const auto* src=base_taps+(size_t)r0*tap_n;
+            bool packed=eng->exact_bf16_taps&&strata::core::df2_pack_exact_bf16_taps(
+                src,bytes/sizeof(float),eng->h_ctx_taps_pin[slot]);
+            if(!packed)std::memcpy(eng->h_ctx_taps_pin[slot],src,bytes);
+            const size_t wire=packed?bytes/2:bytes;
+            ++tile_count;if(packed)++packed_tiles;wire_bytes+=wire;
             const auto transfer_stream=pipe?eng->ctx_copy:eng->cs;
-            if (cudaMemcpyAsync(eng->d_ctx_taps[slot],eng->h_ctx_taps_pin[slot],bytes,
+            if (cudaMemcpyAsync(eng->d_ctx_taps[slot],eng->h_ctx_taps_pin[slot],wire,
                                 cudaMemcpyHostToDevice,transfer_stream)!=cudaSuccess)
                 return fail_context("cuda_df2: context H2D DMA failed");
             if (pipe && (cudaEventRecord(eng->ctx_copy_done[slot],eng->ctx_copy)!=cudaSuccess ||
@@ -2392,7 +2412,9 @@ int strata_df2_cuda_context(
                 return fail_context("cuda_df2: context DMA publication failed");
             strata::kernels::df2_iota_pos(eng->d_ctx_pos, (int32_t)(pos0 + r0), m, eng->cs);
             strata::kernels::df2_rope_table_inv(eng->d_ctx_pos, m, eng->rope_inv, eng->d_ctx_rt, eng->cs);
-            strata::kernels::df2_quant_rows(eng->d_ctx_taps[slot], (int)tap_n, m, eng->d_ctx_xqc, eng->d_ctx_xdc, eng->cs);
+            if(packed) strata::kernels::df2_quant_rows_bf16_bits(
+                reinterpret_cast<const uint16_t*>(eng->d_ctx_taps[slot]),(int)tap_n,m,eng->d_ctx_xqc,eng->d_ctx_xdc,eng->cs);
+            else strata::kernels::df2_quant_rows(eng->d_ctx_taps[slot], (int)tap_n, m, eng->d_ctx_xqc, eng->d_ctx_xdc, eng->cs);
             if (cudaGetLastError()!=cudaSuccess)
                 return fail_context("cuda_df2: context input kernel launch failed");
             if (pipe && cudaEventRecord(eng->ctx_consumed[slot],eng->cs)!=cudaSuccess)
@@ -2418,6 +2440,9 @@ int strata_df2_cuda_context(
         return fail_context("cuda_df2: context final sync failed");
 
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    eng->exact_bf16_tiles+=packed_tiles;
+    if(eng->exact_bf16_taps)eng->scanned_tap_tiles+=tile_count;
+    eng->context_h2d_bytes+=wire_bytes;
     eng->ctx_calls += 1;
     eng->ctx_rows += (uint64_t)n_rows;
     eng->ctx_total_ms += ms;

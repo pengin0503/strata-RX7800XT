@@ -92,6 +92,7 @@ struct CliOptions {
   bool warmup_tiles = true;
 
   bool plan_only = false;
+  double pcie_plan_gbps = 0.0;
   bool self_test = false;
   bool serve = false;
   bool strata_manifest = false;
@@ -147,6 +148,7 @@ void print_usage(const char* argv0) {
       "  --threads N                      CPU worker threads, 1..256 (default: 8)\n"
       "\n"
       "Modes:\n"
+      "  --pcie-plan-gbps RATE            Estimate deadline-limited expert staging (planning only)\n"
       "  --plan-only                      Evaluate and print 0-SSD residency plan, then exit\n"
       "  --self-test                      Run end-to-end 12/12 0-SSD, Phase 5-7 & SSE telemetry checks\n"
       "  --inspect-gguf PATH              Inspect community 95B GGUF mapping, qscale guard & 0-SSD plan\n"
@@ -213,6 +215,12 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
     } else if (arg == "--plan-only") {
       if (!reject_inline_val(arg)) return false;
       opts.plan_only = true;
+    } else if(arg=="--pcie-plan-gbps") {
+      if(!need_val(arg,val) || !parse_f64_strict_range(val,0.0,std::numeric_limits<double>::max(),opts.pcie_plan_gbps) ||
+         opts.pcie_plan_gbps<=0.0) {
+        err="invalid --pcie-plan-gbps (positive measured effective GB/s)";
+        return false;
+      }
     } else if (arg == "--self-test") {
       if (!reject_inline_val(arg)) return false;
       opts.self_test = true;
@@ -888,6 +896,27 @@ int run_plan_only(const CliOptions& opts) {
               res.zero_ssd_feasible ? "true" : "false",
               static_cast<double>(res.ssd_spill_bytes) / kMiB,
               res.reasoning_quality_warning ? "true" : "false");
+
+  if (opts.pcie_plan_gbps>0.0) {
+    PciePrefetchConfig c{};
+    c.pcie_bandwidth_gbps=opts.pcie_plan_gbps;
+    c.deadline_limited_prefetch=true;
+    c.vram_budget_bytes=std::min<uint64_t>(
+        build_engine_pipeline_config(opts).hot_expert_vram_budget_bytes,res.hot_expert_bytes);
+    const auto cold=reg.find(plan.cold_expert_codec);
+    if(cold) {
+      // Average wire bytes for the analytical quant plan, not an actual GGUF
+      // payload map. Never use a model name as an execution admission check.
+      const uint64_t params=(kRoutedExpertParams+kTotalModelRoutedExperts-1U)/kTotalModelRoutedExperts;
+      bool overflow=false;
+      c.expert_bytes=packed_weight_bytes(params,*cold,&overflow);
+      if(overflow)c.expert_bytes=0;
+    }
+    PciePrefetchEngine estimate(c);
+    std::printf("[plan-only] H2D input=%.3f GB/s, estimated expert bytes=%llu, staging reserved=%llu B, modeled hot capacity=%u (not a GPU measurement)\n",
+                c.pcie_bandwidth_gbps, static_cast<unsigned long long>(c.expert_bytes),
+                static_cast<unsigned long long>(estimate.vram_used_bytes()),estimate.max_hot_experts());
+  }
 
   for (const auto& cs : custom_specs) {
     bool ovf = false;

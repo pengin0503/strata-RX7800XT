@@ -11,6 +11,7 @@
 #include "kfd_global_kv_2bit.hpp"
 
 #include <cstdint>
+#include <limits>
 
 namespace strata::kfd::hetero {
 
@@ -22,10 +23,10 @@ namespace strata::kfd::hetero {
     uint32_t ctx, bool cold, uint32_t glob_fp16_cap, uint32_t kv_width) noexcept {
     using kv2bit::OskarKivi2BitConfig;
     using kv2bit::RotG4KvLayout;
-    return cold
-        ? RotG4KvLayout::bytes_for(ctx)
-        : uint64_t{OskarKivi2BitConfig::kNumGlobalLayers} * 2ull *
-          uint64_t{glob_fp16_cap} * uint64_t{kv_width} * sizeof(uint16_t);
+    constexpr uint64_t elems_to_bytes=uint64_t{OskarKivi2BitConfig::kNumGlobalLayers}*2ull*sizeof(uint16_t);
+    const uint64_t elements=uint64_t{glob_fp16_cap}*kv_width;
+    return cold?RotG4KvLayout::bytes_for(ctx):
+        elements>UINT64_MAX/elems_to_bytes?UINT64_MAX:elements*elems_to_bytes;
 }
 
 // Exact FP16 Global KV allocation: 13 global layers x (K,V), each plane rounded
@@ -33,11 +34,15 @@ namespace strata::kfd::hetero {
 [[nodiscard]] constexpr uint64_t actual_fp16_glob_kv_bytes(
     uint32_t glob_fp16_cap, uint32_t kv_width, uint32_t align_bytes = 256u) noexcept {
     using kv2bit::OskarKivi2BitConfig;
-    const uint64_t plane = uint64_t{glob_fp16_cap} * uint64_t{kv_width} * sizeof(uint16_t);
-    const uint64_t aligned = align_bytes
-        ? ((plane + uint64_t{align_bytes} - 1ull) / uint64_t{align_bytes}) * uint64_t{align_bytes}
-        : plane;
-    return uint64_t{OskarKivi2BitConfig::kNumGlobalLayers} * 2ull * aligned;
+    constexpr uint64_t max=std::numeric_limits<uint64_t>::max();
+    constexpr uint64_t planes=uint64_t{OskarKivi2BitConfig::kNumGlobalLayers}*2;
+    const uint64_t elements=uint64_t{glob_fp16_cap}*kv_width;
+    if(elements>max/sizeof(uint16_t))return max;
+    const uint64_t plane=elements*sizeof(uint16_t);
+    const uint64_t rem=align_bytes?plane%align_bytes:0;
+    const uint64_t pad=rem?align_bytes-rem:0;
+    if(plane>max-pad || plane+pad>max/planes)return max;
+    return planes*(plane+pad);
 }
 
 // Slab bytes ultimately allocated by GlobalKv2BitSlabSpec / codec_slab_bytes()
@@ -73,7 +78,10 @@ struct HeteroCodecKvEstimate {
     uint64_t vram_cap_bytes = uint64_t{kv2bit::OskarKivi2BitConfig::kHeadlessVramMiB} << 20) noexcept {
     const uint64_t legacy = legacy_est_glob_kv_bytes(ctx, cold, glob_fp16_cap, kv_width);
     if (!opt_in) return {legacy, false, false};
-    if (!cold) return {actual_fp16_glob_kv_bytes(glob_fp16_cap, kv_width), true, false};
+    if (!cold) {
+        const uint64_t bytes=actual_fp16_glob_kv_bytes(glob_fp16_cap,kv_width);
+        return {bytes,bytes!=UINT64_MAX,bytes==UINT64_MAX};
+    }
     const uint64_t slab = selected_codec_slab_bytes(ctx, use_rotg4);
     if (!fits_global_kv_slab_budget(slab, vram_cap_bytes)) {
         return {legacy, false, true};

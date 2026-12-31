@@ -164,7 +164,29 @@ def launch_env():
             if not k.upper().startswith(prefixes) and k.upper() not in spill}
 
 
-def auto_split(binary, env, devices, reserve):
+def device_reserve(value):
+    name, sep, amount = value.partition("=")
+    if not sep:
+        raise argparse.ArgumentTypeError("expected DEVICE=MiB")
+    return device_name(name), bounded(0, INT_MAX)(amount)
+
+
+def resident_capacity_report(model, rows, host_meminfo, host_reserve_mib):
+    """Advisory serialized footprint vs free physical budgets, not a loader fit proof."""
+    matches = re.findall(r"^MemAvailable:\s+([0-9]+) kB$", host_meminfo, re.M)
+    host = int(matches[0])*1024 if len(matches)==1 else None
+    budget = max(0,host-host_reserve_mib*MIB) if host is not None else None
+    gpu = sum(r["resident_budget_mib"]*MIB for r in rows)
+    file_bytes = model["file_bytes"]
+    remainder = max(0,file_bytes-gpu)
+    return {"gpu_resident_budget_bytes":gpu,"host_available_bytes":host,
+            "host_resident_budget_bytes":budget,
+            "serialized_bytes_beyond_gpu_budget":remainder,
+            "serialized_bytes_beyond_combined_budget":max(0,remainder-budget) if budget is not None else None,
+            "scope":"advisory serialized file footprint, not actual backend placement or memory-fit guarantee"}
+
+
+def auto_split(binary, env, devices, reserve, device_reserves=None):
     # Explicit device IDs; do not infer support from model/vendor labels.
     result = subprocess.run([binary, "--list-devices"], env=env, check=False,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -183,7 +205,11 @@ def auto_split(binary, env, devices, reserve):
         rows[key] = {"id":key, "name":name, "total_mib":total, "free_mib":free}
     if any(d not in rows for d in devices):
         raise ValueError("missing selected device or readable VRAM; use --list-devices or explicit --tensor-split")
-    weights = [rows[d]["free_mib"]-reserve for d in devices]
+    overrides = device_reserves or {}
+    for d in devices:
+        rows[d]["reserve_mib"] = overrides.get(d, reserve)
+        rows[d]["resident_budget_mib"] = max(0,rows[d]["free_mib"]-rows[d]["reserve_mib"])
+    weights = [rows[d]["resident_budget_mib"] for d in devices]
     if min(weights) <= 0:
         raise ValueError("reserve leaves no free memory on a selected GPU")
     # This is only a ratio; layer granularity, KV, and scratch remain backend costs.
@@ -225,6 +251,10 @@ def main():
     parser.add_argument("--auto-split", action="store_true", help="Use free-VRAM ratios from the selected IDs; no fit guarantee")
     parser.add_argument("--reserve-mib", type=bounded(0, INT_MAX), default=2048,
                         help="Per-device free-memory reserve for --auto-split")
+    parser.add_argument("--device-reserve", type=device_reserve, action="append", default=[],
+                        help="Per-device override DEVICE=MiB for --auto-split, repeat as needed")
+    parser.add_argument("--host-reserve-mib", type=bounded(0, INT_MAX), default=2048,
+                        help="Physical RAM reserve in the advisory --plan report")
     parser.add_argument("--fixed-placement", action="store_true",
                         help="Opt in to llama-server --fit off (no automatic placement changes)")
     parser.add_argument("--no-mmap", action="store_true", help="Opt in to eagerly reading weights into RAM instead of file-backed mmap")
@@ -258,13 +288,24 @@ def main():
 
     if args.auto_split and (args.tensor_split is not None or len(args.device) < 2):
         parser.error("--auto-split needs at least two explicit devices and no --tensor-split")
+    reserves = dict(args.device_reserve)
+    if (len(reserves) != len(args.device_reserve) or any(d not in args.device for d in reserves)
+            or (reserves and not args.auto_split)):
+        parser.error("--device-reserve requires --auto-split and unique selected device IDs")
     rows = None
+    residency = None
     try:
         paths = local_weights(parser, args.model)
         model = validate_pack(paths, args.builtin_mtp)
         swap = swap_status(Path("/proc/swaps").read_text())
         if args.auto_split:
-            args.tensor_split, rows = auto_split(binary, env, args.device, args.reserve_mib)
+            args.tensor_split, rows = auto_split(binary, env, args.device, args.reserve_mib, reserves)
+            if args.plan:
+                try:
+                    meminfo = Path("/proc/meminfo").read_text()
+                except OSError:
+                    meminfo = ""
+                residency = resident_capacity_report(model, rows, meminfo, args.host_reserve_mib)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         purpose = "built-in MTP" if args.builtin_mtp else "local GGUF or placement"
         parser.error(f"could not validate {purpose}: {exc}")
@@ -308,6 +349,7 @@ def main():
         print(json.dumps({"mode":"plan-only", "engine":"local llama-server (not native Strata)",
                           "model":model, "shards":[str(p.absolute()) for p in paths],
                           "swap":swap, "devices":rows, "argv":cmd,
+                          "resident_capacity":residency,
                           "notice":"Header/device inspection only; VRAM, CPU residency, backend support and speed are unverified."},
                          indent=2))
         return

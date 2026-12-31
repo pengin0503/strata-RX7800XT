@@ -2,6 +2,32 @@ import type { GpuInfo, GpuReading } from './types';
 export const hasReading=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v);
 export const gpuId=(gpu:GpuInfo)=>(typeof gpu.id==='string'&&gpu.id.trim())||`${gpu.vendor}:${gpu.index}`;
 
+const busKey=(raw:unknown)=>typeof raw==='string'&&/^(?:0000)?[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]$/i.test(raw.trim())?raw.trim().toLowerCase().slice(-12):null;
+type ControlGpu={index:number;bus?:string;pci_bus_id?:string;uuid?:string;name?:string;vendor?:string};
+/** Control's backend ordinals can differ from the host's sorted inventory.
+ * A supplied PCI/UUID is authoritative; an ambiguous/stale mapping is unknown. */
+export function nativeGpuIndex(index:number,control:ControlGpu[]|undefined,inventory:GpuInfo[]|undefined):GpuInfo|undefined {
+ const devices=inventory??[];
+ const rows=control?.filter(c=>c.index===index)??[];
+ if(rows.length>1)return undefined;
+ const row=rows[0];
+ if(row){
+   const bus=busKey(row.bus??row.pci_bus_id);
+   const uuid=row.uuid;
+   if(bus||uuid){
+     const matches = bus
+       ? devices.filter(g=>busKey(g.busId??g.pciBusId)===bus && (!uuid||!g.id?.startsWith('GPU-')||g.id.toLowerCase()===uuid.toLowerCase()))
+       : devices.filter(g=>g.id?.toLowerCase()===uuid!.toLowerCase());
+     return matches.length===1?matches[0]:undefined;
+   }
+   if(row.name){
+     const matches=devices.filter(g=>shortGpuName(g.name).toLowerCase()===shortGpuName(row.name!).toLowerCase()&&(!row.vendor||row.vendor===g.vendor));
+     return matches.length===1?matches[0]:undefined;
+   }
+ }
+ return devices.find(g=>g.index===index);
+}
+
 /** A total, mean, or maximum must cover every selected device. Partial totals are misleading. */
 export function gpuMetric(devices:GpuInfo[],readings:GpuReading[]|undefined,key:keyof GpuReading,mode:'sum'|'mean'|'max'='sum'):number|null {
   const values=devices.map(device=>readings?.find(reading=>reading.id===gpuId(device))?.[key]);

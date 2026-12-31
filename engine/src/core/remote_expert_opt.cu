@@ -1,4 +1,5 @@
 #include "strata/core/remote_expert_opt.hpp"
+#include "strata/core/expert_transport_plan.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -25,7 +26,8 @@ bool check(cudaError_t status, std::string& err) {
 static_assert(H % 4 == 0, "remote_expert_opt requires H divisible by 4");
 
 __global__ __launch_bounds__(256)
-void reduce_experts(const float4* __restrict__ parts, const ReduceMeta* __restrict__ meta,
+void reduce_experts(const float4* __restrict__ parts, const int32_t* __restrict__ rows,
+                    const float* __restrict__ weights,
                     float4* __restrict__ sum) {
     const int t = blockIdx.y;
     const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
@@ -33,8 +35,8 @@ void reduce_experts(const float4* __restrict__ parts, const ReduceMeta* __restri
     __shared__ alignas(16) float s_weight[K];
     if (threadIdx.x < K) {
         const int i = t * K + threadIdx.x;
-        s_row[threadIdx.x] = meta->row[i];
-        s_weight[threadIdx.x] = meta->weight[i];
+        s_row[threadIdx.x] = rows[i];
+        s_weight[threadIdx.x] = weights[i];
     }
     __syncthreads();
     constexpr int64_t H4 = H / 4;
@@ -131,8 +133,7 @@ void RemoteExpertOpt::begin(const float* weights, int token_begin, int tokens) {
     std::memset(h_mask_ + (int64_t) token_begin * K, 0, (size_t) tokens * (size_t) K * sizeof(int32_t));
 }
 
-void RemoteExpertOpt::prepare(const RemoteExperts& remote, void* metadata) const {
-    if (!metadata || !weights_ || tokens_ <= 0 || tokens_ > MAXT) return;
+size_t RemoteExpertOpt::prepare(RemoteExperts& remote, void* metadata, bool compact, int64_t n_tok) const {
     auto* m = (ReduceMeta*) metadata;
     const int nk = tokens_ * K;
     std::fill(m->row, m->row + nk, -1);
@@ -140,7 +141,21 @@ void RemoteExpertOpt::prepare(const RemoteExperts& remote, void* metadata) const
         const int32_t r = remote.original_row_[i];
         if (r >= 0 && r < nk) m->row[r] = (int32_t) i;
     }
+    if (compact && tokens_ == n_tok) {
+        // Keep token order and within-token expert order. Only rows with an
+        // actual owner-side contribution need to traverse the PCIe link.
+        remote.reduce_tokens_.resize((size_t) tokens_);
+        const size_t used = compact_expert_reduction_rows(m->row, weights_, (size_t) tokens_, K,
+                                                           remote.reduce_tokens_.data());
+        if (used != 0) {
+            remote.reduce_tokens_.resize(used);
+            remote.reduce_compact_ = true;
+            return used*K*(sizeof(int32_t)+sizeof(float));
+        }
+        remote.reduce_tokens_.clear();
+    }
     std::memcpy(m->weight, weights_, (size_t) nk * sizeof(float));
+    return sizeof(ReduceMeta);
 }
 
 bool RemoteExpertOpt::reduce(RemoteExperts& remote, const void* metadata, std::string& err) {
@@ -154,11 +169,16 @@ bool RemoteExpertOpt::reduce(RemoteExperts& remote, const void* metadata, std::s
     // write the reduced rows there directly, avoiding a separate device-to-host copy for every layer.
     if (tokens_ <= 0 || tokens_ > MAXT) return true;
     float* sum = remote.zero_copy_ ? remote.z_out_ : p.sum;
-    reduce_experts<<<dim3(((H / 4) + 255) / 256, tokens_), 256, 0, remote.stream_>>>(
-        reinterpret_cast<const float4*>(remote.d_out_), (const ReduceMeta*) metadata,
+    const int output_tokens = remote.reduce_compact_ ? (int) remote.reduce_tokens_.size() : tokens_;
+    const auto* m = (const ReduceMeta*) metadata;
+    const float* weight = remote.reduce_compact_
+        ? reinterpret_cast<const float*>(m->row + output_tokens*K) : m->weight;
+    reduce_experts<<<dim3(((H / 4) + 255) / 256, output_tokens), 256, 0, remote.stream_>>>(
+        reinterpret_cast<const float4*>(remote.d_out_), m->row, weight,
         reinterpret_cast<float4*>(sum));
-    if (remote.zero_copy_) return check(cudaGetLastError(), err);
-    return check(cudaMemcpyAsync(remote.h_out_, p.sum, tokens_ * H * sizeof(float),
+    if (!check(cudaGetLastError(), err)) return false;
+    if (remote.zero_copy_) return true;
+    return check(cudaMemcpyAsync(remote.h_out_, p.sum, output_tokens * H * sizeof(float),
                                   cudaMemcpyDeviceToHost, remote.stream_), err);
 }
 
@@ -167,7 +187,12 @@ void RemoteExpertOpt::accumulate(const RemoteExperts& remote) {
     float* __restrict__ dst = h_sum_ + (int64_t) token_begin_ * H;
     const float* __restrict__ src = remote.h_out_;
     const int64_t total = (int64_t) tokens_ * H;
-    for (int64_t i = 0; i < total; ++i) dst[i] += src[i];
+    if (!remote.reduce_compact_) {
+        for (int64_t i = 0; i < total; ++i) dst[i] += src[i];
+    } else {
+        accumulate_expert_reduction_rows(dst, src, H, (size_t) tokens_,
+                                         remote.reduce_tokens_.data(), remote.reduce_tokens_.size());
+    }
     int32_t* __restrict__ mask = h_mask_ + (int64_t) token_begin_ * K;
     const uint8_t* __restrict__ owned = remote.owned_.data();
     const size_t nk = (std::min)((size_t) tokens_ * (size_t) K, remote.owned_.size());

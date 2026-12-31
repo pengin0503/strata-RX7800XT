@@ -1203,17 +1203,19 @@ struct MixedSplitHost {
     }
     bool run(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
         if (!drop_window(err)) return false;
-        const auto t0 = std::chrono::steady_clock::now();
+        const bool measure = mixed_split_timing();
+        const auto t0 = measure ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (!link->run(T, tokens, pos0, err)) return false;
         window_open = true;
-        if (mixed_split_timing()) t_run.add(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        if (measure) t_run.add(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         return true;
     }
     bool commit(int n_keep, std::string& err) {
         window_open = false;
-        const auto t0 = std::chrono::steady_clock::now();
+        const bool measure = mixed_split_timing();
+        const auto t0 = measure ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const bool ok = link->commit(n_keep, err);
-        if (mixed_split_timing()) t_commit.add(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        if (measure) t_commit.add(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         return ok;
     }
     // --pipeline-windows: the first stage's verifier of parity `q` launches / commits (Verifier::FrontCalls), and the
@@ -1320,12 +1322,17 @@ struct MixedSplitHost {
         const char* v = std::getenv("STRATA_MIXED_PF_SERIAL");
         return v != nullptr && std::strcmp(v, "1") == 0;
     }
+    static bool pf_wait_start_requested() {
+        const char* v = std::getenv("STRATA_MIXED_PF_WAIT_START");
+        return pf_ahead() && v != nullptr && std::strcmp(v, "1") == 0;
+    }
     static bool pf_sync_slot_requested() {
         // Unlike one-slot serial mode, this only applies to read-ahead
         // misses in the two-slot pipeline (first chunk/checkpoint boundary).
         const char* v = std::getenv("STRATA_MIXED_PF_SYNC_SLOT");
         return pf_ahead() && v != nullptr && std::strcmp(v, "1") == 0;
     }
+    bool pf_wait_start_receipt_ = false;
     bool stage_prompt_ids(const int64_t* tokens, int64_t n, std::string& err) {
         if (tokens == nullptr || n <= 0 || n > pf_cap) { err = "mixed split: an invalid shared prompt chunk"; return false; }
         tok32.resize((size_t) n);
@@ -1386,16 +1393,29 @@ struct MixedSplitHost {
                 return nullptr;
             }
         }
+        const bool ahead = next_n > 0 && pf_ahead() && !(pf_snapshot_due && pf_snapshot_due(pos0 + n));
+        bool started = false;
+        if (!ready && ahead && pf_wait_start_requested()) {
+            if (!stage_prompt_ids(tokens + n, next_n, err)) return nullptr;
+            if (!timed(kTPrefill, [&] { return link->prefill_wait_start(tok32.data(), next_n, pos0 + n, b, err); })) {
+                err = "mixed split: the front stage: " + err; return nullptr;
+            }
+            ready = started = true;
+            if (!pf_wait_start_receipt_) {
+                pf_wait_start_receipt_ = true;
+                std::fprintf(stderr, "strata mixed split: combined prefill wait/start completed slot=%d next_slot=%d RPCs=1\n", b, 1-b);
+            }
+        }
         if (!ready && !timed(kTPrefill, [&] { return link->prefill_wait(b, err); })) { err = "mixed split: the front stage: " + err; return nullptr; }
         pf_next = 1 - b;
-        if (next_n > 0 && pf_ahead() && !(pf_snapshot_due && pf_snapshot_due(pos0 + n))) {
-            // chunk c+1 into the other buffer: the first stage read the chunk before from it, and that chunk has
-            // finished (its stream was synchronized at the chunk's end) before this one starts
-            if (!pf_start(tokens + n, next_n, pos0 + n, pf_next, err)) { err = "mixed split: the front stage: " + err; return nullptr; }
+        if (ahead) {
+            // The opposite slot is no longer read by the tail. The combined
+            // RPC starts the same chunk after the identical completion fence.
+            if (!started && !pf_start(tokens + n, next_n, pos0 + n, pf_next, err)) { err = "mixed split: the front stage: " + err; return nullptr; }
             pf_buf = pf_next;
             pf_pos = pos0 + n;
             pf_n = next_n;
-            pf_tok.assign(tok32.begin(), tok32.end());
+            pf_tok.swap(tok32); // the sent IDs remain the exact expected chunk
             if (const char* probe = std::getenv("STRATA_PF_KV_AB_PROBE"); probe && std::strcmp(probe, "1") == 0)
                 std::fprintf(stderr, "strata mixed split: prefill read-ahead pos=%lld rows=%lld slot=%d\n",
                              (long long) pf_pos, (long long) pf_n, pf_buf);
@@ -1435,21 +1455,31 @@ struct MixedSplitHost {
         if (!drop_window(err)) return false;
         strata::mixed_split::FrontImages im;
         im.n = n;
+        const std::vector<int32_t> empty_positions;
+        const std::vector<int32_t>* positions = &empty_positions;
         if (mrope != nullptr && row_ptr != nullptr && !keys.empty()) {
-            im.mrope = *mrope;
+            positions = mrope;
+            if (n_embd <= 0 || n <= 0) { err = "mixed split: invalid image geometry"; return false; }
+            im.images.reserve(keys.size());
+            size_t total_rows = 0;
             for (size_t k = 0; k < keys.size(); ++k) {
                 // a picture's rows: its <|image_pad|> run, up to the next picture
                 const int64_t s0 = keys[k].start, bound = k + 1 < keys.size() ? keys[k + 1].start : n;
+                if (s0 < 0 || s0 >= bound || bound > n) { err = "mixed split: images outside the prompt or out of order"; return false; }
                 int64_t r = 0;
                 while (s0 + r < bound && s0 + r < (int64_t) row_ptr->size() && (*row_ptr)[(size_t) (s0 + r)] != nullptr) ++r;
                 im.images.push_back({s0, keys[k].hash, r});
-                for (int64_t j = 0; j < r; ++j) {
-                    const float* row = (*row_ptr)[(size_t) (s0 + j)];
-                    im.rows.insert(im.rows.end(), row, row + n_embd);
-                }
+                total_rows += (size_t)r;
             }
+            if (total_rows > im.rows.max_size() / (size_t)n_embd) { err = "mixed split: image rows exceed addressable memory"; return false; }
+            im.rows.reserve(total_rows*(size_t)n_embd);
+            for (const auto& span : im.images)
+                for (int64_t j = 0; j < span.rows; ++j) {
+                    const float* row = (*row_ptr)[(size_t)(span.start + j)];
+                    im.rows.insert(im.rows.end(), row, row+n_embd);
+                }
         }
-        if (timed(kTImages, [&] { return link->images(im, err); })) return true;
+        if (timed(kTImages, [&] { return link->images_with_positions(im, *positions, err); })) return true;
         err = "mixed split: the front stage: " + err;
         return false;
     }
@@ -14532,6 +14562,7 @@ int main(int argc, char** argv) {
                 region = &mixed_host.region;
                 mixed_host.link = std::make_unique<strata::mixed_split::RemoteFrontStage>(mixed_host.worker.socket(), /*timeout_ms=*/180000);
                 std::fprintf(stderr, "strata serve: mixed split: waiting for the front stage to load and take the hand-off memory\n");
+                if (MixedSplitHost::pf_wait_start_requested()) mixed_id.features = strata::mixed_split::kLinkPfWaitStart;
                 if (!mixed_host.link->hello(mixed_id, mixed_host.region, he)) {
                     std::fprintf(stderr, "strata serve: mixed split: %s\n", he.c_str());
                     return 1;
@@ -14550,10 +14581,11 @@ int main(int argc, char** argv) {
                                                                             : "the two engines differ in the model's shape, the split layer or the context";
                 else if (!strata::mixed_split::front_handoff_matches(mixed_region, window_bytes, prompt_bytes))
                     why = "the hand-off memory differs from the agreed Swift chunk or window layout";
-                if (!strata::mixed_split::front_accept_reply(strata::mixed_split::kWorkerSocketFd, seq, why.empty(), why, he) || !why.empty()) {
+                if (!strata::mixed_split::front_accept_reply(strata::mixed_split::kWorkerSocketFd, seq, why.empty(), why, he, got.features) || !why.empty()) {
                     std::fprintf(stderr, "strata serve: front stage: %s\n", why.empty() ? he.c_str() : why.c_str());
                     return 1;
                 }
+                mixed_id.features = got.features;
                 mixed_rows_cap = o.prefill_chunk;
                 region = &mixed_region;
             }

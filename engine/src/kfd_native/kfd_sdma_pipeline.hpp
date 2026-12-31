@@ -669,7 +669,7 @@ constexpr uint32_t repack_chunk_count(uint64_t bytes, uint32_t rows,
                                       uint64_t limit) noexcept {
     const uint32_t batch = repack_batch_rows_cap(bytes, rows, limit);
     if (!batch) return 0;
-    return (rows + batch - 1u) / batch;
+    return rows / batch + (rows % batch != 0u);
 }
 
 struct SdmaTelemetrySnapshot {
@@ -863,11 +863,19 @@ public:
           telemetry_(telemetry),
           stream_copy_(stream_copy),
           copy_threads_(std::min<uint32_t>(copy_threads, kMaxStagingCopyThreads)),
-          plan_(std::min(slots[0].size_bytes, slots[1].size_bytes)) {
-        assert(fence_ptr_ != nullptr);
-        assert((fence_gpu_va_ & 0x3ull) == 0ull);
-        assert(slots_[0].host_ptr != nullptr && slots_[1].host_ptr != nullptr);
-        plan_.next_seq = *fence_ptr_;
+          plan_(std::max<uint64_t>(1,std::min(slots[0].size_bytes,slots[1].size_bytes))) {
+        const auto a=uint64_t(reinterpret_cast<uintptr_t>(slots_[0].host_ptr));
+        const auto b=uint64_t(reinterpret_cast<uintptr_t>(slots_[1].host_ptr));
+        const auto f=uint64_t(reinterpret_cast<uintptr_t>(const_cast<uint32_t*>(fence_ptr_)));
+        const uint64_t na=slots_[0].size_bytes,nb=slots_[1].size_bytes;
+        valid_=valid_span(a,na)&&valid_span(b,nb)&&
+            valid_span(slots_[0].gpu_va,na)&&valid_span(slots_[1].gpu_va,nb)&&
+            valid_span(f,4)&&!(f&3u)&&valid_span(fence_gpu_va_,4)&&!(fence_gpu_va_&3u)&&
+            !overlap(a,na,b,nb)&&!overlap(slots_[0].gpu_va,na,slots_[1].gpu_va,nb)&&
+            !overlap(a,na,f,4)&&!overlap(b,nb,f,4)&&
+            !overlap(slots_[0].gpu_va,na,fence_gpu_va_,4)&&
+            !overlap(slots_[1].gpu_va,nb,fence_gpu_va_,4);
+        if(valid_)plan_.next_seq=*fence_ptr_;
     }
 
     // Copy the source immediately. Adjacent layer weights can share the last
@@ -876,7 +884,8 @@ public:
                                      uint64_t max_gap = 0) {
         if (!bytes) return true;
         const auto cap = plan_.max_chunk_bytes();
-        if (!src || !fence_ptr_ || !cap || bytes > UINT64_MAX - dst_vram_va) return false;
+        if(!valid_||!cap||!valid_span(reinterpret_cast<uintptr_t>(src),bytes)||
+           !valid_span(dst_vram_va,bytes)||!drain_copyback())return false;
         if (pending_bytes_ && dst_vram_va != pending_dst_ + pending_bytes_) {
             const uint64_t pending_end = pending_dst_ + pending_bytes_;
             if (max_gap && dst_vram_va > pending_end &&
@@ -897,10 +906,11 @@ public:
     [[nodiscard]] bool upload_rows(const void* src, uint64_t dst_vram_va, uint64_t rows,
                                    uint64_t row_bytes, uint64_t src_stride) {
         if (!rows || !row_bytes) return true;
-        if (!src || !fence_ptr_ || src_stride < row_bytes ||
+        if (!valid_ || !src || src_stride < row_bytes ||
             rows > UINT64_MAX / row_bytes || rows > UINT64_MAX / src_stride) return false;
-        const uint64_t total = rows * row_bytes;
-        if (total > UINT64_MAX - dst_vram_va) return false;
+        const uint64_t total=rows*row_bytes;
+        if(!valid_span(reinterpret_cast<uintptr_t>(src),(rows-1)*src_stride+row_bytes)||
+           !valid_span(dst_vram_va,total)||!drain_copyback())return false;
         if (src_stride == row_bytes) return upload_tensor(src, dst_vram_va, total);
         const auto cap = plan_.max_chunk_bytes();
         if (!cap) return false;
@@ -917,8 +927,7 @@ public:
                 plan_.mark_completed(observed);
                 if (plan_.slot_needs_wait(target, observed)) {
                     if (telemetry_) telemetry_->record_stall();
-                    if (!wait_fn_(plan_.slot_fence[target])) return false;
-                    plan_.mark_completed(*fence_ptr_);
+                    if(!wait_confirm(plan_.slot_fence[target]))return false;
                 }
                 pending_dst_ = dst_vram_va + copied;
             }
@@ -940,16 +949,17 @@ public:
     // Repack copies run on the upload queue between target and draft uploads.
     // They consume sequence numbers but neither a staging slot nor host traffic.
     [[nodiscard]] bool copy_back(uint64_t src, uint64_t dst, uint64_t bytes) {
-        if (!bytes || bytes > SdmaDoubleBufferPlan::kSdmaMaxCopy) return false;
+        if(!valid_||bytes>SdmaDoubleBufferPlan::kSdmaMaxCopy||
+           !valid_span(src,bytes)||!valid_span(dst,bytes)||overlap(src,bytes,dst,bytes)||
+           !drain_copyback())return false;
         submit_pending();
-        const auto seq = plan_.issue_fence();
-        submit_copy(src, dst, static_cast<uint32_t>(bytes), seq);
-        if (!wait_fn_(seq)) return false;
-        plan_.mark_completed(seq);
-        return true;
+        copyback_pending_=plan_.issue_fence();
+        submit_copy(src,dst,static_cast<uint32_t>(bytes),copyback_pending_);
+        return drain_copyback();
     }
 
     [[nodiscard]] bool flush_all() {
+        if(!valid_||!drain_copyback())return false;
         submit_pending();
         uint32_t observed = *fence_ptr_;
         plan_.mark_completed(observed);
@@ -965,15 +975,40 @@ public:
             }
         }
         if (!has_pending) return true;
-        if (!wait_fn_(max_pending)) return false;
-        plan_.mark_completed(*fence_ptr_);
-        return true;
+        return wait_confirm(max_pending);
     }
 
     [[nodiscard]] const SdmaDoubleBufferPlan& plan() const noexcept { return plan_; }
     [[nodiscard]] uint32_t last_submitted_seq() const noexcept { return plan_.next_seq; }
 
 private:
+    [[nodiscard]] static constexpr bool valid_span(uint64_t base,uint64_t bytes) noexcept {
+        return base&&bytes&&bytes<=UINT64_MAX-base;
+    }
+    [[nodiscard]] static constexpr bool overlap(uint64_t a,uint64_t na,uint64_t b,uint64_t nb) noexcept {
+        return a<=b?b-a<na:a-b<nb;
+    }
+    // The wait callback may time out or erroneously report success before a
+    // DMA fence is visible. Only the observed fence retires staging storage.
+    [[nodiscard]] bool wait_confirm(uint32_t target) {
+        if(!wait_fn_(target))return false;
+        const uint32_t observed=*fence_ptr_;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if(!SdmaDoubleBufferPlan::seq_reached(observed,target))return false;
+        plan_.mark_completed(observed);
+        return true;
+    }
+    [[nodiscard]] bool drain_copyback() {
+        if(!copyback_pending_)return true;
+        const uint32_t observed=*fence_ptr_;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if(SdmaDoubleBufferPlan::seq_reached(observed,copyback_pending_))
+            plan_.mark_completed(observed);
+        else if(!wait_confirm(copyback_pending_))return false;
+        copyback_pending_=0;
+        return true;
+    }
+
     // Stage a contiguous destination span into the double-buffered slots.
     // `zero` fills the span with zeroes (slab alignment padding) without
     // touching the source.
@@ -991,8 +1026,7 @@ private:
                 plan_.mark_completed(observed);
                 if (plan_.slot_needs_wait(target, observed)) {
                     if (telemetry_) telemetry_->record_stall();
-                    if (!wait_fn_(plan_.slot_fence[target])) return false;
-                    plan_.mark_completed(*fence_ptr_);
+                    if(!wait_confirm(plan_.slot_fence[target]))return false;
                 }
                 pending_dst_ = dst_vram_va;
             }
@@ -1040,6 +1074,8 @@ private:
     SdmaDoubleBufferPlan   plan_;
     uint64_t               pending_dst_{0};
     uint64_t               pending_bytes_{0};
+    uint32_t               copyback_pending_{0};
+    bool                   valid_{false};
 };
 
 // Citri 314a07eb port: single-staging-slot ownership state machine for async

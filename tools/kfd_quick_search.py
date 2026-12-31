@@ -10,6 +10,7 @@ import os
 import re
 import signal
 import statistics
+import stat
 import subprocess
 import sys
 import time
@@ -21,11 +22,15 @@ def long_cases(paths, max_new):
     """Explicit UTF-8 prompts for long-prefill / long-output screening."""
     if len(paths)>4 or not 1<=max_new<=1048576:
         raise ValueError("at most four long prompt files and positive bounded output length")
+    from artifact_fingerprint import open_regular,stat_identity
     rows=[]
     seen=set()
     for path in paths:
-        with path.open("rb") as f:
+        with open_regular(path) as f:
+            before=stat_identity(os.fstat(f.fileno()))
             raw=f.read(4*1024*1024+1)
+            if before!=stat_identity(os.fstat(f.fileno())) or before!=stat_identity(path.stat()):
+                raise ValueError("long prompt changed during intake")
         if len(raw)>4*1024*1024:
             raise ValueError("long prompt file exceeds 4 MiB")
         prompt=raw.decode("utf-8")
@@ -57,6 +62,51 @@ def splits(text):
     return values
 
 
+class CampaignBoundary:
+    """Cheap per-arm identity checks, never re-read model payloads."""
+    def __init__(self, common):
+        from artifact_fingerprint import stat_identity
+        self._stat_identity=stat_identity
+        self.files={}
+        self.hsaco_dir=None
+        file_flags={"--binary","--model","--draft-model","--depth-json","--long-prompt-file"}
+        for i,arg in enumerate(common[:-1]):
+            if arg in file_flags:
+                path=Path(common[i+1])
+                self.files[path]=self.identity(path)
+            elif arg=="--hsaco-dir":
+                self.hsaco_dir=Path(common[i+1])
+        self.hsaco=self.modules()
+        for path in self.hsaco:
+            self.files[path]=self.identity(path)
+        self.pswp=None
+        if self.files or self.hsaco_dir is not None:
+            from kfd_unified_bench import read_pswp, SWAP_COUNTERS, placement
+            self.pswp=read_pswp()
+            if set(self.pswp)!=set(SWAP_COUNTERS) or not placement.zero_swap_used():
+                raise ValueError("campaign swap counters unavailable or swap active")
+
+    def identity(self,path):
+        info=path.stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"campaign artifact is not regular: {path}")
+        return (path.resolve(strict=True),self._stat_identity(info))
+
+    def modules(self):
+        if self.hsaco_dir is None:return ()
+        if not self.hsaco_dir.is_dir():
+            raise ValueError("campaign artifact HSACO directory missing")
+        return tuple(sorted(self.hsaco_dir.glob("*.hsaco")))
+
+    def check(self):
+        if self.modules()!=self.hsaco or any(self.identity(p)!=v for p,v in self.files.items()):
+            raise ValueError("campaign artifact changed; restart with one immutable set")
+        if self.pswp is not None:
+            from kfd_unified_bench import read_pswp, placement
+            if read_pswp()!=self.pswp or not placement.zero_swap_used():
+                raise ValueError("campaign swap changed; restart after restoring zero swap")
+
+
 def vector(base, candidate, compare):
     report = compare(base, candidate)
     if report.get("comparable") is not True:
@@ -67,7 +117,7 @@ def vector(base, candidate, compare):
             v.extend(report["long_case_rates"][name][s]["candidate_over_baseline"] for s in ("prefill","decode"))
         if all(type(x) in (float, int) and math.isfinite(x) and x > 0 for x in v):
             return v
-    except (KeyError, TypeError):
+    except (KeyError, TypeError, OverflowError, ValueError):
         pass
     return None
 
@@ -116,6 +166,12 @@ def run_search(common, output, candidates, rounds, timeout, compare, launch=_run
         p.write_text(json.dumps(summary, indent=2)+"\n")
         p.replace(output/"summary.json")
     save()
+    try:
+        boundary=CampaignBoundary(common)
+    except (OSError,ValueError) as exc:
+        summary["failure"]=str(exc)
+        save()
+        return 1
     for n in range(rounds):
         order = candidates if n % 2 == 0 else list(reversed(candidates))
         for name in order:
@@ -128,10 +184,12 @@ def run_search(common, output, candidates, rounds, timeout, compare, launch=_run
             cmd = common + flags + ref_flags + ["--output",str(path)]
             start = time.monotonic()
             try:
+                boundary.check()
                 code = launch(cmd, timeout)
                 row = dict(round=n+1, split=name, returncode=code, wall_s=time.monotonic()-start,
                            report=path.name if path.is_file() else None)
                 rows.append(row)
+                boundary.check()
                 if code:
                     summary["failure"] = f"arm {name}: exit {code}; stopped before further board time"
                     save()
@@ -140,16 +198,16 @@ def run_search(common, output, candidates, rounds, timeout, compare, launch=_run
                 expected = name if name in ("off","auto") else "cuda"
                 if (report.get("scope") != "short-placement-screen" or report.get("gpu2") != expected
                     or (expected == "cuda" and report.get("ffn_split_nv") != int(name))
-                    or vector(report, report, compare) is None):
+                    or len(vector(report, report, compare) or [])!=len(summary["axes"])):
                     raise ValueError(f"arm {name}: unverified physical placement or missing measurement")
-                if expected == "cuda" and not all(
-                        p.startswith(f"cuda {name}/") for p in report["gpu2_plans"].values()):
+                if expected == "cuda" and (not report.get("gpu2_plans") or not all(
+                        isinstance(p,str) and p.startswith(f"cuda {name}/") for p in report["gpu2_plans"].values())):
                     raise ValueError(f"arm {name}: requested split not observed")
                 trial_reports[n,name] = report
                 if (n,base) in trial_reports:
                     for measured in candidates:
-                        if (n,measured) in trial_reports and vector(
-                                trial_reports[n,base],trial_reports[n,measured],compare) is None:
+                        if (n,measured) in trial_reports and len(vector(
+                                trial_reports[n,base],trial_reports[n,measured],compare) or [])!=len(summary["axes"]):
                             raise ValueError(f"arm {measured}: unmatched workload/quality; stopped search")
             except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
                 summary["failure"] = str(exc) or "interrupted"
@@ -175,7 +233,8 @@ def run_search(common, output, candidates, rounds, timeout, compare, launch=_run
 
 def run_flag_search(common,output,flags,rounds,timeout,compare,compare_self,launch=_run,parent_env=None):
     """Shared *fresh* OFF baseline per round; never reuse timings across campaigns."""
-    from kfd_flag_screen import recorded_trial
+    from kfd_flag_screen import baseline_opportunity
+    from kfd_unified_bench import RUN_SUITES
     output.mkdir(parents=True,exist_ok=False)
     env=dict(os.environ if parent_env is None else parent_env)
     env.update({f:"0" for f in flags})
@@ -195,11 +254,13 @@ def run_flag_search(common,output,flags,rounds,timeout,compare,compare_self,laun
         cmd=common+["--output",str(dest)]
         if ref is not None:cmd+=["--baseline-json",str(ref)]
         t=time.monotonic()
+        boundary.check()
         summary["model_load_attempts"]+=1  # attempted load; preflight may reject earlier
         rc=launch(cmd,timeout,kwargs)
         summary["trials"].append(dict(round=n+1,arm=name,returncode=rc,
                                       wall_s=time.monotonic()-t,report=dest.name if dest.is_file() else None))
         save()
+        boundary.check()
         if not dest.is_file():
             raise ValueError(f"{name}: no observation report")
         doc=json.loads(dest.read_text())
@@ -208,6 +269,7 @@ def run_flag_search(common,output,flags,rounds,timeout,compare,compare_self,laun
         return rc,dest,doc
     save()
     try:
+        boundary=CampaignBoundary(common)
         for n in range(rounds):
             rc,ref,base=run_arm(n,"baseline",env.copy())
             if rc or base.get("active_trial") is not None or not compare_self(base,base).get("comparable"):
@@ -215,8 +277,7 @@ def run_flag_search(common,output,flags,rounds,timeout,compare,compare_self,laun
             order=flags if n%2==0 else list(reversed(flags))
             for name in order:
                 if name in summary["skipped"]:continue
-                receipt=(recorded_trial(base,name).get("observed_processes") or {}).get("batch")
-                if receipt is None:
+                if not baseline_opportunity(base,name,RUN_SUITES):
                     summary["skipped"][name]=f"round {n+1}: no completed eligible OFF opportunities; candidate not loaded"
                     save()
                     continue
@@ -229,6 +290,7 @@ def run_flag_search(common,output,flags,rounds,timeout,compare,compare_self,laun
                     # workload/VRAM/swap/quality failure stops the campaign.
                     gates=cand.get("gates") or {}
                     if (gates.get("flag_adoption_ok") is False
+                            and all(gates.get(k) is True for k in ("timings_ok","vram_ok","swap_ok","needle_ok","hash_parity_ok","artifact_set_stable"))
                             and all(v is not False for k,v in gates.items() if k!="flag_adoption_ok")
                             and cand.get("zero_swap_at_bounds") is True and cand.get("artifact_set_stable") is True):
                         summary["skipped"][name]="candidate not adopted; no measured ratio"

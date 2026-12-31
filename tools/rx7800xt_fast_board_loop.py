@@ -53,7 +53,7 @@ _TOOLS_DIR = Path(__file__).resolve().parent
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
-from artifact_fingerprint import DEFAULT_CACHE, HEAD_BYTES, ArtifactGroup, Fingerprint, fingerprint_group, stat_identity
+from artifact_fingerprint import DEFAULT_CACHE, HEAD_BYTES, ArtifactGroup, Fingerprint, fingerprint_group, stat_identity, open_regular
 import rx7800xt_telemetry_common as tc  # noqa: E402
 
 
@@ -411,6 +411,11 @@ def validate_no_profiler_in_timing(
                         f"Use --profile-stage for a separate non-timed diagnostic pass."
                     )
     if env:
+        from qualification_environment import validate_execution_environment
+        try:
+            validate_execution_environment(env,timed=True)
+        except ValueError as exc:
+            raise ProfilerInTimingError(str(exc)) from exc
         for key, val in env.items():
             val_str = str(val).strip() if val is not None else ""
             if not val_str or val_str.lower() in ("0", "false", "off"):
@@ -1200,7 +1205,7 @@ def run_board_loop(
                 raise PreflightError(f"{arg} may not override the native screening workload")
         try:
             prompt_path = Path(cfg.tokens_file)
-            with prompt_path.open("rb") as prompt_fd:
+            with open_regular(prompt_path) as prompt_fd:
                 prompt_stamp = stat_identity(os.fstat(prompt_fd.fileno()))
                 prompt_data = prompt_fd.read()
                 if (prompt_stamp != stat_identity(os.fstat(prompt_fd.fileno()))

@@ -1,5 +1,6 @@
 """Only identical successful model-free fixture receipts can be reused."""
 import os
+import sys
 import subprocess
 from pathlib import Path
 import tempfile
@@ -25,6 +26,21 @@ class Reuse(unittest.TestCase):
             self.assertNotEqual(a.key,key().key)
             self.assertFalse(a.current())
 
+    def test_loader_search_directory_change_invalidates_proof(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);exe=root/"fixture";exe.write_bytes(b"binary")
+            dep_dir=root/"lib";dep_dir.mkdir();dep=dep_dir/"lib.so";dep.write_bytes(b"driver")
+            search=root/"shadow";search.mkdir()
+            def proof():
+                return c.identity(exe,[str(exe)],{"LD_LIBRARY_PATH":str(search)},root,"hip","gpu","boot",[dep])
+            a=proof()
+            (search/"lib.so").write_bytes(b"shadowed")
+            self.assertFalse(a.current())
+            self.assertNotEqual(a.key,proof().key)
+            b=proof()
+            (dep_dir/"libcuda.so").write_bytes(b"new candidate")
+            self.assertFalse(b.current())
+
     def test_positive_complete_receipt_not_missing_or_failed_or_corrupt(self):
         step={"argv":["/build/native_expert_parity","--synthetic","q4_0/q8_0"]}
         good="synthetic q4_0 /q8_0 blob 123 cpu rel 1e-2 gpu rel 1e-2 cpu-gpu 0 ok\nnative_expert_parity: 0 failures\n"
@@ -39,12 +55,25 @@ class Reuse(unittest.TestCase):
             (cache.root/(key+".json")).write_text("bad json")
             self.assertIsNone(cache.find(key,lambda log:True))
 
+    def test_fifo_and_ambiguous_receipt_json_are_never_reused(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);cache=c.ReceiptStore(root/"receipts");key="a"*64
+            fifo=cache.path(key);os.mkfifo(fifo)
+            code="from tools.synthetic_receipt_cache import ReceiptStore; import sys; assert ReceiptStore(sys.argv[1]).find(sys.argv[2],lambda _:True) is None"
+            subprocess.run([sys.executable,"-c",code,str(cache.root),key],timeout=4,check=True)
+            fifo.unlink()
+            fifo.write_text('{"version":1,"key":"'+key+'","created_utc":"2026-01-01T00:00:00+00:00","stdout":"first","stdout":"forged"}')
+            fifo.chmod(0o600)
+            self.assertIsNone(cache.find(key,lambda _:True))
+            fifo.write_text('{"version":1,"key":"'+key+'","created_utc":"not-a-date","stdout":"forged"}')
+            self.assertIsNone(cache.find(key,lambda _:True))
+
     def test_execution_uses_cached_evidence_without_fabricating_board_time(self):
         step={"argv":[],"env":{}}
         good="synthetic q4_0 /q8_0 blob 123 cpu rel 1e-2 gpu rel 1e-2 cpu-gpu 0 ok\nnative_expert_parity: 0 failures\n"
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)
-            exe=root/"native_expert_parity";exe.write_bytes(b"fixture")
+            exe=root/"native_expert_parity";exe.write_bytes(b"fixture");exe.chmod(0o700)
             dep=root/"driver";dep.write_bytes(b"first")
             step["argv"]=[str(exe),"--synthetic","q4_0/q8_0"]
             with patch("tools.strata_mixed_native_config.gpu_pair",return_value=("AMD","NV","BDF")), \
@@ -71,7 +100,7 @@ class Reuse(unittest.TestCase):
     def test_overlapping_exact_shapes_reuse_cases_and_batch_only_misses(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)
-            exe=root/"native_dense_parity";exe.write_bytes(b"v2")
+            exe=root/"native_dense_parity";exe.write_bytes(b"v2");exe.chmod(0o700)
             dep=root/"driver";dep.write_bytes(b"first")
             fmt="Q4_1"
             def reply(argv, **kwargs):
@@ -122,6 +151,38 @@ class Reuse(unittest.TestCase):
         self.assertIsNone(plan.dense_case_receipts(fmt,log.splitlines()[0]+"\nnative_dense_parity: 1 cases, 0 failures\n"))
         self.assertIsNone(plan.dense_case_receipts(fmt,log+log))
         self.assertIsNone(plan.dense_case_receipts(fmt,log.replace("example ok","example FAIL")))
+
+    def test_between_fixture_swap_does_not_reset_zero_swap_baseline(self):
+        good="synthetic q4_0 /q8_0 blob 123 cpu rel 1e-2 gpu rel 1e-2 cpu-gpu 0 ok\nnative_expert_parity: 0 failures\n"
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);exe=root/"native_expert_parity";exe.write_bytes(b"binary");exe.chmod(0o700)
+            step=dict(argv=[str(exe),"--synthetic","q4_0/q8_0"],env={})
+            data=dict(fixture_commands=[step,step])
+            calls=0
+            def swap():
+                nonlocal calls
+                calls+=1
+                return {"pswpin":0,"pswpout":int(calls>=5)}
+            with patch.object(plan,"verify_fixture_devices",return_value=("AMD",None)), \
+                 patch.object(plan,"validate_backend"),patch("tools.kfd_placement_screen.zero_swap_used",return_value=True), \
+                 patch("tools.kfd_unified_bench.read_pswp",side_effect=swap), \
+                 patch.object(plan.subprocess,"run",return_value=subprocess.CompletedProcess([],0,stdout=good,stderr="")) as run:
+                self.assertEqual(plan.execute_steps(data,root,"hip","AMD",None,60),1)
+                self.assertLessEqual(run.call_count,1)
+                self.assertTrue(all(not r["synthetic_receipt_ok"] for r in data["results"]))
+
+    def test_missing_later_executable_abort_before_first_fixture(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);exe=root/"native_expert_parity";exe.write_bytes(b"binary");exe.chmod(0o700)
+            data=dict(fixture_commands=[dict(argv=[str(exe),"--synthetic","q4_0/q8_0"],env={}),
+                                      dict(argv=[str(root/"native_dense_parity"),"--only=Q4_1"],env={})])
+            with patch.object(plan,"verify_fixture_devices",return_value=("AMD",None)), \
+                 patch.object(plan,"validate_backend"),patch("tools.kfd_placement_screen.zero_swap_used",return_value=True), \
+                 patch("tools.kfd_unified_bench.read_pswp",return_value={"pswpin":0,"pswpout":0}), \
+                 patch.object(plan.subprocess,"run") as run:
+                with self.assertRaises((OSError,ValueError)):
+                    plan.execute_steps(data,root,"hip","AMD",None,60)
+                run.assert_not_called()
 
     def test_unknown_loader_inventory_does_not_reuse(self):
         exe=Path("/build/native_dense_parity")

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <future>
 #include <cstdlib>
 #include <cstring>
 #include <set>
@@ -44,7 +45,8 @@ constexpr size_t MiB = size_t(1) << 20;
 struct FakeOs final : SegmentPoolOs {
     size_t reserved = 0;
     std::atomic<size_t> commits{0}, populates{0}, populated_bytes{0}, releases{0}, released_bytes{0};   // (several threads call the OS in the stress block)
-    bool refuse_commit = false, refuse_populate = false, refuse_reserve = false;
+    bool refuse_commit = false, refuse_populate = false, refuse_reserve = false, refuse_release=false;
+    std::function<void()> before_populate;
     void* mem = nullptr;
     void* reserve(size_t bytes) override {
         if (refuse_reserve) return nullptr;
@@ -54,8 +56,8 @@ struct FakeOs final : SegmentPoolOs {
     }
     void unreserve(void* base, size_t) override { aligned_free(base); }
     bool commit(void*, size_t) override { ++commits; return !refuse_commit; }
-    bool populate(void*, size_t n) override { if (refuse_populate) return false; ++populates; populated_bytes += n; return true; }
-    void release(void* p, size_t n) override { ++releases; released_bytes += n; std::memset(p, 0, n); }
+    bool populate(void*, size_t n) override { if(before_populate)before_populate(); if (refuse_populate) return false; ++populates; populated_bytes += n; return true; }
+    bool release(void* p, size_t n) override { ++releases; if(refuse_release)return false; released_bytes += n; std::memset(p, 0, n);return true; }
 };
 }
 
@@ -142,6 +144,25 @@ int main() {
         for (int i = 1; i < 12; i += 2) spans.insert({held[i].first, held[i].first + held[i].second});
         const uint8_t* end = nullptr;
         for (const auto& s : spans) { check(end == nullptr || s.first >= end, "live ranges do not overlap"); end = s.second; }
+    }
+    {
+        FakeOs os;SegmentPool pool(os,64*MiB);
+        std::promise<void> entered,go;
+        auto ready=go.get_future();
+        os.before_populate=[&]{entered.set_value();ready.wait();};
+        auto work=std::async(std::launch::async,[&]{return pool.populate_step(8*MiB);});
+        entered.get_future().wait();
+        check(pool.resident_bytes()==8*MiB && pool.idle_bytes()==8*MiB,"in-flight population already contributes to RAM admission");
+        check(pool.shrink(8*MiB)==0,"in-flight range cannot be discarded by another thread");
+        go.set_value();check(work.get()==8*MiB && pool.resident_bytes()==8*MiB,"completion does not double count populated bytes");
+        os.refuse_release=true;
+        check(pool.shrink(8*MiB)==0 && pool.resident_bytes()==8*MiB,"failed discard cannot claim released RAM");
+        os.refuse_release=false;
+        check(pool.shrink(8*MiB)==8*MiB && pool.resident_bytes()==0,"confirmed discard releases accounting");
+        os.before_populate={};os.refuse_populate=true;os.refuse_release=true;
+        check(pool.populate_step(4*MiB)==0 && pool.resident_bytes()==4*MiB && pool.populate_failed(),"possibly partially populated range stays charged when discard fails");
+        os.refuse_release=false;
+        check(pool.shrink(4*MiB)==4*MiB && pool.resident_bytes()==0,"later positive discard releases uncertain pages");
     }
     // residency accounting: populate, idle, shrink; idle + live = resident
     {

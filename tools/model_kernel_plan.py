@@ -254,8 +254,8 @@ def _unique_json(pairs):
 
 def read_operator_ledger(path):
     """A bounded immutable JSON report, never access remote payloads."""
-    from tools.artifact_fingerprint import stat_identity
-    with Path(path).open("rb") as f:
+    from tools.artifact_fingerprint import stat_identity,open_regular
+    with open_regular(path) as f:
         first=stat_identity(os.fstat(f.fileno()))
         if first[2]>LEDGER_MAX_BYTES:raise ValueError("operator ledger exceeds bounded size")
         raw=f.read(LEDGER_MAX_BYTES+1)
@@ -627,16 +627,22 @@ def verify_fixture_devices(backend,amd,nv):
 def verify_no_swap():
     from tools.kfd_placement_screen import zero_swap_used
     from tools.kfd_unified_bench import read_pswp,SWAP_COUNTERS
-    if not zero_swap_used() or set(read_pswp())!=set(SWAP_COUNTERS):
+    before=read_pswp()
+    if not zero_swap_used() or set(before)!=set(SWAP_COUNTERS):
         raise ValueError("swap is in use or observations unavailable")
+    return before
 
 
-def execute_steps(plan, build_dir, backend, amd, nv, timeout, reuse_dir=None,verified_devices=None):
+def execute_steps(plan, build_dir, backend, amd, nv, timeout, reuse_dir=None,verified_devices=None,swap_boundary=None):
     from tools.kfd_placement_screen import zero_swap_used
     from tools.kfd_unified_bench import read_pswp,SWAP_COUNTERS
-    from tools.artifact_fingerprint import fingerprint
+    from tools.artifact_fingerprint import fingerprint,DEFAULT_CACHE
     from tools import synthetic_receipt_cache as reuse
-    if not zero_swap_used() or set(read_pswp())!=set(SWAP_COUNTERS):
+    from tools.qualification_environment import validate_execution_environment
+    validate_execution_environment(os.environ)
+    first=read_pswp()
+    if (not zero_swap_used() or set(first)!=set(SWAP_COUNTERS)
+            or (swap_boundary is not None and first!=swap_boundary)):
         raise ValueError("swap is in use or observations unavailable")
     validate_backend(build_dir,backend)
     amd,nv=verify_fixture_devices(backend,amd,nv) if verified_devices is None else verified_devices
@@ -652,29 +658,47 @@ def execute_steps(plan, build_dir, backend, amd, nv, timeout, reuse_dir=None,ver
     # share it. Cache only validated prior synthetic receipts when opted in.
     identity_by_path={}
     dependencies={}
+    loader_proofs={}
+    root=Path(build_dir).resolve()
+    # Validate every selected executable before any fixture GPU work. The
+    # hashes are shared by all cases rather than recomputed per command.
+    for step in plan["fixture_commands"]:
+        exe=Path(step["argv"][0])
+        if (not exe.is_file() or root not in exe.resolve(strict=True).parents
+                or not os.access(exe,os.X_OK)):
+            raise ValueError(f"selected fixture executable missing, non-executable or outside build: {exe}")
+        if exe not in identity_by_path:
+            identity_by_path[exe]=fingerprint(exe,cache_path=None if reuse_dir is None else DEFAULT_CACHE)
+    def all_current():
+        return (zero_swap_used() and read_pswp()==first and
+                all(fp.still_current(path) for path,fp in identity_by_path.items())
+                and all(p.loader_current() for p in loader_proofs.values()))
+    def boundary_failure():
+        plan["fixture_boundary_changed"]=True
+        for row in plan["results"]:
+            row.update(synthetic_receipt_ok=False,current_board_execution_complete=False,
+                       reason="artifact_or_swap_changed_across_fixtures")
+        return 1
     store=reuse.ReceiptStore(reuse_dir) if reuse_dir is not None else None
     boot=reuse.boot_identity(backend) if store is not None else None
     for step in plan["fixture_commands"]:
         start=time.monotonic()
         exe=Path(step["argv"][0])
-        ident=identity_by_path.get(exe)
-        if ident is None:
-            ident=fingerprint(exe) if store is not None else fingerprint(exe,cache_path=None)
-            identity_by_path[exe]=ident
-        elif not ident.still_current(exe):
-            raise ValueError("fixture executable changed between selected cases")
-        before=read_pswp()
-        if not zero_swap_used() or set(before)!=set(SWAP_COUNTERS):
-            raise ValueError("swap is in use or observations unavailable")
+        ident=identity_by_path[exe]
+        if not all_current():return boundary_failure()
+        before=first
         run_env={**env,**step["env"]}
+        validate_execution_environment(run_env)
         proof=None
         if boot:
-            if exe not in dependencies:
-                dependencies[exe]=reuse.linked_dependencies(exe,run_env,backend)
-            deps=dependencies[exe]
+            loader_key=(exe,tuple(sorted((k,v) for k,v in run_env.items() if k.startswith("LD_"))))
+            if loader_key not in dependencies:
+                dependencies[loader_key]=reuse.linked_dependencies(exe,run_env,backend)
+            deps=dependencies[loader_key]
             if deps is not None:
                 proof=reuse.identity(exe,step["argv"],run_env,build_dir,backend,plan["gpu_uuid"],
                                      boot,deps,known=identity_by_path)
+                loader_proofs.setdefault(loader_key,proof)
         cases=exact_step_cases(step) if proof is not None and proof.current() else []
         case_proofs={}
         if cases:
@@ -719,16 +743,15 @@ def execute_steps(plan, build_dir, backend, amd, nv, timeout, reuse_dir=None,ver
                                             prior_receipt_utc=cached["created_utc"],receipt_key=proof.key,
                                             reuse_check_s=time.monotonic()-start))
                 continue
-        if ((proof is not None and not proof.current()) or not ident.still_current(exe)
-                or read_pswp()!=before or not zero_swap_used()):
-            raise ValueError("synthetic fixture inputs changed before launch")
+        if ((proof is not None and not proof.current()) or not all_current()):
+            return boundary_failure()
         try:
             run_start=time.monotonic()
             proc=subprocess.run(step["argv"],env=run_env,capture_output=True,text=True,
                                 cwd=build_dir,timeout=timeout,check=False)
             run_wall=time.monotonic()-run_start
-            passed=(proc.returncode==0 and receipt_ok(step,proc.stdout) and ident.still_current(exe)
-                    and (proof is None or proof.current()) and read_pswp()==before and zero_swap_used())
+            inputs_ok=all_current() and (proof is None or proof.current())
+            passed=proc.returncode==0 and receipt_ok(step,proc.stdout) and inputs_ok
             if passed and proof is not None:
                 store.save(proof.key,proc.stdout)
                 if cases and dense_case_receipts(fmt,proc.stdout)==set(cases):
@@ -742,24 +765,31 @@ def execute_steps(plan, build_dir, backend, amd, nv, timeout, reuse_dir=None,ver
         except subprocess.TimeoutExpired:
             plan["results"].append(dict(argv=step["argv"],synthetic_receipt_ok=False,reason="timeout"))
             return 1
+        if not inputs_ok:return boundary_failure()
         if not passed: return 1
-    return 0
+    return 0 if all_current() else boundary_failure()
 
 
-def run_backend_plan(plan,build_dir,backend,args,devices):
+def prepare_backend_plan(plan,build_dir,backend,args):
     catalog=local_catalog(build_dir)
     if args.build_selected:
         if not selected_unbuilt_targets(plan,catalog):
             bind_steps(plan,catalog,build_dir)
             plan.update(status="NO_POSITIVE_CONFIGURED_FIXTURE",results=[],current_board_execution_complete=False)
-            return 1
+            return False
         catalog=build_selected(plan,build_dir,backend,catalog,args.jobs)
     bind_steps(plan,catalog,build_dir)
     if not plan["fixture_commands"]:
         plan.update(status="NO_POSITIVE_CONFIGURED_FIXTURE",results=[],current_board_execution_complete=False)
+        return False
+    return True
+
+
+def run_backend_plan(plan,build_dir,backend,args,devices):
+    if "fixture_commands" not in plan and not prepare_backend_plan(plan,build_dir,backend,args):
         return 1
     rc=execute_steps(plan,build_dir,backend,args.amd_uuid,args.nvidia_uuid,args.timeout,
-                     args.reuse_receipts,verified_devices=devices)
+                     args.reuse_receipts,verified_devices=devices,swap_boundary=getattr(args,"fixture_swap_boundary",None))
     reused=sum(r.get("executed_this_run") is False for r in plan["results"])
     plan["reused_receipts"]=reused
     plan["current_board_execution_complete"]=rc==0 and reused==0
@@ -802,6 +832,9 @@ def main(argv=None):
         p.error("native CUDA fixture options require --backend native-cuda")
     if not 0<=a.exact_dense_limit<=DENSE_SHAPE_MAX_CASES:p.error("--exact-dense-limit must be 0..8")
     try:
+        if a.execute:
+            from tools.qualification_environment import validate_execution_environment
+            validate_execution_environment(os.environ)
         plan=inventory_operator_ledgers(a.operator_ledger) if a.operator_ledger else (inventory_many([a.model,*a.related_model]) if a.related_model else inventory(a.model))
         plan["exact_dense_limit"]=a.exact_dense_limit
         rc=0
@@ -858,19 +891,51 @@ def main(argv=None):
                 builds=[(a.backend,a.build_dir.resolve())]
             # Preflight before compiling; validate both selected build roots
             # first, then keep benchmark execution serial across devices.
-            verify_no_swap()
+            a.fixture_swap_boundary=verify_no_swap()
             devices=verify_fixture_devices(a.backend,a.amd_uuid,a.nvidia_uuid)
             for backend,build_dir in builds:validate_backend(build_dir,backend)
             if a.backend=="both":
+                from tools.artifact_fingerprint import stat_identity
                 plan["backend_results"]={}
+                ready=[];assets={}
+                # Both configured fixture target sets are resolved/built
+                # before any GPU execution. A missing late backend must not
+                # waste the first backend's board time.
                 for backend,build_dir in builds:
                     local={k:plan[k] for k in ("dense","experts","unclassified","exact_dense_limit")}
                     plan["backend_results"][backend]=local
+                    if not prepare_backend_plan(local,build_dir,backend,a):
+                        rc=1
+                    else:
+                        ready.append((backend,build_dir,local))
+                for _,build_dir,local in ready:
+                    for step in local.get("fixture_commands",[]):
+                        path=Path(step["argv"][0])
+                        resolved=path.resolve(strict=True)
+                        if not path.is_file() or build_dir not in resolved.parents or not os.access(path,os.X_OK):
+                            raise ValueError(f"selected fixture executable missing or outside build: {path}")
+                        assets[path]=(resolved,stat_identity(path.stat()))
+                def stable():
+                    try:
+                        return (verify_no_swap()==a.fixture_swap_boundary and
+                                all(p.resolve(strict=True)==r and stat_identity(p.stat())==st
+                                    for p,(r,st) in assets.items()))
+                    except (OSError,ValueError):return False
+                changed=False
+                for backend,build_dir,local in ready:
+                    if not stable():
+                        changed=True;rc=1;break
                     result=run_backend_plan(local,build_dir,backend,a,devices)
                     rc=max(rc,result)
-                    if result and local.get("status")!="NO_POSITIVE_CONFIGURED_FIXTURE":
-                        break
-                plan["current_board_execution_complete"]=len(plan["backend_results"])==2 and all(
+                    if not stable():
+                        changed=True;rc=1;break
+                    if result:break
+                if changed:
+                    for local in plan["backend_results"].values():
+                        local.update(status="FIXTURE_BOUNDARY_CHANGED",current_board_execution_complete=False)
+                        for row in local.get("results",[]):
+                            row.update(synthetic_receipt_ok=False,current_board_execution_complete=False)
+                plan["current_board_execution_complete"]=not rc and all(
                     v.get("current_board_execution_complete") is True for v in plan["backend_results"].values())
                 plan["status"]="SELECTED_BACKEND_FIXTURES_SCREENED" if not rc else "INCOMPLETE_BACKEND_SCREEN"
             else:

@@ -151,10 +151,13 @@ class VisionCacheLifetime(unittest.TestCase):
             svc.fifo = TrackedLock()
             paused, resume, b_done = threading.Event(), threading.Event(), threading.Event()
             results, errors = {}, []
-            original = server.write_temporary if before_copy else svc.tok.encode
+            original = server.write_temporary if before_copy else Path.stat
+            cached_path = next(iter(v.cache.values()))[0]
 
             def gated(*args, **kwargs):
-                at_gap = before_copy or args[0] == server.IMAGE_PAD and kwargs.get("parse_special") is False
+                # The pad encoding is now cached. Gate the real file stat
+                # rather than relying on an unrelated tokenizer call.
+                at_gap = before_copy or args[0] == cached_path
                 if threading.current_thread().name == "image-A" and at_gap:
                     paused.set()
                     if not resume.wait(3):
@@ -177,8 +180,8 @@ class VisionCacheLifetime(unittest.TestCase):
                     if name == "B":
                         b_done.set()
 
-            target, attribute = (server, "write_temporary") if before_copy else (svc.tok, "encode")
-            with mock.patch.object(target, attribute, side_effect=gated):
+            target, attribute = (server, "write_temporary") if before_copy else (Path, "stat")
+            with mock.patch.object(target, attribute, autospec=not before_copy, side_effect=gated):
                 a = threading.Thread(target=request, args=("A", 0), name="image-A", daemon=True)
                 b = threading.Thread(target=request, args=("B", 64), name="image-B", daemon=True)
                 a.start()

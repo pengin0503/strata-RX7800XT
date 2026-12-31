@@ -424,13 +424,14 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
     uint8_t frame[STRATA_PAGE_SIZE];
 #if !defined(_WIN32)
     // Strictly read-only NVMe open (0 B SSD writes, FD_CLOEXEC).
-    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (path.empty() || path.find('\0') != std::string::npos) return fail("Invalid .strata path");
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return fail("Failed to open .strata file: " + path);
 #if defined(POSIX_FADV_SEQUENTIAL)
     (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 #endif
     struct stat st {};
-    if (::fstat(fd, &st) != 0 || st.st_size < 0) {
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
         ::close(fd);
         return fail("Failed to stat .strata file: " + path);
     }
@@ -479,7 +480,21 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
         }
         // 16 KiB-layout Section 0 may have a trailing skippable alignment frame; decode only the first frame.
         size_t first_frame = ZSTD_findFrameCompressedSize(s0.data(), s0.size());
-        if (ZSTD_isError(first_frame) || first_frame == 0 || first_frame > s0.size()) first_frame = s0.size();
+        if (ZSTD_isError(first_frame) || first_frame == 0 || first_frame > s0.size())
+            return fail("Section 0 manifest has an invalid ZSTD frame");
+        // Alignment permits only skippable frames after the manifest. Not
+        // a second manifest frame or arbitrary bytes with a valid prefix.
+        size_t tail = first_frame;
+        while (tail < s0.size()) {
+            if (s0.size() - tail < 8) return fail("Section 0 manifest has truncated alignment");
+            const uint32_t magic = uint32_t(s0[tail]) | (uint32_t(s0[tail+1])<<8) |
+                                   (uint32_t(s0[tail+2])<<16) | (uint32_t(s0[tail+3])<<24);
+            if ((magic & 0xfffffff0U) != 0x184d2a50U) return fail("Section 0 manifest has unexpected trailing data");
+            const size_t len = ZSTD_findFrameCompressedSize(s0.data()+tail,s0.size()-tail);
+            if (ZSTD_isError(len) || !len || len > s0.size()-tail)
+                return fail("Section 0 manifest has invalid alignment frame");
+            tail += len;
+        }
         s0.resize(first_frame);
         const unsigned long long rsize = ZSTD_getFrameContentSize(s0.data(), s0.size());
         if (rsize == ZSTD_CONTENTSIZE_ERROR) return fail("Section 0 manifest is not valid ZSTD");
@@ -493,6 +508,10 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
             // Streaming decompress fallback (RAII dctx; pre-reserve output to minimize realloc churn).
             std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> dctx(ZSTD_createDCtx(), &ZSTD_freeDCtx);
             if (!dctx) return fail("ZSTD_createDCtx failed");
+            // An unknown-size frame must not declare a decompression
+            // window larger than the manifest safety budget.
+            if (ZSTD_isError(ZSTD_DCtx_setParameter(dctx.get(), ZSTD_d_windowLogMax, 26)))
+                return fail("ZSTD manifest window limit could not be set");
             const size_t est = s0.size() <= (kMaxManifestBytes / 4u) ? (s0.size() * 4u) : static_cast<size_t>(kMaxManifestBytes);
             manifest_json_.reserve(std::max<size_t>(est, 4096u));
             ZSTD_inBuffer in_b{s0.data(), s0.size(), 0};
@@ -659,7 +678,11 @@ bool StrataFileReader::read_section(uint32_t section_id, std::vector<uint8_t>& o
     advise_hugepage_buffer(out.data(), needed);
 #endif
     out.resize(needed);
-    return read_at(sec.file_offset, out.data(), out.size(), err);
+    if (!read_at(sec.file_offset, out.data(), out.size(), err)) {
+        out.clear();
+        return false;
+    }
+    return true;
 }
 
 bool StrataFileReader::read_expert_body(size_t dir_index, std::vector<uint8_t>& out, std::string& err) const {
@@ -702,7 +725,11 @@ bool StrataFileReader::read_expert_body(size_t dir_index, std::vector<uint8_t>& 
     advise_hugepage_buffer(out.data(), needed);
 #endif
     out.resize(needed);
-    return read_at(abs_off, out.data(), e.body_bytes, err);
+    if (!read_at(abs_off, out.data(), e.body_bytes, err)) {
+        out.clear();
+        return false;
+    }
+    return true;
 }
 
 }  // namespace strata::artifact

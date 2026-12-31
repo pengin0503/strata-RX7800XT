@@ -22,6 +22,21 @@ def stat_identity(st: os.stat_result) -> tuple[int, ...]:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
+def open_regular(path):
+    """Do not block or consume a FIFO/device even if a path is retargeted."""
+    path=Path(path)
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise OSError(f"not a regular artifact: {path}")
+    fd=os.open(path,os.O_RDONLY|getattr(os,"O_NONBLOCK",0)|getattr(os,"O_CLOEXEC",0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"not a regular artifact: {path}")
+        return os.fdopen(fd,"rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 @dataclass(frozen=True)
 class Fingerprint:
     sha256: str
@@ -51,11 +66,20 @@ def _hash_stream(fd):
 def _connection(path: Path):
     if path == DEFAULT_CACHE:
         path.parent.mkdir(mode=0o700, exist_ok=True)
-        st = path.parent.lstat()
-        # Neither read nor write an existing shared cache controlled by another user.
-        if (not stat.S_ISDIR(st.st_mode) or st.st_mode & 0o077
-                or (hasattr(os, "getuid") and st.st_uid != os.getuid())):
-            raise OSError("untrusted artifact cache directory")
+    owner=getattr(os,"getuid",lambda:None)()
+    st=path.parent.lstat()
+    # A digest cache is trusted input, unlike a mere performance hint.
+    # Both default and custom paths must be private; reject links/sidecars
+    # that could point into a DB writable from elsewhere.
+    if (not stat.S_ISDIR(st.st_mode) or st.st_mode&0o077 or
+            (owner is not None and st.st_uid!=owner)):
+        raise OSError("untrusted artifact cache directory")
+    for candidate in (path,Path(str(path)+"-journal"),Path(str(path)+"-wal"),Path(str(path)+"-shm")):
+        try:info=candidate.lstat()
+        except FileNotFoundError:continue
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or
+                (owner is not None and info.st_uid!=owner)):
+            raise OSError("untrusted artifact cache file")
     return sqlite3.connect(str(path), timeout=0.15)
 
 
@@ -68,7 +92,7 @@ def fingerprint(path: Path, *, cache_path: Path | None = DEFAULT_CACHE) -> Finge
     cache_path=None. Returning a digest does not prove a GPU run or graph match.
     """
     path = Path(path)
-    with path.open("rb") as fd:
+    with open_regular(path) as fd:
         first = os.fstat(fd.fileno())
         if not stat.S_ISREG(first.st_mode):
             raise OSError(f"not a regular artifact: {path}")

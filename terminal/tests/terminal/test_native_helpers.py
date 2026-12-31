@@ -70,6 +70,64 @@ class Contract(unittest.TestCase):
             self.assertEqual(gguf_preflight.inspect_metadata(self.model), self.python_answer())
         self.assertEqual(self.ran_count(), 0)
 
+    def test_relative_helper_directory_never_executes_from_path(self):
+        elsewhere = self.dir / "bin"
+        elsewhere.mkdir()
+        self.helper("print('wrong helper')\n", where=elsewhere)
+        correct = self.helper(self.answer({**self.python_answer(), "architecture": "right"}))
+        before = Path.cwd()
+        try:
+            os.chdir(self.helpers)
+            with mock.patch.dict(os.environ, {native_helpers.DIR_ENV: ".", "PATH": str(elsewhere)}):
+                self.assertEqual(gguf_preflight.inspect_metadata(self.model)["architecture"], "right")
+        finally:
+            os.chdir(before)
+        self.assertEqual(self.ran_count(), 1)
+        self.assertTrue(correct.is_file())
+
+    def test_cache_resolution_cannot_switch_relative_helper_between_checks(self):
+        elsewhere = self.dir / "other"
+        elsewhere.mkdir()
+        want = self.python_answer()
+        self.helper(self.answer({**want, "architecture": "first"}))
+        self.helper(self.answer({**want, "architecture": "wrong"}), where=elsewhere)
+        before = Path.cwd()
+        original = native_helpers.program
+        calls = 0
+        def switch_after_lookup(*args, **kwargs):
+            nonlocal calls
+            result = original(*args, **kwargs)
+            calls += 1
+            if calls == 1:
+                os.chdir(elsewhere)
+            return result
+        try:
+            os.chdir(self.helpers)
+            with mock.patch.dict(os.environ, {native_helpers.DIR_ENV: "."}), mock.patch.object(native_helpers, "program", side_effect=switch_after_lookup):
+                self.assertEqual(gguf_preflight.inspect_metadata(self.model)["architecture"], "first")
+        finally:
+            os.chdir(before)
+
+    def test_explicit_environment_is_the_one_given_to_helper(self):
+        want = {**self.python_answer(), "architecture": "child-env"}
+        self.helper("import os\nassert os.environ['STRATA_TEST_HELPER_ENV'] == 'snapshot'\n" + self.answer(want))
+        snapshot = {**os.environ, "STRATA_TEST_HELPER_ENV": "snapshot"}
+        with mock.patch.dict(os.environ, {"STRATA_TEST_HELPER_ENV": "different"}):
+            self.assertEqual(native_helpers.call("gguf-preflight", "inspect", [str(self.model)],
+                                                 validate=lambda _: True, environ=snapshot), want)
+
+    def test_crash_after_error_envelope_is_not_a_trusted_rejection(self):
+        self.fallback("import os, signal\nprint(json.dumps({'protocol': 1, 'ok': False, 'error': {'code': 5, 'message': 'bad'}}), flush=True)\nos.kill(os.getpid(), signal.SIGKILL)\n")
+    def test_unrelated_exit_status_after_rejection_falls_back(self):
+        self.fallback("print(json.dumps({'protocol': 1, 'ok': False, 'error': {'code': 5, 'message': 'bad'}}), flush=True)\nraise SystemExit(70)\n")
+
+    def test_schema_validator_failure_falls_back(self):
+        self.helper(self.answer(self.python_answer()))
+        def invalid(_):
+            raise ValueError("bad numeric field")
+        with self.assertRaises(native_helpers.Unavailable):
+            native_helpers.call("gguf-preflight", "inspect", [str(self.model)], validate=invalid)
+
     # ---- a valid answer is used, with the protocol arguments
     def test_a_valid_answer_is_used(self):
         want = self.python_answer()
@@ -171,6 +229,20 @@ class StrictJson(unittest.TestCase):
 
     def test_a_large_integer_is_exact(self):
         self.assertEqual(native_helpers.parse('{"n": 9007199254740993}')["n"], 9007199254740993)
+
+    def test_finite_number_guard_does_not_raise_on_unrepresentable_ints(self):
+        from strata_control.json_helpers import is_finite_number
+        for value in (10**400, -(10**400), True, float("inf"), float("nan")):
+            self.assertFalse(is_finite_number(value))
+        self.assertTrue(is_finite_number(10**100))
+
+    def test_float_overflow_never_becomes_an_infinite_json_value(self):
+        from strata_control.json_helpers import strict_json_loads
+        for raw in ('{"a":1e999}', '{"a":[-1e999]}', '{"a":1e999,"a":0}'):
+            for parse in (native_helpers.parse, strict_json_loads):
+                with self.subTest(raw=raw, parser=parse.__name__), self.assertRaises(ValueError):
+                    parse(raw)
+        self.assertEqual(strict_json_loads('{"a":1.25}'), {"a": 1.25})
 
     def test_only_one_object(self):
         for bad in ('[1]', '{"a": 1} {"b": 2}', '{"a": Infinity}', '{"a": 1, "a": 2}'):

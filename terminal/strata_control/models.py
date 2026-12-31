@@ -1306,6 +1306,10 @@ def plan_import(raw_path: str) -> dict:
             observed_payload += int(inspected.get("payload_bytes_required") or 0)
     if not issues and declared_total is not None and observed_tensor_count!=declared_total:
         issues.append("GGUF model set does not match its declared tensor count")
+    if not issues and metadata is not None and observed_tensor_count==0:
+        # A metadata-only shard is valid within a tensor-bearing split set,
+        # never as the complete model (including for external execution).
+        issues.append("GGUF model set contains no tensors")
     q36_candidate = None
     inkling_candidate = None
     total_bytes = sum(item["bytes"] for item in files)

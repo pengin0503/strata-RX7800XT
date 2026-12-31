@@ -3,6 +3,7 @@
  * actual layer and device receipts before registering a strict GPU launch.
  * See ggml-org/llama.cpp docs/multi-gpu.md and src/llama-model.cpp.
  */
+import {createHash} from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { statSync, realpathSync } from 'node:fs';
@@ -155,7 +156,10 @@ export function planTargetGpu({devices,help,model,mode='auto',replacing=false,ct
   const kvTotal=kv?.reduce((a,b)=>a+b,0);
   const estimated=Number.isSafeInteger(kvTotal)&&Number.isSafeInteger(model.bytes+kvTotal)?model.bytes+kvTotal:null;
   const largeUnknownContext=estimated===null&&ctx>32768;
-  const dual=mode==='cuda'||(mode==='auto'&&nvidia&&(largeUnknownContext||(estimated??model.bytes)>budget(amd)*MIB));
+  const splitSupported=hasOption(help,'--tensor-split');
+  if(mode==='cuda'&&!splitSupported)throw new Error('Installed llama-server lacks --tensor-split for explicit CUDA placement.');
+  if(budget(amd)<=0||(mode==='cuda'&&budget(nvidia)<=0))throw new Error('Insufficient free GPU VRAM for required scratch reserve.');
+  const dual=mode==='cuda'||(mode==='auto'&&nvidia&&splitSupported&&budget(nvidia)>0&&(largeUnknownContext||(estimated??model.bytes)>budget(amd)*MIB));
   let selected=dual?[amd,nvidia]:[amd], free=null, partition=null;
   if(dual&&hasOption(help,'--tensor-split')) {
     free=selected.map(budget);
@@ -181,7 +185,7 @@ export function planTargetGpu({devices,help,model,mode='auto',replacing=false,ct
   if(hasOption(help,'--fit'))args.push('--fit','off');
   if(hasOption(help,'--lazy-mode'))args.push('--lazy-mode','off');
   if(hasOption(help,'--no-mmproj-auto'))args.push('--no-mmproj-auto');
-  const available=nvidia&&hasOption(help,'--tensor-split')?[amd,nvidia]:[amd];
+  const available=nvidia&&splitSupported&&budget(nvidia)>0?[amd,nvidia]:[amd];
   const capacityEstimate=estimateContextEnvelope(model,kvPerToken,available.map(d=>budget(d)*MIB),available.map(d=>d.id),ctx);
   return {args,devices:selected.map(d=>d.id),mode:dual?'layer':'none',partition,capacityEstimate,requestedLayers:validLayers?layers+1:null};
 }
@@ -193,7 +197,7 @@ export function llamaBinaryIdentity(bin) {
 
 export async function discoverLlamaTarget(bin,env,signal) {
   const real=realpathSync(bin), s=statSync(real,{bigint:true});
-  const identity=[real,s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs,env.PATH,env.LD_LIBRARY_PATH].join('|');
+  const identity=JSON.stringify([real,String(s.dev),String(s.ino),String(s.size),String(s.mtimeNs),String(s.ctimeNs),createHash('sha256').update(JSON.stringify(Object.entries(env).sort(([a],[b])=>a.localeCompare(b)))).digest('hex')]);
   const probe=async flag=>{
     const r=await run(real,[flag],{env,signal,timeout:6000,maxBuffer:512*1024});
     return r.stdout+'\n'+r.stderr;
@@ -213,18 +217,18 @@ export async function discoverLlamaTarget(bin,env,signal) {
 }
 
 export function createOffloadReceipt(devices) {
-  let pending='',layers=null,conflict=false; const observed=new Set();
+  let pending='',layers=null,conflict=!devices.length||new Set(devices).size!==devices.length; const observed=new Set(), targets=new Set(devices);
   const scan=line=>{
     const m=line.match(/\boffloaded (\d+)\/(\d+) layers to GPU\b/);
     if(m){const offloaded=Number(m[1]),total=Number(m[2]);if(layers&&(offloaded!==layers.offloaded||total!==layers.total))conflict=true;layers={offloaded,total};}
     const buf=line.match(/\b([A-Za-z][A-Za-z0-9_-]{0,47})\s+model buffer size\s*=\s*(\d+(?:\.\d+)?) MiB\b/);
     if(buf&&Number(buf[2])>0){
-      if(devices.includes(buf[1]))observed.add(buf[1]);
+      if(targets.has(buf[1]))observed.add(buf[1]);
       else if(/^(?:CUDA|ROCm|HIP|Vulkan)\d+$/i.test(buf[1]))conflict=true;
     }
   };
   return {
     push(chunk){const lines=(pending+String(chunk)).split(/\r?\n/);pending=lines.pop().slice(-4096);for(const line of lines)scan(line);},
-    result(){scan(pending);return !conflict&&layers&&Number.isSafeInteger(layers.total)&&layers.total>0&&layers.offloaded===layers.total&&devices.every(d=>observed.has(d))?{...layers,devices:[...devices],evidence:'server-load-log'}:null;},
+    result(){return !conflict&&layers&&Number.isSafeInteger(layers.total)&&layers.total>0&&layers.offloaded===layers.total&&devices.every(d=>observed.has(d))?{...layers,devices:[...devices],evidence:'server-load-log'}:null;},
   };
 }

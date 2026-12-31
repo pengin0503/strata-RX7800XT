@@ -45,8 +45,8 @@ class Base(unittest.TestCase):
 
     def model_files(self, folder: Path) -> Path:
         folder.mkdir(parents=True, exist_ok=True)
-        for n in IQ3XXS:
-            (folder / n).write_bytes(gguf_bytes(["IQ3_XXS"]))
+        for i,n in enumerate(IQ3XXS):
+            (folder / n).write_bytes(gguf_bytes(["IQ3_XXS"], layer_offset=i))
         return folder
 
     def layer_in(self, data: Path) -> Path:

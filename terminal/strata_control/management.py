@@ -589,7 +589,7 @@ def _reject_constant(_: str) -> None:
     raise ProfileError("management request has a nonfinite number")
 
 
-from .json_helpers import sanitize_json_value as _sanitize_json
+from .json_helpers import finite_json_float, sanitize_json_value as _sanitize_json
 
 
 def main() -> int:
@@ -598,8 +598,11 @@ def main() -> int:
         payload = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
         if not payload or len(payload) > MAX_REQUEST_BYTES:
             raise ProfileError("management request must be 1..65536 bytes")
-        request = json.loads(payload.decode("utf-8"), object_pairs_hook=_unique_pairs,
-                             parse_constant=_reject_constant)
+        try:
+            request = json.loads(payload.decode("utf-8"), object_pairs_hook=_unique_pairs,
+                                 parse_constant=_reject_constant, parse_float=finite_json_float)
+        except RecursionError:
+            raise ProfileError("management request exceeds the JSON nesting limit") from None
         with contextlib.redirect_stdout(sys.stderr):
             response = dispatch(request)
         raw_code = response.get("exit_code")

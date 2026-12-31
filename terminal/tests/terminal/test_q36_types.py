@@ -153,7 +153,7 @@ class Importer(unittest.TestCase):
 
     def test_qwen4exp_is_unchanged(self):
         (self.dir / "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf").write_bytes(gguf_bytes(["IQ3_S"]))
-        (self.dir / "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf").write_bytes(gguf_bytes(["IQ3_S"]))
+        (self.dir / "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf").write_bytes(gguf_bytes(["IQ3_S"], layer_offset=1))
         plan = models.plan_import(str(self.dir))
         self.assertNotEqual((plan["candidate_selection"] or {}).get("family"), "qwen36")
 

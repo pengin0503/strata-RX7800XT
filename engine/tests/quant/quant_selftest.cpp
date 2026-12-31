@@ -1,5 +1,6 @@
 // tests/quant/quant_selftest.cpp - the layer without ggml: type table, probe, and every kernel against the reference (selfcheck.hpp).
 #include <cstdio>
+#include <limits>
 #include <cstring>
 
 #include "strata/quant/act.hpp"
@@ -23,6 +24,21 @@ static int g_fail = 0;
 
 int main() {
     const sq::Caps& c = sq::caps();
+    // A finite large scale saturates at FP16 max; quant code conversion
+    // must saturate before integer casts, not turn +FLT_MAX into -128.
+    {
+        float x[32]{};
+        x[0] = x[16] = std::numeric_limits<float>::max();
+        x[1] = x[17] = -x[0];
+        alignas(16) unsigned char q[36]{};
+        sq::quantize_q8_0_ref(x,q,32);
+        CHECK(static_cast<int8_t>(q[2]) == 127 && static_cast<int8_t>(q[3]) == -127, "Q8_0 extreme finite saturation");
+        sq::quantize_q8_1_ref(x,q,32);
+        CHECK(static_cast<int8_t>(q[4]) == 127 && static_cast<int8_t>(q[5]) == -127, "Q8_1 extreme finite saturation");
+        sq::quantize_q4_0_ref(x,q,32);
+        CHECK(q[2] == 0 && q[3] == 255, "Q4_0 extreme finite saturation");
+    }
+
     std::printf("quant_selftest: best isa %s, default contract %s (avx=%d avx2=%d avx512=%d vnni=%d neon=%d)\n", sq::isa_name(sq::best_isa()),
                 sq::arith_name(sq::default_arith()), c.avx, c.avx2, c.avx512, c.avx512_vnni, c.neon);
 

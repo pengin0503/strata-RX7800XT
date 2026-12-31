@@ -157,9 +157,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
             bool armed = true;
             ~LiveJoinGuard() { if (armed) conversation_checkpoint_join(dst); }
         } live_guard{dst};
-        captured.live_pending = std::shared_ptr<void>(&kPendingSentinel, [dst](void*) {
-            conversation_checkpoint_join(dst);
-        });
+        captured.live_pending=std::make_shared<LiveSnapshotCompletion>(dst,&conversation_checkpoint_join);
         live_guard.armed = false;
     }
     if (!live_saved) return false;

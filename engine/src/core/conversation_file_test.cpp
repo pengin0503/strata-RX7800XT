@@ -177,6 +177,18 @@ int main() {
         error.clear();
     }
 
+    {
+        SavedConversation pending=original;
+        pending.live.gdn[0]=0;
+        pending.live.gdn_completion=[](const void* p){*const_cast<uint8_t*>(static_cast<const uint8_t*>(p))=77;};
+        pending.checkpoints.front().gdn[0]=0;
+        pending.checkpoints.front().gdn_completion=[](const void* p){*const_cast<uint8_t*>(static_cast<const uint8_t*>(p))=81;};
+        const auto p=dir/"pending.bin";
+        size_t n=0;SavedConversation loaded;
+        check(session_file_write(p.string(),pending,id,n,error) && session_file_read(p.string(),id,loaded,n,error) &&
+              loaded.live.gdn[0]==77 && loaded.checkpoints.front().gdn[0]==81,"session writer waits for all staged checkpoint bytes before publication");
+    }
+
     // golden: format v1 is frozen. The fixed sample must give these exact bytes (little-endian header fields at
     // fixed offsets, and a fixed hash of the whole file); a format change must bump the version and this test.
     {

@@ -8,6 +8,7 @@
 #include "strata/quant/act.hpp"
 
 #include <cassert>
+#include <algorithm>
 #include <limits>
 
 #if defined(__AVX512F__) || defined(__F16C__) || \
@@ -107,8 +108,16 @@ void q8_0_ref(const float* STRATA_RESTRICT x, block_q8_0* STRATA_RESTRICT y, int
         const float id = (d > 0.0f && std::isfinite(1.0f / d)) ? 1.0f / d : 0.0f;
         y[i].d = act_fp32_to_fp16(d);
         const __m512 vid = _mm512_set1_ps(id);
-        const __m512i q0 = avx512_roundf_epi32(_mm512_mul_ps(v0, vid));
-        const __m512i q1 = avx512_roundf_epi32(_mm512_mul_ps(v1, vid));
+        __m512 scaled0 = _mm512_mul_ps(v0,vid), scaled1 = _mm512_mul_ps(v1,vid);
+        // When the half scale clips, clamp before the integer conversion.
+        // The ordinary rows retain the original SIMD rounding sequence.
+        if (amax > kFp16Max * 127.0f) [[unlikely]] {
+            const auto clamp = [](__m512 v) { return _mm512_max_ps(_mm512_set1_ps(-127.0f),
+                                                     _mm512_min_ps(_mm512_set1_ps(127.0f),v)); };
+            scaled0 = clamp(scaled0); scaled1 = clamp(scaled1);
+        }
+        const __m512i q0 = avx512_roundf_epi32(scaled0);
+        const __m512i q1 = avx512_roundf_epi32(scaled1);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(y[i].qs), _mm512_cvtsepi32_epi8(q0));
         _mm_storeu_si128(reinterpret_cast<__m128i*>(y[i].qs + 16), _mm512_cvtsepi32_epi8(q1));
 #else
@@ -168,8 +177,14 @@ void q8_1_ref(const float* STRATA_RESTRICT x, block_q8_1* STRATA_RESTRICT y, int
         const float id = (d > 0.0f && std::isfinite(1.0f / d)) ? 1.0f / d : 0.0f;
         y[i].d = act_fp32_to_fp16(d);
         const __m512 vid = _mm512_set1_ps(id);
-        const __m128i qb0 = _mm512_cvtsepi32_epi8(avx512_roundf_epi32(_mm512_mul_ps(v0, vid)));
-        const __m128i qb1 = _mm512_cvtsepi32_epi8(avx512_roundf_epi32(_mm512_mul_ps(v1, vid)));
+        __m512 scaled0 = _mm512_mul_ps(v0,vid), scaled1 = _mm512_mul_ps(v1,vid);
+        if (amax > kFp16Max * 127.0f) [[unlikely]] {
+            const auto clamp = [](__m512 v) { return _mm512_max_ps(_mm512_set1_ps(-127.0f),
+                                                     _mm512_min_ps(_mm512_set1_ps(127.0f),v)); };
+            scaled0 = clamp(scaled0); scaled1 = clamp(scaled1);
+        }
+        const __m128i qb0 = _mm512_cvtsepi32_epi8(avx512_roundf_epi32(scaled0));
+        const __m128i qb1 = _mm512_cvtsepi32_epi8(avx512_roundf_epi32(scaled1));
         _mm_storeu_si128(reinterpret_cast<__m128i*>(y[i].qs), qb0);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(y[i].qs + 16), qb1);
         const int sum = _mm512_reduce_add_epi32(_mm512_add_epi32(_mm512_cvtepi8_epi32(qb0), _mm512_cvtepi8_epi32(qb1)));
@@ -374,8 +389,15 @@ void q4_0_ref(const float* STRATA_RESTRICT x, block_q4_0* STRATA_RESTRICT y, int
         const __m512 vid = _mm512_set1_ps(id);
         const __m512 v85 = _mm512_set1_ps(8.5f);
         const __m512i v15 = _mm512_set1_epi32(15);
-        const __m512i xi0 = _mm512_min_epi32(_mm512_cvttps_epi32(_mm512_add_ps(_mm512_mul_ps(v0, vid), v85)), v15);
-        const __m512i xi1 = _mm512_min_epi32(_mm512_cvttps_epi32(_mm512_add_ps(_mm512_mul_ps(v1, vid), v85)), v15);
+        __m512 shifted0 = _mm512_add_ps(_mm512_mul_ps(v0,vid),v85);
+        __m512 shifted1 = _mm512_add_ps(_mm512_mul_ps(v1,vid),v85);
+        if (amax > kFp16Max * 8.0f) [[unlikely]] {
+            const auto clamp = [](__m512 v) { return _mm512_max_ps(_mm512_setzero_ps(),
+                                               _mm512_min_ps(_mm512_set1_ps(15.0f),v)); };
+            shifted0=clamp(shifted0); shifted1=clamp(shifted1);
+        }
+        const __m512i xi0 = _mm512_min_epi32(_mm512_cvttps_epi32(shifted0),v15);
+        const __m512i xi1 = _mm512_min_epi32(_mm512_cvttps_epi32(shifted1),v15);
         const __m512i packed = _mm512_or_si512(_mm512_and_si512(xi0, v15), _mm512_slli_epi32(xi1, 4));
         _mm_storeu_si128(reinterpret_cast<__m128i*>(y[i].qs), _mm512_cvtepi32_epi8(packed));
 #else
@@ -404,15 +426,25 @@ void q4_0_ref(const float* STRATA_RESTRICT x, block_q4_0* STRATA_RESTRICT y, int
 
         y[i].d = act_fp32_to_fp16(d);
 
-        for (int j = 0; j < qk/2; ++j) {
-            const float x0 = x[i*qk + 0    + j]*id;
-            const float x1 = x[i*qk + qk/2 + j]*id;
+        if (amax > kFp16Max * 8.0f) [[unlikely]] {
+            // Rare clipped scale: the normalized value need not fit in
+            // an int8. Clamp the floating value before narrowing.
+            for (int j = 0; j < qk/2; ++j) {
+                const auto code = [&](float v) {
+                    return static_cast<uint8_t>(std::clamp(v*id+8.5f,0.0f,15.0f));
+                };
+                y[i].qs[j] = static_cast<uint8_t>(code(x[i*qk+j]) | (code(x[i*qk+qk/2+j])<<4));
+            }
+        } else {
+            for (int j = 0; j < qk/2; ++j) {
+                const float x0 = x[i*qk + 0    + j]*id;
+                const float x1 = x[i*qk + qk/2 + j]*id;
+                const uint8_t xi0 = MIN(15, (int8_t)(x0 + 8.5f));
+                const uint8_t xi1 = MIN(15, (int8_t)(x1 + 8.5f));
 
-            const uint8_t xi0 = MIN(15, (int8_t)(x0 + 8.5f));
-            const uint8_t xi1 = MIN(15, (int8_t)(x1 + 8.5f));
-
-            y[i].qs[j]  = xi0;
-            y[i].qs[j] |= xi1 << 4;
+                y[i].qs[j]  = xi0;
+                y[i].qs[j] |= xi1 << 4;
+            }
         }
 #endif
     }

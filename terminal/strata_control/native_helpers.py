@@ -71,7 +71,9 @@ def program(name: str, environ=None) -> Path | None:
     folder = str(env.get(DIR_ENV, "")).strip()
     if not folder:
         return None
-    path = Path(folder) / (f"strata-{name}.exe" if os.name == "nt" else f"strata-{name}")
+    # An executable without a slash would be looked up through PATH by
+    # subprocess when the configured directory is ".". Anchor it instead.
+    path = Path(folder).absolute() / (f"strata-{name}.exe" if os.name == "nt" else f"strata-{name}")
     try:
         details = path.stat()
     except OSError:
@@ -88,18 +90,18 @@ def _strict_object(pairs):
     return out
 
 
-from strata_control.json_helpers import reject_json_constant as _no_constants
+from strata_control.json_helpers import finite_json_float, reject_json_constant as _no_constants
 
 
 def parse(text: str) -> dict:
     """One JSON object, strictly: no duplicate keys, no NaN / Infinity, nothing after it."""
-    value = json.loads(text, object_pairs_hook=_strict_object, parse_constant=_no_constants)
+    value = json.loads(text, object_pairs_hook=_strict_object, parse_constant=_no_constants, parse_float=finite_json_float)
     if not isinstance(value, dict):
         raise ValueError("not a JSON object")
     return value
 
 
-def _bounded_linux_run(argv: list[str], timeout: float) -> subprocess.CompletedProcess:
+def _bounded_linux_run(argv: list[str], timeout: float, env=None) -> subprocess.CompletedProcess:
     """Read at most the contract's output budget, not a whole untrusted pipe.
 
     Both streams are drained fairly; stderr is counted but not retained. A
@@ -110,7 +112,7 @@ def _bounded_linux_run(argv: list[str], timeout: float) -> subprocess.CompletedP
     deadline = time.monotonic() + timeout
     with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, start_new_session=True,
-                          bufsize=0) as proc:
+                          bufsize=0, env=env) as proc:
         output = bytearray()
         stderr_bytes = 0
         try:
@@ -159,17 +161,18 @@ def _bounded_linux_run(argv: list[str], timeout: float) -> subprocess.CompletedP
 def call(name: str, command: str, args: list[str], *, validate: Callable[[object], bool], timeout: float | None = None,
          environ=None) -> dict:
     """Run one helper command under the contract and return its validated `result` (see the module text for Unavailable / Rejected)."""
-    exe = program(name, environ)
+    env = dict(os.environ if environ is None else environ)
+    exe = program(name, env)
     if exe is None:
         raise Unavailable("not_enabled_or_missing")
     argv = [str(exe), "--strata-protocol", str(PROTOCOL), command, *map(str, args)]
     timeout = DEFAULT_TIMEOUT if timeout is None else timeout
     try:
         if sys.platform == "linux":
-            done = _bounded_linux_run(argv, timeout)
+            done = _bounded_linux_run(argv, timeout, env)
         else:
             done = subprocess.run(argv, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL,
-                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), env=env)
     except subprocess.TimeoutExpired:
         raise Unavailable("timeout") from None
     except OSError:
@@ -183,11 +186,21 @@ def call(name: str, command: str, args: list[str], *, validate: Callable[[object
     if type(answer.get("protocol")) is not int or answer["protocol"] != PROTOCOL or type(answer.get("ok")) is not bool:
         raise Unavailable("protocol_mismatch")
     if answer["ok"]:
-        if done.returncode != 0 or set(answer) != {"protocol", "ok", "result"} or not validate(answer["result"]):
+        if done.returncode != 0 or set(answer) != {"protocol", "ok", "result"}:
+            raise Unavailable("bad_result")
+        try:
+            valid = validate(answer["result"])
+        except (ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError):
+            raise Unavailable("bad_result") from None
+        if not valid:
             raise Unavailable("bad_result")
         return answer["result"]
     error = answer.get("error")
     if set(answer) != {"protocol", "ok", "error"} or not isinstance(error, dict) or type(error.get("code")) is not int or \
             not isinstance(error.get("message"), str) or not 1 <= error["code"] <= 255 or len(error["message"]) > 1000:
         raise Unavailable("bad_error")
+    # A signal or unrelated nonzero exit is a crash, not a trusted verdict.
+    # Helpers may report the error code as their exit status or exit 0.
+    if done.returncode not in (0,error["code"]):
+        raise Unavailable("crashed")
     raise Rejected(error["code"], error["message"])

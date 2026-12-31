@@ -24,6 +24,8 @@
 #include <algorithm>
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 #include <array>
 #include <cstdint>
@@ -433,6 +435,10 @@ class GlimmerBpeTokenizer {
       if (err) *err = "vocab size empty or exceeds TokenizerLimits::max_vocab_size";
       return false;
     }
+    if (!token_types.empty() && token_types.size() != tokens.size()) {
+      if (err) *err = "token_type count does not match vocabulary";
+      return false;
+    }
     if (merges.size() > limits.max_merges) {
       if (err) *err = "merge count exceeds TokenizerLimits::max_merges";
       return false;
@@ -504,7 +510,18 @@ class GlimmerBpeTokenizer {
     struct FileCloser {
       void operator()(std::FILE* f) const noexcept { if (f) std::fclose(f); }
     };
+    if (path.empty() || path.find('\0') != std::string::npos) {
+      if (err) *err = "empty or NUL-containing GGUF path";
+      return false;
+    }
+#if defined(__unix__) || defined(__APPLE__)
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    std::FILE* raw = fd >= 0 ? ::fdopen(fd, "rb") : nullptr;
+    if (!raw && fd >= 0) ::close(fd);
+    std::unique_ptr<std::FILE, FileCloser> fp(raw);
+#else
     std::unique_ptr<std::FILE, FileCloser> fp(std::fopen(path.c_str(), "rb"));
+#endif
     if (!fp) {
       if (err) *err = "failed to open GGUF file for tokenizer";
       return false;
@@ -737,6 +754,15 @@ class GlimmerBpeTokenizer {
     int32_t bos_id = GlimmerConfig::kBosTokenId;
     int32_t eos_id = GlimmerConfig::kEosTokenId;
 
+    uint8_t seen = 0;
+    auto field = [&](std::string_view key) -> unsigned {
+      if (key == "tokenizer.ggml.tokens") return 1;
+      if (key == "tokenizer.ggml.merges") return 2;
+      if (key == "tokenizer.ggml.token_type") return 4;
+      if (key == "tokenizer.ggml.bos_token_id") return 8;
+      if (key == "tokenizer.ggml.eos_token_id") return 16;
+      return 0;
+    };
     std::string key;
     for (uint64_t i = 0; i < hdr.kv_count; ++i) {
       if (!cursor.read_string(key, true, err)) {
@@ -750,31 +776,54 @@ class GlimmerBpeTokenizer {
       }
       const auto vtype = static_cast<strata::common::GgufValueType>(vtype_raw);
 
-      if (key == "tokenizer.ggml.tokens" && vtype == strata::common::GgufValueType::Array) {
+      const unsigned bit = field(key);
+      if (bit) {
+        const auto required = bit <= 4 ? strata::common::GgufValueType::Array :
+                                         strata::common::GgufValueType::Uint32;
+        if ((seen & bit) || vtype != required) {
+          if (err) *err = "duplicate or mistyped GGUF tokenizer field: " + key;
+          return false;
+        }
+        seen = static_cast<uint8_t>(seen | bit);
+      }
+      if (bit == 1) {
         if (!read_string_array(cursor, limits.max_vocab_size, limits.max_token_bytes, tokens, err)) {
           return false;
         }
-      } else if (key == "tokenizer.ggml.merges" && vtype == strata::common::GgufValueType::Array) {
+      } else if (bit == 2) {
         if (!read_string_array(cursor, limits.max_merges, limits.max_merge_bytes, merges, err)) {
           return false;
         }
-      } else if (key == "tokenizer.ggml.token_type" && vtype == strata::common::GgufValueType::Array) {
+      } else if (bit == 4) {
         if (!read_i32_array(cursor, limits.max_vocab_size, token_types, err)) {
           return false;
         }
-      } else if (key == "tokenizer.ggml.bos_token_id" && vtype == strata::common::GgufValueType::Uint32) {
+      } else if (bit == 8) {
         uint32_t v = 0U;
-        if (!cursor.read_u32(v, err)) { return false; }
+        if (!cursor.read_u32(v, err) || v > INT32_MAX) {
+          if (err) *err = "invalid GGUF BOS/EOS token ID";
+          return false;
+        }
         bos_id = static_cast<int32_t>(v);
-      } else if (key == "tokenizer.ggml.eos_token_id" && vtype == strata::common::GgufValueType::Uint32) {
+      } else if (bit == 16) {
         uint32_t v = 0U;
-        if (!cursor.read_u32(v, err)) { return false; }
+        if (!cursor.read_u32(v, err) || v > INT32_MAX) {
+          if (err) *err = "invalid GGUF BOS/EOS token ID";
+          return false;
+        }
         eos_id = static_cast<int32_t>(v);
       } else {
         if (!cursor.skip_value(vtype_raw, 0U, err)) {
           return false;
         }
       }
+    }
+
+    if (((seen & 4) && token_types.size() != tokens.size()) ||
+        ((seen & 8) && static_cast<size_t>(bos_id) >= tokens.size()) ||
+        ((seen & 16) && static_cast<size_t>(eos_id) >= tokens.size())) {
+      if (err) *err = "GGUF tokenizer field exceeds vocabulary";
+      return false;
     }
 
     return load_from_vocab(std::move(tokens), std::move(merges), std::move(token_types),

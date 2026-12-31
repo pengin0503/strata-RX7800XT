@@ -548,6 +548,31 @@ void test_error_handling_and_graceful_shutdown() {
 
 }  // namespace
 
+void test_pending_payload_and_throwing_callbacks() {
+    const fs::path dir=temp_dir("pending_payload");
+    ConversationDisk disk;ConversationDiskOptions opt;opt.opt_in_enabled=true;opt.dir=dir;
+    opt.fingerprint="pending";opt.budget=64u<<20;opt.queue_budget=16u<<20;
+    std::atomic<bool> throw_before{false};
+    opt.before_async_write=[&]{if(throw_before.exchange(false))throw std::runtime_error("injected before");};
+    opt.on_async_done=[](size_t,const std::string&,size_t,double,size_t,size_t,const std::string&){throw std::runtime_error("injected notify");};
+    std::string err;check(disk.open(std::move(opt),err),"pending: open explicit test dir");
+    auto invalid=make_image({1,2,3});std::promise<int> failed;invalid.kv.front().host_transfer=failed.get_future().share();failed.set_value(1);
+    size_t written=9;
+    check(!disk.save(invalid,written,err)&&!written&&disk.size()==0,"pending: failed KV receipt never publishes a file");
+    auto split=make_image({1,2,3});split.stage_images.emplace_back();
+    check(!disk.enqueue(std::move(split),"evicted",err)&&disk.size()==0,"pending: unsupported stage images refused before queue");
+    throw_before=true;
+    check(disk.enqueue(make_image({1,2,3}),"evicted",err),"pending: first job queued");disk.flush();
+    check(disk.stats().failed==1 && disk.queued_bytes()==0 && disk.size()==0,"pending: throwing before hook drains failed job despite throwing notify");
+    auto good=make_image({4,5,6},2);good.live.gdn[0]=0;good.live.gdn_completion=[](const void* p){*const_cast<uint8_t*>(static_cast<const uint8_t*>(p))=77;};
+    good.checkpoints.front().gdn[0]=0;good.checkpoints.front().gdn_completion=[](const void* p){*const_cast<uint8_t*>(static_cast<const uint8_t*>(p))=81;};
+    check(disk.enqueue(std::move(good),"evicted",err),"pending: next valid job queued");disk.flush();
+    auto match=disk.best(std::vector<int32_t>{4,5,6,7},{},true);SavedConversation loaded;
+    check(disk.load(match,loaded,err)&&loaded.live.gdn[0]==77&&loaded.checkpoints.front().gdn[0]==81,"pending: exact completed recurrence persisted after prior hook failure");
+    check(disk.queued_bytes()==0 && disk.stats().written==1,"pending: throwing notification cannot strand successful job");
+    disk.close();std::error_code ec;fs::remove_all(dir,ec);
+}
+
 int main() {
     try {
         test_default_off_zero_ssd_invariant();
@@ -557,6 +582,7 @@ int main() {
         test_zero_io_reclaim_and_supersede_drop();
         test_backpressure_limits_and_sync_fallback();
         test_error_handling_and_graceful_shutdown();
+        test_pending_payload_and_throwing_callbacks();
         std::printf("ALL XESTRATA CONVERSATION_DISK OPT-IN TESTS PASSED (%d checks)\n", g_checks);
         return 0;
     } catch (const std::exception& e) {

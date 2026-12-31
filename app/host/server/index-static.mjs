@@ -295,3 +295,12 @@ export function createStaticHandler({ distDir, guard }) {
     });
   };
 }
+
+/** Read-only metadata previews must stop queuing work when their consumer leaves. */
+export function responseLifetime(res) {
+  const controller=new AbortController();
+  const onClose=()=>{if(!res.writableEnded)controller.abort(new Error('Model inspection request cancelled.'));};
+  res.once?.('close',onClose);
+  if(res.destroyed||res.closed)onClose();
+  return {signal:controller.signal,cleanup:()=>res.off?.('close',onClose)};
+}

@@ -3,7 +3,7 @@
 
     python tools/quant_formats.py PATH-OR-GLOB [...]           local shards (any shard; all are read)
     python tools/quant_formats.py --hf REPO REV DIR [--json OUT] Hugging Face: HTTP range requests on each shard's
-                                                                header, nothing else is downloaded
+                                                                header, plus bounded read-ahead which may include a payload prefix
 
 Prints, per role (routed gate / up / down, shared expert, attention, SSM, hyper-connections, indexer, PLE, embedding,
 head): the formats and the layers each one covers, and the bytes; then the routed experts layer by layer.
@@ -25,8 +25,10 @@ import tempfile
 import urllib.parse
 import urllib.request
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import gguf_reader as G  # noqa: E402
+from strata_control.json_helpers import strict_json_loads  # noqa: E402
 
 ROLES = [
     ("routed gate", r"ffn_gate_exps"), ("routed up", r"ffn_up_exps"), ("routed down", r"ffn_down_exps"),
@@ -81,6 +83,14 @@ class HeaderRangeCache:
         finally:
             os.close(fd)
 
+    @staticmethod
+    def _digest(path,data):
+        # Include the exact immutable URL/extent key, so copying an intact
+        # cache file to another range cannot make an unrelated header valid.
+        h=hashlib.sha256(bytes.fromhex(path.stem))
+        h.update(data)
+        return h.digest()
+
     def get(self,url,size,start,length):
         path=self._path(url,size,start,length)
         if length+32>self.max_bytes:return None
@@ -90,9 +100,9 @@ class HeaderRangeCache:
                 info=os.fstat(source.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_size!=length+32:return None
                 digest=source.read(32);data=source.read(length+1)
-                if len(data)!=length or hashlib.sha256(data).digest()!=digest:return None
-            try:os.utime(path,None,follow_symlinks=False)
-            except OSError:pass
+                if len(data)!=length or self._digest(path,data)!=digest:return None
+                try:os.utime(source.fileno(),None)
+                except OSError:pass
             return data
         except OSError:
             return None
@@ -121,10 +131,10 @@ class HeaderRangeCache:
                     if used+charge>self.max_bytes or remaining>=self.MAX_FILES:return
                 with tempfile.NamedTemporaryFile("wb",dir=self.directory,prefix=".gguf-header-",delete=False) as f:
                     tmp=pathlib.Path(f.name)
-                    f.write(hashlib.sha256(data).digest());f.write(data)
+                    f.write(self._digest(path,data));f.write(data)
                     f.flush();os.fsync(f.fileno())
                 os.replace(tmp,path);tmp=None
-        except OSError:
+        except (OSError,ValueError):
             # Optional metadata cache: a full/unavailable disk must not force
             # a valid remote header to fail. The caller's transfer receipt
             # still reports only actual cache hits.
@@ -262,7 +272,14 @@ def _bounded_json(resp, limit=8 << 20):
     raw = resp.read(limit + 1)
     if len(raw) > limit:
         raise ValueError("Hugging Face metadata page exceeds size limit")
-    return json.loads(raw)
+    return strict_json_loads(raw,reject_duplicates=True)
+
+
+def _check_metadata_response(resp,url):
+    expected=urllib.parse.urlsplit(url)
+    actual=urllib.parse.urlsplit(getattr(resp,"geturl",lambda:url)())
+    if ((actual.scheme,actual.netloc,urllib.parse.unquote(actual.path),actual.query)!=(expected.scheme,expected.netloc,urllib.parse.unquote(expected.path),expected.query) or actual.fragment):
+        raise ValueError("Hugging Face metadata response redirected away from the requested API path")
 
 
 def _revision(repo, rev):
@@ -270,6 +287,7 @@ def _revision(repo, rev):
         return rev.lower()
     url = f"https://huggingface.co/api/models/{repo}/revision/{urllib.parse.quote(rev, safe='')}"
     with urllib.request.urlopen(url, timeout=60) as resp:
+        _check_metadata_response(resp,url)
         info = _bounded_json(resp)
     sha = info.get("sha") if isinstance(info, dict) else None
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
@@ -286,6 +304,7 @@ def _tree_pages(url):
             raise ValueError("invalid or cyclic Hugging Face tree pagination")
         seen.add(url)
         with urllib.request.urlopen(url, timeout=60) as resp:
+            _check_metadata_response(resp,url)
             page = _bounded_json(resp)
             link = resp.headers.get("Link", "")
         if not isinstance(page, list):
@@ -300,12 +319,17 @@ def _tree_pages(url):
                 raise ValueError("Hugging Face pagination attempted to change the pinned tree")
 
 
+_MAX_TREE_ROWS=65536
+
+
 def _hf_entries(repo: str, rev: str, d: str, *, limit: int):
     repo, folder = _hf_path(repo), _hf_path(d, empty=True)
     sha = _revision(repo, rev)
     suffix = "/" + folder if folder else ""
     entries = {}
-    for e in _tree_pages(f"https://huggingface.co/api/models/{repo}/tree/{sha}{suffix}"):
+    for row,e in enumerate(_tree_pages(f"https://huggingface.co/api/models/{repo}/tree/{sha}{suffix}"),1):
+        if row>_MAX_TREE_ROWS:
+            raise ValueError("Hugging Face tree row limit exceeded; choose a narrower folder")
         if not isinstance(e, dict) or e.get("type") != "file":
             continue
         path = e.get("path")

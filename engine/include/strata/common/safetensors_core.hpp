@@ -10,6 +10,8 @@
 #include "checked_io.hpp"
 
 #include <cstddef>
+#include <algorithm>
+#include <type_traits>
 #include <cstdint>
 #include <optional>
 #include <string_view>
@@ -94,9 +96,10 @@ inline constexpr std::optional<uint64_t> safetensors_dtype_element_bytes(
   return std::nullopt;
 }
 
+template<class Dim>
 inline bool compute_exact_safetensors_byte_length(
     std::string_view dtype,
-    const std::vector<uint64_t>& shape,
+    const std::vector<Dim>& shape,
     uint64_t& out_bytes) noexcept {
   constexpr std::size_t kMaxTensorRank = 128U;
   out_bytes = 0ULL;
@@ -108,9 +111,17 @@ inline bool compute_exact_safetensors_byte_length(
     return false;
   }
 
+  // A zero extent makes an empty tensor independent of the order of
+  // dimensions. Signed callers must still reject negative dimensions.
+  bool empty = false;
+  for (Dim dim : shape) {
+    if constexpr (std::is_signed_v<Dim>) { if (dim < 0) return false; }
+    empty |= dim == 0;
+  }
+  if (empty) return true;
   uint64_t elems = 1ULL;
-  for (uint64_t dim : shape) {
-    if (!checked_mul_u64(elems, dim, elems)) {
+  for (Dim dim : shape) {
+    if (!checked_mul_u64(elems, static_cast<uint64_t>(dim), elems)) {
       out_bytes = 0ULL;
       return false;
     }
@@ -121,6 +132,11 @@ inline bool compute_exact_safetensors_byte_length(
     return false;
   }
   return true;
+}
+
+inline bool compute_exact_safetensors_byte_length(std::string_view dtype,
+    const std::vector<uint64_t>& shape,uint64_t& out_bytes) noexcept {
+  return compute_exact_safetensors_byte_length<uint64_t>(dtype,shape,out_bytes);
 }
 
 }  // namespace strata::common

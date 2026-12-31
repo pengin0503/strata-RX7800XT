@@ -5,6 +5,7 @@ import { get as getStore, update } from './store.mjs';
 import { nowIso, round, sameSecret, uid } from './util.mjs';
 
 const requests = [];
+const requestById = new Map();
 const MAX_REQUESTS = 60;
 const cancellations = new Map();
 let revision = Date.now();
@@ -179,18 +180,28 @@ export function open({ client, endpoint, tokensIn = null, model, instanceId, gpu
   };
   if (entry.cancellable) cancellations.set(entry.id, cancel);
   requests.push(entry);
-  while (requests.length > MAX_REQUESTS) {
-    const oldestCompleted = requests.findIndex(r => r.state !== 'generating' && r.state !== 'queued');
-    if (oldestCompleted < 0) break;
-    const [removed] = requests.splice(oldestCompleted, 1);
-    if (removed) cancellations.delete(removed.id);
-  }
+  requestById.set(entry.id,entry);
+  trimCompleted();
   emit();
   return entry;
 }
 
+function trimCompleted() {
+  if(requests.length<=MAX_REQUESTS)return;
+  let excess=requests.length-MAX_REQUESTS;
+  // Keep every outstanding request (including its cancellation callback).
+  // Compact in place once rather than repeatedly shifting a large backlog.
+  let write=0;
+  for(const r of requests) {
+    if(excess>0&&r.state!=='generating'&&r.state!=='queued'){
+      excess--;requestById.delete(r.id);cancellations.delete(r.id);
+    }else requests[write++]=r;
+  }
+  requests.length=write;
+}
+
 export function mark(id, patchObj) {
-  const entry = requests.find((r) => r.id === id);
+  const entry = requestById.get(id);
   if (!entry || !patchObj || typeof patchObj !== 'object') return entry;
   Object.assign(entry, patchObj);
   emit();
@@ -198,7 +209,7 @@ export function mark(id, patchObj) {
 }
 
 export function finish(id, { tokensOut, durationMs, error } = {}) {
-  const entry = requests.find((r) => r.id === id);
+  const entry = requestById.get(id);
   if (!entry) return;
   entry.state = error ? 'error' : 'done';
   if (typeof tokensOut === 'number' && Number.isFinite(tokensOut) && tokensOut >= 0) entry.tokensOut = tokensOut;
@@ -206,11 +217,12 @@ export function finish(id, { tokensOut, durationMs, error } = {}) {
   if (error) entry.error = error;
   entry.cancellable = false;
   cancellations.delete(id);
+  trimCompleted();
   emit();
 }
 
 export function cancel(id) {
-  const entry = requests.find((r) => r.id === id);
+  const entry = requestById.get(id);
   if (!entry) throw new Error('This request is no longer retained.');
   if (entry.state !== 'generating' && entry.state !== 'queued') return state();
   const abort = cancellations.get(id);

@@ -115,6 +115,14 @@ public:
         return std::string(s);
     }
     void skip(size_t n) { need(n); pos_ += n; }
+    void check_bool_bytes(size_t n) {
+        need(n);
+        if (n == 0) return;
+        const auto* first = base_ + pos_;
+        if (std::any_of(first, first+n, [](uint8_t v) { return v > 1; }))
+            throw std::runtime_error("GGUF: invalid boolean value");
+        pos_ += n;
+    }
     size_t pos() const { return pos_; }
 
 private:
@@ -172,17 +180,23 @@ inline size_t gguf_meta_scalar_bytes(MetaType t) {
 }
 inline void gguf_skip_sampled_value(Cursor& c,MetaType t,int depth,size_t* node_budget);
 inline void gguf_skip_array_tail(Cursor& c,MetaType elem,size_t tail,int child_depth,size_t* node_budget) {
-    if (const size_t bytes=gguf_meta_scalar_bytes(elem)) {
-        // count is bounded by 2^24 at the header; max width 8.
+    if (elem == MetaType::BOOL) {
+        c.check_bool_bytes(tail);
+    } else if (const size_t bytes=gguf_meta_scalar_bytes(elem)) {
+        if (tail > (std::numeric_limits<size_t>::max)() / bytes)
+            throw std::runtime_error("GGUF: metadata array size overflow");
         c.skip(bytes*tail);
     } else if (elem == MetaType::STRING) {
-        for (size_t i=0;i<tail;++i) (void)c.view();
+        for (size_t i=0;i<tail;++i)
+            if (c.view().size() > (64u<<20))
+                throw std::runtime_error("GGUF: string exceeds maximum length");
     } else if (elem == MetaType::ARRAY) {
         for (size_t i=0;i<tail;++i) gguf_skip_sampled_value(c,elem,child_depth,node_budget);
     }
 }
 inline void gguf_skip_sampled_value(Cursor& c,MetaType t,int depth,size_t* node_budget) {
     gguf_charge_node(depth,node_budget);
+    if (t == MetaType::BOOL) { c.check_bool_bytes(1); return; }
     if (const size_t bytes=gguf_meta_scalar_bytes(t)) { c.skip(bytes); return; }
     if (t == MetaType::STRING) {
         if (c.view().size() > (64u<<20)) throw std::runtime_error("GGUF: string exceeds maximum length");
@@ -228,7 +242,8 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0, size_t* node_b
         break;
     }
     case MetaType::BOOL:
-        v.u = c.read<uint8_t>() ? 1 : 0;
+        v.u = c.read<uint8_t>();
+        if (v.u > 1) throw std::runtime_error("GGUF: invalid boolean value");
         break;
     case MetaType::STRING:
         v.s = c.str();
@@ -389,6 +404,8 @@ private:
     }
 #endif
     void open(Mapping mapping) {
+        if (path_.empty() || path_.find('\0') != std::string::npos)
+            throw std::runtime_error("GGUF: empty or NUL-containing path");
 #ifdef _WIN32
         (void) mapping;
         const int wlen = MultiByteToWideChar(CP_UTF8, 0, path_.c_str(), -1, nullptr, 0);
@@ -508,6 +525,11 @@ private:
         const uint64_t n_kv = c.read<uint64_t>();
         if (n_tensors > (1u << 24) || n_kv > (1u << 24))
             throw std::runtime_error("GGUF: implausible tensor or metadata count");
+
+        // Every KV entry needs at least a string-length word, type and
+        // one scalar byte. Avoid traversing nonsensical truncated counts.
+        if (n_kv > (size_ - c.pos()) / 13)
+            throw std::runtime_error("GGUF: impossible metadata count");
 
         size_t node_budget = (1u << 22);
         for (uint64_t i = 0; i < n_kv; ++i) {

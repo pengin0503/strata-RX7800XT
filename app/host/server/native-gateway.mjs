@@ -61,14 +61,29 @@ export async function nativeGateway({req,res,path,body,control,serving,fetcher=f
  const entry=serving.open({client:req.headers['user-agent']?.slice(0,100)??'API client',endpoint:String(path??'').slice(3),model:instance.apiModelId,instanceId:instance.id,gpuIds:(instance.gpus??[]).map(String),cancel:()=>abort.abort()});
  let tokensIn=null,tokensOut=null,tps=null,promptTps=null;
  const observe=value=>{if(!value||typeof value!=='object')return;/* Anthropic's stream carries the prompt count in message_start (message.usage) and only the output count in message_delta (usage): both are read (#4678). */for(const usage of [value.message?.usage,value.usage??value.response?.usage])if(usage){tokensIn=usage.prompt_tokens??usage.input_tokens??tokensIn;tokensOut=usage.completion_tokens??usage.output_tokens??tokensOut;}if(value.timings){tps=value.timings.predicted_per_second??tps;promptTps=value.timings.prompt_per_second??promptTps;}};
- let endEvent = false;
+ let endEvent = false, protocolEvent='', sawFinish=false, streamFailure=null;
+ const inspectOutcome=(value, event='')=>{
+   if(!value||typeof value!=='object')return;
+   const kind=value.type??event;
+   if(value.error||kind==='error'||kind==='response.failed'||value.response?.status==='failed'){
+     const failure=value.error??value.response?.error;
+     streamFailure=typeof failure==='string'?failure:failure?.message??'Engine reported inference failure.';
+   }
+   if(kind==='message_stop'||kind==='response.completed'||kind==='response.incomplete')sawDone=true;
+   if(value.choices?.some?.(c=>c?.finish_reason!=null)||(kind==='message_delta'&&value.delta?.stop_reason))sawFinish=true;
+ };
  const inspectLine = raw => {
-   if (sawDone && (raw === '' || raw === '\r')) endEvent = true;
+   if (raw === '' || raw === '\r') {
+     if(sawDone||streamFailure)endEvent=true;
+     protocolEvent='';
+     return;
+   }
    const line = raw.trimStart();
+   if(line.startsWith('event:')){protocolEvent=line.slice(6).trim();return;}
    if (!line.startsWith('data:')) return;
    const payload = line.slice(5).trim();
    if (payload === '[DONE]') sawDone = true;
-   else try { observe(JSON.parse(payload)); } catch {}
+   else try { const value=JSON.parse(payload);observe(value);inspectOutcome(value,protocolEvent); } catch {}
  };
  try{
   const response=await fetcher(`http://127.0.0.1:${instance.port}${path}`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${instance.key}`},signal:abort.signal,body:JSON.stringify({...reqBody,model:instance.apiModelId,strata_mcp:reqBody.strata_mcp===true&&mcpAllowed(instance.apiModelId)===true})});
@@ -113,10 +128,12 @@ export async function nativeGateway({req,res,path,body,control,serving,fetcher=f
         }
       }
       abort.signal.throwIfAborted();
+      if(streamFailure)throw new Error(streamFailure);
+      if(!sawDone&&!sawFinish)throw new Error('Incomplete native stream: terminal event missing.');
     } catch (error) {
       // #4690: still release the transport after a post-DONE client hangup,
       // without turning the completed request into an error in the monitor.
-      if (!sawDone || !abort.signal.aborted) throw error;
+      if (streamFailure || !sawDone || !abort.signal.aborted) throw error;
     } finally {
       stopListening();
       if (!streamDone) {
@@ -125,7 +142,7 @@ export async function nativeGateway({req,res,path,body,control,serving,fetcher=f
       try { reader.releaseLock(); } catch {}
     }
   }
-  else{const text=await response.text();try{observe(JSON.parse(text));}catch{}if(!res.destroyed&&!res.writableEnded)res.write(text);}
+  else{const text=await response.text();try{const v=JSON.parse(text);observe(v);inspectOutcome(v);}catch{}if(!res.destroyed&&!res.writableEnded)res.write(text);if(streamFailure)throw new Error(streamFailure);}
   serving.mark(entry.id,{tokensIn,tokensOut,tps,promptTps,usageSource:tokensIn===null||tokensOut===null?'unavailable':'reported'});serving.finish(entry.id,{tokensOut,durationMs:Date.now()-started});if(!res.destroyed&&!res.writableEnded)res.end();
  }catch(e){const errMsg=e?.message??String(e??'Internal error');serving.finish(entry.id,{tokensOut,durationMs:Date.now()-started,error:abort.signal.aborted?'Request cancelled.':errMsg});if(!res.destroyed&&!res.writableEnded){if(!res.headersSent){res.writeHead(502,{'content-type':'application/json'});res.end(JSON.stringify({error:{message:errMsg,type:'server_error'}}));}else res.end();}}
  finally{res.off?.('close',onClose)??res.removeListener?.('close',onClose);}

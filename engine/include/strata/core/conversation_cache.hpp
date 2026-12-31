@@ -19,6 +19,8 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
+#include <new>
 #include <string_view>
 #include <system_error>
 #include <type_traits>
@@ -324,6 +326,39 @@ struct ConversationCheckpoint {
     // Whole-session parking is currently single-GPU and rejects these parts.
     std::vector<ConversationCheckpoint> stage_parts;
 
+    // A staged recurrent checkpoint may itself be evicted/overwritten while
+    // its background host write is still running. The selective join follows
+    // the owning GDN vector through moves (including split-stage assembly).
+    using GdnCompletion=void(*)(const void*);
+    GdnCompletion gdn_completion=nullptr;
+    void wait_gdn() const noexcept {if(gdn_completion && !gdn.empty())gdn_completion(gdn.data());}
+    void move_gdn_from(ConversationCheckpoint& other) noexcept {
+        if(this==&other)return;
+        wait_gdn();
+        gdn=std::move(other.gdn);
+        gdn_completion=std::exchange(other.gdn_completion,nullptr);
+    }
+    ConversationCheckpoint()=default;
+    ~ConversationCheckpoint(){wait_gdn();}
+    ConversationCheckpoint(ConversationCheckpoint&& other) noexcept
+        : ids(std::move(other.ids)),imgs(std::move(other.imgs)),gdn(std::move(other.gdn)),ple(std::move(other.ple)),
+          tails(std::move(other.tails)),dead(std::move(other.dead)),block_pos(std::move(other.block_pos)),used(other.used),
+          dev_tag(other.dev_tag),pinned(other.pinned),plan(other.plan),stage_parts(std::move(other.stage_parts)),
+          gdn_completion(std::exchange(other.gdn_completion,nullptr)) {}
+    ConversationCheckpoint& operator=(ConversationCheckpoint&& other) noexcept {
+        if(this!=&other){ConversationCheckpoint next(std::move(other));this->~ConversationCheckpoint();
+            ::new(static_cast<void*>(this)) ConversationCheckpoint(std::move(next));}
+        return *this;
+    }
+    ConversationCheckpoint(const ConversationCheckpoint& other)
+        : ids((other.wait_gdn(),other.ids)),imgs(other.imgs),gdn(other.gdn),ple(other.ple),tails(other.tails),
+          dead(other.dead),block_pos(other.block_pos),used(other.used),dev_tag(other.dev_tag),pinned(other.pinned),
+          plan(other.plan),stage_parts(other.stage_parts) {}
+    ConversationCheckpoint& operator=(const ConversationCheckpoint& other) {
+        if(this!=&other){ConversationCheckpoint next(other);*this=std::move(next);}
+        return *this;
+    }
+
     size_t bytes() const {
         size_t n = ids.capacity() * sizeof(int32_t) + imgs.capacity() * sizeof(ConversationImageKey) +
                gdn.capacity() + ple.capacity() + tails.capacity() + dead.capacity() + block_pos.capacity() +
@@ -355,6 +390,31 @@ struct ConversationKv {
     // are retained for the next park (ConversationCache::retain), and go in any order.  Last member: it goes before
     // any buffer.
     std::shared_ptr<void> pending;
+
+    // A pending token can be shared across every layer of an image. Its
+    // LAST deleter is not sufficient to protect an earlier layer's storage.
+    // Each individual payload owns its own positive completion receipt.
+    void wait_host_transfer() const noexcept { (void)host_payload_ready(); }
+    ConversationKv()=default;
+    ~ConversationKv(){wait_host_transfer();}
+    ConversationKv(ConversationKv&&) noexcept=default;
+    ConversationKv& operator=(ConversationKv&& other) noexcept {
+        if(this!=&other) {
+            // Destroy/wait before replacing any of the DMA destinations.
+            this->~ConversationKv();
+            ::new (static_cast<void*>(this)) ConversationKv(std::move(other));
+        }
+        return *this;
+    }
+    ConversationKv(const ConversationKv& other)
+        : format((other.wait_host_transfer(),other.format)), cells(other.cells), heads(other.heads),
+          head_dim(other.head_dim), page_size(other.page_size), pooled_rows(other.pooled_rows), idx_dim(other.idx_dim),
+          k(other.k), v(other.v), k_scale(other.k_scale), v_scale(other.v_scale), pooled(other.pooled),
+          dev_tag(other.dev_tag), host_transfer(other.host_transfer), pending(other.pending) {}
+    ConversationKv& operator=(const ConversationKv& other) {
+        if(this!=&other) { ConversationKv copy(other); *this=std::move(copy); }
+        return *this;
+    }
     size_t bytes() const {
         return k.bytes() + v.bytes() + k_scale.bytes() + v_scale.bytes() + pooled.bytes();
     }
@@ -420,7 +480,7 @@ inline ConversationCheckpointSplit conversation_checkpoints_split(std::vector<Co
         for (size_t k = 0; k < stages; ++k) {
             auto& dst = out.parts[k][w];
             auto& src = c.stage_parts[k];
-            dst.gdn = std::move(src.gdn); dst.dev_tag = src.dev_tag; dst.ple = std::move(src.ple);
+            dst.move_gdn_from(src); dst.dev_tag = src.dev_tag; dst.ple = std::move(src.ple);
             dst.tails = std::move(src.tails); dst.dead = std::move(src.dead);
             dst.block_pos = std::move(src.block_pos);
         }
@@ -480,6 +540,20 @@ inline std::vector<ConversationCheckpoint> conversation_checkpoints_prefixing(
     return out;
 }
 
+// Selective completion of a live checkpoint copy. Unlike a shared_ptr
+// deleter alone, a copy or replacement can explicitly join BEFORE it reads
+// or releases the DMA destination, even if another reference exists.
+struct LiveSnapshotCompletion {
+    using Join=void(*)(const void*);
+    LiveSnapshotCompletion(const void* dst,Join join):dst_(dst),join_(join){}
+    ~LiveSnapshotCompletion(){wait();}
+    void wait() const noexcept {std::call_once(once_,[this]{join_(dst_);});}
+private:
+    const void* dst_;
+    Join join_;
+    mutable std::once_flag once_;
+};
+
 struct SavedConversation {
     // Runtime compatibility only; NOT a model/weights identity or disk schema.
     std::array<int64_t, 18> geometry{};
@@ -495,7 +569,32 @@ struct SavedConversation {
     // one of the last members it runs before any buffer is freed (whichever copy of the image goes last)
     std::shared_ptr<void> pending;
     // STRATA_CKPT_ASYNC: the same for the background copy that fills `live.gdn` (the park's running state)
-    std::shared_ptr<void> live_pending;
+    std::shared_ptr<LiveSnapshotCompletion> live_pending;
+
+    void wait_live() const noexcept {if(live_pending)live_pending->wait();}
+    SavedConversation()=default;
+    ~SavedConversation(){wait_live();}
+    SavedConversation(SavedConversation&&) noexcept=default;
+    SavedConversation& operator=(SavedConversation&& other) noexcept {
+        if(this!=&other) {
+            // The old live/kv destinations must outlive their transfer
+            // completion, including overwrites by deque erase/move.
+            // `other` may even be a nested stage of this image. Move it out
+            // before destroying the parent that owns the stage directory.
+            SavedConversation next(std::move(other));
+            this->~SavedConversation();
+            ::new (static_cast<void*>(this)) SavedConversation(std::move(next));
+        }
+        return *this;
+    }
+    SavedConversation(const SavedConversation& other)
+        : geometry(other.geometry), layer_lo(other.layer_lo), layer_hi(other.layer_hi),
+          live((other.wait_live(),other.live)), checkpoints(other.checkpoints), kv(other.kv), cvec(other.cvec),
+          stage_images(other.stage_images), pending(other.pending) {}
+    SavedConversation& operator=(const SavedConversation& other) {
+        if(this!=&other){SavedConversation copy(other);*this=std::move(copy);}
+        return *this;
+    }
 
     /// Holds a pinned shared prefix (see ConversationCheckpoint::pinned): the parked-conversation budget keeps it.
     bool pinned() const {
@@ -654,7 +753,7 @@ public:
     /// with one long conversation spends the cache on the side requests and evicts the long one (oldest first) -
     /// exactly the reuse it wanted.  0 parks every conversation, whatever its size.
     bool wants(int64_t tokens) const { return min_tokens_ <= 0 || tokens >= min_tokens_; }
-    size_t bytes() const { return bytes_ + reuse_.bytes(); }
+    size_t bytes() const { const size_t r=reuse_.bytes();return bytes_+std::min(r,SIZE_MAX-bytes_); }
     /// STRATA_PARK_SEGPOOL_MIB: the segment pool whose idle (resident, unused) bytes count against this cache's budget
     /// beside the images: make_room() gives them back BEFORE the budget could push an image out, so the pool never causes
     /// an eviction, a refused park or a failed RAM check that the cache would not have had without it.  Not owned; the
@@ -666,7 +765,7 @@ public:
     void set_evict_sink(std::function<void(SavedConversation&&)> sink) { sink_ = std::move(sink); }
     size_t pool_idle_bytes() const { return pool_ != nullptr ? pool_->idle_bytes() : 0; }
     /// What the cache holds in RAM: its images, the retained K/V and the pool's idle bytes
-    size_t resident_bytes() const { return bytes() + pool_idle_bytes(); }
+    size_t resident_bytes() const { const size_t b=bytes();return b+std::min(pool_idle_bytes(),SIZE_MAX-b); }
     size_t size() const { return entries_.size(); }
     size_t evictions() const { return evictions_; }
     // the longest parked conversation, in tokens (--kv-grow keeps the K/V that long while it could be restored)
@@ -824,6 +923,9 @@ public:
         // the pool's idle bytes go first (never an image for them); the decisions below read the images only, so they are
         // the ones the cache makes with no pool
         trim_pool(held + incoming);
+        // If even the unreclaimable idle/reserved pool alone cannot fit,
+        // do not evict images in a futile attempt to satisfy admission.
+        if(pool_idle_bytes()>budget_-held-incoming)return false;
         if (bytes() > budget_ - held - incoming) reuse_ = {};
         while (!entries_.empty() && (entries_.size() >= slots_ || bytes_ > budget_ - held - incoming)) {
             // the oldest entry that does not hold a pinned shared prefix leaves; with only pinned ones left the new
@@ -831,7 +933,10 @@ public:
             if (!drop_oldest()) return false;
         }
         trim_pool(held + incoming);   // (an evicted image that lived in the pool left its bytes idle)
-        return true;
+        // A refused OS discard, in-flight population or granule rounding
+        // can leave real charged RAM. Never promise room based only on
+        // logical image bytes when shrink could not reclaim the remainder.
+        return resident_bytes()<=budget_-held-incoming;
     }
 
     // Evicts the oldest unpinned/unguarded entry and trims the heap; returns false if none can be evicted.
@@ -981,6 +1086,10 @@ public:
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
         // Refuse before dropping superseded entries if protected entries alone prevent admission.
         if (!protected_room_available(n, held)) return false;
+        if (pool_idle_bytes()>budget_-held-n) {
+            trim_pool(held+n);
+            if(pool_idle_bytes()>budget_-held-n)return false;
+        }
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
         if (!make_room(n, held)) return false;
         serials_.push_back(next_serial_);
@@ -1012,7 +1121,12 @@ public:
         // remaining elements. An entry without checkpoints cannot supersede itself.
         SavedConversation staged = std::move(entries_.back());
         entries_.back().checkpoints.clear();
-        try { trim_pool(held + n); }
+        try {
+            trim_pool(held+n);
+            if(resident_bytes()>budget_-held-n) {
+                entries_.pop_back();serials_.pop_back();image=std::move(staged);return false;
+            }
+        }
         catch (...) {
             entries_.pop_back(); serials_.pop_back();
             image = std::move(staged);

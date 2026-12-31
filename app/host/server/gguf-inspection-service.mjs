@@ -1,63 +1,81 @@
 import { Worker } from 'node:worker_threads';
 const MAX_PENDING=32, DEADLINE_MS=120000;
-let worker=null, nextId=1;
-const jobs=new Map(), byFile=new Map();
+let worker=null, nextId=1, active=null, terminating=false;
+const jobs=new Map();
 
 function settle(job,error,model){
  clearTimeout(job.timer);
- jobs.delete(job.id);byFile.delete(job.file);
- if(error)job.reject(error);else job.resolve(model);
- if(jobs.size===0)worker?.unref();
+ jobs.delete(job.file);
+ for(const subscriber of job.subscribers){
+   subscriber.signal?.removeEventListener('abort',subscriber.abort);
+   if(error)subscriber.reject(error);else subscriber.resolve(model);
+ }
+ job.subscribers.clear();
 }
-function abortWorker(proc,reason){
+function loseWorker(proc,reason){
  if(worker!==proc)return;
  worker=null;
- for(const job of [...jobs.values()])settle(job,reason);
- void proc.terminate().catch(()=>{});
+ if(active){settle(active,reason);active=null;}
+ // Wait for termination before allowing another worker to read headers.
+ terminating=true;
+ void proc.terminate().catch(()=>{}).finally(()=>{terminating=false;dispatch();});
 }
 function createWorker(){
  if(worker)return worker;
  const proc=new Worker(new URL('./gguf-inspection-worker.mjs',import.meta.url),{execArgv:[]});
  worker=proc;
  proc.on('message',msg=>{
-   if(worker!==proc)return;
-   const job=jobs.get(msg?.id);
-   if(!job)return;
+   if(worker!==proc||!active||msg?.id!==active.id)return;
+   const job=active;active=null;
    if(msg.ok===true&&msg.model)settle(job,null,msg.model);
    else settle(job,new Error(msg?.error||'GGUF inspection worker returned an invalid result.'));
+   dispatch();
  });
- proc.on('error',err=>abortWorker(proc,new Error('GGUF inspection worker failed: '+err.message)));
- proc.on('exit',code=>abortWorker(proc,new Error('GGUF inspection worker exited: '+code)));
+ proc.on('error',err=>loseWorker(proc,new Error('GGUF inspection worker failed: '+err.message)));
+ proc.on('exit',code=>loseWorker(proc,new Error('GGUF inspection worker exited: '+code)));
  proc.unref();
  return proc;
 }
-
-// One in-flight scan per lexical set. Queue and deadline are bounded; an
-// individual cancelled consumer should not terminate other consumers' work.
-export function inspectInWorker(file){
- const existing=byFile.get(file);
- if(existing)return existing.promise;
- if(jobs.size>=MAX_PENDING)return Promise.reject(new Error('Too many pending GGUF inspections. Try again shortly.'));
+function dispatch(){
+ if(active||terminating)return;
+ const job=jobs.values().next().value;
+ if(!job){worker?.unref();return;}
  let proc;
- try{proc=createWorker();}catch(err){return Promise.reject(new Error('Cannot start GGUF inspection worker: '+err.message));}
- const job={id:nextId++,file,promise:null,resolve:null,reject:null,timer:null};
- job.promise=new Promise((resolve,reject)=>{job.resolve=resolve;job.reject=reject;});
- jobs.set(job.id,job);byFile.set(file,job);proc.ref();
- job.timer=setTimeout(()=>abortWorker(proc,new Error('GGUF inspection worker exceeded its deadline.')),DEADLINE_MS);
- job.timer.unref?.();
- try{proc.postMessage({id:job.id,file});}catch(err){abortWorker(proc,err);}
- return job.promise;
+ try{proc=createWorker();}catch(err){
+   settle(job,new Error('Cannot start GGUF inspection worker: '+err.message));
+   dispatch();return;
+ }
+ active=job;
+ proc.ref();
+ try{proc.postMessage({id:job.id,file:job.file});}catch(err){loseWorker(proc,err);}
 }
 
-export async function withInspectionSignal(promise,signal){
- if(!signal)return promise;
- if(signal.aborted){void promise.catch(()=>{});signal.throwIfAborted();}
- let abort;
- try{
-   return await Promise.race([promise,new Promise((_,reject)=>{
-      abort=()=>reject(signal.reason??new Error('GGUF inspection cancelled.'));
-      signal.addEventListener('abort',abort,{once:true});
-      if(signal.aborted)abort();
-   })]);
- }finally{if(abort)signal.removeEventListener('abort',abort);}
+// Only one message is posted to the worker at a time: cancelling the last
+// consumer of a queued job removes it before any IO. Running work may finish
+// and admit a new subscriber; neither cancellation nor a timed-out queued
+// request terminates unrelated inspections.
+export function inspectInWorker(file,{signal}={}){
+ if(signal?.aborted)return Promise.reject(signal.reason);
+ let job=jobs.get(file);
+ if(!job){
+   if(jobs.size>=MAX_PENDING)return Promise.reject(new Error('Too many pending GGUF inspections. Try again shortly.'));
+   job={id:nextId++,file,subscribers:new Set(),timer:null};
+   jobs.set(file,job);
+   job.timer=setTimeout(()=>{
+     const reason=new Error('GGUF inspection worker exceeded its deadline.');
+     if(active===job)loseWorker(worker,reason);else settle(job,reason);
+   },DEADLINE_MS);
+   job.timer.unref?.();
+ }
+ return new Promise((resolve,reject)=>{
+   const subscriber={resolve,reject,signal,abort:null};
+   subscriber.abort=()=>{
+     if(!job.subscribers.delete(subscriber))return;
+     reject(signal.reason??new Error('GGUF inspection cancelled.'));
+     if(!job.subscribers.size&&active!==job){clearTimeout(job.timer);jobs.delete(file);}
+   };
+   job.subscribers.add(subscriber);
+   signal?.addEventListener('abort',subscriber.abort,{once:true});
+   dispatch();
+ });
 }

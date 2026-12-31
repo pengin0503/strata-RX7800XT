@@ -618,6 +618,9 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
         error = "session file: background K/V transfer failed";
         return false;
     }
+    image.wait_live();
+    image.live.wait_gdn();
+    for(const auto& c:image.checkpoints)c.wait_gdn();
     Out sizing;
     put_payload(sizing, image, sources);
     if (sizing.overflow || sizing.n > UINT64_MAX - kHeader - kTrailer ||

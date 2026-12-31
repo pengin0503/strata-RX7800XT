@@ -42,7 +42,7 @@ struct FakeOs final : SegmentPoolOs {
     void unreserve(void* base, size_t) override { aligned_free(base); }
     bool commit(void*, size_t) override { return true; }
     bool populate(void*, size_t) override { return true; }
-    void release(void* p, size_t n) override { std::memset(p, 0, n); }
+    bool release(void* p, size_t n) override { std::memset(p, 0, n);return true; }
 };
 
 // One conversation's K/V host image at Qwen3.8-Flash-Next's int8 sizes (13 layers: 12 QSA + the draft layer; two K/V heads of 256):

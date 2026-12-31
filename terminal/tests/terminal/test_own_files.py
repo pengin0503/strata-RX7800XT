@@ -30,7 +30,7 @@ def string(value: str) -> bytes:
     return struct.pack("<Q", len(raw)) + raw
 
 
-def gguf_bytes(experts: list[str], *, metadata: bool = True) -> bytes:
+def gguf_bytes(experts: list[str], *, metadata: bool = True, layer_offset: int = 0) -> bytes:
     """A tiny qwen4exp GGUF with one routed-expert tensor per type named; `experts=[]` is the metadata-only first shard of a split set."""
     pairs = [("general.architecture", 8, string("qwen4exp")), ("tokenizer.ggml.model", 8, string("gpt2")),
              ("tokenizer.ggml.tokens", 9, struct.pack("<IQ", 8, 1) + string("a")),
@@ -40,7 +40,7 @@ def gguf_bytes(experts: list[str], *, metadata: bool = True) -> bytes:
     offset = 0
     for i, name in enumerate(experts):
         block, size = (1, INTEGER_BYTES[name]) if name in INTEGER_BYTES else BLOCK_GEOMETRY[name]
-        header += string(f"blk.{i}.ffn_gate_exps.weight") + struct.pack("<IQIQ", 1, block, TYPE_IDS[name], offset)
+        header += string(f"blk.{layer_offset+i}.ffn_gate_exps.weight") + struct.pack("<IQIQ", 1, block, TYPE_IDS[name], offset)
         offset += -(-size // 32) * 32
     header += b"\x00" * (-len(header) % 32)
     return header + b"\x00" * offset
@@ -60,8 +60,8 @@ class Base(unittest.TestCase):
 
     def put(self, folder: Path, names: list[str], experts: list[str]) -> Path:
         folder.mkdir(parents=True, exist_ok=True)
-        for n in names:
-            (folder / n).write_bytes(gguf_bytes(experts))
+        for i,n in enumerate(names):
+            (folder / n).write_bytes(gguf_bytes(experts, layer_offset=i*len(experts)))
         return folder
 
     def gsq(self, folder: Path, names: list[str], kind: str) -> Path:
@@ -71,8 +71,8 @@ class Base(unittest.TestCase):
         """The first shard has only the metadata (what llama.cpp's gguf-split makes), the others carry tensors."""
         folder.mkdir(parents=True, exist_ok=True)
         (folder / names[0]).write_bytes(gguf_bytes([]))
-        for n in names[1:]:
-            (folder / n).write_bytes(gguf_bytes(kinds, metadata=False))
+        for i,n in enumerate(names[1:]):
+            (folder / n).write_bytes(gguf_bytes(kinds, metadata=False, layer_offset=i*len(kinds)))
         return folder
 
 
@@ -93,11 +93,15 @@ class MetadataOnlyFirstShard(Base):
         self.assertEqual(plan["candidate_selection"]["model"], "UD-IQ4_XS")
         self.assertEqual(plan["model_dir"], str(folder))
 
-    def test_a_shard_with_no_tensors_and_no_metadata_is_still_refused(self):
-        f = self.base / "x.gguf"
-        f.write_bytes(gguf_bytes([], metadata=False))
-        plan = models.plan_import(str(f))
-        self.assertIn("unsupported_or_missing_architecture", plan["issues"])
+    def test_a_model_set_with_no_tensors_is_still_refused(self):
+        # Metadata-only first shards are legitimate within a complete
+        # tensor-bearing model, but metadata alone is not a model.
+        for metadata in (False,True):
+            f = self.base / "x.gguf"
+            f.write_bytes(gguf_bytes([], metadata=metadata))
+            plan = models.plan_import(str(f))
+            self.assertIn("GGUF model set contains no tensors", plan["issues"])
+            self.assertNotEqual(plan["file_set_status"], "plausible")
 
 
 class Links(Base):
@@ -107,7 +111,7 @@ class Links(Base):
         blobs.mkdir()
         snap.mkdir(parents=True)
         for i, n in enumerate(Q2):
-            (blobs / f"sha{i}").write_bytes(gguf_bytes(["Q2_0"]))
+            (blobs / f"sha{i}").write_bytes(gguf_bytes(["Q2_0"], layer_offset=i))
             try:
                 os.symlink(blobs / f"sha{i}", snap / n)
             except (OSError, NotImplementedError):

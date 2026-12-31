@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from strata_control import drafting, retired
+from strata_control import drafting, retired, gguf_preflight
 
 ROOT = Path(__file__).resolve().parents[2]
 REAL_HEADER = ROOT / "tests" / "terminal" / "data" / "flash_next_iq3s_header.gguf"   # the first 2,710 bytes of the Qwen3.8-Flash-Next IQ3_S file: the keys, no weights
@@ -59,7 +59,7 @@ class ReadingTheHeader(unittest.TestCase):
             with p.open("wb") as output:
                 output.write(gguf_header())
                 output.truncate(16 << 20)
-            open_file = open
+            open_file = gguf_preflight.open_regular
             requests = []
 
             class CountReader:
@@ -88,7 +88,7 @@ class ReadingTheHeader(unittest.TestCase):
             ]
             for probe, expected in probes:
                 requests.clear()
-                with mock.patch("builtins.open", counted_open):
+                with mock.patch.object(gguf_preflight, "open_regular", counted_open):
                     self.assertEqual(probe(p), expected)
                 self.assertTrue(requests)
                 self.assertTrue(all(n >= 0 for n in requests))

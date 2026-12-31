@@ -9724,7 +9724,14 @@ def _load_request_json(body):
         invalid = (constant,)  # JSON values can never be tuples
         return invalid
 
-    result = json.loads(body or b"{}", parse_constant=mark)
+    def finite_float(raw):
+        value = float(raw)
+        return value if math.isfinite(value) else mark(raw)
+
+    try:
+        result = json.loads(body or b"{}", parse_constant=mark, parse_float=finite_float)
+    except RecursionError:
+        raise ValueError("request JSON exceeds the supported nesting depth") from None
     if invalid is not None:
         # Keep strict rejection even when a duplicate key hid a nonfinite
         # value. Inspect only known top-level parameters, and only on error.
@@ -9735,6 +9742,24 @@ def _load_request_json(body):
                     prefix = name + ": "
                     break
         raise ValueError(f"{prefix}invalid JSON constant {invalid[0]!r}")
+    # CPython can parse a deeper tree than later template, trace or encoding
+    # code can traverse. Reject before applying settings or starting the
+    # engine. C-level separator counts skip ordinary large flat arrays.
+    max_depth = 256
+    if body and isinstance(result, (dict, list)):
+        opens = (body.count("{") + body.count("[") if isinstance(body, str)
+                 else body.count(b"{") + body.count(b"["))
+        if opens > max_depth:
+            sentinel = object()
+            stack = [iter(result.values() if isinstance(result, dict) else result)]
+            while stack:
+                value = next(stack[-1], sentinel)
+                if value is sentinel:
+                    stack.pop()
+                elif isinstance(value, (dict, list)):
+                    if len(stack) >= max_depth:
+                        raise ValueError("request JSON exceeds the supported nesting depth")
+                    stack.append(iter(value.values() if isinstance(value, dict) else value))
     return result
 
 
@@ -9770,10 +9795,78 @@ def make_handler(svc: Service):
             super().send_response(code, message)
 
         def _chunked(self) -> bool:
-            """#893: a body sent as Transfer-Encoding: chunked (a relay or proxy that does not buffer it).  By RFC 9112
-            it wins over a Content-Length."""
-            te = self.headers.get("Transfer-Encoding", "") or ""
-            return te.split(",")[-1].strip().lower() == "chunked"
+            """Only the sole chunked transfer coding is implemented. It wins over Content-Length."""
+            vals = (self.headers.get_all("Transfer-Encoding") if hasattr(self.headers, "get_all")
+                    else ([self.headers["Transfer-Encoding"]] if "Transfer-Encoding" in self.headers else [])) or []
+            if not vals:
+                return False
+            codings = [part.strip().lower() for value in vals for part in str(value).split(",")]
+            if codings != ["chunked"]:
+                self.close_connection = True
+                raise BadBody(400, "unsupported or malformed Transfer-Encoding")
+            return True
+
+        def _content_length(self) -> int:
+            """All fixed-body endpoints use the same strict ASCII decimal framing."""
+            vals = (self.headers.get_all("Content-Length") if hasattr(self.headers, "get_all")
+                    else ([self.headers["Content-Length"]] if "Content-Length" in self.headers else [])) or []
+            vals = [str(v).strip() for v in vals]
+            if len(set(vals)) > 1:
+                raise BadBody(400, "conflicting Content-Length headers")
+            val = vals[0] if vals else "0"
+            if not val.isascii() or not val.isdecimal():
+                raise BadBody(400, "invalid Content-Length")
+            try:
+                return int(val)
+            except ValueError:
+                raise BadBody(400, "invalid Content-Length") from None
+
+        def _body_deadline(self, deadline: float | None):
+            if deadline is not None:
+                wait = deadline - time.monotonic()
+                if wait <= 0:
+                    self.close_connection = True
+                    raise BadBody(400, "request body read deadline expired")
+                self.connection.settimeout(wait)
+
+        def _deadline_line(self, limit: int, deadline: float | None) -> bytes:
+            if deadline is None:
+                return self.rfile.readline(limit)
+            # BufferedReader.readline may perform multiple socket reads,
+            # each resetting the timeout. Read only available buffered bytes
+            # after each deadline check, including the chunk's trailer lines.
+            line = bytearray()
+            peek = getattr(self.rfile, "peek", None)
+            while len(line) < limit:
+                self._body_deadline(deadline)
+                if peek is None:
+                    piece = self.rfile.read(1)
+                else:
+                    available = peek(1)
+                    if not available:
+                        break
+                    n = min(limit - len(line), len(available))
+                    end = available.find(b"\n", 0, n)
+                    piece = self.rfile.read(n if end < 0 else end + 1)
+                if not piece:
+                    break
+                line.extend(piece)
+                if piece.endswith(b"\n"):
+                    break
+            return bytes(line)
+
+        def _deadline_crlf(self, deadline: float | None) -> bytes:
+            if deadline is None:
+                return self.rfile.read(2)
+            out = bytearray()
+            read = getattr(self.rfile, "read1", self.rfile.read)
+            while len(out) < 2:
+                self._body_deadline(deadline)
+                piece = read(2 - len(out))
+                if not piece:
+                    break
+                out.extend(piece)
+            return bytes(out)
 
         def _read_chunked(self, limit: int, keep: bool = True, deadline: float | None = None) -> bytes:
             """Decode a chunked body: at most `limit` bytes (BadBody 413 beyond it - the size is checked before a chunk
@@ -9784,12 +9877,7 @@ def make_handler(svc: Service):
             body = BytesIO() if keep else None
             total = 0
             while True:
-                if deadline is not None:
-                    wait = deadline - time.monotonic()
-                    if wait <= 0:
-                        return body.getvalue() if body is not None else b""
-                    self.connection.settimeout(wait)
-                line = self.rfile.readline(1025)
+                line = self._deadline_line(1025,deadline)
                 if len(line) > 1024 or not line.endswith(b"\r\n"):
                     raise BadBody(400, "malformed chunked request body")
                 raw_size = line[:-2].split(b";", 1)[0].strip(b" \t")
@@ -9798,12 +9886,7 @@ def make_handler(svc: Service):
                 size = int(raw_size, 16)
                 if size == 0:
                     for _ in range(64):                       # the trailers, including the final blank line
-                        if deadline is not None:
-                            wait = deadline - time.monotonic()
-                            if wait <= 0:
-                                return body.getvalue() if body is not None else b""
-                            self.connection.settimeout(wait)
-                        trailer = self.rfile.readline(8193)
+                        trailer = self._deadline_line(8193,deadline)
                         if trailer == b"\r\n":
                             return body.getvalue() if body is not None else b""
                         field, sep, _ = trailer[:-2].partition(b":")
@@ -9817,11 +9900,7 @@ def make_handler(svc: Service):
                     raise BadBody(413, f"the request body is larger than {limit >> 20} MiB")
                 left = size
                 while left > 0:
-                    if deadline is not None:
-                        wait = deadline - time.monotonic()
-                        if wait <= 0:
-                            return body.getvalue() if body is not None else b""
-                        self.connection.settimeout(wait)
+                    self._body_deadline(deadline)
                     read = getattr(self.rfile, "read1", self.rfile.read) if deadline is not None else self.rfile.read
                     piece = read(min(left, 1 << 20))
                     if not piece:
@@ -9829,27 +9908,15 @@ def make_handler(svc: Service):
                     left -= len(piece)
                     if body is not None:
                         body.write(piece)
-                if self.rfile.read(2) != b"\r\n":
+                if self._deadline_crlf(deadline) != b"\r\n":
                     raise BadBody(400, "malformed chunked request body")
 
-        def _body(self) -> bytes:
+        def _body(self, limit: int | None = None) -> bytes:
             self.body_read = True
-            limit = body_limit()
+            limit = body_limit() if limit is None else min(limit, body_limit())
             if self._chunked():
                 return self._read_chunked(limit)
-            cl_vals = (self.headers.get_all("Content-Length") if hasattr(self.headers, "get_all")
-                       else ([self.headers["Content-Length"]] if "Content-Length" in self.headers else [])) or []
-            if len(cl_vals) > 1 and len({str(v).strip() for v in cl_vals}) > 1:
-                raise BadBody(400, "conflicting Content-Length headers")
-            try:
-                raw_length = str(cl_vals[0]).strip() if cl_vals else "0"
-                if not raw_length.isascii() or not raw_length.isdecimal():
-                    raise ValueError()
-                length = int(raw_length)
-            except ValueError:
-                raise BadBody(400, "invalid Content-Length") from None
-            if length < 0:
-                raise BadBody(400, "invalid Content-Length")
+            length = self._content_length()
             if length > limit:
                 self.close_connection = True               # the body is not read: the connection ends with the answer
                 raise BadBody(413, f"the request body is larger than {limit >> 20} MiB "
@@ -9870,15 +9937,13 @@ def make_handler(svc: Service):
             headers = getattr(self, "headers", None)
             if self.body_read or headers is None:
                 return
-            if self._chunked():
-                try:
-                    self._read_chunked(body_limit(), keep=False, deadline=time.monotonic() + self.DRAIN_SECONDS)
-                except (BadBody, OSError):
-                    self.close_connection = True
-                return
             try:
-                left = int(headers.get("Content-Length", 0))
-            except ValueError:
+                if self._chunked():
+                    self._read_chunked(body_limit(), keep=False, deadline=time.monotonic() + self.DRAIN_SECONDS)
+                    return
+                left = self._content_length()
+            except (BadBody, OSError):
+                self.close_connection = True
                 return
             if left <= 0:
                 return
@@ -9899,6 +9964,14 @@ def make_handler(svc: Service):
             proxies that pass their own name on keep working."""
             if not super().parse_request():
                 return False
+            # Host and Origin are single-valued routing/authorization fields.
+            # Never let different intermediaries choose different occurrences.
+            for field in ("Host", "Origin"):
+                if len(self.headers.get_all(field, [])) > 1:
+                    self.close_connection = True
+                    self._json(400, {"error": {"type": "invalid_request_error",
+                                                "message": f"multiple {field} headers"}})
+                    return False
             host = self.headers.get("Host")
             if svc.api_key or host_allowed(host, svc.host_names, "*" in svc.allowed_hosts):
                 return True
@@ -10810,43 +10883,32 @@ def make_handler(svc: Service):
 
         def _control_body(self) -> bool:
             """Consume the unused control body before replying/closing (Windows otherwise sends a TCP reset)."""
-            if self._chunked():
-                self.body_read = True
-                try:
-                    self.connection.settimeout(2.0)
-                    self._read_chunked(65536, keep=False)
-                except BadBody as e:
-                    self._json(e.status, {"error": {"message": f"control request: {e}"}})
-                    return False
-                except OSError:
-                    self._json(400, {"error": {"message": "incomplete control request body"}})
-                    return False
-                return True
-            cl_vals = (self.headers.get_all("Content-Length") if hasattr(self.headers, "get_all")
-                       else ([self.headers["Content-Length"]] if "Content-Length" in self.headers else [])) or []
-            if len(cl_vals) > 1 and len({str(v).strip() for v in cl_vals}) > 1:
-                self._json(400, {"error": {"message": "conflicting Content-Length headers"}})
-                return False
-            try:
-                length = int(str(cl_vals[0]).strip()) if cl_vals else 0
-            except ValueError:
-                self._json(400, {"error": {"message": "invalid Content-Length"}})
-                return False
-            if not 0 <= length <= 65536:
-                self._json(413, {"error": {"message": "control request body is limited to 64 KiB"}})
-                return False
+            self.body_read = True
             timeout = self.connection.gettimeout()
+            deadline = time.monotonic() + 2.0
             try:
-                self.connection.settimeout(2.0)
-                complete = len(self.rfile.read(length)) == length
+                if self._chunked():
+                    self._read_chunked(65536, keep=False, deadline=deadline)
+                else:
+                    length = self._content_length()
+                    if length > 65536:
+                        raise BadBody(413, "control request body is limited to 64 KiB")
+                    read = getattr(self.rfile, "read1", self.rfile.read)
+                    while length:
+                        self._body_deadline(deadline)
+                        piece = read(length)
+                        if not piece:
+                            raise BadBody(400, "incomplete control request body")
+                        length -= len(piece)
+                return True
+            except BadBody as e:
+                self._json(e.status, {"error": {"message": str(e)}})
+                return False
             except OSError:
-                complete = False
+                self._json(400, {"error": {"message": "incomplete control request body"}})
+                return False
             finally:
                 self.connection.settimeout(timeout)
-                self.body_read = True                    # nothing left for the drain to wait for (#594)
-            if not complete:
-                self._json(400, {"error": {"message": "incomplete control request body"}})
-            return complete
 
         def _own_page(self, what) -> bool:
             """Only JSON (a form or a "simple" cross-site request can't send it without a CORS preflight, which this
@@ -10910,7 +10972,10 @@ def make_handler(svc: Service):
                     return True
                 if origin in svc.trusted_origins:
                     return False
-                parsed = urlsplit(origin)
+                try:
+                    parsed = urlsplit(origin)
+                except ValueError:
+                    return True
                 host = (self.headers.get("Host") or "").strip().lower()
                 if (parsed.scheme.lower() in ("http", "https") and parsed.netloc
                         and not parsed.path and not parsed.query and not parsed.fragment

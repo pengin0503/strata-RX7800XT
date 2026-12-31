@@ -1561,6 +1561,32 @@ void test_openai_request_utf8() {
 
 void test_phase5_bpe_tokenizer_and_utf8_stream() {
   using namespace strata::glimmer::tokenizer;
+  {
+    // Metadata-only GGUF fixture: a duplicate, mistyped value, malformed
+    // type array or out-of-range BOS must never change the token mapping.
+    auto make_header=[](unsigned arm) {
+      std::vector<uint8_t> bytes;
+      auto le=[&](uint64_t v,unsigned n) {
+        for(unsigned i=0;i<n;++i) bytes.push_back(static_cast<uint8_t>(v>>(8*i)));
+      };
+      auto str=[&](std::string_view v) {le(v.size(),8);bytes.insert(bytes.end(),v.begin(),v.end());};
+      le(0x46554747,4);le(3,4);le(0,8);le(2,8);
+      auto vocab=[&]{str("tokenizer.ggml.tokens");le(9,4);le(8,4);le(2,8);str("a");str("b");};
+      vocab();
+      if(arm==1) vocab();
+      else if(arm==2) {str("tokenizer.ggml.token_type");le(9,4);le(5,4);le(1,8);le(1,4);}
+      else if(arm==3) {str("tokenizer.ggml.bos_token_id");le(4,4);le(3,4);}
+      else if(arm==4) {str("tokenizer.ggml.merges");le(4,4);le(0,4);}
+      else {str("tokenizer.ggml.eos_token_id");le(4,4);le(1,4);}
+      return bytes;
+    };
+    GlimmerBpeTokenizer probe;
+    assert(probe.load_from_gguf_bytes(make_header(0)));
+    for(unsigned arm=1;arm<=4;++arm) assert(!probe.load_from_gguf_bytes(make_header(arm)));
+    std::vector<int32_t> ids;
+    assert(probe.eos_token_id()==1 && probe.encode("ab",ids) && ids==std::vector<int32_t>({0,1}));
+  }
+
 
 #ifdef GLIMMER_HAVE_PCRE2
   {

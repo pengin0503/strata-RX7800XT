@@ -5488,6 +5488,7 @@ class ForcedToolChoice(unittest.TestCase):
         self.assertEqual(second, first + self.tok.encode(CallingEngine.THOUGHT[:20]) + extra)
 
     def test_auto_absent_and_none_leave_the_tools_to_the_model(self):
+        previous_prompt = None
         for extra in ({}, {"tool_choice": "auto"}, {"tool_choice": "none"}):
             with self.subTest(extra=extra):
                 self.engine.prompts = []
@@ -5497,7 +5498,40 @@ class ForcedToolChoice(unittest.TestCase):
                 self.assertEqual(b["choices"][0]["finish_reason"], "stop")
                 self.assertEqual(len(self.engine.prompts), 1)
                 offered = "search the web" in self.tok.decode(self.engine.prompts[0])
-                self.assertEqual(offered, extra.get("tool_choice") != "none")   # "none": no tools in the prompt
+                # Schema prefix is retained for the conversation KV cache;
+                # tool_choice=none disables the parser/execution, not the
+                # already-rendered schema. The entire prompt stays identical.
+                self.assertTrue(offered)
+                if previous_prompt is not None:
+                    self.assertEqual(previous_prompt, self.engine.prompts[0])
+                previous_prompt = self.engine.prompts[0]
+
+    def test_none_disables_even_declared_or_recovery_calls_with_cached_schema(self):
+        self.says(self._undeclared_call_answer("search"))
+        self.svc.undeclared_tool_calls = "call"
+        self.svc.tool_call_recovery = True
+        for stream in (False, True):
+            code, response = self.openai(tool_choice="none", stream=stream)
+            finish, calls, _ = self.call_of(code, response, stream)
+            self.assertEqual((finish, calls), ("stop", []))
+            self.assertIn("search the web", self.tok.decode(self.engine.prompts[-1]))
+            if not stream:
+                self.assertIn("<function=search>", response["choices"][0]["message"]["content"])
+            tools = [{"name": "search", "description": "search the web", "input_schema": {"type": "object"}}]
+            req = urllib.request.Request(self.base + "/v1/messages", data=json.dumps({
+                "model": "m", "max_tokens": 400, "stream": stream, "tools": tools,
+                "tool_choice": {"type": "none"}, "messages": [{"role": "user", "content": "2+2?"}]
+            }).encode(), headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                raw = r.read().decode()
+            if stream:
+                events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+                self.assertFalse(any(e.get("content_block", {}).get("type") == "tool_use" for e in events))
+                self.assertEqual([e["delta"]["stop_reason"] for e in events if e["type"] == "message_delta"], ["end_turn"])
+            else:
+                msg = json.loads(raw)
+                self.assertEqual(msg["stop_reason"], "end_turn")
+                self.assertFalse(any(block.get("type") == "tool_use" for block in msg["content"]))
 
     def test_a_call_cut_by_max_tokens_is_not_a_tool_call(self):
         code, b = self.openai(tool_choice="required", max_tokens=5, **self.NO_THINKING)
@@ -5544,7 +5578,7 @@ class ForcedToolChoice(unittest.TestCase):
                         stop = json.loads(raw)["stop_reason"]
                     self.assertEqual(stop, want)
                     offered = "search the web" in self.tok.decode(self.engine.prompts[0])
-                    self.assertEqual(offered, choice["type"] != "none")
+                    self.assertTrue(offered)   # preserve cache prefix; no call on "none"
 
 
 class StatusHandover(unittest.TestCase):
@@ -7192,6 +7226,7 @@ class VisionShutdown(unittest.TestCase):
             (d / "k.sve").write_bytes(b"x")
             v = server.Vision.__new__(server.Vision)
             v.dir = d
+            v.lock = threading.RLock()  # match the real constructor's shutdown contract
 
             class Proc:
                 pid = -1

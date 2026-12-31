@@ -130,6 +130,8 @@ def triplet_key(proof):
 
 
 def run(plan,build,uuid,*,build_selected=False,jobs=4,timeout=600,reuse_dir=None,exact=False,share_x=False):
+    from tools.qualification_environment import validate_execution_environment
+    validate_execution_environment(os.environ)
     from tools.cmake_target_loop import cache_snapshot,run as target_loop
     from tools.kfd_placement_screen import zero_swap_used
     from tools.kfd_unified_bench import read_pswp,SWAP_COUNTERS
@@ -162,9 +164,10 @@ def run(plan,build,uuid,*,build_selected=False,jobs=4,timeout=600,reuse_dir=None
     boot=reuse.boot_identity("cuda") if store else None
     deps=reuse.linked_dependencies(exe,env,"cuda") if boot else None
     gpu_id=verified+"@"+bdf
+    proofs=[]
     def artifact_swap_current(proof=None):
         return (all(f.still_current(p) for p,f in known.items())
-                and (proof is None or proof.current()) and zero_swap_used() and read_pswp()==before)
+                and (proof is None or proof.current()) and all(p.loader_current() for p in proofs) and zero_swap_used() and read_pswp()==before)
     report.update(gpu_uuid=verified,gpu_bdf=bdf,binary_sha256=known[exe].sha256,results=[])
     rc=0
     pending=[]
@@ -176,6 +179,7 @@ def run(plan,build,uuid,*,build_selected=False,jobs=4,timeout=600,reuse_dir=None
         triple=tuple(raw)
         argv=triplet_argv(exe,[triple],share_x)
         proof=reuse.identity(exe,argv,env,build,"cuda",gpu_id,boot,deps,known=known) if deps is not None else None
+        if proof is not None and not proofs:proofs.append(proof)
         key=triplet_key(proof) if proof else None
         cases[triple]=(proof,key)
         if not artifact_swap_current(proof):

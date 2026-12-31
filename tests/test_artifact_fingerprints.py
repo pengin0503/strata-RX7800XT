@@ -1,6 +1,8 @@
 """Model-free Linux qualification controls, including stat-preserving replacements."""
 import hashlib
 import os
+import sqlite3
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -104,6 +106,34 @@ class Fingerprints(unittest.TestCase):
             self.assertEqual(r["status"], "EARLY_STOP")
             self.assertEqual(r["early_stop_reason"], "artifact_changed_during_run:model")
             self.assertEqual(len(r["provenance"]["model_shards"]), 2)
+
+    def test_fifo_artifact_and_ledger_rejected_without_waiting_for_writer(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"fifo";os.mkfifo(p)
+            code="""from pathlib import Path
+from tools.artifact_fingerprint import fingerprint
+from tools.model_kernel_plan import read_operator_ledger
+import sys
+for action in (lambda: fingerprint(Path(sys.argv[1]),cache_path=None),
+               lambda: read_operator_ledger(Path(sys.argv[1]))):
+    try: action()
+    except (OSError,ValueError): pass
+    else: raise SystemExit(1)
+"""
+            subprocess.run([sys.executable,"-c",code,str(p)],cwd=ROOT,timeout=4,check=True)
+
+    def test_symlinked_digest_db_cannot_supply_forged_hash(self):
+        import artifact_fingerprint as af
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);f=root/"weights";f.write_bytes(b"trusted")
+            db=root/"outside-cache";link=root/"cache";link.symlink_to(db)
+            key=":".join(map(str,af.stat_identity(f.stat())))
+            with sqlite3.connect(db) as conn:
+                conn.execute("CREATE TABLE hashes (stamp TEXT, full TEXT, head TEXT)")
+                conn.execute("INSERT INTO hashes VALUES (?,?,?)",(key,"f"*64,"f"*64))
+            result=af.fingerprint(f,cache_path=link)
+            self.assertEqual(result.sha256,hashlib.sha256(b"trusted").hexdigest())
+            self.assertFalse(result.cache_hit)
 
     def test_cache_hits_skip_payload_and_bad_cache_falls_back(self):
         import artifact_fingerprint as af

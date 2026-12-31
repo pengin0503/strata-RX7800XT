@@ -166,6 +166,15 @@ struct alignas(64) StaticIB {
         emit(0u);
     }
 
+    // Packet size before writing any dwords. Include the five dispatch
+    // registers and OP_DISPATCH_DIRECT, plus optional USER_DATA payload.
+    [[nodiscard]] static constexpr uint32_t dispatch_dw(uint32_t user_sgprs) noexcept {
+        return 27u+(user_sgprs?2u+user_sgprs:0u);
+    }
+    [[nodiscard]] constexpr bool can_emit_dispatch(uint32_t user_sgprs) const noexcept {
+        return cpu_ptr&&size_dw<=capacity_dw&&dispatch_dw(user_sgprs)<=capacity_dw-size_dw;
+    }
+
     // Return the USER_DATA payload so the builder can relocate the kernarg
     // pointer once the final command length is known.
     constexpr uint32_t* emit_dispatch(const KernelDispatchDesc& k,
@@ -236,6 +245,23 @@ struct alignas(64) ComputeRing {
     const volatile uint64_t* rptr_mem{nullptr};
 
 private:
+    [[nodiscard]] static constexpr bool valid_stream(const StaticIB& ib) noexcept {
+        return ib.gpu_va&&!(ib.gpu_va&3u)&&ib.size_dw&&
+            ib.size_dw<=ib.capacity_dw&&ib.size_dw<=IB_SIZE_MASK&&!(ib.size_dw&7u)&&
+            4ull*ib.size_dw<=UINT64_MAX-ib.gpu_va;
+    }
+    [[nodiscard]] bool can_submit(uint64_t required_dw) const noexcept {
+        const uint64_t capacity=uint64_t(ring_mask_dw)+1u;
+        if(!ring_dw||!wptr_mem||!doorbell64||(capacity&(capacity-1u))||required_dw>capacity)
+            return false;
+        if(rptr_mem) {
+            const auto read_dw=__atomic_load_n(rptr_mem,__ATOMIC_ACQUIRE);
+            const auto used_dw=(put_dw-read_dw)&ring_mask_dw;
+            // Leave one dword unoccupied to distinguish empty and full.
+            return required_dw<=uint64_t(ring_mask_dw)-used_dw;
+        }
+        return true;
+    }
     void append_ib(uint64_t va, uint32_t length_dw) noexcept {
         auto push = [&](uint32_t w) noexcept { ring_dw[put_dw++ & ring_mask_dw] = w; };
         push(pkt3(OP_INDIRECT_BUFFER, 3u, 0x00u));
@@ -259,11 +285,9 @@ public:
                                        uint64_t fence_va, uint32_t fence_val,
                                        const StaticIB* prefix = nullptr,
                                        bool flush_gl2 = true) noexcept {
-        auto valid = [](const StaticIB& stream) {
-            return stream.size_dw && stream.size_dw <= IB_SIZE_MASK && !(stream.size_dw & 7u);
-        };
-        if (!valid(ib) || (prefix && !valid(*prefix)) ||
-            (omitted.size() + 1 + (prefix != nullptr)) * 4 + 8 > uint64_t{ring_mask_dw} + 1)
+        if(!valid_stream(ib)||(prefix&&!valid_stream(*prefix))||!fence_va||(fence_va&3u)||
+           omitted.size()>uint64_t(ring_mask_dw)/4||
+           !can_submit((uint64_t(omitted.size())+1u+(prefix!=nullptr))*4u+8u))
             return false;
         uint32_t from = 0;
         for (const auto [begin, end] : omitted) {
@@ -310,19 +334,8 @@ public:
     [[nodiscard]] bool submit_ib_pair_step(const StaticIB& ib_a, uint64_t fence_va_a, uint32_t fence_val_a, bool flush_gl2_a,
                              const StaticIB& ib_b, uint64_t fence_va_b, uint32_t fence_val_b, bool flush_gl2_b,
                              bool send_irq_b = false, uint32_t int_ctxid = 0u) noexcept {
-        assert(ib_a.size_dw > 0u && ib_a.size_dw <= IB_SIZE_MASK);
-        assert(ib_b.size_dw > 0u && ib_b.size_dw <= IB_SIZE_MASK);
-        if (ib_a.size_dw == 0u || ib_a.size_dw > IB_SIZE_MASK ||
-            ib_b.size_dw == 0u || ib_b.size_dw > IB_SIZE_MASK) {
-            return false;
-        }
-        // Compare positions modulo the ring. Reserve one DW to keep full and
-        // empty distinct. A failed pair must never enqueue the ACE wait.
-        if (rptr_mem != nullptr) {
-            const auto read_dw = __atomic_load_n(rptr_mem, __ATOMIC_ACQUIRE);
-            const auto used_dw = (put_dw - read_dw) & ring_mask_dw;
-            if (used_dw + 24u > ring_mask_dw) return false;
-        }
+        if(!valid_stream(ib_a)||!valid_stream(ib_b)||!fence_va_a||!fence_va_b||
+           ((fence_va_a|fence_va_b)&3u)||!can_submit(24u))return false;
         auto push = [&](uint32_t w) noexcept {
             ring_dw[put_dw++ & ring_mask_dw] = w;
         };

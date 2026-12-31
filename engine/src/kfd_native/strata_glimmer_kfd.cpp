@@ -1193,10 +1193,10 @@ int main(int argc, char** argv) {
     const auto* k_rep_iq3s   = reg.find("29repack_iq3s_tile16_soa_kernel");
     const auto* k_rep_q5k    = reg.find("28repack_q5k_tile16_soa_kernel");
     const auto* k_rep_q6k    = reg.find("28repack_q6k_tile16_soa_kernel");
-    const auto* k_rep_q8_0   = reg.find(kNativeQ8.repack_symbol);
+    const auto* k_rep_q8_0   = reg.find_in_module(kNativeQ8.dependency_hsaco,kNativeQ8.repack_symbol,true);
 
-    const auto* k_q8_m16=has_q8_projection?reg.find(kNativeQ8.m16_symbol):nullptr;
-    const auto* k_q8_m32=has_q8_projection?reg.find(kNativeQ8.m32_symbol):nullptr;
+    const auto* k_q8_m16=has_q8_projection?reg.find_in_module(kNativeQ8.dependency_hsaco,kNativeQ8.m16_symbol):nullptr;
+    const auto* k_q8_m32=has_q8_projection?reg.find_in_module(kNativeQ8.projection_hsaco,kNativeQ8.m32_symbol):nullptr;
     constexpr size_t q8_karg=sizeof(strata::gfx1101::GemmWmmaQ4kArgs)+sizeof(elf::Cov5ImplicitArgs);
     const bool q8_native_ready=valid_native_variant(k_q8_m16,q8_karg)&&
         valid_native_variant(k_q8_m32,q8_karg)&&
@@ -1204,39 +1204,39 @@ int main(int argc, char** argv) {
     if(q8_proj_requested&&!q8_native_ready)
         std::cerr<<"[WARN] Q8_0 target projection ABI/layout unavailable; Q8 target weights will be rejected\n";
 
-    const auto* k_rep_q4_0=has_q4_0_projection?reg.find(kNativeQ4_0.repack_symbol):nullptr;
-    const auto* k_q4_0_m16=has_q4_0_projection?reg.find(kNativeQ4_0.m16_symbol):nullptr;
-    const auto* k_q4_0_m32=has_q4_0_projection?reg.find(kNativeQ4_0.m32_symbol):nullptr;
+    const auto* k_rep_q4_0=has_q4_0_projection?reg.find_in_module(kNativeQ4_0.projection_hsaco,kNativeQ4_0.repack_symbol):nullptr;
+    const auto* k_q4_0_m16=has_q4_0_projection?reg.find_in_module(kNativeQ4_0.projection_hsaco,kNativeQ4_0.m16_symbol):nullptr;
+    const auto* k_q4_0_m32=has_q4_0_projection?reg.find_in_module(kNativeQ4_0.projection_hsaco,kNativeQ4_0.m32_symbol):nullptr;
     const bool q4_0_native_ready=valid_native_variant(k_q4_0_m16,q8_karg)&&
         valid_native_variant(k_q4_0_m32,q8_karg)&&
         valid_native_variant(k_rep_q4_0,sizeof(RepackTile16Args));
     if(q4_0_proj_requested&&!q4_0_native_ready)
         std::cerr<<"[WARN] Q4_0 native projection ABI/layout unavailable; Q4_0 target weights will be rejected\n";
-    const auto* k_rep_iq4_nl=has_iq4_nl_projection?reg.find(kNativeIq4Nl.repack_symbol):nullptr;
-    const auto* k_iq4_nl_m16=has_iq4_nl_projection?reg.find(kNativeIq4Nl.m16_symbol):nullptr;
-    const auto* k_iq4_nl_m32=has_iq4_nl_projection?reg.find(kNativeIq4Nl.m32_symbol):nullptr;
+    const auto* k_rep_iq4_nl=has_iq4_nl_projection?reg.find_in_module(kNativeIq4Nl.projection_hsaco,kNativeIq4Nl.repack_symbol):nullptr;
+    const auto* k_iq4_nl_m16=has_iq4_nl_projection?reg.find_in_module(kNativeIq4Nl.projection_hsaco,kNativeIq4Nl.m16_symbol):nullptr;
+    const auto* k_iq4_nl_m32=has_iq4_nl_projection?reg.find_in_module(kNativeIq4Nl.projection_hsaco,kNativeIq4Nl.m32_symbol):nullptr;
     const bool iq4_nl_native_ready=valid_native_variant(k_iq4_nl_m16,q8_karg)&&
         valid_native_variant(k_iq4_nl_m32,q8_karg)&&valid_native_variant(k_rep_iq4_nl,sizeof(RepackTile16Args));
     if(iq4_nl_proj_requested&&!iq4_nl_native_ready)
         std::cerr<<"[WARN] IQ4_NL native projection ABI/layout unavailable; IQ4_NL target weights will be rejected\n";
-    const auto* k_rep_q4_1=has_q4_1_projection?reg.find(kNativeQ4_1.repack_symbol):nullptr;
-    const auto* k_q4_1_m16=has_q4_1_projection?reg.find(kNativeQ4_1.m16_symbol):nullptr;
-    const auto* k_q4_1_m32=has_q4_1_projection?reg.find(kNativeQ4_1.m32_symbol):nullptr;
+    const auto* k_rep_q4_1=has_q4_1_projection?reg.find_in_module(kNativeQ4_1.projection_hsaco,kNativeQ4_1.repack_symbol):nullptr;
+    const auto* k_q4_1_m16=has_q4_1_projection?reg.find_in_module(kNativeQ4_1.projection_hsaco,kNativeQ4_1.m16_symbol):nullptr;
+    const auto* k_q4_1_m32=has_q4_1_projection?reg.find_in_module(kNativeQ4_1.projection_hsaco,kNativeQ4_1.m32_symbol):nullptr;
     const bool q4_1_native_ready=valid_native_variant(k_q4_1_m16,q8_karg)&&
         valid_native_variant(k_q4_1_m32,q8_karg)&&valid_native_variant(k_rep_q4_1,sizeof(RepackTile16Args));
     if(q4_1_proj_requested&&!q4_1_native_ready)
         std::cerr<<"[WARN] Q4_1 native projection ABI/layout unavailable; Q4_1 target weights will be rejected\n";
     const strata::gfx1101::NativeBlock32Caps block32_caps{q8_native_ready,q4_0_native_ready,
         iq4_nl_native_ready,q4_1_native_ready};
-    const auto* q8_m1_candidate=has_block32_m1&&q8_native_ready?reg.find(kQ8M1Direct):nullptr;
-    const auto* q4_0_m1_candidate=has_block32_m1&&q4_0_native_ready?reg.find(kQ4_0M1Direct):nullptr;
+    const auto* q8_m1_candidate=has_block32_m1&&q8_native_ready?reg.find_in_module(kBlock32M1Hsaco,kQ8M1Direct):nullptr;
+    const auto* q4_0_m1_candidate=has_block32_m1&&q4_0_native_ready?reg.find_in_module(kBlock32M1Hsaco,kQ4_0M1Direct):nullptr;
     const auto eligible_direct_m1=[&](const elf::ResolvedKernel* k){
         return valid_native_variant(k,q8_karg)&&k->group_segment_fixed_size==0u;
     };
     const auto* k_q8_m1=eligible_direct_m1(q8_m1_candidate)?q8_m1_candidate:nullptr;
     const auto* k_q4_0_m1=eligible_direct_m1(q4_0_m1_candidate)?q4_0_m1_candidate:nullptr;
-    const auto* iq4_nl_m1_candidate=block32_m1_requested&&iq4_nl_native_ready?reg.find(kIq4NlM1Direct):nullptr;
-    const auto* q4_1_m1_candidate=block32_m1_requested&&q4_1_native_ready?reg.find(kQ4_1M1Direct):nullptr;
+    const auto* iq4_nl_m1_candidate=block32_m1_requested&&iq4_nl_native_ready?reg.find_in_module(kNativeIq4Nl.projection_hsaco,kIq4NlM1Direct):nullptr;
+    const auto* q4_1_m1_candidate=block32_m1_requested&&q4_1_native_ready?reg.find_in_module(kNativeQ4_1.projection_hsaco,kQ4_1M1Direct):nullptr;
     const auto* k_iq4_nl_m1=eligible_direct_m1(iq4_nl_m1_candidate)?iq4_nl_m1_candidate:nullptr;
     const auto* k_q4_1_m1=eligible_direct_m1(q4_1_m1_candidate)?q4_1_m1_candidate:nullptr;
     const strata::gfx1101::KernelBank<const elf::ResolvedKernel*> block32_m1_bank{
@@ -1249,7 +1249,7 @@ int main(int argc, char** argv) {
         Block32GuKernels<GuKernel> ks{};
         if(!has_block32_gu||!codec_ready)return ks;
         const auto resolve=[&](const char* suffix,uint32_t exact_lds)->GuKernel {
-            const auto* k=reg.find(std::string("glimmer_")+name+"_gu_"+suffix+"_kernel");
+            const auto* k=reg.find_in_module("glimmer_block32_gu_gfx1101.gfx1101.hsaco",std::string("glimmer_")+name+"_gu_"+suffix+"_kernel");
             return valid_native_variant(k,sizeof(Block32GuArgs))&&
                 k->group_segment_fixed_size==exact_lds?k:nullptr;
         };
@@ -2863,7 +2863,9 @@ int main(int argc, char** argv) {
         const uint32_t bx = use_rotg4 ? 32u : 128u;
         if (all && all->wave32 && !all->private_segment_fixed_size && !all->kernarg_preload &&
             all->kernarg_size == sizeof(kv_batch::Evict)) {
-            batch_block = reinterpret_cast<uint32_t*>(arena.peek_next_host_ptr() + offsetof(kv_batch::Evict, block));
+            auto* ptr=arena.peek_next_host_ptr<kv_batch::Evict>();
+            if(!ptr)return 1;
+            batch_block=reinterpret_cast<uint32_t*>(ptr+offsetof(kv_batch::Evict,block));
             if (!HsacoRegistry::emit_kernel(ib_kv2b_evict, arena, drv, *all, 2u, gy, 26u, bx, 1u, 1u,
                     kv_batch::Evict{bindings_va, 0, 0})) return 1;
         } else {
@@ -2871,7 +2873,8 @@ int main(int argc, char** argv) {
             const auto* single = use_rotg4 ? k_rotg4_evict : k_kv2b_evict;
             for (uint32_t z = 0; z < kv2b_evict_patches.size(); ++z) {
                 const auto& plane = bindings.evict[z];
-                auto* ptr = arena.peek_next_host_ptr();
+                auto* ptr=arena.peek_next_host_ptr<kv2bit::KvEvictFp16To2BitArgs>();
+                if(!ptr)return 1;
                 kv2b_evict_patches[z] = {
                     reinterpret_cast<uint32_t*>(ptr + offsetof(kv2bit::KvEvictFp16To2BitArgs, recent_read_head)),
                     reinterpret_cast<uint32_t*>(ptr + offsetof(kv2bit::KvEvictFp16To2BitArgs, cold_block_idx)),
@@ -3921,8 +3924,9 @@ int main(int argc, char** argv) {
         if (do_pf_prof) pf_prof_t_end = pf_cur;
 
         if (combine_tail) {
-            lm_input[lm_input_slot(rows)] =
-                arena.peek_next_host_ptr() + offsetof(LmHeadQ6kArgmaxArgs, d_x_f16);
+            auto* ptr=arena.peek_next_host_ptr<LmHeadQ6kArgmaxArgs>();
+            if(!ptr)return 1;
+            lm_input[lm_input_slot(rows)]=ptr+offsetof(LmHeadQ6kArgmaxArgs,d_x_f16);
         }
         const uint64_t last_x_f16_va = d_xf16->gpu_va + static_cast<uint64_t>(rows - 1u) * static_cast<uint64_t>(H) * 2ull;
         if (!HsacoRegistry::emit_kernel(
@@ -4785,7 +4789,7 @@ int main(int argc, char** argv) {
         if (hetero_on) {
             if (!hetero_rt.wait_step_done()) return false;
             if (lm_split_on && lm_merge_ids && lm_rows > 0) {
-                hetero_rt.merge_lm_argmax(lm_merge_ids, lm_rows);
+                if (!hetero_rt.merge_lm_argmax_checked(lm_merge_ids, lm_rows)) return false;
             }
         }
 #else

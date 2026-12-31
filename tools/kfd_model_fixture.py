@@ -149,6 +149,8 @@ def describe(plan,direct=False,gu=False):
 
 
 def run(plan,build,*,build_selected=False,jobs=4,timeout=600,reuse_dir=None,direct=False,gu=False):
+    from tools.qualification_environment import validate_execution_environment
+    validate_execution_environment(os.environ)
     from tools.cmake_target_loop import cache_snapshot,run as target_loop
     from tools.kfd_placement_screen import zero_swap_used
     from tools.kfd_unified_bench import read_pswp
@@ -183,9 +185,10 @@ def run(plan,build,*,build_selected=False,jobs=4,timeout=600,reuse_dir=None,dire
             "STRATA_OS_PROFILE","STRATA_DGPU_DISPLAY"}
     env={k:v for k,v in os.environ.items() if not k.startswith("STRATA_") or k in safety}
     known={path:fingerprint(path) for path in dict.fromkeys(paths)}
+    proofs=[]
     def current_inputs(proof=None):
         return (all(fp.still_current(path) for path,fp in known.items())
-                and (proof is None or proof.current()) and device_identity()==device
+                and (proof is None or proof.current()) and all(p.loader_current() for p in proofs) and device_identity()==device
                 and zero_swap_used() and read_pswp()==before)
     store=reuse.ReceiptStore(reuse_dir) if reuse_dir is not None else None
     boot=reuse.boot_identity("kfd") if store else None
@@ -200,7 +203,8 @@ def run(plan,build,*,build_selected=False,jobs=4,timeout=600,reuse_dir=None,dire
         argv=[str(exe),str(hsaco),*cfg["args"],*(["--m1-direct"] if direct else []),*(["--fused-gu"] if gu else [])]
         selected.update(argv=argv,board=device,artifact_sha256={str(p):known[p].sha256 for p in used})
         proof=reuse.identity(exe,argv,env,build,"kfd",json.dumps(device,sort_keys=True),
-                                 boot,[*deps,*used[1:]],known=known) if deps is not None else None
+                                 boot,reuse.add_explicit_dependencies(deps,used[1:],env),known=known) if deps is not None else None
+        if proof is not None:proofs.append(proof)
         if not current_inputs(proof):
             raise ValueError("native fixture inputs changed before execution")
         if proof is not None:

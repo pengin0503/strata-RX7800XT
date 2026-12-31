@@ -25,6 +25,21 @@ int g_failures = 0;
     }                                                                                    \
   } while (0)
 
+void test_malformed_vocab_and_base64() {
+  TekkenTokenizer t;
+  std::string err, b;
+  CHECK(!t.load_from_json(R"({"vocab":[{"rank":0,"token_bytes":"YQ=="},{"rank":0,"token_bytes":"Yg=="}]})",&err));
+  CHECK(!t.load_from_json(R"({"special_tokens":[{"rank":70,"token_str":"@x"},{"rank":70,"token_str":"@y"}]})",&err));
+  CHECK(!t.load_from_json(R"({"special_tokens":[{"rank":70,"token_str":"@x"},{"rank":71,"token_str":"@x"}]})",&err));
+  CHECK(!tekken_detail::base64_decode("YR==",b,&err));
+  CHECK(!tekken_detail::base64_decode("YWJj!!!!",b,&err));
+  CHECK(b.empty());
+  CHECK(tekken_detail::base64_decode("Y WJj\n",b,&err));
+  CHECK(b == "abc");
+  CHECK(t.load_from_json(R"({"vocab":[{"rank":9,"token_bytes":"YQ=="},{"rank":7,"token_bytes":"YQ=="}]})",&err));
+  CHECK(t.encode("a")==std::vector<uint32_t>{1007});
+  CHECK(t.decode(t.encode("a"))=="a");
+}
 void test_fast_bpe_boundary_cases() {
   TekkenTokenizer tok;
   std::string err;
@@ -283,6 +298,15 @@ void test_error_handling_and_bounds_safety() {
   })", &err));
   CHECK(!err.empty());
 
+  // Empty text is a reserved control-token slot, not an admitted spelling;
+  // a later real definition of that rank must remain compatible.
+  err.clear();
+  CHECK(tok.load_from_json(R"({
+    "config": { "version": "v15", "default_vocab_size": 262144, "default_num_special_tokens": 1000 },
+    "special_tokens": [ { "rank": 999, "token_str": "" }, { "rank": 999, "token_str": "[R10]" } ]
+  })", &err));
+  CHECK(tok.decode(std::vector<uint32_t>{999U}, false) == "[R10]");
+
   // Out-of-bounds decode IDs safely ignored without crash.
   const std::vector<uint32_t> oob_ids = {
       tok.bos_id(),
@@ -368,6 +392,7 @@ void test_v15_chat_template_formatting() {
 } // namespace
 
 int main() {
+  test_malformed_vocab_and_base64();
   test_fast_bpe_boundary_cases();
   test_dense_and_sparse_vocab_storage();
   test_synthetic_init_and_special_tokens();

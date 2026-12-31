@@ -18,7 +18,13 @@ _JSON_SCALAR_TYPES = frozenset((str, int, float, bool, type(None)))
 
 def is_finite_number(value: Any) -> bool:
     """Return True iff *value* is a non-bool int/float with a finite numeric value."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        # Numeric settings are consumed by finite floating-point APIs.
+        return False
 
 
 def clone_json_value(obj: Any) -> Any:
@@ -38,9 +44,31 @@ def reject_json_constant(constant: str) -> Any:
     raise ValueError(f"Non-standard JSON constant is not allowed: {constant}")
 
 
-def strict_json_loads(raw: str | bytes | bytearray) -> Any:
-    """Parse JSON while strictly rejecting NaN / Infinity / -Infinity constants."""
-    return json.loads(raw, parse_constant=reject_json_constant)
+def finite_json_float(raw: str) -> float:
+    """Parse a JSON number without silently turning exponent overflow into infinity."""
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("JSON number is outside the finite floating-point range")
+    return value
+
+
+def unique_json_object(pairs) -> dict:
+    """Object hook for signed/control documents whose interpretation must be unique."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def strict_json_loads(raw: str | bytes | bytearray, *, reject_duplicates: bool = False) -> Any:
+    """Parse JSON rejecting nonfinite numbers; optionally forbid duplicate object keys."""
+    try:
+        return json.loads(raw, parse_constant=reject_json_constant, parse_float=finite_json_float,
+                          object_pairs_hook=unique_json_object if reject_duplicates else None)
+    except RecursionError:
+        raise ValueError("JSON nesting exceeds the parser limit") from None
 
 
 def sanitize_json_value(value: Any) -> Any:

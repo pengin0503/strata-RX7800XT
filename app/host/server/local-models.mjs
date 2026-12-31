@@ -5,7 +5,7 @@ import { basename, dirname, extname, isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
 import { ggufStatIdentity, readGGUF } from './gguf.mjs';
 import { modelFileTypes as QUANTS } from './gguf-wire-registry.mjs';
-import { inspectInWorker, withInspectionSignal } from './gguf-inspection-service.mjs';
+import { inspectInWorker } from './gguf-inspection-service.mjs';
 
 const STRATA_MAGIC = Buffer.from([0x53, 0x54, 0x52, 0x41, 0x54, 0x41, 0x00, 0x01]);
 export const STRATA_MIN_BYTES = 32;
@@ -194,6 +194,8 @@ export function inspectGgufSet(file,{cache=true}={}) {
         (total !== undefined && (total < 0 || total > (declared ?? 0))))) {
       throw new Error('The model shards do not form a matching set. Re-download the missing or mismatched shard.');
     }
+    if (info.metadata['general.type'] !== undefined && info.metadata['general.type'] !== 'model')
+      throw new Error('A model shard declares a non-model type (adapter or auxiliary).');
     if (info.metadata['general.architecture'] && info.metadata['general.architecture'] !== arch) {
       throw new Error('These shards declare different architectures.');
     }
@@ -239,8 +241,8 @@ export async function inspectGgufSetAsync(file,{signal}={}) {
   // actual descriptor before reading any bytes.
   let size;
   try{size=statSync(firstAlias).size;}catch{return inspectGgufSet(file);}
-  if(size<8*1024**2&&(!split||Number(split[3])<=4))return inspectGgufSet(file);
-  const model=await withInspectionSignal(inspectInWorker(firstAlias),signal);
+  if(size<8*1024**2&&!split)return inspectGgufSet(file);
+  const model=await inspectInWorker(firstAlias,{signal});
   signal?.throwIfAborted();
   assertGgufSetCurrent(model);
   // Never give two coalesced consumers the same mutable summary object.
@@ -258,6 +260,7 @@ export function inspectLocalModel(input) {
 }
 
 export async function inspectLocalModelAsync(input,{signal}={}) {
+  signal?.throwIfAborted();
   const filePath=fullPath(input,true);
   if (/\.strata$/i.test(filePath)) return inspectStrataFile(filePath);
   if (/\.mix1?$/i.test(filePath)) return inspectMixFile(filePath);
@@ -331,11 +334,14 @@ export function customLabel(value) {
 // engine still validates their graph. Avoid path/stat races and blocking a
 // nonregular source; never read model payload bytes for a preview.
 function inspectOpaqueFile(file,minBytes,ext,magic=null){
- const fd=openSync(file,constants.O_RDONLY|constants.O_NONBLOCK);
+ let fd;
+ try{fd=openSync(file,constants.O_RDONLY|constants.O_NONBLOCK);}
+ catch(err){throw new Error(`The selected ${ext} model file is unavailable: ${err.message}`);}
  try{
    const exact=fstatSync(fd,{bigint:true}),identity=ggufStatIdentity(exact);
    if(!exact.isFile())throw new Error(`Select the model’s ${ext} file, rather than its folder.`);
-   if(exact.size<BigInt(minBytes)||exact.size>BigInt(Number.MAX_SAFE_INTEGER))throw new Error(`This ${ext} file is empty, cut short, or too large to inspect.`);
+   if(exact.size<BigInt(minBytes))throw new Error(`This ${ext} file is empty or cut short.`);
+   if(exact.size>BigInt(Number.MAX_SAFE_INTEGER))throw new Error(`This ${ext} file is too large to inspect.`);
    if(magic){
      const head=Buffer.allocUnsafe(magic.length);
      let got=0;
@@ -414,16 +420,7 @@ export function createLocalModels(dataDir) {
     renameSync(temp, file);
     records = next;
   };
-  return {
-    list: () => structuredClone(records),
-    add: preview => {
-      const v = preview.variant;
-      const previous = records.find(row => row.id === v.id);
-      persist([...records.filter(row => row.id !== v.id), { ...v, importedAt: previous?.importedAt ?? new Date().toISOString() }]);
-      return v;
-    },
-    remove: id => persist(records.filter(v => v.id !== id)),
-    ready: v => Array.isArray(v?.local?.files) && v.local.files.length > 0 && v.local.files.every(f => {
+  const ready = v => Array.isArray(v?.local?.files) && v.local.files.length > 0 && v.local.files.every(f => {
       try {
         if (!isSafeAbsolutePath(f?.path)||(f.alias!==undefined&&!isSafeAbsolutePath(f.alias))) return false;
         if (typeof f.identity==='string') return currentGgufFile(f);
@@ -432,6 +429,19 @@ export function createLocalModels(dataDir) {
       } catch {
         return false;
       }
-    }),
+    });
+  return {
+    list: () => structuredClone(records),
+    add: preview => {
+      const v = structuredClone(preview.variant);
+      if (!ready(v)) throw new Error('Model changed or is unavailable before reference commit; inspect it again.');
+      const previous = records.find(row => row.id === v.id);
+      const next={...v,importedAt:previous?.importedAt??new Date().toISOString()};
+      if(!previous||JSON.stringify(previous)!==JSON.stringify(next))
+        persist([...records.filter(row => row.id !== v.id),next]);
+      return structuredClone(v);
+    },
+    remove: id => { if(records.some(v=>v.id===id))persist(records.filter(v => v.id !== id)); },
+    ready,
   };
 }

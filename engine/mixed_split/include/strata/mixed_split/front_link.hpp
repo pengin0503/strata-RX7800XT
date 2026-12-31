@@ -77,7 +77,8 @@ enum class Recv { Ok, Eof, Error };
 
 /// Send one frame; `pass_fd` >= 0 travels with it (SCM_RIGHTS).  `timeout_ms` < 0 waits without a limit.
 bool send_frame(int fd, const Frame& f, int pass_fd, int timeout_ms, std::string& err);
-/// Receive one frame.  `got_fd` (may be null) receives a passed descriptor or -1; the caller owns it.
+/// Receive one frame. `got_fd` receives a passed header descriptor or -1; the caller owns it.
+/// A null `got_fd` rejects a descriptor. Ancillary data inside a payload is always invalid.
 /// Eof: the peer closed the socket before the first byte of a frame.
 Recv recv_frame(int fd, Frame& f, int* got_fd, int timeout_ms, std::string& err);
 

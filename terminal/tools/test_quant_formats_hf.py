@@ -122,6 +122,28 @@ class RangeAdmission(unittest.TestCase):
             self.assertLessEqual(sum(p.stat().st_size for p in Path(tmp).glob("*.range")),1024)
             self.assertIsNone(cache.get("https://huggingface.co/org/r/resolve/"+("cd"*20)+"/19.gguf",200,0,200))
 
+    def test_range_digest_is_bound_to_exact_cache_key(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            cache = Q.HeaderRangeCache(Path(d))
+            url = "https://huggingface.co/org/repo/resolve/" + "ab" * 20 + "/m.gguf"
+            cache.put(url, 128, 0, b"a" * 64)
+            cache.put(url, 128, 64, b"b" * 64)
+            first = cache._path(url, 128, 0, 64)
+            second = cache._path(url, 128, 64, 64)
+            second.write_bytes(first.read_bytes())
+            self.assertIsNone(cache.get(url, 128, 64, 64))
+            self.assertEqual(cache.get(url, 128, 0, 64), b"a" * 64)
+
+    def test_broken_optional_cache_lock_does_not_block_header_inspection(self):
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            cache = Q.HeaderRangeCache(Path(d))
+            os.mkfifo(Path(d) / ".header-range-cache.lock")
+            with serve({"m.gguf": shard()}):
+                self.assertEqual(len(Q.hf_headers("org/repo", "rev", "dir", range_cache=cache)), 1)
+
     def test_rejects_wrong_content_range_and_oversize_body(self):
         size=100
         for header,body in [('bytes 1-99/100',bytes(100)),('bytes 0-99/100',bytes(101)),('bytes 0-99/101',bytes(100))]:
@@ -152,6 +174,26 @@ class PinnedHeaderGroups(unittest.TestCase):
         self.assertEqual(len(heads),2);self.assertTrue(all(h.resolved_revision==sha for h in heads));self.assertEqual(len(calls),5)
         # Two fixture copies share a tensor name, which must not turn into a double-counted model.
         with self.assertRaisesRegex(ValueError,'duplicate tensor'):Q.summarize(heads)
+
+    def test_tree_response_cannot_change_pinned_origin_or_path(self):
+        class Redirected(Response):
+            headers = {}
+            def geturl(self): return "https://example.invalid/unpinned"
+            def read(self, *a): raise AssertionError("must reject before reading redirected metadata")
+        with mock.patch.object(Q.urllib.request, "urlopen", return_value=Redirected()):
+            with self.assertRaisesRegex(ValueError, "redirect"):
+                Q.hf_inventory("org/repo", "ab" * 20, "dir")
+
+    def test_non_model_tree_entries_still_consume_inventory_budget(self):
+        entries = ({"type": "directory", "path": f"dir/{i}"} for i in range(5))
+        with mock.patch.object(Q, "_MAX_TREE_ROWS", 4, create=True), mock.patch.object(Q, "_tree_pages", return_value=entries):
+            with self.assertRaisesRegex(ValueError, "tree.*limit"):
+                Q.hf_inventory("org/repo", "ab" * 20, "dir")
+
+    def test_metadata_page_rejects_duplicate_fields_and_numeric_overflow(self):
+        for raw in (b'{"sha":"a","sha":"b"}', b'{"size":1e999}'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                Q._bounded_json(Response(raw))
 
     def test_incomplete_name_set_stops_before_header_range(self):
         data=shard()

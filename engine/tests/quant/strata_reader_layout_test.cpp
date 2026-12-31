@@ -78,6 +78,7 @@ struct Spec {
     uint64_t s3_extra = 0;             // bytes added to Section 3's length (more padding than a page)
     uint16_t tile_id = 7;              // 16 KiB layout: the u16 at 0x10
     uint64_t ext0 = 0, ext1 = 0;       // 16 KiB layout: u64 at 0x10 (its low 16 bits replaced by tile_id) and u64 at 0x18, when not 0
+    std::vector<uint8_t> manifest_suffix; // alignment or corruption fixture
     bool truncate_tail = false;        // cut the file inside Section 4
 };
 
@@ -104,7 +105,8 @@ Built build(const char* name, const Spec& sp) {
     const uint64_t s3_entry = sp.order ? 34 : 32;
     place(3, ((sp.k16 && sp.pad_sec3) ? align_up(static_cast<uint64_t>(n) * s3_entry, r.page) : static_cast<uint64_t>(n) * s3_entry) + sp.s3_extra);
     place(5, 83);
-    const std::vector<uint8_t> man = zstd_raw_frame(sp.manifest.empty() ? manifest_text("inkling2_loop", sp.experts) : sp.manifest);
+    auto man = zstd_raw_frame(sp.manifest.empty() ? manifest_text("inkling2_loop", sp.experts) : sp.manifest);
+    man.insert(man.end(),sp.manifest_suffix.begin(),sp.manifest_suffix.end());
     place(0, man.size());
     r.size = cur;
     f.resize(r.size, 0);
@@ -516,6 +518,28 @@ int main() {
         std::filesystem::remove(e.path);
     }
 
+    {
+        Spec sp{};
+        sp.k16 = true;
+        sp.manifest_suffix = {0x50,0x2a,0x4d,0x18,2,0,0,0,0,0};
+        auto b = build("strata_skippable_alignment.strata",sp);
+        StrataFileReader rd; std::string err;
+        check(rd.open(b.path.string(),err),"manifest with skippable alignment accepted");
+        if (rd.header().sections[4].byte_length) {
+            std::filesystem::resize_file(b.path,b.off[4]+3);
+            std::vector<uint8_t> bytes{99};
+            check(!rd.read_expert_body(0,bytes,err) && bytes.empty(),"partial expert not published");
+            bytes = {87};
+            check(!rd.read_section(4,bytes,err) && bytes.empty(),"partial section not published");
+        }
+        rd.close();
+        std::filesystem::remove(b.path);
+        sp.manifest_suffix = {0x28,0xb5,0x2f,0xfd,0,0,0,0};
+        b = build("strata_bad_alignment.strata",sp);
+        check(!rd.open(b.path.string(),err),"unrecognized trailing manifest frame rejected");
+        rd.close();
+        std::filesystem::remove(b.path);
+    }
     // 6. the manifest walk and the Vision shard --------------------------------------------------------------------------
     {
         std::printf("  manifest keys and the Vision shard\n");

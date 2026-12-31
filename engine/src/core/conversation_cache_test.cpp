@@ -424,7 +424,121 @@ static void simd_lcp_and_prefilter_parity() {
     }
 }
 
+// The token deleter can be shared by many layers. A single removed layer
+// must wait for ITS DMA before storage is released, even while siblings
+// still own the same token. Copy must also see completed bytes.
+static void transfer_ownership_lifetime() {
+    using namespace std::chrono_literals;
+    for(bool copying:{false,true}) {
+        auto layer=std::make_unique<ConversationKv>();layer->k.resize(8,0);
+        std::promise<int> landed;layer->host_transfer=landed.get_future().share();
+        layer->pending=std::make_shared<int>(1);
+        auto sibling_token=layer->pending; // last deleter cannot join yet
+        std::promise<void> entered;
+        auto task=std::async(std::launch::async,[&]{
+            entered.set_value();
+            if(copying) {
+                ConversationKv copy=*layer;
+                return copy.k;
+            }
+            *layer=ConversationKv{}; // move assignment used by cache/deque
+            return ConversationBuffer{};
+        });
+        entered.get_future().wait();
+        check(task.wait_for(25ms)==std::future_status::timeout,"individual layer copy/replacement waits despite shared token");
+        layer->k.visit(0,8,[](uint8_t*p,size_t n,size_t){std::memset(p,91,n);return true;});
+        landed.set_value(0);
+        const auto result=task.get();
+        check(copying?result==ConversationBuffer({91,91,91,91,91,91,91,91}):layer->k.empty(),"receipt precedes reading/freeing actual KV bytes");
+        check(bool(sibling_token),"another layer retained its async token throughout");
+    }
+    {
+        auto layer=std::make_unique<ConversationKv>();layer->k.resize(8,0);
+        std::promise<int> landed;layer->host_transfer=landed.get_future().share();
+        auto keep=layer->pending=std::make_shared<int>(2);
+        std::promise<void> entered;
+        auto task=std::async(std::launch::async,[&]{entered.set_value();layer.reset();});
+        entered.get_future().wait();
+        check(task.wait_for(25ms)==std::future_status::timeout,"individual layer destructor waits even when shared token survives");
+        landed.set_value(1); // failed transfer is still completed
+        task.get();check(bool(keep),"failure receipt drained before release");
+    }
+    struct LiveMock {
+        uint8_t* dst;
+        int joins=0;
+        static void join(const void* p) {
+            auto& s=*const_cast<LiveMock*>(static_cast<const LiveMock*>(p));
+            ++s.joins;s.dst[0]=111;
+        }
+    };
+    {
+        SavedConversation image;image.live.gdn.resize(8,0);
+        LiveMock lm{image.live.gdn.data()};
+        image.live_pending=std::make_shared<LiveSnapshotCompletion>(&lm,&LiveMock::join);
+        auto hold=image.live_pending;
+        SavedConversation copy=image;
+        check(copy.live.gdn[0]==111 && lm.joins==1,"copy of live checkpoint reads bytes after selective join");
+        image=SavedConversation{};
+        check(lm.joins==1 && hold,"live completion is idempotent even with independent references");
+    }
+    {
+        SavedConversation image;image.live.gdn.resize(8,0);
+        LiveMock lm{image.live.gdn.data()};
+        image.live_pending=std::make_shared<LiveSnapshotCompletion>(&lm,&LiveMock::join);
+        auto hold=image.live_pending;
+        image=SavedConversation{};
+        check(lm.joins==1 && hold,"move replacement joins live destination before release despite shared completion");
+    }
+    {
+        // Ordinary checkpoint copies and split/merge stage moves retain the
+        // selective completion before the vector is accessed or discarded.
+        struct Join { static void complete(const void* p){*const_cast<uint8_t*>(static_cast<const uint8_t*>(p))=123;} };
+        ConversationCheckpoint c;c.ids={1};c.gdn.resize(8,0);c.gdn_completion=&Join::complete;
+        ConversationCheckpoint copy=c;
+        check(copy.gdn[0]==123 && !copy.gdn_completion,"ordinary checkpoint copy observes completed recurrent state");
+        c.gdn[0]=0;c.stage_parts.emplace_back();c.stage_parts[0].gdn.resize(8,0);c.stage_parts[0].gdn_completion=&Join::complete;
+        std::vector<ConversationCheckpoint> chain;chain.push_back(std::move(c));
+        auto split=conversation_checkpoints_split(std::move(chain),1);
+        check(split.parts[0][0].gdn_completion!=nullptr && split.parts[0][0].gdn[0]==0,"split GDN move carries pending receipt without eager fence");
+        std::vector<ConversationCheckpoint> merged;
+        check(conversation_checkpoints_merge(std::move(split),merged),"merge carries recurrent receipt");
+        auto complete=merged.front();
+        check(complete.gdn[0]==123 && complete.stage_parts[0].gdn[0]==123,"copy of merged stages completes each GDN payload");
+        ConversationCheckpoint direct;direct.move_gdn_from(merged.front().stage_parts[0]);
+        check(direct.gdn_completion && !merged.front().stage_parts[0].gdn_completion,"manual stage handoff transfers receipt ownership");
+    }
+    {
+        SavedConversation image;image.stage_images.emplace_back();image.stage_images.back().live.ids={42};
+        image=std::move(image.stage_images.back());
+        check(image.live.ids==std::vector<int32_t>{42} && image.stage_images.empty(),"nested stage move survives parent replacement");
+    }
+}
+
 int main() {
+    transfer_ownership_lifetime();
+    {
+        struct RefusingPool : SegmentPoolBudget {
+            size_t bytes=0;
+            size_t idle_bytes()const override{return bytes;}
+            size_t shrink(size_t)override{return 0;}
+        } pool;
+        const auto old=image({1,2,3});
+        auto incoming=image({4,5,6});
+        const size_t budget=old.bytes()+incoming.bytes()+64;
+        ConversationCache cache(budget,4);
+        check(cache.put(SavedConversation(old)),"cache fixture before unreclaimable host pool");
+        const uint64_t serial=cache.best(std::vector<int32_t>{1,2,3,99},{},true).serial;
+        pool.bytes=budget;cache.set_pool(&pool);
+        check(!cache.make_room(incoming.bytes()) && cache.find(serial)!=nullptr,"impossible pool-only admission does not evict an existing image");
+        auto extension=image({1,2,3,4});
+        check(!cache.put(std::move(extension)) && cache.find(serial)!=nullptr,"unreclaimable pool refused before dropping a superseded image");
+        check(!cache.put_exchanged(std::move(incoming)) && incoming.live.ids==std::vector<int32_t>({4,5,6}) && cache.find(serial)!=nullptr,
+              "unreclaimable idle RAM refuses exchange before publication and preserves both inputs");
+        pool.bytes=SIZE_MAX;
+        check(cache.resident_bytes()==SIZE_MAX,"resident budget accounting saturates rather than wraps on invalid telemetry");
+        pool.bytes=0;
+        check(cache.put_exchanged(std::move(incoming)),"same exchange succeeds once idle RAM really releases");
+    }
     simd_lcp_and_prefilter_parity();
     checked_prefix_lookup();
     publication_allocation_failures();
@@ -688,6 +802,53 @@ int main() {
             check(b.bytes()<=peak,"geometric directory growth remains within transient allocation estimate");
         }
         check(peak_allocs<=80,"64 payload segments require at most 16 directory allocations");
+    }
+    {
+        // Allocation failures at every stage of unlike segment directories
+        // cannot publish a stale logical size/offset or a partially copied
+        // image. Successful assignment still reuses existing segment RAM.
+        ConversationBuffer src, dst;
+        const size_t seg=ConversationBuffer::segment_bytes;
+        // Same directory size and first segment capacity: the old default
+        // vector copy assignment overwrites segment zero, then OOMs while
+        // growing segment one, leaving the previous image silently corrupt.
+        {
+            ConversationBuffer a,b;
+            a.resize(seg+33,91);b.resize(seg+7,19);
+            const auto old=b;
+            fail_after=0;bool threw=false;
+            try {b=a;}catch(const std::bad_alloc&){threw=true;}
+            fail_after=-1;
+            check(threw && b==old,"later segment allocation failure leaves earlier bytes untouched");
+        }
+        src.resize(seg+33,91); src.resize(2*seg+71,44);
+        dst.resize(seg/2,19); dst.resize(seg+7,23);
+        const auto original=dst;
+        bool succeeded=false;
+        for(long fail=0;fail<16;++fail) {
+            dst=ConversationBuffer(original);
+            fail_after=fail;
+            bool threw=false;
+            try { dst=src; } catch(const std::bad_alloc&) { threw=true; }
+            fail_after=-1;
+            check(threw?dst==original:dst==src,"segmented copy assignment publishes exact old or new bytes");
+            if(!threw){succeeded=true;break;}
+        }
+        check(succeeded,"copy assignment reached success after allocation failures");
+        for(long fail=0;fail<8;++fail) {
+            ConversationBuffer b=original;
+            const size_t old_size=b.size();
+            fail_after=fail;
+            bool threw=false;
+            try { b.resize(3*seg+99,177); } catch(const std::bad_alloc&) { threw=true; }
+            fail_after=-1;
+            if(threw)check(b==original && b.size()==old_size,"failed multi-segment append retains prior extent and bytes");
+            else {
+                uint8_t x=0;
+                check(b.size()==3*seg+99 && b.read(&x,b.size()-1,1) && x==177,"retry publishes the complete grown extent");
+                break;
+            }
+        }
     }
     {
         ConversationKv layer;

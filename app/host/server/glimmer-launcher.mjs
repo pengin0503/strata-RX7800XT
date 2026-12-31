@@ -491,6 +491,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
         if (task.cancelled) return { ...await status(), cancelled: true, operation: null, starting: false };
         throw signal.reason;
       }
+      if(!task.committed&&task.proc&&task.proc===child)await stopChild();
       lastError = err.message;
       modelLoadLog(dataDir, 'start', opts.modelPath, err);
       throw err;
@@ -500,6 +501,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
   }
 
   async function launch(opts, signal, prepared=null) {
+    if (opts.gpu2 != null && !['auto','off','cuda'].includes(opts.gpu2)) throw new Error('Unknown target GPU mode.');
     if (opts.backend != null && !['auto','glimmer','hip','kfd','swift','llama'].includes(opts.backend)) throw new Error('Unknown local model backend.');
     if (opts.backend==='auto'&&typeof opts.modelPath==='string'&&/\.gguf$/i.test(opts.modelPath)) {
       // Auto is explicit: use the same complete artifact/geometry classifier
@@ -688,7 +690,9 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       };
     }else if(/\.gguf$/i.test(modelPath)&&anyProjectionFlagEnabled(env)){
       const model=await inspectGgufSetAsync(resolve(modelPath),{signal});
-      const {experimentalWires,experimentalFfnWires}=classifyGguf(model,{env});
+      const {engine,engineWarning,experimentalWires,experimentalFfnWires}=classifyGguf(model,{env});
+      if(engine!=='glimmer')throw new Error('Native Glimmer profile was not admitted: '+(engineWarning||model.arch));
+      nativeInputCheck=()=>assertGgufSetCurrent(model);
       if(experimentalWires.length){
         if(!isKfdBin)throw new Error('Experimental native projections require the KFD binary.');
         const proof=await probeNativeProjectionCapabilities(binPath,kfdKernelDir(binPath),experimentalWires,env,signal,{mixed:gpu2Mode!=='off',mixedWires:experimentalFfnWires});

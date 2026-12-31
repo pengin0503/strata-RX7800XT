@@ -43,8 +43,9 @@ public:
     virtual bool commit(void* p, size_t n) = 0;
     /// Makes [p, p + n) resident without changing a byte a user of the range may already hold.  false: not possible.
     virtual bool populate(void* p, size_t n) = 0;
-    /// Gives the pages back to the system; the range stays reserved and usable (its content is gone).
-    virtual void release(void* p, size_t n) = 0;
+    /// Gives the pages back to the system. True only when release is confirmed;
+    /// an unsuccessful/partial release remains charged to the RAM budget.
+    virtual bool release(void* p, size_t n) = 0;
 };
 
 #if defined(__linux__)
@@ -78,7 +79,7 @@ public:
         for (size_t o = 0; o < n; o += 4096) __atomic_fetch_or(b + o, uint8_t(0), __ATOMIC_RELAXED);
         return true;
     }
-    void release(void* p, size_t n) override { ::madvise(p, n, MADV_DONTNEED); }
+    bool release(void* p, size_t n) override { return ::madvise(p, n, MADV_DONTNEED)==0; }
 };
 inline SegmentPoolOs& segment_pool_os() { static LinuxSegmentPoolOs os; return os; }
 #else
@@ -88,7 +89,7 @@ public:
     void unreserve(void*, size_t) override {}
     bool commit(void*, size_t) override { return false; }
     bool populate(void*, size_t) override { return false; }
-    void release(void*, size_t) override {}
+    bool release(void*, size_t) override { return false; }
 };
 inline SegmentPoolOs& segment_pool_os() { static NoSegmentPoolOs os; return os; }
 #endif
@@ -139,8 +140,8 @@ public:
     void* allocate(size_t bytes) {
         if (base_ == nullptr || bytes < min_alloc) return nullptr;
         const size_t need = granules_for(bytes);
-        if (need == 0 || need > n_) return nullptr;
         std::lock_guard<std::mutex> lk(mu_);
+        if (need == 0 || need > n_) {++misses_;return nullptr;}
         size_t best = n_, best_len = 0;
         for (size_t i = 0; i < n_;) {
             if (!is_free(state_[i])) { ++i; continue; }
@@ -151,18 +152,27 @@ public:
             i = j;
         }
         if (best_len == 0) { ++misses_; return nullptr; }
-        // cold granules of the chosen range become usable first (nothing to do on Linux); on a refusal nothing changed
+        // Commit cold granules, preserving accurate charge even if only a prefix succeeds.
         for (size_t i = best; i < best + need;) {
             if (state_[i] != kFreeCold) { ++i; continue; }
             size_t j = i;
             while (j < best + need && state_[j] == kFreeCold) ++j;
-            if (!os_.commit(base_ + i * granule, (j - i) * granule)) { ++misses_; return nullptr; }
+            bool committed=false;
+            try {committed=os_.commit(base_+i*granule,(j-i)*granule);}catch(...){}
+            if (!committed) {
+                // A failed commit can have populated a prefix. Only an
+                // affirmative OS discard lets us leave it uncharged.
+                if(!release_confirmed(base_+i*granule,(j-i)*granule)) {
+                    for(size_t k=i;k<j;++k)state_[k]=kFreeWarm;
+                    resident_+=j-i;
+                }
+                ++misses_;return nullptr;
+            }
+            for(size_t k=i;k<j;++k)state_[k]=kFreeWarm;
+            resident_+=j-i; // also preserve earlier successful cold runs if a later one refuses
             i = j;
         }
-        for (size_t i = best; i < best + need; ++i) {
-            if (state_[i] == kFreeCold) ++resident_;
-            state_[i] = kUsed;
-        }
+        for (size_t i = best; i < best + need; ++i) state_[i] = kUsed;
         live_requested_ += bytes;
         ++hits_;
         return base_ + best * granule;
@@ -198,21 +208,28 @@ public:
                 first = i;
                 while (i < n_ && state_[i] == kFreeCold && count < want) { state_[i] = kFilling; ++count; ++i; }
             }
+            // Off-lock population may overlap a request's RAM admission.
+            // Charge the entire in-flight extent before the OS can fault it.
+            resident_+=count;
         }
         if (count == 0) return 0;
-        bool ok = false;
-        try {
-            ok = os_.populate(base_ + first * granule, count * granule);
-        } catch (...) {
+        auto finish_failed=[&] {
+            bool released=false;
+            // MADV_POPULATE_WRITE can fault some pages before returning an
+            // error. kFilling keeps this range inaccessible until discarded.
+            released=release_confirmed(base_+first*granule,count*granule);
             std::lock_guard<std::mutex> lk(mu_);
-            for (size_t i = first; i < first + count; ++i) state_[i] = kFreeCold;
-            populate_failed_ = true;
-            throw;
-        }
+            for(size_t i=first;i<first+count;++i)state_[i]=released?kFreeCold:kFreeWarm;
+            if(released)resident_-=count;
+            populate_failed_=true;
+        };
+        bool ok = false;
+        try {ok=os_.populate(base_+first*granule,count*granule);}
+        catch(...){finish_failed();throw;}
+        if(!ok){finish_failed();return 0;}
         std::lock_guard<std::mutex> lk(mu_);
-        for (size_t i = first; i < first + count; ++i) state_[i] = ok ? kFreeWarm : kFreeCold;
-        if (ok) resident_ += count; else populate_failed_ = true;
-        return ok ? count * granule : 0;
+        for(size_t i=first;i<first+count;++i)state_[i]=kFreeWarm;
+        return count*granule;
     }
 
     size_t shrink(size_t want) override {
@@ -223,10 +240,11 @@ public:
             if (state_[i] != kFreeWarm) continue;
             size_t lo = i;
             while (lo > 0 && state_[lo - 1] == kFreeWarm && (i + 1 - lo) * granule < want - given) --lo;
-            os_.release(base_ + lo * granule, (i + 1 - lo) * granule);
-            for (size_t k = lo; k <= i; ++k) state_[k] = kFreeCold;
-            resident_ -= i + 1 - lo;
-            given += (i + 1 - lo) * granule;
+            if(release_confirmed(base_+lo*granule,(i+1-lo)*granule)) {
+                for(size_t k=lo;k<=i;++k)state_[k]=kFreeCold;
+                resident_-=i+1-lo;
+                given+=(i+1-lo)*granule;
+            } // a failed discard is still resident; do not claim freed bytes
             i = lo;
         }
         return given;
@@ -251,6 +269,9 @@ public:
     bool populate_failed() const { std::lock_guard<std::mutex> lk(mu_); return populate_failed_; }
 
 private:
+    bool release_confirmed(void* p,size_t n) noexcept {
+        try {return os_.release(p,n);}catch(...){return false;}
+    }
     enum : uint8_t { kFreeCold = 0, kFreeWarm = 1, kUsed = 2, kFilling = 3 };
     static bool is_free(uint8_t s) { return s == kFreeCold || s == kFreeWarm; }
     static size_t granules_for(size_t bytes) { return (bytes / granule) + (bytes % granule != 0 ? 1u : 0u); }
@@ -263,7 +284,7 @@ private:
     size_t n_ = 0;
     mutable std::mutex mu_;
     std::vector<uint8_t> state_;
-    size_t resident_ = 0;        // granules: free warm + used (a used one counts as resident)
+    size_t resident_ = 0;        // charged granules: free warm + used + filling (including uncertain OS failures)
     size_t live_requested_ = 0;  // bytes, the sum of the sizes asked for by live segments
     uint64_t hits_ = 0, misses_ = 0;
     bool populate_failed_ = false;

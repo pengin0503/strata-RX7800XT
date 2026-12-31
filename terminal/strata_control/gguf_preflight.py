@@ -610,20 +610,28 @@ def _native_inspect(path: Path) -> dict | None:
     from strata_control import native_helpers
     if not native_helpers.enabled("gguf-preflight"):
         return None
+    env = dict(os.environ)
+    if not native_helpers.enabled("gguf-preflight", env):
+        return None
+    folder = env.get(native_helpers.DIR_ENV, "").strip()
+    if folder:
+        # The same absolute directory must be used by both the identity
+        # probe and actual helper invocation, even if cwd later changes.
+        env[native_helpers.DIR_ENV] = str(Path(folder).absolute())
     target = real_model_file(Path(path))
     try:
-        helper=native_helpers.program("gguf-preflight")
+        helper=native_helpers.program("gguf-preflight", env)
         if helper is None:
             return None
         before=GGUFFile._stamp(target.stat())
         helper_stamp=GGUFFile._stamp(helper.stat())
         # Do not retain raw environment secrets in a cache key, but don't
         # reuse a helper report from a different process environment either.
-        env_hash=hashlib.sha256(repr(sorted(os.environ.items())).encode("utf-8","surrogatepass")).digest()
+        env_hash=hashlib.sha256(repr(sorted(env.items())).encode("utf-8","surrogatepass")).digest()
         key=(before,str(helper),helper_stamp,env_hash,_policy_key())
         result=_cache_get(_native_summary_cache,key)
         if result is None:
-            result=native_helpers.call("gguf-preflight", "inspect", [str(target)], validate=_valid_result)
+            result=native_helpers.call("gguf-preflight", "inspect", [str(target)], validate=_valid_result, environ=env)
         if GGUFFile._stamp(Path(path).stat())!=before or GGUFFile._stamp(target.stat())!=before:
             raise ProfileError("GGUF changed during native metadata inspection",5)
         if GGUFFile._stamp(helper.stat())!=helper_stamp:

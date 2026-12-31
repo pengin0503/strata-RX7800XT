@@ -6,6 +6,7 @@ that came later went first (#4271, #9922).
 """
 from __future__ import annotations
 
+import bisect
 import itertools
 import threading
 import time
@@ -17,36 +18,59 @@ class FifoLock:
     acquire() count, so one that is away sending its keep-alive, or gone for good, holds nobody up."""
 
     def __init__(self):
-        self._changed = threading.Condition()
+        self._changed = threading.Lock()
         self._held = False
-        self._waiting: list[tuple[float, int]] = []     # (since, number) of every caller inside acquire()
-        self._numbers = itertools.count()               # decides between equal times
+        # Sorted by the original arrival and the unique tie-breaker. Only
+        # the first live waiter is woken by a release, rather than waking
+        # every thread and making each scan the whole queue.
+        self._waiting: list[tuple[float, int, threading.Event]] = []
+        self._numbers = itertools.count()
+
+    def _wake_head(self):
+        if self._waiting and not self._held:
+            self._waiting[0][2].set()
 
     def acquire(self, blocking: bool = True, timeout: float = -1, since: float | None = None) -> bool:
         if not blocking:
-            timeout = 0                                 # taken only when it is free and nobody waits for it
+            timeout = 0
         with self._changed:
-            me = (time.perf_counter() if since is None else since, next(self._numbers))
-            self._waiting.append(me)
-            got = False
-            try:
-                got = self._changed.wait_for(lambda: not self._held and min(self._waiting) == me,
-                                             None if timeout < 0 else timeout)
-            finally:
-                self._waiting.remove(me)
-                # A timed-out/interrupted oldest waiter must not strand the next waiter if the lock is free.
-                if not got and not self._held:
-                    self._changed.notify_all()
-            if got:
+            if not self._held and not self._waiting:
                 self._held = True
-            return got
+                return True
+            if self._held and timeout == 0:
+                return False
+            me = (time.perf_counter() if since is None else since, next(self._numbers), threading.Event())
+            bisect.insort_right(self._waiting, me)
+            deadline = None if timeout < 0 else time.perf_counter() + timeout
+
+        got = False
+        try:
+            while True:
+                with self._changed:
+                    if not self._held and self._waiting[0] is me:
+                        self._waiting.pop(0)
+                        self._held = got = True
+                        return True
+                    remaining = None if deadline is None else deadline - time.perf_counter()
+                    if remaining is not None and remaining <= 0:
+                        return False
+                    # Clear under the same mutex used to signal; a release
+                    # between clear() and wait() cannot be lost.
+                    me[2].clear()
+                me[2].wait(remaining)
+        finally:
+            if not got:
+                with self._changed:
+                    index = bisect.bisect_left(self._waiting, me)
+                    self._waiting.pop(index)
+                    self._wake_head()
 
     def release(self) -> None:
         with self._changed:
             if not self._held:
                 raise RuntimeError("release of a turn that nobody holds")
             self._held = False
-            self._changed.notify_all()
+            self._wake_head()
 
     def locked(self) -> bool:
         return self._held

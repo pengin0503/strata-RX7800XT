@@ -128,6 +128,36 @@ class ArrivalOrder(unittest.TestCase):
                 t.join(10)
         self.assertEqual(served, asked)
 
+    def test_busy_queue_does_not_scan_every_waiter_on_each_wake(self):
+        # Exercise the production acquire/release order with distinct arrival
+        # times and a late re-entrant older waiter, while counting min() scans.
+        import builtins
+        from unittest.mock import patch
+        turn = FifoLock()
+        results = []
+        base = time.perf_counter()
+        threads = []
+        turn.acquire()
+        def run(i):
+            with_acquire = turn.acquire(since=base + i)
+            if with_acquire:
+                results.append(i)
+                turn.release()
+        with patch("serve.fifo_lock.min", wraps=builtins.min, create=True) as scans:
+            for i in reversed(range(32)):
+                t = threading.Thread(target=run, args=(i,), daemon=True)
+                threads.append(t)
+                t.start()
+            deadline = time.perf_counter() + 2
+            while len(turn._waiting) != len(threads) and time.perf_counter() < deadline:
+                time.sleep(0.001)
+            self.assertEqual(len(turn._waiting), len(threads))
+            turn.release()
+            for t in threads:
+                t.join(3)
+            self.assertEqual(results, list(range(32)))
+            self.assertEqual(scans.call_count, 0)
+
     def test_one_that_is_away_or_gone_holds_nobody_up(self):
         turn = FifoLock()
         first = time.perf_counter()

@@ -732,7 +732,8 @@ public:
             if ((wide || L == kBlockSize) && first_row == 0) {
                 static_assert(offsetof(Df2GemmWmmaQ4kArgs, d_x_f16) == 8u,
                               "Df2GemmWmmaQ4kArgs::d_x_f16 layout mismatch");
-                uint8_t* kp = arena.peek_next_host_ptr();
+                uint8_t* kp=arena.peek_next_host_ptr<Df2GemmWmmaQ4kArgs>();
+                if(!kp)return false;
                 (wide ? wide->taps : p_ctx16_btaps_va_) = reinterpret_cast<uint64_t*>(kp + offsetof(Df2GemmWmmaQ4kArgs, d_x_f16));
             }
             if (!HsacoRegistry::emit_kernel(
@@ -809,7 +810,8 @@ public:
             }
 
             // Single 5-layer KV inject kernel; save host pointer to start_pos in GTT KernargArena!
-            uint8_t* karg_base = arena.peek_next_host_ptr();
+            uint8_t* karg_base=arena.peek_next_host_ptr<Df2InjectKv5LayersArgs>();
+            if(!karg_base)return false;
             auto& out_start_pos_ptr = wide ? wide->position : (L == 1 ? p_ctx1_start_pos_ : p_ctx16_start_pos_);
             out_start_pos_ptr = reinterpret_cast<int32_t*>(karg_base + offsetof(Df2InjectKv5LayersArgs, start_pos));
             if (!HsacoRegistry::emit_kernel(

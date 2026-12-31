@@ -47,14 +47,18 @@ export class RequestQueue {
   }
   async #drain() {
     if (this.#active) { this.#notify(); return; }
-    const entry = this.#head;
-    if (!entry) { this.#notify(); return; }
-    this.#unlink(entry);
+    // Own the drain for the entire FIFO. A task may throw synchronously;
+    // recursion from finally used to grow the JS stack for every such task.
     this.#active = true;
-    entry.signal.removeEventListener('abort', entry.abort);
-    this.#notify();
-    try { entry.signal.throwIfAborted(); entry.resolve(await entry.task()); }
-    catch (error) { entry.reject(error); }
-    finally { this.#active = false; this.#drain(); }
+    try {
+      while (this.#head) {
+        const entry = this.#head;
+        this.#unlink(entry);
+        entry.signal.removeEventListener('abort', entry.abort);
+        this.#notify();
+        try { entry.signal.throwIfAborted(); entry.resolve(await entry.task()); }
+        catch (error) { entry.reject(error); }
+      }
+    } finally { this.#active = false; this.#notify(); }
   }
 }

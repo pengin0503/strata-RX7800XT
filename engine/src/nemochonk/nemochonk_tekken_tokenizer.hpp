@@ -202,15 +202,23 @@ inline bool base64_decode(std::string_view encoded, std::string& out, std::strin
     return true;
   }
 
-  // Strip ASCII whitespace if present.
-  std::string clean;
-  clean.reserve(encoded.size());
-  for (char c : encoded) {
-    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-      continue;
+  // Ordinary token_bytes values contain no whitespace. Decode directly
+  // from their owned JSON strings; allocate a cleanup buffer only if needed.
+  std::string compact;
+  std::string_view clean = encoded;
+  if (encoded.find_first_of(" \t\r\n") != std::string_view::npos) {
+    compact.reserve(encoded.size());
+    for (char c : encoded) {
+      if (c != ' ' && c != '\t' && c != '\r' && c != '\n') compact.push_back(c);
     }
-    clean.push_back(c);
+    clean = compact;
   }
+  bool success = false;
+  struct ClearOnFailure {
+    std::string& out;
+    bool& success;
+    ~ClearOnFailure() { if (!success) out.clear(); }
+  } clear_on_failure{out,success};
 
   if ((clean.size() % 4U) != 0U) {
     if (err) *err = "Invalid base64 length (not a multiple of 4)";
@@ -249,6 +257,11 @@ inline bool base64_decode(std::string_view encoded, std::string& out, std::strin
       return false;
     }
 
+    if ((pad2 && (v1 & 15) != 0) || (!pad2 && pad3 && (v2 & 3) != 0)) {
+      if (err) *err = "Nonzero base64 pad bits";
+      return false;
+    }
+
     const uint32_t triple = (static_cast<uint32_t>(v0) << 18U) |
                             (static_cast<uint32_t>(v1) << 12U) |
                             (static_cast<uint32_t>(v2) << 6U) |
@@ -262,6 +275,7 @@ inline bool base64_decode(std::string_view encoded, std::string& out, std::strin
       out.push_back(static_cast<char>(triple & 0xFFU));
     }
   }
+  success = true;
   return true;
 }
 
@@ -693,9 +707,13 @@ class TekkenTokenizer {
           if (err) *err = "tekken.json special token rank out of bounds";
           return false;
         }
-        if (!tok_v->str_val.empty()) {
-          next.register_special_token(rank, tok_v->str_val);
+        if (tok_v->str_val.empty()) continue; // reserved but unused special slot
+        if (next.special_id_to_str_.find(rank) != next.special_id_to_str_.end() ||
+            next.special_str_to_id_.find(tok_v->str_val) != next.special_str_to_id_.end()) {
+          if (err) *err = "duplicate Tekken special token rank or spelling";
+          return false;
         }
+        next.register_special_token(rank, tok_v->str_val);
       }
     }
 
@@ -741,6 +759,10 @@ class TekkenTokenizer {
         }
         if (decoded_bytes.empty()) {
           if (err) *err = "tekken.json vocab entry decoded to empty byte sequence";
+          return false;
+        }
+        if (next.vocab_bytes(next.num_special_tokens_ + rank)) {
+          if (err) *err = "duplicate Tekken vocab rank";
           return false;
         }
         next.register_vocab_token(rank, std::move(decoded_bytes));
@@ -1192,7 +1214,7 @@ class TekkenTokenizer {
 
     if (bytes.size() == 1U) {
       const uint8_t b = static_cast<uint8_t>(bytes[0]);
-      if (byte_to_id_[b] == kInvalidByteId) {
+      if (token_id < byte_to_id_[b]) {
         byte_to_id_[b] = token_id;
       }
     } else {

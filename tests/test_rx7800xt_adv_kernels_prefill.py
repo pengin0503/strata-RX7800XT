@@ -363,12 +363,12 @@ int main() {
         std::string out;
         assert(!p.str(out));
     }
-    // 3. Valid \u escape preserved
+    // 3. Valid \u escape decoded to the same key as literal ASCII
     {
         std::string s = "\"abc\\u0041z\""; st_detail::Parser p(s);
         std::string out;
         assert(p.str(out));
-        assert(out == "abc\\u0041z");
+        assert(out == "abcAz");
     }
     // 4. Deeply nested JSON in skip_value must fail cleanly without stack overflow
     {

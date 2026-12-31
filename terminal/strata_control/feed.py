@@ -380,7 +380,7 @@ def _shape_engine_package(item: dict, skipped: list | None = None) -> EnginePack
     return dataclasses.replace(pkg, shape=shape) if pkg is not None else None
 
 
-from strata_control.json_helpers import reject_json_constant as _reject_non_finite_json
+from strata_control.json_helpers import strict_json_loads
 
 
 def _control_package(item: dict, version: str, skipped: list | None = None) -> ControlPackage | None:
@@ -565,10 +565,10 @@ def _models_member(raw) -> tuple[list[FeedModel], list[str]]:
 def parse(payload: bytes, *, source: str, key_id: str) -> Feed:
     """The feed document, strictly. Unknown members are ignored; missing or mistyped ones are errors."""
     try:
-        data = json.loads(payload.decode("utf-8-sig"), parse_constant=_reject_non_finite_json)
+        data = strict_json_loads(payload.decode("utf-8-sig"), reject_duplicates=True)
     except (ValueError, UnicodeError):
         raise FeedError("the update feed is not valid JSON") from None
-    if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
+    if not isinstance(data, dict) or type(data.get("schema_version")) is not int or data["schema_version"] != SCHEMA_VERSION:
         raise FeedError("the update feed has an unsupported schema_version")
     sequence = data.get("sequence")
     if type(sequence) is not int or sequence < 0:
@@ -677,7 +677,7 @@ def verify_and_parse(payload: bytes, signature_bytes: bytes, *, source: str, tru
     if not trusted:
         raise FeedError(_NO_TRUSTED_KEYS)
     try:
-        signature = json.loads(signature_bytes.decode("utf-8-sig"), parse_constant=_reject_non_finite_json)
+        signature = strict_json_loads(signature_bytes.decode("utf-8-sig"), reject_duplicates=True)
     except (ValueError, UnicodeError):
         raise FeedError("the update feed's signature file is not valid") from None
     if not isinstance(signature, dict):

@@ -388,6 +388,18 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(journal.load("local", stopped["operation_id"])["kind"], "runtime.stop")
         self.assertEqual(runtime.status("local")["state"], "stopped")
 
+    def test_management_numeric_overflow_and_recursive_json_are_clean_refusals(self):
+        command = [sys.executable, "-m", "strata_control.management"]
+        root = Path(__file__).resolve().parents[2]
+        # Parse failures precede dispatch and always return the protocol's one JSON response.
+        for payload in ('{"schema_version":1,"action":"runtime.status","profile":"local","params":{"x":1e999}}',
+                        '{"nested":' + "[" * 20000 + "0" + "]" * 20000 + "}"):
+            proc = subprocess.run(command, input=payload, text=True, capture_output=True,
+                                  cwd=root, env=os.environ.copy(), timeout=10)
+            data = json.loads(proc.stdout)
+            self.assertEqual((proc.returncode, data["ok"]), (2, False))
+            self.assertRegex(data["error"], "nonfinite|finite|nesting")
+
     def test_local_management_bridge_rejects_ambiguous_requests(self):
         command = [sys.executable, "-m", "strata_control.management"]
         root = Path(__file__).resolve().parents[2]

@@ -666,22 +666,15 @@ struct BlockGeom {
 
 inline bool lookup_block_geom(int32_t ggml_type, BlockGeom& g) noexcept {
     switch (ggml_type) {
-        case 0:  g = {1, 4};     return true;  // F32
-        case 1:  g = {1, 2};     return true;  // F16
-        case 2:  g = {32, 18};   return true;  // Q4_0
-        case 6:  g = {32, 22};   return true;  // Q5_0
-        case 7:  g = {32, 24};   return true;  // Q5_1
-        case 8:  g = {32, 34};   return true;  // Q8_0
-        case 11: g = {256, 110}; return true;  // Q3_K
-        case 12: g = {256, 144}; return true;  // Q4_K
-        case 13: g = {256, 176}; return true;  // Q5_K
-        case 14: g = {256, 210}; return true;  // Q6_K
-        case 20: g = {32, 18};   return true;  // IQ4_NL
-        case 23: g = {256, 136}; return true;  // IQ4_XS
-        case 30: g = {1, 2};     return true;  // BF16
-        case 42: g = {64, 18};   return true;  // Q2_0
+        case 0: case 1: case 2: case 6: case 7: case 8:
+        case 11: case 12: case 13: case 14: case 20: case 23: case 30: case 42:
+            break;
         default: return false;
     }
+    const auto* layout = strata::quant::gguf_wire_layout(static_cast<uint32_t>(ggml_type));
+    if (!layout) return false;
+    g = {layout->elements, layout->bytes};
+    return true;
 }
 
 }  // namespace
@@ -724,6 +717,10 @@ DequantStatus dequantize_row_safe(int32_t ggml_type,
         return DequantStatus::UnalignedElementCount;
     }
 
+    // A compressed source can have a representable byte span even if
+    // the decoded F32 row cannot fit into the address space.
+    if (dst_elems > std::numeric_limits<size_t>::max() / sizeof(float))
+        return DequantStatus::BufferTooSmall;
     const size_t nblocks = dst_elems / geom.elems;
     // Overflow-safe byte-bound verification (never wraps `nblocks * geom.bytes`).
     if (nblocks > src_bytes / geom.bytes) {

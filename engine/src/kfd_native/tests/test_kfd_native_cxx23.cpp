@@ -185,10 +185,13 @@ static void test_fp16_activation_bytes() {
 
 static void test_elf64_loader_and_relocations() {
     // Build minimal synthetic ELF64 EM_AMDGPU image with 1 PT_LOAD (PF_X)
-    std::vector<uint8_t> elf_buf(sizeof(Elf64_Ehdr) + sizeof(Elf64_Phdr) + 512, 0);
+    std::vector<uint8_t> elf_buf(256 + 512, 0);
     Elf64_Ehdr eh{};
     std::memcpy(eh.e_ident, ELFMAG, SELFMAG);
     eh.e_ident[EI_CLASS] = ELFCLASS64;
+    eh.e_ident[EI_DATA]=ELFDATA2LSB;eh.e_ident[EI_VERSION]=EV_CURRENT;
+    eh.e_ident[EI_OSABI]=64;eh.e_ident[EI_ABIVERSION]=3;eh.e_flags=0x46;
+    eh.e_version=EV_CURRENT;eh.e_type=ET_DYN;eh.e_ehsize=sizeof(eh);
     eh.e_machine = EM_AMDGPU;
     eh.e_phoff = sizeof(Elf64_Ehdr);
     eh.e_phentsize = sizeof(Elf64_Phdr);
@@ -198,7 +201,7 @@ static void test_elf64_loader_and_relocations() {
     Elf64_Phdr ph{};
     ph.p_type = PT_LOAD;
     ph.p_flags = PF_R | PF_X;
-    ph.p_offset = sizeof(Elf64_Ehdr) + sizeof(Elf64_Phdr);
+    ph.p_offset = 256;
     ph.p_vaddr = 0x1000;
     ph.p_filesz = 512;
     ph.p_memsz = 512;
@@ -398,10 +401,10 @@ static void test_pm4_ib_and_sdma6_packets() {
 #endif
     paired.put_dw = 64 + 52;
     const auto untouched = ring_mem;
-    KFD_CHECK(!paired.submit_ib_pair_step(ib, 0, 1, false, ib, 4, 2, true));
+    KFD_CHECK(!paired.submit_ib_pair_step(ib, 0x1000, 1, false, ib, 0x1004, 2, true));
     KFD_CHECK(paired.put_dw == 116 && wptr == 12 && db == 12 && ring_mem == untouched);
     read_dw = 52;
-    KFD_CHECK(paired.submit_ib_pair_step(ib, 0, 1, false, ib, 4, 2, true));
+    KFD_CHECK(paired.submit_ib_pair_step(ib, 0x1000, 1, false, ib, 0x1004, 2, true));
     KFD_CHECK(paired.put_dw == 140 && wptr == 140 && db == 140);
     KFD_CHECK(ring_mem[52] == pm4::pkt3(pm4::OP_INDIRECT_BUFFER, 3u, 0u));
     KFD_CHECK(ring_mem[0] == ring_mem[52]);
@@ -1039,6 +1042,72 @@ static void test_mma_outputs() {
             KFD_CHECK(tile[r][MmaOutput::shared_column(r, c)] == r * 32 + c + 1);
 }
 
+static void test_hetero_relay_boundary_safety() {
+    using namespace hetero;
+    KFD_CHECK(valid_hetero_step(HeteroStepMode::I8_F32,1,64,64,512,1,0,false));
+    KFD_CHECK(valid_hetero_step(HeteroStepMode::I8_F16,512,64,64,512,1,511,true));
+    KFD_CHECK(valid_hetero_step(HeteroStepMode::I8_F32,32,63,64,512,0,0,true));
+    KFD_CHECK(!valid_hetero_step(static_cast<HeteroStepMode>(255),1,64,64,512,0,0,true));
+    KFD_CHECK(!valid_hetero_step(HeteroStepMode::I8_F32,1,64,64,512,-1,0,true));
+    KFD_CHECK(!valid_hetero_step(HeteroStepMode::I8_F32,1,64,64,512,1,INT32_MAX,true));
+    KFD_CHECK(!valid_hetero_step(HeteroStepMode::I8_F32,32,63,64,512,1,0,true));
+    KFD_CHECK(!valid_hetero_step(HeteroStepMode::I8_F32,32,64,64,512,0,1,true));
+    KFD_CHECK(!valid_hetero_step(HeteroStepMode::I8_F32,33,64,64,512,33,0,true));
+    KFD_CHECK(!valid_hetero_lm_pair(0.0f,-1,128,32));
+    KFD_CHECK(!valid_hetero_lm_pair(0.0f,160,128,32));
+    KFD_CHECK(!valid_hetero_lm_pair(std::numeric_limits<float>::quiet_NaN(),130,128,32));
+    KFD_CHECK(valid_hetero_lm_pair(-std::numeric_limits<float>::infinity(),128,128,32));
+    KFD_CHECK(valid_hetero_lm_pair(0.0f,INT32_MAX,INT32_MAX,1));
+    KFD_CHECK(!valid_hetero_lm_pair(0.0f,INT32_MAX,INT32_MAX,2));
+    KFD_CHECK(nv_wins_hetero_lm(1.0f,12,1.0f,15));
+    KFD_CHECK(!nv_wins_hetero_lm(1.0f,15,1.0f,12));
+    KFD_CHECK(!HeteroGttLayout::compute(-256,32,512).total_bytes);
+    KFD_CHECK(!HeteroGttLayout::compute(4097,32,512).total_bytes);
+    KFD_CHECK(!HeteroGttLayout::compute(4096,0,512).total_bytes);
+    KFD_CHECK(!HeteroGttLayout::compute(INT32_MAX-255,INT32_MAX,INT32_MAX).total_bytes);
+    KFD_CHECK(HeteroGttLayout::compute(6656,32,512).total_bytes>0);
+    std::vector<uint8_t> raw(256*2,7),a{1,2},b{3,4};
+    const auto af=a,bf=b;
+    KFD_CHECK(!slice_ffn_down_raw(raw.data(),12,1,512,256,a,a));
+    KFD_CHECK(a==af&&b==bf);
+    auto upload=[](const uint8_t*,uint64_t,uint64_t){KFD_CHECK(false);return true;};
+    KFD_CHECK(!upload_weight_rows(upload,nullptr,0,1,1,1));
+    KFD_CHECK(!upload_weight_rows(upload,raw.data(),UINT64_MAX,2,1,1));
+    KFD_CHECK(!upload_weight_rows(upload,raw.data(),0,2,2,1));
+}
+
+static void test_cuda_ffn_execution_safety() {
+    using namespace cuda_ffn;
+    KFD_CHECK(valid_cuda_ffn_geometry(1,256,256,1));
+    KFD_CHECK(valid_cuda_ffn_geometry(64,6656,6144,256));
+    KFD_CHECK(!valid_cuda_ffn_geometry(0,256,256,1));
+    KFD_CHECK(!valid_cuda_ffn_geometry(1,0,256,1));
+    KFD_CHECK(!valid_cuda_ffn_geometry(1,257,256,1));
+    KFD_CHECK(!valid_cuda_ffn_geometry(1,256,256,0));
+    KFD_CHECK(!valid_cuda_ffn_geometry(1,256,256,65536));
+    KFD_CHECK(!valid_cuda_ffn_geometry(1,65536*256,256,1)); // repack grid.y overflow
+    KFD_CHECK(!valid_cuda_ffn_geometry(1,65535*256,256,256)); // int kernel index overflow
+    KFD_CHECK(valid_cuda_ffn_geometry(1,65535*256,256,1));
+    ExecutionFaultLatch state;
+    KFD_CHECK(state.ready());
+    {
+        ExecutionAttempt op(state);
+        op.complete();
+    }
+    KFD_CHECK(state.ready());
+    {
+        ExecutionAttempt op(state);
+        // enqueue/event/fence failure returns before completing
+    }
+    KFD_CHECK(!state.ready());
+    state.reset();
+    KFD_CHECK(state.ready());
+    // Batch pointer offsets checked before reading caller memory.
+    KFD_CHECK(valid_cuda_ffn_host_rows(256,512,4));
+    KFD_CHECK(!valid_cuda_ffn_host_rows(0,512,4));
+    KFD_CHECK(!valid_cuda_ffn_host_rows(1,-1,4));
+}
+
 static void test_cuda_wide_compact_layout() {
     using namespace hetero;
     for(int batch:{16,64,128,256,512})for(bool requested:{false,true})
@@ -1555,6 +1624,70 @@ static void test_cuda_ple_compact() {
     for (size_t i=0;i<90;++i) KFD_CHECK(zero[i]==(i%18<2?0:0x88));
     cuda_ple_zero_raw(zero,90,STRATA_PLE_CUDA_FMT_Q8_0);
     for (auto b:zero) KFD_CHECK(b==0);
+}
+
+static void test_df2_execution_bounds() {
+    using namespace strata::core;
+    KFD_CHECK(df2_cuda_draft_span_valid(0,1,1));
+    KFD_CHECK(df2_cuda_draft_span_valid(INT32_MAX-8,1,1));
+    KFD_CHECK(!df2_cuda_draft_span_valid(INT32_MAX-7,1,1));
+    KFD_CHECK(df2_cuda_draft_span_valid(INT32_MAX-71,8,8));
+    KFD_CHECK(!df2_cuda_draft_span_valid(INT32_MAX-70,8,8));
+    KFD_CHECK(!df2_cuda_draft_span_valid(INT64_MAX,8,INT32_MAX));
+    KFD_CHECK(!df2_cuda_draft_span_valid(-1,8,1));
+    KFD_CHECK(!df2_cuda_draft_span_valid(0,0,1));
+    KFD_CHECK(!df2_cuda_draft_span_valid(0,8,0));
+    KFD_CHECK(!df2_cuda_draft_span_valid(0,9,1));
+    KFD_CHECK(!df2_cuda_draft_span_valid(0,8,INT32_MAX));
+    KFD_CHECK(df2_cuda_epoch_next(1)==2);
+    KFD_CHECK(df2_cuda_epoch_next(INT32_MAX-1)==INT32_MAX);
+    KFD_CHECK(df2_cuda_epoch_next(INT32_MAX)==1);
+    KFD_CHECK(df2_cuda_epoch_next(0)==1);
+    KFD_CHECK(!df2_cuda_anchor_valid(-1,100));
+    KFD_CHECK(!df2_cuda_anchor_valid(100,100));
+    KFD_CHECK(df2_cuda_anchor_valid(99,100));
+}
+
+static void test_df2_cuda_pack_contract() {
+    using namespace strata::core;
+    const auto qwen = Df2CudaPackGeometry::make(2048,16,2,128,6144,16,5,2048,248320);
+    const auto flash = Df2CudaPackGeometry::make(2560,32,8,128,10240,16,5,2048,200000);
+    KFD_CHECK(qwen.valid() && qwen.tap_width==10240 && qwen.dyn_width==512);
+    KFD_CHECK(qwen.block_quant_width==6144 && qwen.context_quant_width==10240);
+    KFD_CHECK(flash.valid() && flash.q_width==4096 && flash.kv_width==1024 && flash.dyn_width==640);
+    KFD_CHECK(flash.block_quant_width==10240 && flash.context_quant_width==12800);
+    const auto wide= Df2CudaPackGeometry::make(2048,16,2,128,16384,8,16,2048,248320);
+    KFD_CHECK(wide.valid() && wide.tap_width==32768 && wide.dyn_width==1024);
+    KFD_CHECK(wide.block_quant_width==16384 && wide.context_quant_width==32768);
+    KFD_CHECK(!Df2CudaPackGeometry::make(2048,16,2,128,0,16,5,2048,248320).valid());
+    KFD_CHECK(!Df2CudaPackGeometry::make(2048,16,2,128,6145,16,5,2048,248320).valid());
+    KFD_CHECK(!Df2CudaPackGeometry::make(2048,16,2,128,6144,0,5,2048,248320).valid());
+    KFD_CHECK(!Df2CudaPackGeometry::make(2048,16,2,128,6144,16,17,2048,248320).valid());
+    KFD_CHECK(!Df2CudaPackGeometry::make(2048,16,2,128,6144,16,5,2049,248320).valid());
+    KFD_CHECK(!Df2CudaPackGeometry::make(2048,16,2,128,6144,16,5,0,248320).valid());
+    KFD_CHECK(!Df2CudaPackGeometry::make(2048,16,2,128,INT32_MAX,16,5,2048,248320).valid());
+    KFD_CHECK(df2_cuda_pack_matrix("q4_0", 256,2048,256*2048/32*18,256,2048));
+    KFD_CHECK(df2_cuda_pack_matrix("q8_0", 256,2048,256*2048/32*34,256,2048));
+    KFD_CHECK(!df2_cuda_pack_matrix("q8_0", 256,2048,256*2048/32*34-1,256,2048));
+    KFD_CHECK(!df2_cuda_pack_matrix("q8_0", 256,1024,256*1024/32*34,256,2048));
+    KFD_CHECK(!df2_cuda_pack_matrix("bf16", 256,2048,256*2048*2,256,2048));
+    KFD_CHECK(df2_cuda_pack_f32("f32", 128,1,512,128));
+    KFD_CHECK(df2_cuda_pack_f32("f32", 1,128,512,128));
+    KFD_CHECK(!df2_cuda_pack_f32("f32", INT64_MAX,2,512,128));
+    KFD_CHECK(!df2_cuda_pack_f32("f32", 1,128,511,128));
+    KFD_CHECK(df2_cuda_codebook("bf16",248320,256,248320ULL*256*2,248320));
+    KFD_CHECK(df2_cuda_codebook("q4_0",248320,256,248320ULL*8*18,248320));
+    KFD_CHECK(!df2_cuda_codebook("q8_0",248320,256,248320ULL*8*34,248320));
+    KFD_CHECK(!df2_cuda_codebook("bf16",100,256,100*256*2,101));
+    KFD_CHECK(!df2_cuda_codebook("bf16",INT64_MAX,256,0,100));
+    // Every retained window key survives eight ahead-of-commit writes.
+    for (int64_t pos=2048;pos<2176;++pos) {
+        std::array<int64_t,kDf2CudaRingSlots> tags{};
+        for(int64_t i=pos-kDf2CudaWindowRows;i<pos;++i) tags[i%kDf2CudaRingSlots]=i;
+        for(int ahead=0;ahead<16;++ahead) tags[(pos+ahead)%kDf2CudaRingSlots]=pos+ahead;
+        for(int64_t i=pos-kDf2CudaWindowRows;i<pos;++i)
+            KFD_CHECK(tags[i%kDf2CudaRingSlots]==i);
+    }
 }
 
 static void test_df2_relay_packet() {
@@ -2301,6 +2434,8 @@ int main() {
     test_split_upload();
     test_ampere_stage_contract();
     test_ampere_q6_fused_contract();
+    test_hetero_relay_boundary_safety();
+    test_cuda_ffn_execution_safety();
     test_cuda_wide_compact_layout();
     test_cuda_relay_batch_plan();
     test_cuda_iq4nl_q41_contract();
@@ -2311,6 +2446,8 @@ int main() {
     test_ampere_dual_shape_graph();
     test_ampere_execution_receipt();
     test_cuda_ple_compact();
+    test_df2_execution_bounds();
+    test_df2_cuda_pack_contract();
     test_df2_relay_packet();
     test_cuda_ple_dedup();
     test_df2_context_pipeline();

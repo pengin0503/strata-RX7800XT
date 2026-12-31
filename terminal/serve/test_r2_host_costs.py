@@ -20,6 +20,7 @@ class Costs(TestCase):
         svc.engine=SimpleNamespace(_encode_pending=0,_encode_pending_lock=threading.Lock())
         # Even when the token counter raises, neither call leaves phantom work in the engine.
         svc.literals={}
+        svc.template=SimpleNamespace(source="")  # real Service always owns the template
         svc.render_prompt=mock.Mock(side_effect=ValueError("invalid"))
         barrier=threading.Thread(target=svc.encode_prompt,args=([],None,{}))
         barrier.start()

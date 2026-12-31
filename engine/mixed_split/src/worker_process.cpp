@@ -125,45 +125,54 @@ bool WorkerProcess::launch(const std::string& exe, const std::vector<std::string
         envp.push_back(nullptr);
         child_env = envp.data();
     }
-    int pair[2] = {-1, -1};
+    // argv only borrows the caller's strings during synchronous spawn;
+    // prepare its whole directory before acquiring sockets or file actions.
+    std::vector<char*> argv;
+    argv.reserve(args.size()+2);
+    argv.push_back(const_cast<char*>(exe.c_str()));
+    for(const auto& arg:args)argv.push_back(const_cast<char*>(arg.c_str()));
+    argv.push_back(nullptr);
+    const int stderr_flags=::fcntl(STDERR_FILENO,F_GETFD);
+    const bool stderr_closed=stderr_flags<0 && errno==EBADF;
+    if(stderr_flags<0 && !stderr_closed){err=std::string("worker: stderr: ")+std::strerror(errno);return false;}
+    struct SocketPair {
+        int f[2]={-1,-1};
+        ~SocketPair(){for(int fd:f)if(fd>=0)(void)::close(fd);}
+    } sockets;
+    auto& pair=sockets.f;
     if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0) {
         err = std::string("worker: socketpair: ") + std::strerror(errno);
         return false;
     }
-    auto fail = [&](const std::string& why) {
-        if (pair[0] >= 0) (void) ::close(pair[0]);
-        if (pair[1] >= 0) (void) ::close(pair[1]);
-        err = why;
-        return false;
-    };
-    // The child's end must not already be descriptor 3: dup2(3, 3) would keep its close-on-exec flag.
-    if (pair[1] == kWorkerSocketFd) {
-        const int moved = ::fcntl(pair[1], F_DUPFD_CLOEXEC, kWorkerSocketFd + 1);
-        if (moved < 0) return fail(std::string("worker: fcntl: ") + std::strerror(errno));
-        (void) ::close(pair[1]);
-        pair[1] = moved;
+    // A server may be launched with any standard descriptor closed. The
+    // socketpair could occupy stdin/stdout/stderr (or protocol slot 3).
+    // Before file actions, move BOTH endpoints out of that reserved range:
+    // otherwise stdout->stderr can accidentally duplicate a protocol socket.
+    for(int& fd:pair)if(fd<=kWorkerSocketFd) {
+        const int moved=::fcntl(fd,F_DUPFD_CLOEXEC,kWorkerSocketFd+1);
+        if(moved<0){err=std::string("worker: fcntl: ")+std::strerror(errno);return false;}
+        (void)::close(fd);fd=moved;
     }
-    posix_spawn_file_actions_t fa;
-    if (::posix_spawn_file_actions_init(&fa) != 0) return fail("worker: spawn actions");
-    int rc = ::posix_spawn_file_actions_adddup2(&fa, pair[1], kWorkerSocketFd);
-    // Isolate the server's stdin and protocol stdout before exec, not
-    // after argument parsing/runtime initialization in the other build.
-    // All child diagnostics, including loader output, remain on stderr.
-    if (rc == 0) rc = ::posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    if (rc == 0) rc = ::posix_spawn_file_actions_adddup2(&fa, STDERR_FILENO, STDOUT_FILENO);
-    std::vector<std::string> store;
-    store.push_back(exe);
-    for (const auto& a : args) store.push_back(a);
-    std::vector<char*> argv;
-    for (auto& a : store) argv.push_back(a.data());
-    argv.push_back(nullptr);
+    struct SpawnActions {
+        posix_spawn_file_actions_t actions;
+        bool active=false;
+        ~SpawnActions(){if(active)(void)::posix_spawn_file_actions_destroy(&actions);}
+    } fa;
+    if (::posix_spawn_file_actions_init(&fa.actions) != 0) {err="worker: spawn actions";return false;}
+    fa.active=true;
+    int rc = ::posix_spawn_file_actions_adddup2(&fa.actions, pair[1], kWorkerSocketFd);
+    // Isolate the server's stdin and protocol stdout before exec. If the
+    // parent's stderr is absent, use /dev/null in the CHILD only. A CLOEXEC
+    // stderr is explicitly retained by POSIX spawn's same-fd dup2 action.
+    if (rc == 0) rc = ::posix_spawn_file_actions_addopen(&fa.actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    if (rc == 0 && stderr_closed) rc=::posix_spawn_file_actions_addopen(&fa.actions,STDERR_FILENO,"/dev/null",O_WRONLY,0);
+    if (rc == 0 && !stderr_closed && (stderr_flags&FD_CLOEXEC)) rc=::posix_spawn_file_actions_adddup2(&fa.actions,STDERR_FILENO,STDERR_FILENO);
+    if (rc == 0) rc = ::posix_spawn_file_actions_adddup2(&fa.actions, STDERR_FILENO, STDOUT_FILENO);
     pid_t pid = -1;
-    if (rc == 0) rc = ::posix_spawn(&pid, exe.c_str(), &fa, nullptr, argv.data(), child_env);
-    (void) ::posix_spawn_file_actions_destroy(&fa);
-    if (rc != 0) return fail("worker: cannot start " + exe + ": " + std::strerror(rc));
-    (void) ::close(pair[1]);
+    if (rc == 0) rc = ::posix_spawn(&pid, exe.c_str(), &fa.actions, nullptr, argv.data(), child_env);
+    if (rc != 0) {err="worker: cannot start "+exe+": "+std::strerror(rc);return false;}
     out.close_socket();
-    out.fd_ = pair[0];
+    out.fd_ = std::exchange(pair[0],-1);
     out.pid_ = pid;
     out.drain_ms_ = drain_ms;
     out.reaped_ = false;

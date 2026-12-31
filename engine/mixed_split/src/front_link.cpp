@@ -106,11 +106,11 @@ bool read_exact(int fd, uint8_t* p, size_t n, const Deadline& d, int* got_fd, bo
         msg.msg_iov = &iov;
         msg.msg_iovlen = 1;
         if (got_fd != nullptr) { msg.msg_control = ctl; msg.msg_controllen = sizeof ctl; }
-        // Only the frame header can carry a descriptor. The payload needs
-        // neither the ancillary-buffer syscall nor control-message iteration.
-        const ssize_t r = got_fd != nullptr
-            ? ::recvmsg(fd, &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT)
-            : ::recv(fd, p + have, n - have, MSG_DONTWAIT);
+        // Only the header may carry a descriptor. With no control buffer
+        // the kernel discards ancillary payload descriptors and sets CTRUNC;
+        // inspecting that flag rejects a malformed frame without installing
+        // an fd or doing any control-message iteration on the data path.
+        const ssize_t r = ::recvmsg(fd, &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
         if (r < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -118,6 +118,10 @@ bool read_exact(int fd, uint8_t* p, size_t n, const Deadline& d, int* got_fd, bo
                 continue;
             }
             err = std::string("front link: recv: ") + std::strerror(errno);
+            return false;
+        }
+        if (got_fd == nullptr && (msg.msg_flags & MSG_CTRUNC)) {
+            err = "front link: ancillary data inside payload";
             return false;
         }
         if (got_fd != nullptr) {
@@ -154,6 +158,9 @@ bool send_frame_raw(int fd, Op op, uint64_t seq, int64_t a, int64_t b, int64_t c
                     const uint8_t* payload, size_t payload_len, int pass_fd, int timeout_ms, std::string& err,
                     const uint8_t* payload2 = nullptr, size_t len2 = 0,
                     const uint8_t* payload3 = nullptr, size_t len3 = 0) {
+    if ((payload_len && !payload) || (len2 && !payload2) || (len3 && !payload3)) {
+        err = "front link: missing payload buffer"; return false;
+    }
     if (payload_len > kLinkMaxPayload || len2 > kLinkMaxPayload - payload_len ||
         len3 > kLinkMaxPayload - payload_len - len2) {
         err = "front link: payload too large"; return false;
@@ -258,44 +265,55 @@ bool valid_token_range(int64_t n, int64_t pos, int64_t limit, size_t bytes) {
 
 Recv recv_frame_impl(int fd, Frame& f, int* got_fd, int timeout_ms, std::string& err,
                      std::vector<int32_t>* tokens, size_t& payload_len) {
-    int passed = -1;
+    struct ScopedFd {
+        int fd=-1;
+        ~ScopedFd(){if(fd>=0)(void)::close(fd);}
+    } passed;
     uint8_t head[kHeader];
     const Deadline d(timeout_ms);
     bool eof = false;
     auto fail = [&]() {
-        if (passed >= 0) (void) ::close(passed);
         if (got_fd != nullptr) *got_fd = -1;
         return eof ? Recv::Eof : Recv::Error;
     };
-    if (!read_exact(fd, head, kHeader, d, &passed, &eof, err)) return fail();
+    if (got_fd != nullptr) *got_fd=-1;
+    if (!read_exact(fd, head, kHeader, d, &passed.fd, &eof, err)) return fail();
     const uint8_t* p = head;
     const uint32_t magic = get<uint32_t>(p);
     const uint16_t op = get<uint16_t>(p);
-    (void) get<uint16_t>(p);
+    const uint16_t reserved0=get<uint16_t>(p);
     f.seq = get<uint64_t>(p);
     f.a = get<int64_t>(p);
     f.b = get<int64_t>(p);
     f.c = get<int64_t>(p);
     const uint32_t len = get<uint32_t>(p);
+    const uint32_t reserved1=get<uint32_t>(p);
+    if (reserved0 || reserved1) { err="front link: nonzero reserved header fields"; return fail(); }
     if (magic != kLinkMagic) { err = "front link: not a front-link frame"; return fail(); }
     if (len > kLinkMaxPayload) { err = "front link: payload too large"; return fail(); }
+    if (got_fd == nullptr && passed.fd >= 0) { err="front link: unexpected descriptor"; return fail(); }
     f.op = (Op) op;
     payload_len = len;
     // Receive token RPCs straight into aligned, live int32 objects. Reuse the
     // high-water allocation across prompt and decode RPCs; never read unused
     // elements. Non-token/malformed payloads keep the original byte path.
-    if (tokens != nullptr && is_token_op(f.op) && len % sizeof(int32_t) == 0) {
-        const size_t n = len / sizeof(int32_t);
-        if (tokens->size() < n) tokens->resize(n);
-        f.payload.clear();
-        if (len > 0 && !read_exact(fd, reinterpret_cast<uint8_t*>(tokens->data()), len, d, nullptr, nullptr, err))
-            return fail();
-    } else {
-        f.payload.resize(len);
-        if (len > 0 && !read_exact(fd, f.payload.data(), len, d, nullptr, nullptr, err)) return fail();
+    try {
+        if (tokens != nullptr && is_token_op(f.op) && len % sizeof(int32_t) == 0) {
+            const size_t n = len / sizeof(int32_t);
+            if (tokens->size() < n) tokens->resize(n);
+            f.payload.clear();
+            if (len > 0 && !read_exact(fd, reinterpret_cast<uint8_t*>(tokens->data()), len, d, nullptr, nullptr, err))
+                return fail();
+        } else {
+            f.payload.resize(len);
+            if (len > 0 && !read_exact(fd, f.payload.data(), len, d, nullptr, nullptr, err)) return fail();
+        }
+    } catch (const std::bad_alloc&) {
+        err="front link: payload allocation failed"; return fail();
+    } catch (const std::length_error&) {
+        err="front link: payload allocation too large"; return fail();
     }
-    if (got_fd != nullptr) *got_fd = passed;
-    else if (passed >= 0) (void) ::close(passed);
+    if (got_fd != nullptr) *got_fd = std::exchange(passed.fd,-1);
     return Recv::Ok;
 }
 } // namespace
@@ -792,6 +810,8 @@ bool RemoteFrontStage::call_raw(Op op, int64_t a, int64_t b, int64_t c,
     if (r == Recv::Eof) return broke("front link: the front stage worker closed the socket");
     if (r == Recv::Error) return broke(e);
     if (reply_.op != Op::Reply || reply_.seq != seq) return broke("front link: a reply out of order");
+    if ((reply_.a!=0 && reply_.a!=1) || reply_.b!=0 || reply_.c!=0 ||
+        (reply_.a==0 && !reply_.payload.empty())) return broke("front link: invalid reply fields");
     if (reply_.a != 0) {
         err.assign(reply_.payload.begin(), reply_.payload.end());
         if (err.empty()) err = "the front stage failed without a message";

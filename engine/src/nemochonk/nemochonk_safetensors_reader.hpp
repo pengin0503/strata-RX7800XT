@@ -121,6 +121,7 @@ inline bool compute_exact_safetensors_byte_length(std::string_view dtype,
     return false;
   }
   uint64_t elems = 1ULL;
+  if (std::find(shape.begin(),shape.end(),uint64_t{0}) != shape.end()) elems = 0;
   for (uint64_t dim : shape) {
     if (!strata::common::checked_mul_u64(elems, dim, elems)) {
       if (err) *err = "tensor shape element product overflowed uint64_t";

@@ -28,6 +28,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#endif
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -117,7 +120,18 @@ class ScopedFile {
       if (err) *err = "empty or NUL-containing file path";
       return ScopedFile{};
     }
+#if !defined(_WIN32)
+    // Check the descriptor actually opened, not a separate path lookup.
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    std::FILE* fp = nullptr;
+    if (fd >= 0) {
+      struct stat st{};
+      if (::fstat(fd,&st) == 0 && S_ISREG(st.st_mode)) fp = ::fdopen(fd,"rb");
+      if (!fp) ::close(fd);
+    }
+#else
     std::FILE* fp = std::fopen(path.c_str(), "rb");
+#endif
     if (!fp) {
       if (err) *err = "failed to open file for reading: " + path;
       return ScopedFile{};
@@ -158,6 +172,7 @@ class ScopedFile {
   bool read_exact(void* dst, size_t n) const {
     if (!fp_) return false;
     if (n == 0) return true;
+    if (!dst) return false;
     return std::fread(dst, 1, n, fp_) == n;
   }
 

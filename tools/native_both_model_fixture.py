@@ -54,6 +54,8 @@ def validate_assets(plan,build,backends,direct,gu=False):
 
 def run(plan,build,uuid,*,build_selected=False,jobs=4,timeout=600,reuse_dir=None,
         direct=False,exact=False,share_x=False,gu=False):
+    from tools.qualification_environment import validate_execution_environment
+    validate_execution_environment(os.environ)
     from tools.cmake_target_loop import cache_snapshot,run as target_loop
     from tools.kfd_placement_screen import zero_swap_used
     from tools.kfd_unified_bench import read_pswp,SWAP_COUNTERS

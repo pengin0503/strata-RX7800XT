@@ -214,6 +214,10 @@ public:
     [[nodiscard]] int32_t  inter_nv() const noexcept;
     [[nodiscard]] uint32_t num_layers() const noexcept;
     [[nodiscard]] bool     initialized() const noexcept;
+    // CUDA current device is thread-local. Bind explicitly when engine
+    // ownership moves from loader to relay worker; execution also checks.
+    [[nodiscard]] bool bind_current_thread() noexcept;
+
 
     void destroy() noexcept;
 

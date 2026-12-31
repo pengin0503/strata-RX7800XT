@@ -59,6 +59,16 @@ int main() {
     const auto old_start = file.data_start;
     for (const std::string invalid : {
             R"({"a":{"dtype":"U8","shape":[3]}})",
+            R"({"a":{"dtype":"F32","shape":[200],"data_offsets":[0,4]}})",
+            R"({"a":{"dtype":"U8","shape":[4],"data_offsets":[0,4]},"b":{"dtype":"U8","shape":[4],"data_offsets":[3,7]}})",
+            R"({"a":{"dtype":"U8","shape":[1],"data_offsets":[7,8]}})",
+            R"({"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"\u0061":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}})",
+            R"({"\q":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}})",
+            R"({"\ud800":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}})",
+            R"({"__metadata__":{"x":banana},"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}})",
+            R"({"__metadata__":{},"__metadata__":{} })",
+            R"({"a":{"dtype":"U8","shape":[01],"data_offsets":[0,1]}})",
+            R"({"":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}})",
             R"({"a":{"dtype":"U8","shape":[3],"data_offsets":[0,3]}} extra)",
             R"({"a":{"dtype":"U8","shape":[3],"data_offsets":[0,3]},"a":{"dtype":"U8","shape":[3],"data_offsets":[0,3]}})",
          }) {
@@ -66,7 +76,24 @@ int main() {
         assert(!st_read_header(path, file).empty());
         assert(file.data_start == old_start && file.tensors.size() == 2 && file.tensors.at("b").end == 7);
     }
+    write(R"({"\u0061\uD83D\uDE00":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}})");
+    assert(st_read_header(path,file).empty());
+    assert(file.tensors.count("a\xf0\x9f\x98\x80") == 1);
     write(header + "  ");
     assert(st_read_header(path, file).empty() && file.tensors.size() == 2);
+#if !defined(_WIN32)
+    // Renaming a different file over the validated path must not pair old
+    // offsets with unrelated weights, even when its size matches.
+    const auto displaced = name.string() + ".old";
+    Remove remove_old{displaced};
+    fs::rename(name,displaced);
+    write(header + "  ");
+    assert(!st_read_tensor(path,file,file.tensors.at("a"),one).empty());
+    assert(st_read_header(path,file).empty());
+    assert(st_read_tensor(path,file,file.tensors.at("a"),one).empty());
+#endif
+    uint64_t empty_bytes = 99;
+    assert(strata::common::compute_exact_safetensors_byte_length("F32",{UINT64_MAX,UINT64_MAX,0},empty_bytes));
+    assert(empty_bytes == 0);
 
 }

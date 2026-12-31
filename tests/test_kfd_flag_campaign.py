@@ -29,10 +29,13 @@ class Campaign(unittest.TestCase):
             self.assertLessEqual(len(active),1)
             calls.append(active)
             path=Path(cmd[cmd.index("--output")+1])
-            trials={n:dict(name=n,requested=int(n in active),observed_processes=
-                    {"batch":{"selected":int(n in active)}} if n!=f.PF_TAIL else {}) for n in flags}
+            def trial(n):
+                method,count=("completed-neural-ib","neural") if n==f.SORTED else ("completed-eligible-cuda-executions","eligible")
+                return dict(name=n,requested=int(n in active),other_env_sha256="a"*64,
+                            observed_processes={"batch":{"selected":int(n in active),"method":method,count:1}} if n!=f.PF_TAIL else {})
+            trials={n:trial(n) for n in flags}
             path.write_text(json.dumps(dict(scope="short-placement-screen",observed_flags=flags,
-                       flag_trials=trials,active_trial=active[0] if active else None)))
+                       flag_trials=trials,active_trial=active[0] if active else None,fixed=[{"spec_rounds":1}])))
             return 0
         def compare(a,b,name):
             return dict(comparable=True,rates={s:{t:dict(candidate_over_baseline=2)
@@ -48,6 +51,31 @@ class Campaign(unittest.TestCase):
             self.assertEqual(doc["independent_pair_loads"],12)
             self.assertIn(flags[1],doc["skipped"])
             self.assertFalse(doc["release_gate_eligible"])
+
+    def test_corrupt_off_receipt_cannot_trigger_candidate_load(self):
+        flags=[f.SORTED]
+        calls=[]
+        def launch(cmd,timeout,env):
+            calls.append(cmd)
+            path=Path(cmd[cmd.index("--output")+1])
+            path.write_text(json.dumps(dict(scope="short-placement-screen",observed_flags=flags,
+                       flag_trials={f.SORTED:dict(name=f.SORTED,requested=0,other_env_sha256="a"*64,
+                           observed_processes={"batch":{"method":"completed-neural-ib","selected":4,"neural":4}})},
+                       active_trial=None,fixed=[{"spec_rounds":4}])))
+            return 0
+        with tempfile.TemporaryDirectory() as d:
+            out=Path(d)/"out"
+            rc=search.run_flag_search(["bench"],out,flags,1,10,None,
+                                      lambda a,b:{"comparable":True},launch,parent_env={})
+            self.assertEqual(rc,1)
+            self.assertEqual(len(calls),1)
+            self.assertIn("malformed OFF adoption",json.loads((out/"summary.json").read_text())["failure"])
+
+    def test_oversized_and_non_ascii_receipt_counts_are_invalid(self):
+        name=f.COUNTER_FLAGS[0]
+        for value in ("9"*5000,str(1<<64),"١٢"):
+            self.assertIsNone(f.observe(name,1,f"[STRATA FLAG] {name} selected={value} eligible={value}",[]))
+        self.assertEqual(f.recorded_trial({"flag_trials":[],"observed_flags":[{}]},name),{})
 
     def test_duplicate_or_unknown_names_fail_before_launch(self):
         for bad in ("",f.SORTED+","+f.SORTED,"unknown"):

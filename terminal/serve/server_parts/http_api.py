@@ -655,7 +655,7 @@ _SSE_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), 
 _SSE_JSON_ENCODE = _SSE_JSON_ENCODER.encode
 
 
-from strata_control.json_helpers import reject_json_constant as _reject_json_constant
+from strata_control.json_helpers import strict_json_loads
 
 
 def _send_lora_json(handler, code: int, obj: dict) -> None:
@@ -674,10 +674,11 @@ def _send_lora_json(handler, code: int, obj: dict) -> None:
 
 
 def _read_lora_json_body(handler) -> tuple[dict | None, tuple[int, dict] | None]:
-    _MAX_LORA_BODY_BYTES = 1024 * 1024  # 1 MiB cap for fallback reader
+    _MAX_LORA_BODY_BYTES = 1024 * 1024  # all LoRA controls, not long-chat requests
     try:
         if hasattr(handler, "_body") and callable(handler._body):
-            raw = handler._body()
+            raw = (handler._body(limit=_MAX_LORA_BODY_BYTES)
+                   if getattr(handler, "_routes_inside_turn", False) else handler._body())
         elif hasattr(handler, "_read_body") and callable(handler._read_body):
             raw = handler._read_body()
         else:
@@ -698,12 +699,16 @@ def _read_lora_json_body(handler) -> tuple[dict | None, tuple[int, dict] | None]
         return None, _error_response(exc.status, str(exc))
     except (ValueError, OSError) as exc:
         return None, _error_response(400, f"invalid request body: {exc}")
+    if len(raw) > _MAX_LORA_BODY_BYTES:
+        return None, _error_response(413, f"request body exceeds {_MAX_LORA_BODY_BYTES} bytes")
     if not raw:
         return None, _error_response(400, "empty JSON body")
     try:
-        parsed = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+        parsed = strict_json_loads(raw.decode("utf-8"), reject_duplicates=True)
     except (UnicodeDecodeError, ValueError) as exc:
         return None, _error_response(400, f"invalid JSON: {exc}")
+    if not isinstance(parsed, dict):
+        return None, _error_response(400, "send a JSON object")
     return parsed, None
 
 

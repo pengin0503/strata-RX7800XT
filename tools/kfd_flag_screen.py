@@ -21,13 +21,17 @@ def parse_observed_flags(value):
 
 def recorded_trial(report,name):
     """Legacy single trial or one explicitly observed member of a shared run."""
+    if not isinstance(report,dict):return {}
     if "flag_trials" in report:
-        rows=report.get("flag_trials") or {}
+        rows=report.get("flag_trials")
         names=report.get("observed_flags")
-        if not isinstance(names,list) or len(set(names))!=len(names) or set(names)!=set(rows):
+        if (not isinstance(rows,dict) or not isinstance(names,list) or not all(isinstance(n,str) for n in names)
+                or len(set(names))!=len(names) or set(names)!=set(rows)):
             return {}
-        return rows.get(name) or {}
-    return report.get("flag_trial") or {}
+        trial=rows.get(name)
+    else:
+        trial=report.get("flag_trial")
+    return trial if isinstance(trial,dict) else {}
 
 
 def request_info(name,env):
@@ -49,9 +53,10 @@ def observe(name,requested,stdout,rows):
         prefix="[STRATA FLAG] "+name+" "
         lines=[v for v in stdout.splitlines() if v.startswith(prefix)]
         if len(lines)!=1: return None
-        m=re.fullmatch(re.escape(prefix)+r"selected=(0|[1-9]\d*) neural=([1-9]\d*)",lines[0])
+        m=re.fullmatch(re.escape(prefix)+r"selected=(0|[1-9][0-9]{0,19}) neural=([1-9][0-9]{0,19})",lines[0])
         if not m: return None
         selected,neural=map(int,m.groups())
+        if max(selected,neural)>=1<<64:return None
         counts=[r.get("spec_rounds") for r in rows]
         if (not counts or not all(type(x) is int and x>=0 for x in counts)
                 or neural>sum(counts) or selected!=(neural if requested else 0)):
@@ -61,21 +66,51 @@ def observe(name,requested,stdout,rows):
         prefix="[STRATA FLAG] "+name+" "
         lines=[v for v in stdout.splitlines() if v.startswith(prefix)]
         if len(lines)!=1: return None
-        m=re.fullmatch(re.escape(prefix)+r"selected=(0|[1-9]\d*) eligible=([1-9]\d*)",lines[0])
+        m=re.fullmatch(re.escape(prefix)+r"selected=(0|[1-9][0-9]{0,19}) eligible=([1-9][0-9]{0,19})",lines[0])
         if not m: return None
         selected,eligible=map(int,m.groups())
+        if max(selected,eligible)>=1<<64:return None
         if selected!=(eligible if requested else 0): return None
         return dict(method="completed-eligible-prefill-projections",selected=selected,eligible=eligible)
     if name in COUNTER_FLAGS:
         prefix="[STRATA FLAG] "+name+" "
         lines=[line for line in stdout.splitlines() if line.startswith(prefix)]
         if len(lines)!=1: return None
-        m=re.fullmatch(re.escape(prefix)+r"selected=(0|[1-9]\d*) eligible=([1-9]\d*)",lines[0])
+        m=re.fullmatch(re.escape(prefix)+r"selected=(0|[1-9][0-9]{0,19}) eligible=([1-9][0-9]{0,19})",lines[0])
         if not m:return None
         selected,eligible=map(int,m.groups())
+        if max(selected,eligible)>=1<<64:return None
         if selected!=(eligible if requested else 0):return None
         return dict(method="completed-eligible-cuda-executions",selected=selected,eligible=eligible)
     return None
+
+
+def baseline_opportunity(report,name,suites):
+    """Distinguish a valid no-opportunity OFF run from corrupt evidence."""
+    trial=recorded_trial(report,name)
+    if (not isinstance(trial,dict) or trial.get("name")!=name
+            or type(trial.get("requested")) is not int or trial["requested"]!=0
+            or not isinstance(trial.get("other_env_sha256"),str)
+            or not DIGEST.fullmatch(trial["other_env_sha256"])):
+        raise ValueError(f"{name}: malformed OFF trial identity")
+    obs=trial.get("observed_processes")
+    if obs=={}:return False
+    if not isinstance(obs,dict) or set(obs)!={"batch"} or not isinstance(obs["batch"],dict):
+        raise ValueError(f"{name}: malformed OFF receipt set")
+    receipt=obs["batch"]
+    count_name="neural" if name==SORTED else "eligible"
+    count=receipt.get(count_name)
+    method=("completed-neural-ib" if name==SORTED else
+            "completed-eligible-prefill-projections" if name==PF_TAIL else
+            "completed-eligible-cuda-executions")
+    valid=(receipt.get("method")==method and type(receipt.get("selected")) is int
+           and receipt["selected"]==0 and type(count) is int and count>0)
+    if name==SORTED:
+        rows=[r for suite in suites for r in report.get(suite,[])]
+        rounds=[r.get("spec_rounds") for r in rows]
+        valid=valid and bool(rounds) and all(type(r) is int and r>=0 for r in rounds) and count<=sum(rounds)
+    if not valid:raise ValueError(f"{name}: malformed OFF adoption receipt")
+    return True
 
 
 def evaluate(base,cand,name,compare,suites):

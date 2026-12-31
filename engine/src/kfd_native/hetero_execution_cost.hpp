@@ -3,9 +3,23 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <cstring>
 #include <string_view>
 
 namespace strata::kfd::hetero {
+
+// An argmax identity must belong to its physical vocabulary slice.
+// Use raw float bits for NaN rejection (safe even with fast-math).
+[[nodiscard]] inline bool valid_hetero_lm_pair(float value,int32_t idx,int32_t first,int32_t count) noexcept {
+    uint32_t bits=0;std::memcpy(&bits,&value,sizeof(bits));
+    return (bits&0x7fffffffu)<=0x7f800000u&&first>=0&&count>0&&
+        count-1<=std::numeric_limits<int32_t>::max()-first&&
+        idx>=first&&uint32_t(idx-first)<uint32_t(count);
+}
+[[nodiscard]] constexpr bool nv_wins_hetero_lm(float nv,int32_t ni,float amd,int32_t ai) noexcept {
+    return nv>amd||(nv==amd&&ni<ai);
+}
+
 
 // Shared preflight for native relay only (not external layer splitting).
 inline constexpr uint64_t kCudaUploadSlotBytes = 4u << 20;

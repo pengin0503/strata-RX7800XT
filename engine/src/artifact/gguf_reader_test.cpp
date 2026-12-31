@@ -440,6 +440,27 @@ int main() {
         std::filesystem::remove(mpath);
         check(err.empty() && ok, "Mix1Reader zero-copy string_view find() and memchr string parsing");
     }
+    {
+        // The sampled metadata parser must also validate discarded tails.
+        using strata::Cursor; using strata::MetaType;
+        uint8_t wire[]{0,1,2};
+        auto rejects = [](auto op) {
+            try {op();return false;} catch(const std::runtime_error&) {return true;}
+        };
+        check(rejects([&]{Cursor c(wire+2,1);(void)strata::read_value(c,MetaType::BOOL);}),
+              "non-binary materialized GGUF bool rejected");
+        check(rejects([&]{Cursor c(wire,sizeof(wire));strata::gguf_skip_array_tail(c,MetaType::BOOL,3,1,nullptr);}),
+              "non-binary discarded GGUF bool rejected");
+        check(rejects([&]{Cursor c(wire,sizeof(wire));strata::gguf_skip_array_tail(c,MetaType::U64,
+            std::numeric_limits<size_t>::max()/8+1,1,nullptr);}),"unrepresentable metadata array bytes rejected");
+        Cursor c(wire,2); strata::gguf_skip_array_tail(c,MetaType::BOOL,2,1,nullptr);
+        check(c.pos()==2,"binary bool tail consumed completely");
+        const uint64_t oversize = (64ULL<<20)+1;
+        std::vector<uint8_t> tail;put<uint64_t>(tail,oversize);tail.resize(8+oversize);
+        check(rejects([&]{Cursor large(tail.data(),tail.size());
+            strata::gguf_skip_array_tail(large,MetaType::STRING,1,1,nullptr);}),
+            "discarded GGUF string respects same length cap");
+    }
     std::printf(g_fail ? "gguf_reader_test: %d FAILED\n" : "gguf_reader_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

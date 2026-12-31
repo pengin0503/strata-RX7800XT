@@ -30,8 +30,8 @@ class Base(unittest.TestCase):
 
     def files(self, folder: Path, names: list[str], kind: str) -> Path:
         folder.mkdir(parents=True, exist_ok=True)
-        for n in names:
-            (folder / n).write_bytes(gguf_bytes([kind]))
+        for i,n in enumerate(names):
+            (folder / n).write_bytes(gguf_bytes([kind], layer_offset=i))
         return folder
 
     def runner(self, **kw) -> Runner:
@@ -112,7 +112,7 @@ class LinkedShards(Base):
         for i, n in enumerate(names):
             target = blobs / f"sha{i}"
             if real:
-                target.write_bytes(gguf_bytes(["Q2_0"]))
+                target.write_bytes(gguf_bytes(["Q2_0"], layer_offset=i))
             try:
                 os.symlink(target, snap / n)
             except (OSError, NotImplementedError):

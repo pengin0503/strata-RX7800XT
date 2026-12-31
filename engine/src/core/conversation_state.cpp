@@ -399,6 +399,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
     const auto tick = [atr] { return atr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}; };
     const auto j0 = tick();
     conversation_checkpoint_join(nullptr);   // (the staging buffer is reused)
+    c.gdn_completion=nullptr;
     if (atr) std::fprintf(stderr, "strata parktrace: save join %.2f ms\n", elapsed_ms(j0, std::chrono::steady_clock::now()));
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
@@ -507,6 +508,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
                     if (!ok) (void) cudaStreamSynchronize(st);
                     return e;
                 });
+                c.gdn_completion=&conversation_checkpoint_join;
                 staged = true;
             } catch (const std::exception&) {
                 a.dst = nullptr;
@@ -551,6 +553,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
         if (staged) {
             // Ensure background GDN DMA completes before returning failure so caller never frees c.gdn while in flight.
             conversation_checkpoint_join(c.gdn.data());
+            c.gdn_completion=nullptr;
             staged = false;
         }
         c.dev_tag = 0;

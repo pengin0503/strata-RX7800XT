@@ -192,6 +192,90 @@ class ChunkedBody(unittest.TestCase):
                 status, got = self.send(head, framed)
                 self.assertEqual((status, self.svc.shared), (200, {"temperature": 0.5}), got)
 
+    def test_unsupported_transfer_codings_cannot_reach_settings(self):
+        body = json.dumps({"defaults": {"temperature": 0.5}}).encode()
+        for headers, framed in (
+                (b"Transfer-Encoding: gzip" + CRLF + b"Content-Length: %d" % len(body) + CRLF, body),
+                (b"Transfer-Encoding: gzip, chunked" + CRLF, chunked(body)),
+                (b"Transfer-Encoding: chunked" + CRLF + b"Transfer-Encoding: gzip" + CRLF, chunked(body)),
+                (b"Transfer-Encoding: chunked, chunked" + CRLF, chunked(body))):
+            with self.subTest(headers=headers):
+                self.assert_settings_body_rejected(headers, framed)
+
+    def test_control_and_json_share_decimal_length_contract(self):
+        for value in (b"+2", b"0_2", b"-1"):
+            with self.subTest(value=value):
+                head = (b"/unload HTTP/1.1" + CRLF + b"Content-Type: application/json" + CRLF
+                        + b"Content-Length: " + value + CRLF)
+                self.assertEqual(self.send(head, b"{}")[0], 400)
+
+    def test_expired_chunked_control_body_is_not_complete(self):
+        from io import BytesIO
+        from unittest.mock import Mock
+        import time
+        h = object.__new__(self.httpd.RequestHandlerClass)
+        h.rfile = BytesIO(chunked(b"{}"))
+        h.connection = Mock()
+        with self.assertRaisesRegex(server.BadBody, "deadline"):
+            h._read_chunked(65536, keep=False, deadline=time.monotonic() - 1)
+
+    def test_numeric_overflow_and_deep_json_do_not_change_settings(self):
+        for body in (b'{"defaults":{"temperature":0.5},"nested":[1e999]}',
+                     b'{"defaults":{"temperature":0.5},"nested":[-1e999],"nested":0}',
+                     b'{"defaults":{"temperature":0.5},"nested":' + b"[" * 2000 + b"0" + b"]" * 2000 + b"}"):
+            self.assert_settings_body_rejected(b"Content-Length: %d" % len(body) + CRLF, body)
+
+    def test_duplicate_origin_and_host_are_ambiguous(self):
+        body = b'{"defaults":{"temperature":0.5}}'
+        extra = b"Content-Length: %d" % len(body) + CRLF
+        for framing in (b"Host: localhost" + CRLF,
+                        (b"Origin: http://127.0.0.1:%d" % self.port) + CRLF + b"Origin: https://foreign.example" + CRLF):
+            self.assert_settings_body_rejected(extra + framing, body)
+
+    def test_malformed_origin_is_a_refusal_not_a_dropped_connection(self):
+        body = b'{"defaults":{"temperature":0.5}}'
+        head = (b"/settings HTTP/1.1" + CRLF + b"Content-Type: application/json" + CRLF
+                + b"Content-Length: %d" % len(body) + CRLF + b"Origin: http://[invalid" + CRLF)
+        before = dict(self.svc.shared)
+        self.assertEqual(self.send(head, body)[0], 403)
+        self.assertEqual(self.svc.shared, before)
+
+    def test_lora_body_limit_applies_before_native_body_allocation(self):
+        head = b"/v1/loras/scale HTTP/1.1" + CRLF + b"Content-Type: application/json" + CRLF
+        for framing, data in ((b"Content-Length: 1048577" + CRLF, b"{}"),
+                              (b"Transfer-Encoding: chunked" + CRLF, b"100001" + CRLF)):
+            with self.subTest(framing=framing):
+                status, _ = self.send(head + framing, data)
+                self.assertEqual(status, 413)
+
+    def test_chunked_control_deadline_survives_slow_chunk_line(self):
+        import threading
+        import time
+        head = (b"POST /unload HTTP/1.1" + CRLF + b"Host: 127.0.0.1" + CRLF +
+                b"Content-Type: application/json" + CRLF + b"Transfer-Encoding: chunked" + CRLF + CRLF)
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as conn:
+            conn.sendall(head)
+            stop = threading.Event()
+            def trickle():
+                for part in b"00000002\r\n{}\r\n0\r\n\r\n":
+                    if stop.wait(0.3):
+                        return
+                    try:
+                        conn.sendall(bytes([part]))
+                    except OSError:
+                        return
+            writer = threading.Thread(target=trickle, daemon=True)
+            start = time.monotonic()
+            writer.start()
+            try:
+                conn.settimeout(3)
+                reply = conn.recv(4096)
+                self.assertIn(b" 400 ", reply.split(CRLF, 1)[0])
+                self.assertLess(time.monotonic() - start, 3)
+            finally:
+                stop.set()
+                writer.join(2)
+
     def test_a_chunked_control_body_is_consumed(self):
         head = (b"/unload HTTP/1.1" + CRLF + b"Content-Type: application/json" + CRLF +
                 b"Transfer-Encoding: chunked" + CRLF)

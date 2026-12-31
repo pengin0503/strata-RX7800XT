@@ -6,7 +6,11 @@
 // EINTR-safe pread (shared single fd in parallel reads), zero-alloc integer parsing, and strictly 0 B SSD writes.
 #pragma once
 
+#include "../../../include/strata/common/safetensors_core.hpp"
 #include <algorithm>
+#include <array>
+#include <string_view>
+#include <sys/types.h>
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
@@ -37,6 +41,11 @@ struct StTensor {
 
 struct StFile {
     std::map<std::string, StTensor> tensors;
+#if !defined(_WIN32)
+    // A parsed table cannot silently bind to a different inode at payload read.
+    uint64_t device = 0, inode = 0;
+    bool identity_bound = false;
+#endif
     uint64_t data_start = 0;         // file offset of the data section
 };
 
@@ -46,7 +55,14 @@ namespace st_detail {
 struct RoFd {
     int fd = -1;
     explicit RoFd(const std::string& path) noexcept {
-        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (path.empty() || path.find('\0') != std::string::npos) return;
+        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (fd >= 0) {
+            struct stat st{};
+            if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+                ::close(fd); fd = -1; return;
+            }
+        }
 #if defined(POSIX_FADV_SEQUENTIAL)
         if (fd >= 0) (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 #endif
@@ -61,14 +77,33 @@ struct RoFd {
 
 inline bool covers(int fd, uint64_t begin, uint64_t count) noexcept {
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || st.st_size < 0) return false;
+    if (::fstat(fd, &st) != 0 || st.st_size < 0 || !S_ISREG(st.st_mode)) return false;
     const auto size = static_cast<uint64_t>(st.st_size);
     return begin <= size && count <= size - begin;
 }
 
+inline bool bind_identity(int fd, StFile& file) noexcept {
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    file.device = static_cast<uint64_t>(st.st_dev);
+    file.inode = static_cast<uint64_t>(st.st_ino);
+    file.identity_bound = true;
+    return true;
+}
+
+inline bool covers_file(int fd, const StFile& file, uint64_t count) noexcept {
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) return false;
+    if (file.identity_bound &&
+        (file.device != static_cast<uint64_t>(st.st_dev) || file.inode != static_cast<uint64_t>(st.st_ino)))
+        return false;
+    const uint64_t size = static_cast<uint64_t>(st.st_size);
+    return file.data_start <= size && count <= size - file.data_start;
+}
+
 inline bool pread_exact(int fd, void* dst, size_t len, uint64_t off) noexcept {
     constexpr uint64_t kMaxOff = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
-    if (off > kMaxOff || len > kMaxOff - off) return false;
+    if (off > kMaxOff || len > kMaxOff - off || (!dst && len)) return false;
     unsigned char* p = static_cast<unsigned char*>(dst);
     size_t done = 0;
     while (done < len) {
@@ -137,33 +172,70 @@ struct Parser {
     explicit Parser(const std::string& t) : s(t) {}
     void ws() noexcept { while (i < s.size() && (s[i] == ' ' || s[i] == '\n' || s[i] == '\r' || s[i] == '\t')) ++i; }
     bool eat(char c) noexcept { ws(); if (i < s.size() && s[i] == c) { ++i; return true; } return false; }
+    static void append_utf8(std::string& out, uint32_t cp) {
+        if (cp <= 0x7f) out.push_back(static_cast<char>(cp));
+        else if (cp <= 0x7ff) {
+            out.push_back(static_cast<char>(0xc0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 63)));
+        } else {
+            if (cp > 0xffff) {
+                out.push_back(static_cast<char>(0xf0 | (cp >> 18)));
+                out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 63)));
+            } else out.push_back(static_cast<char>(0xe0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 63)));
+            out.push_back(static_cast<char>(0x80 | (cp & 63)));
+        }
+    }
+    bool hex4(uint32_t& cp) {
+        if (s.size() - i < 4) return fail("truncated unicode escape");
+        cp = 0;
+        for (int k = 0; k < 4; ++k) {
+            const char ch = s[i++];
+            const int n = ch >= '0' && ch <= '9' ? ch - '0' :
+                          ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 :
+                          ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : -1;
+            if (n < 0) return fail("bad unicode escape");
+            cp = (cp << 4) | static_cast<uint32_t>(n);
+        }
+        return true;
+    }
     bool str(std::string& out) {
         ws();
         if (i >= s.size() || s[i] != '"') return fail("string expected");
         ++i;
         out.clear();
-        while (i < s.size() && s[i] != '"') {
-            if (s[i] == '\\') {
-                if (i + 1 >= s.size()) return fail("bad escape");
-                char e = s[i + 1];
-                if (e == 'u') {                          // names are ASCII; keep \uXXXX as-is (never matched)
-                    if (i + 6 > s.size()) return fail("truncated unicode escape");
-                    for (size_t k = 2; k < 6; ++k) {
-                        if (!std::isxdigit(static_cast<unsigned char>(s[i + k]))) return fail("bad unicode escape");
-                    }
-                    out.append(s, i, 6);
-                    i += 6;
-                    continue;
-                }
-                out += (e == 'n') ? '\n' : (e == 't') ? '\t' : e;
-                i += 2;
-                continue;
+        while (i < s.size()) {
+            const auto ch = static_cast<unsigned char>(s[i++]);
+            if (ch == '"') return true;
+            if (ch < 0x20) return fail("unescaped control in string");
+            if (ch != '\\') { out.push_back(static_cast<char>(ch)); continue; }
+            if (i >= s.size()) return fail("bad escape");
+            switch (s[i++]) {
+              case '"': out.push_back('"'); break;
+              case '\\': out.push_back('\\'); break;
+              case '/': out.push_back('/'); break;
+              case 'n': out.push_back('\n'); break;
+              case 'r': out.push_back('\r'); break;
+              case 't': out.push_back('\t'); break;
+              case 'b': out.push_back('\b'); break;
+              case 'f': out.push_back('\f'); break;
+              case 'u': {
+                uint32_t cp = 0;
+                if (!hex4(cp)) return false;
+                if (cp >= 0xd800 && cp <= 0xdbff) {
+                    if (s.size() - i < 2 || s[i] != '\\' || s[i+1] != 'u') return fail("missing low surrogate");
+                    i += 2;
+                    uint32_t low = 0;
+                    if (!hex4(low) || low < 0xdc00 || low > 0xdfff) return fail("bad low surrogate");
+                    cp = 0x10000 + ((cp - 0xd800) << 10) + low - 0xdc00;
+                } else if (cp >= 0xdc00 && cp <= 0xdfff) return fail("unexpected low surrogate");
+                append_utf8(out, cp);
+                break;
+              }
+              default: return fail("unknown escape");
             }
-            out += s[i++];
         }
-        if (i >= s.size()) return fail("unterminated string");
-        ++i;
-        return true;
+        return fail("unterminated string");
     }
     bool num(int64_t& v) {
         ws();
@@ -183,7 +255,7 @@ struct Parser {
             acc = acc * 10ULL + d;
             ++j;
         }
-        if (j == digits_start) return fail("number expected");
+        if (j == digits_start || (j - digits_start > 1 && s[digits_start] == '0')) return fail("number expected");
         v = neg ? (acc == kMaxPos + 1ULL ? std::numeric_limits<int64_t>::min() : -static_cast<int64_t>(acc))
                 : static_cast<int64_t>(acc);
         i = j;
@@ -206,16 +278,35 @@ struct Parser {
             } while (eat(','));
             return eat(close) || fail("unterminated container");
         }
-        const size_t start = i;
-        while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']') ++i;   // number, true, false, null
-        if (i == start) return fail("value expected");
+        // Unknown fields still have to contain a syntactically valid JSON value.
+        for (std::string_view lit : {"true", "false", "null"}) {
+            if (std::string_view(s).substr(i, lit.size()) == lit) {
+                i += lit.size(); return true;
+            }
+        }
+        if (s[i] == '-') ++i;
+        auto digit = [&] { return i < s.size() && s[i] >= '0' && s[i] <= '9'; };
+        if (!digit()) return fail("value expected");
+        if (s[i] == '0') ++i;
+        else while (digit()) ++i;
+        if (i < s.size() && s[i] == '.') {
+            ++i;
+            if (!digit()) return fail("fraction expected");
+            while (digit()) ++i;
+        }
+        if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+            ++i;
+            if (i < s.size() && (s[i] == '+' || s[i] == '-')) ++i;
+            if (!digit()) return fail("exponent expected");
+            while (digit()) ++i;
+        }
         return true;
     }
     bool int_array(std::vector<int64_t>& out) {
         out.clear();
         if (!eat('[')) return fail("[ expected");
         if (eat(']')) return true;
-        do { int64_t v; if (!num(v)) return false; out.push_back(v); } while (eat(','));
+        do { int64_t v; if (out.size() == 128 || !num(v)) return fail("invalid integer array"); out.push_back(v); } while (eat(','));
         return eat(']') || fail("] expected");
     }
     bool fail(const char* m) { if (err.empty()) err = std::string(m) + " at byte " + std::to_string(i); return false; }
@@ -247,6 +338,9 @@ inline std::string st_read_header(const std::string& path, StFile& out) {
     std::fclose(f);
 #endif
     StFile parsed;
+#if !defined(_WIN32)
+    if (!st_detail::bind_identity(ro.fd, parsed)) return "invalid file identity";
+#endif
     parsed.data_start = 8 + n;
     st_detail::Parser p(text);
     if (!p.eat('{')) return "header is not a JSON object";
@@ -255,10 +349,17 @@ inline std::string st_read_header(const std::string& path, StFile& out) {
     std::string key;
     std::vector<int64_t> offsets;
     offsets.reserve(2);
+    bool seen_metadata = false;
     if (!empty) do {
         if (!p.str(name)) return "header: " + p.err;
         if (!p.eat(':')) return "header: : expected after tensor name";
-        if (name == "__metadata__") { if (!p.skip_value()) return "header: " + p.err; continue; }
+        if (name == "__metadata__") {
+            if (seen_metadata) return "header: duplicate metadata";
+            seen_metadata = true;
+            if (!p.skip_value()) return "header: " + p.err;
+            continue;
+        }
+        if (name.empty()) return "header: empty tensor name";
         StTensor t;
         bool dtype = false, shape = false, extent = false;
         if (!p.eat('{')) return "header: tensor entry is not an object";
@@ -286,11 +387,32 @@ inline std::string st_read_header(const std::string& path, StFile& out) {
             if (!p.eat('}')) return "header: } expected";
         }
         if (!dtype || !shape || !extent) return "header: incomplete tensor entry";
+        // Unknown packed formats remain inspectable; recognised primitive
+        // dtypes must match their exact geometry before a consumer indexes them.
+        if (strata::common::safetensors_dtype_element_bytes(t.dtype)) {
+            uint64_t expected = 0;
+            if (!strata::common::compute_exact_safetensors_byte_length(t.dtype,t.shape,expected)
+                || expected != t.end - t.begin) return "header: inconsistent tensor byte length";
+        }
         if (!parsed.tensors.emplace(name, std::move(t)).second) return "header: duplicate tensor name";
     } while (p.eat(','));
     if (!empty && !p.eat('}')) return "header: } expected at the end";
     p.ws();
     if (p.i != text.size()) return "header: extra content after JSON object";
+    std::vector<std::pair<uint64_t,uint64_t>> spans;
+    spans.reserve(parsed.tensors.size());
+    uint64_t max_end = 0;
+    for (const auto& kv : parsed.tensors) {
+        const auto& t = kv.second;
+        max_end = std::max(max_end,t.end);
+        if (t.begin != t.end) spans.emplace_back(t.begin,t.end);
+    }
+    std::sort(spans.begin(),spans.end());
+    for (size_t k = 1; k < spans.size(); ++k)
+        if (spans[k].first < spans[k-1].second) return "header: overlapping tensor extents";
+#if !defined(_WIN32)
+    if (!st_detail::covers_file(ro.fd, parsed, max_end)) return "header: tensor extends past file";
+#endif
     out = std::move(parsed);
     return "";
 }
@@ -303,7 +425,7 @@ inline std::string st_read_all(const std::string& path, const StFile& file, std:
 #if !defined(_WIN32)
     st_detail::RoFd ro(path);
     if (!ro.valid()) return "cannot open " + path;
-    if (!st_detail::covers(ro.fd, file.data_start, end)) return "short read in " + path;
+    if (!st_detail::covers_file(ro.fd, file, end)) return "short read in " + path;
     bytes.resize(static_cast<size_t>(end));
     st_detail::advise_hugepage(bytes.data(), bytes.size());
     return st_detail::pread_exact(ro.fd, bytes.data(), bytes.size(), file.data_start) ? "" : "short read in " + path;
@@ -330,7 +452,7 @@ inline std::string st_read_all_parallel(const std::string& path, const StFile& f
 #if !defined(_WIN32)
     st_detail::RoFd ro(path);
     if (!ro.valid()) return "cannot open " + path;
-    if (!st_detail::covers(ro.fd, file.data_start, end)) return "short read in " + path;
+    if (!st_detail::covers_file(ro.fd, file, end)) return "short read in " + path;
 #endif
     const size_t new_size = static_cast<size_t>(end);
     // Publish the new data only after all parts succeed. Do not clobber a
@@ -367,7 +489,7 @@ inline std::string st_read_tensor(const std::string& path, const StFile& file, c
 #if !defined(_WIN32)
     st_detail::RoFd ro(path);
     if (!ro.valid()) return "cannot open " + path;
-    if (!st_detail::covers(ro.fd, file.data_start, t.end)) return "short read in " + path;
+    if (!st_detail::covers_file(ro.fd, file, t.end)) return "short read in " + path;
     bytes.resize(static_cast<size_t>(t.end - t.begin));
     st_detail::advise_hugepage(bytes.data(), bytes.size());
     return st_detail::pread_exact(ro.fd, bytes.data(), bytes.size(), file.data_start + t.begin)

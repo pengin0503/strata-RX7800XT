@@ -1126,8 +1126,8 @@ class FlagsCommand(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp) / "IQ3_XXS"
             folder.mkdir()
-            for n in IQ3XXS:
-                (folder / n).write_bytes(gguf_bytes(["IQ3_XXS"]))
+            for i,n in enumerate(IQ3XXS):
+                (folder / n).write_bytes(gguf_bytes(["IQ3_XXS"], layer_offset=i))
             s = self.plan("--model-path", str(folder))["settings"]
         self.assertEqual(s["model_path"], str(folder))
         self.assertEqual((s["family"], s["model"]), ("qwen", "IQ3_XXS"))      # the files say which model they are

@@ -30,7 +30,7 @@ import { executeVisualBrowserTool } from './visual-browser-tools.mjs';
 import { chooseFolder, chooserUnavailable, typedFolder } from './folder-dialog.mjs';
 import { fileResponseHeaders } from './chat-files.mjs';
 import { InvalidJsonError, PayloadTooLargeError, error, json, readRaw, sameSecret } from './util.mjs';
-import { isPathInsideRoot, readJsonObject, safeDecodeURIComponent, safeParseJsonObject } from './index-static.mjs';
+import { isPathInsideRoot, readJsonObject, safeDecodeURIComponent, safeParseJsonObject, responseLifetime } from './index-static.mjs';
 import { previewDesktopModel } from './desktop-model-picker.mjs';
 import { modelLoadLog } from './model-load-log.mjs';
 import { createGlimmerLauncher } from './glimmer-launcher.mjs';
@@ -231,25 +231,32 @@ export function createCoreApiRoutes(ctx) {
     }],
     ['POST /api/native/local/preview', async (req, res) => {
       /* "Use a local GGUF": pick (or type) the folder or file (.gguf / .strata), and Control says what is in it. Nothing is copied or changed. */
-      const body = await readJsonObject(req);
-      let target = body.path;
+      const {signal,cleanup}=responseLifetime(res);
+      let target;
       try {
+        const body=await readJsonObject(req);
+        target=body.path;
+        signal.throwIfAborted();
         const typed = await typedFolder(body.path, { isAbsolute, fileType: LOCAL_MODEL_EXT_RE });
         const picked = typed ? { path: typed } : await chooseFolder('Choose the folder that holds your GGUF files');
+        signal.throwIfAborted();
         if (picked.unavailable) { const u = chooserUnavailable(picked); return error(res, 501, u.message, { code: u.code }); }
         if (picked.cancelled) return json(res, 200, { cancelled: true });
+        signal.throwIfAborted();
         target = picked.path;
         const inspect = file => native.localPreview(file);
         const result = body.native === true
           ? { path: picked.path, preview: await inspect(picked.path) }
-          : await previewDesktopModel(picked.path, inspect);
+          : await previewDesktopModel(picked.path, inspect,{signal});
+        signal.throwIfAborted();
         const issues = result.preview?.issues;
         if (issues?.length) modelLoadLog(store?.DATA_DIR, 'preview', picked.path, issues.join('\n'));
         return json(res, 200, result);
       } catch (err) {
+        if(signal.aborted)return;
         modelLoadLog(store?.DATA_DIR, 'preview', target, err);
         throw err;
-      }
+      }finally{cleanup();}
     }],
     ['GET /api/native/benchmark', (_req, res) => json(res, 200, native.benchmarkReport())],
     ['GET /api/benchmark/card', (req, res, url) => {
@@ -536,14 +543,18 @@ export function createCoreApiRoutes(ctx) {
       catch (err) { return error(res, 400, err.message); }
     }],
     ['POST /api/local-models/inspect', async (req, res) => {
-      try { const body = await readJsonObject(req); return json(res, 200, await inspectLocalModelAsync(body.path)); }
-      catch (err) { return error(res, 400, err.message); }
+      const {signal,cleanup}=responseLifetime(res);
+      try { const body = await readJsonObject(req); const preview=await inspectLocalModelAsync(body.path,{signal}); signal.throwIfAborted(); return json(res, 200, preview); }
+      catch (err) { if(!signal.aborted)return error(res, 400, err.message); }finally{cleanup();}
     }],
     ['POST /api/local-models', async (req, res) => {
-      const body = await readJsonObject(req);
-      if (state.storageChanging) return error(res, 409, 'Wait for the model folder check to finish.');
+      const {signal,cleanup}=responseLifetime(res);
       try {
-        const preview=await inspectLocalModelAsync(body.path);
+        const body=await readJsonObject(req);
+        signal.throwIfAborted();
+        if (state.storageChanging) return error(res, 409, 'Wait for the model folder check to finish.');
+        const preview=await inspectLocalModelAsync(body.path,{signal});
+        signal.throwIfAborted();
         if(state.storageChanging)return error(res,409,'Wait for the model folder check to finish.');
         const previous=variant(preview.variant.id);
         if (body.name !== undefined) {
@@ -555,7 +566,7 @@ export function createCoreApiRoutes(ctx) {
         if (previous && runtimeModels.hasVariant(previous.id) && JSON.stringify(previous.local) !== JSON.stringify(preview.variant.local)) return error(res, 409, 'Unload this local model before replacing its file reference.');
         localModels.add(preview);
         return json(res, 200, { library: runtimeModels.libraryState(models.localModelAdded()), variantId: preview.variant.id });
-      } catch (err) { return error(res, 400, err.message); }
+      } catch (err) { if(!signal.aborted)return error(res, 400, err.message); }finally{cleanup();}
     }],
     ['POST /api/storage/models-directory', async (req, res) => {
       const body = await readJsonObject(req);

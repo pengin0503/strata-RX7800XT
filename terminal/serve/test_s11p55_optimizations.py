@@ -63,6 +63,18 @@ class TestS11P55Optimizations(unittest.TestCase):
         self.assertIsNotNone(err2)
         self.assertEqual(err2[0], 400)
 
+    def test_lora_json_reader_rejects_non_object_and_overflow(self):
+        for body in (b"[]", b"1", b"null", b'{"scale":1e999}',
+                     b'{"scale":1e999,"scale":0.5}',
+                     b'{"nested":' + b"[" * 20000 + b"0" + b"]" * 20000 + b"}"):
+            class Handler:
+                headers = {"Content-Length": str(len(body))}
+                rfile = io.BytesIO(body)
+            with self.subTest(body=body[:32]):
+                parsed, err = http_api._read_lora_json_body(Handler())
+                self.assertIsNone(parsed)
+                self.assertEqual(err[0], 400)
+
     def test_logit_bias_in_place_mutation_not_stale(self):
         # Build a dict of size >= _CACHE_MIN (64) and mutate a value in place
         d = {str(i): 0.5 for i in range(64)}

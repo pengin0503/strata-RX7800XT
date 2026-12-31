@@ -217,6 +217,17 @@ static_assert(offsetof(Cov5ImplicitArgs, private_base) == 0xC0);
 static_assert(offsetof(Cov5ImplicitArgs, shared_base) == 0xC4);
 static_assert(offsetof(Cov5ImplicitArgs, queue_ptr) == 0xC8);
 
+// ELF AMDGPU constants from LLVM BinaryFormat/ELF.h. COv5 is ABI version 3.
+inline constexpr bool valid_gfx1101_cov5_header(const Elf64_Ehdr& h) noexcept {
+    return std::memcmp(h.e_ident,ELFMAG,SELFMAG)==0&&
+        h.e_ident[EI_CLASS]==ELFCLASS64&&h.e_ident[EI_DATA]==ELFDATA2LSB&&
+        h.e_ident[EI_VERSION]==EV_CURRENT&&h.e_ident[EI_OSABI]==64&&
+        h.e_ident[EI_ABIVERSION]==3&&h.e_version==EV_CURRENT&&h.e_type==ET_DYN&&
+        h.e_ehsize==sizeof(Elf64_Ehdr)&&h.e_machine==EM_AMDGPU&&(h.e_flags&0xffu)==0x46u;
+}
+inline constexpr bool elf_range(uint64_t off,uint64_t bytes,uint64_t limit) noexcept {
+    return off<=limit&&bytes<=limit-off;
+}
 struct LoadedHsaco {
     uint64_t gpu_base_va{0};
     uint64_t load_bias{0};
@@ -224,6 +235,15 @@ struct LoadedHsaco {
     uint8_t* host_ptr{nullptr};
     uint64_t min_vaddr{0};
     mutable std::vector<std::pair<std::string, uint64_t>> objects{};
+    std::vector<Elf64_Phdr> segments{};
+    [[nodiscard]] bool contains(uint64_t address,uint64_t bytes,bool file_backed=false,bool executable=false) const noexcept {
+        for(const auto& ph:segments) {
+            if(executable&&!(ph.p_flags&PF_X))continue;
+            if(address>=ph.p_vaddr&&elf_range(address-ph.p_vaddr,bytes,file_backed?ph.p_filesz:ph.p_memsz))
+                return true;
+        }
+        return false;
+    }
 };
 
 // Loads all PT_LOAD segments into KFD EXECUTABLE memory with 256B ISA align + 384B prefetch tail.
@@ -237,11 +257,8 @@ Result<LoadedHsaco> load_hsaco_pt_load(std::span<const uint8_t> elf_bytes, GpuAl
     }
     Elf64_Ehdr ehdr{};
     std::memcpy(&ehdr, elf_bytes.data(), sizeof(ehdr));
-    if (std::memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
-        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
-        ehdr.e_machine != EM_AMDGPU) {
-        return make_error(KfdErrc::ElfInvalid, 0, "Not an ELF64 EM_AMDGPU .hsaco object");
-    }
+    if(!valid_gfx1101_cov5_header(ehdr))
+        return make_error(KfdErrc::ElfInvalid,0,"Expected little-endian gfx1101 AMDHSA COv5 shared object");
 
     uint64_t min_vaddr = ~0ull;
     uint64_t max_end   = 0ull;
@@ -265,6 +282,10 @@ Result<LoadedHsaco> load_hsaco_pt_load(std::span<const uint8_t> elf_bytes, GpuAl
         Elf64_Phdr ph{};
         std::memcpy(&ph, elf_bytes.data() + ph_off, sizeof(ph));
         if (ph.p_type != PT_LOAD) continue;
+        if(!elf_range(ph.p_offset,ph.p_filesz,elf_bytes.size())||
+           (ph.p_align>1&&((ph.p_align&(ph.p_align-1))||
+               ph.p_vaddr%ph.p_align!=ph.p_offset%ph.p_align)))
+            return make_error(KfdErrc::ElfInvalid,0,"PT_LOAD file span or alignment invalid");
         if (ph.p_filesz > ph.p_memsz || ph.p_vaddr > UINT64_MAX - ph.p_memsz) {
             return make_error(KfdErrc::ElfInvalid, 0, "PT_LOAD size/vaddr overflow");
         }
@@ -283,13 +304,18 @@ Result<LoadedHsaco> load_hsaco_pt_load(std::span<const uint8_t> elf_bytes, GpuAl
 
     const uint64_t base_align = std::max<uint64_t>(max_align, abi::kGpuPageSize);
     min_vaddr = abi::align_down(min_vaddr, base_align);
-    const uint64_t padded_end = std::max(
-        max_end,
-        exec_end ? (abi::align_up(exec_end, kGfx11PrefetchAlign) + kGfx11CodeEndTailBytes) : max_end);
-    const uint64_t alloc_size = abi::align_up(padded_end - min_vaddr, abi::kGpuPageSize);
+    if(!exec_end||exec_end>UINT64_MAX-(kGfx11PrefetchAlign-1)-kGfx11CodeEndTailBytes)
+        return make_error(KfdErrc::ElfInvalid,0,"Missing executable PT_LOAD or prefetch padding overflow");
+    const uint64_t padded_end=std::max(max_end,abi::align_up(exec_end,kGfx11PrefetchAlign)+kGfx11CodeEndTailBytes);
+    const uint64_t image_bytes=padded_end-min_vaddr;
+    if(!image_bytes||image_bytes>UINT64_MAX-(abi::kGpuPageSize-1)||
+       image_bytes>SIZE_MAX-(abi::kGpuPageSize-1))
+        return make_error(KfdErrc::ElfInvalid,0,"Image allocation size overflow");
+    const uint64_t alloc_size=abi::align_up(image_bytes,abi::kGpuPageSize);
 
     auto [gpu_va, host_ptr] = gpu_alloc(alloc_size, base_align);
-    if (!gpu_va || !host_ptr || (gpu_va % kIsaEntryAlign) != 0) {
+    if (!gpu_va || !host_ptr || gpu_va%base_align || gpu_va<min_vaddr ||
+        alloc_size>UINT64_MAX-gpu_va) {
         return make_error(KfdErrc::MmapFailed, 0, "KFD executable allocation failed or misaligned");
     }
 
@@ -315,6 +341,7 @@ Result<LoadedHsaco> load_hsaco_pt_load(std::span<const uint8_t> elf_bytes, GpuAl
         .host_ptr    = host_ptr,
         .min_vaddr   = min_vaddr,
         .objects     = {},
+        .segments    = std::move(loads),
     };
 }
 
@@ -322,9 +349,10 @@ inline Result<void> apply_rela_entry(const LoadedHsaco& img,
                                      const Elf64_Rela& rela,
                                      uint64_t sym_va) noexcept {
     const uint32_t type = ELF64_R_TYPE(rela.r_info);
+    if(type==kR_AMDGPU_NONE)return {};
     const uint64_t P    = img.load_bias + rela.r_offset;
     const uint64_t B    = img.load_bias;
-    const int64_t  A    = rela.r_addend;
+    const uint64_t A    = static_cast<uint64_t>(rela.r_addend);
 
     if (rela.r_offset < img.min_vaddr) {
         return make_error(KfdErrc::RelocationUnsupported, 0, "Relocation offset below image base");
@@ -332,7 +360,8 @@ inline Result<void> apply_rela_entry(const LoadedHsaco& img,
     const uint64_t off_in_img = rela.r_offset - img.min_vaddr;
     const size_t width = (type == kR_AMDGPU_ABS64 || type == kR_AMDGPU_REL64 ||
                           type == kR_AMDGPU_RELATIVE64) ? 8u : 4u;
-    if (off_in_img > img.alloc_size || width > img.alloc_size - off_in_img) {
+    if (!img.host_ptr||!img.contains(rela.r_offset,width)||
+        !elf_range(off_in_img,width,img.alloc_size)) {
         return make_error(KfdErrc::RelocationUnsupported, 0, "Relocation offset out of bounds");
     }
     uint8_t* slot = img.host_ptr + off_in_img;
@@ -343,24 +372,21 @@ inline Result<void> apply_rela_entry(const LoadedHsaco& img,
         case kR_AMDGPU_NONE:
             return {};
         case kR_AMDGPU_RELATIVE64:
-            write_u64(static_cast<uint64_t>(static_cast<int64_t>(B) + A));
+            write_u64(B+A);
             return {};
         case kR_AMDGPU_ABS64:
-            write_u64(static_cast<uint64_t>(static_cast<int64_t>(sym_va) + A));
+            write_u64(sym_va+A);
             return {};
         case kR_AMDGPU_REL64:
-            write_u64(static_cast<uint64_t>(
-                static_cast<int64_t>(sym_va) + A - static_cast<int64_t>(P)));
+            write_u64(sym_va+A-P);
             return {};
         case kR_AMDGPU_REL32_LO: {
-            const uint64_t val = static_cast<uint64_t>(
-                static_cast<int64_t>(sym_va) + A - static_cast<int64_t>(P));
+            const uint64_t val = sym_va+A-P;
             write_u32(static_cast<uint32_t>(val & 0xFFFF'FFFFull));
             return {};
         }
         case kR_AMDGPU_REL32_HI: {
-            const uint64_t val = static_cast<uint64_t>(
-                static_cast<int64_t>(sym_va) + A - static_cast<int64_t>(P));
+            const uint64_t val = sym_va+A-P;
             write_u32(static_cast<uint32_t>(val >> 32));
             return {};
         }
@@ -407,7 +433,9 @@ inline Result<std::vector<ResolvedKernel>> resolve_hsaco_kernels(
     }
     Elf64_Ehdr ehdr{};
     std::memcpy(&ehdr, elf_bytes.data(), sizeof(ehdr));
-    if (ehdr.e_shoff == 0 || ehdr.e_shnum == 0 || ehdr.e_shentsize < sizeof(Elf64_Shdr)) {
+    if (!valid_gfx1101_cov5_header(ehdr)||ehdr.e_shoff==0||ehdr.e_shnum==0||
+        ehdr.e_shentsize<sizeof(Elf64_Shdr)||
+        !elf_range(ehdr.e_shoff,uint64_t(ehdr.e_shnum)*ehdr.e_shentsize,elf_bytes.size())) {
         return make_error(KfdErrc::ElfInvalid, 0, "ELF64 section headers missing");
     }
 
@@ -421,13 +449,19 @@ inline Result<std::vector<ResolvedKernel>> resolve_hsaco_kernels(
         return true;
     };
 
+    const auto valid_table=[&](const Elf64_Shdr& sh,uint64_t entry) {
+        return sh.sh_entsize>=entry&&sh.sh_size%sh.sh_entsize==0&&
+            elf_range(sh.sh_offset,sh.sh_size,elf_bytes.size());
+    };
     // 1. Apply SHT_RELA relocations (e.g., .rela.dyn)
     for (uint32_t i = 0; i < ehdr.e_shnum; ++i) {
         Elf64_Shdr sh{};
-        if (!read_shdr(i, sh) || sh.sh_type != SHT_RELA || sh.sh_entsize < sizeof(Elf64_Rela)) continue;
+        if (!read_shdr(i,sh)||sh.sh_type!=SHT_RELA)continue;
+        if(!valid_table(sh,sizeof(Elf64_Rela)))
+            return make_error(KfdErrc::ElfInvalid,0,"Invalid relocation section span or record size");
         Elf64_Shdr sym_sh{};
-        const bool has_syms = (sh.sh_link < ehdr.e_shnum) && read_shdr(sh.sh_link, sym_sh) &&
-                              (sym_sh.sh_entsize >= sizeof(Elf64_Sym));
+        const bool has_syms=read_shdr(sh.sh_link,sym_sh)&&
+            (sym_sh.sh_type==SHT_DYNSYM||sym_sh.sh_type==SHT_SYMTAB)&&valid_table(sym_sh,sizeof(Elf64_Sym));
         const size_t n_rela = sh.sh_size / sh.sh_entsize;
         for (size_t r = 0; r < n_rela; ++r) {
             const size_t r_off = sh.sh_offset + r * sh.sh_entsize;
@@ -438,13 +472,15 @@ inline Result<std::vector<ResolvedKernel>> resolve_hsaco_kernels(
             std::memcpy(&rela, elf_bytes.data() + r_off, sizeof(rela));
             uint64_t sym_va = 0;
             const uint32_t sym_idx = static_cast<uint32_t>(ELF64_R_SYM(rela.r_info));
-            if (sym_idx != 0 && has_syms) {
-                const size_t s_off = sym_sh.sh_offset + static_cast<size_t>(sym_idx) * sym_sh.sh_entsize;
-                if (s_off + sizeof(Elf64_Sym) <= elf_bytes.size()) {
-                    Elf64_Sym sym{};
-                    std::memcpy(&sym, elf_bytes.data() + s_off, sizeof(sym));
-                    sym_va = img.load_bias + sym.st_value;
-                }
+            if(sym_idx!=0) {
+                if(!has_syms||sym_idx>=sym_sh.sh_size/sym_sh.sh_entsize)
+                    return make_error(KfdErrc::ElfInvalid,0,"Relocation symbol outside its symbol table");
+                const size_t s_off=sym_sh.sh_offset+size_t(sym_idx)*sym_sh.sh_entsize;
+                Elf64_Sym sym{};std::memcpy(&sym,elf_bytes.data()+s_off,sizeof(sym));
+                if(sym.st_shndx==SHN_ABS)sym_va=sym.st_value;
+                else if(sym.st_shndx==SHN_UNDEF||!img.contains(sym.st_value,1))
+                    return make_error(KfdErrc::RelocationUnsupported,0,"Relocation symbol is unresolved");
+                else sym_va=img.load_bias+sym.st_value;
             }
             auto ar = apply_rela_entry(img, rela, sym_va);
             if (!ar) return Unexpected(ar.error());
@@ -457,10 +493,10 @@ inline Result<std::vector<ResolvedKernel>> resolve_hsaco_kernels(
         if (!kernels.empty()) break;
         for (uint32_t i = 0; i < ehdr.e_shnum; ++i) {
             Elf64_Shdr sh{}, str_sh{};
-            if (!read_shdr(i, sh) || sh.sh_type != target_type || sh.sh_entsize < sizeof(Elf64_Sym)) continue;
-            if (!read_shdr(sh.sh_link, str_sh) ||
-                str_sh.sh_offset > elf_bytes.size() ||
-                str_sh.sh_size > elf_bytes.size() - str_sh.sh_offset) continue;
+            if (!read_shdr(i,sh)||sh.sh_type!=target_type)continue;
+            if(!valid_table(sh,sizeof(Elf64_Sym))||!read_shdr(sh.sh_link,str_sh)||
+               str_sh.sh_type!=SHT_STRTAB||!elf_range(str_sh.sh_offset,str_sh.sh_size,elf_bytes.size()))
+                return make_error(KfdErrc::ElfInvalid,0,"Invalid symbol or linked string table");
             const char* strtab = reinterpret_cast<const char*>(elf_bytes.data() + str_sh.sh_offset);
             const size_t n_syms = sh.sh_size / sh.sh_entsize;
             for (size_t s = 0; s < n_syms; ++s) {
@@ -477,13 +513,15 @@ inline Result<std::vector<ResolvedKernel>> resolve_hsaco_kernels(
                 if (!nul) continue;
                 const std::string_view name(raw_name, static_cast<size_t>(static_cast<const char*>(nul) - raw_name));
                 if (name.size() < 3 || name.substr(name.size() - 3) != ".kd") {
-                    if ((sym.st_info & 0xFu) == 1u /*STT_OBJECT*/ && sym.st_value >= img.min_vaddr) {
+                    if ((sym.st_info & 0xFu) == 1u /*STT_OBJECT*/ && img.contains(sym.st_value,std::max<uint64_t>(1,sym.st_size))) {
                         img.objects.emplace_back(std::string(name), img.load_bias + sym.st_value);
                     }
                     continue;
                 }
 
-                if (sym.st_value < img.min_vaddr) {
+                if(sym.st_shndx==SHN_UNDEF||ELF64_ST_TYPE(sym.st_info)!=STT_OBJECT||
+                   sym.st_size!=sizeof(AmdhsaKernelDescriptor)||sym.st_value%alignof(AmdhsaKernelDescriptor)||
+                   !img.contains(sym.st_value,sizeof(AmdhsaKernelDescriptor),true)) {
                     return make_error(KfdErrc::ElfInvalid, 0, "Kernel descriptor below loaded image base");
                 }
                 const uint64_t kd_off = sym.st_value - img.min_vaddr;
@@ -499,8 +537,15 @@ inline Result<std::vector<ResolvedKernel>> resolve_hsaco_kernels(
                 }
 
                 const uint64_t kd_va = img.load_bias + sym.st_value;
-                const uint64_t entry_va = static_cast<uint64_t>(
-                    static_cast<int64_t>(kd_va) + kd.kernel_code_entry_byte_offset);
+                const int64_t rel=kd.kernel_code_entry_byte_offset;
+                // Avoid negating INT64_MIN or wrapping signed/unsigned addresses.
+                const uint64_t magnitude=rel<0?uint64_t(-(rel+1))+1:uint64_t(rel);
+                if((rel<0&&magnitude>sym.st_value)||(rel>=0&&magnitude>UINT64_MAX-sym.st_value))
+                    return make_error(KfdErrc::ElfInvalid,0,"Kernel entry offset overflow");
+                const uint64_t entry=rel<0?sym.st_value-magnitude:sym.st_value+magnitude;
+                if(!img.contains(entry,4,true,true))
+                    return make_error(KfdErrc::ElfInvalid,0,"Kernel entry outside file-backed executable PT_LOAD");
+                const uint64_t entry_va=img.load_bias+entry;
                 if ((entry_va & (kIsaEntryAlign - 1u)) != 0) {
                     return make_error(KfdErrc::ElfInvalid, 0, "Resolved ISA entry_va not 256B aligned");
                 }
@@ -524,6 +569,7 @@ inline Result<std::vector<ResolvedKernel>> resolve_hsaco_kernels(
             }
         }
     }
+    if(kernels.empty())return make_error(KfdErrc::ElfInvalid,0,"No AMDHSA kernel descriptors");
     return kernels;
 }
 

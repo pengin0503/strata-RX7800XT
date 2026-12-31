@@ -13,13 +13,19 @@ function describe(input, path = realpathSync(input), receipt = {}) {
     if (!['.mix', '.mix1', '.strata'].includes(ext)) return null;
     const stat = statSync(path);
     if (!stat.isFile() || !stat.size) return null;
-    receipt.key=JSON.stringify([path]);
+    receipt.key=JSON.stringify([stat.dev,stat.ino]);
     return { path, name: basename(path), sizeBytes: stat.size, engine: 'native', quant: ext.slice(1).toUpperCase(), shards: 1 };
   }
   return describeGguf(inspectGgufSet(ggufEntry(input,path)),receipt);
 }
 function ggufEntry(input,path){
- return /-\d{5}-of-\d{5}\.gguf$/i.test(input)?input:extname(path).toLowerCase()==='.gguf'?path:input;
+ // Preserve lexical split aliases; ordinary symlinks into a canonical
+ // split set may still resolve to the target set. Auxiliary names never
+ // bypass the picker’s explicit refusal.
+ if(/^mmproj/i.test(basename(input)))return input;
+ if(splitName(input))return input;
+ if(splitName(path))return path;
+ return extname(input).toLowerCase()==='.gguf'?input:path;
 }
 async function describeAsync(input,path=realpathSync(input),receipt={},signal){
  const ext=extname(input).toLowerCase()==='.gguf'?'.gguf':extname(path).toLowerCase();
@@ -30,7 +36,7 @@ function describeGguf(model,receipt){
   const { file, arch, bytes, count, quant, files, tensorTypes } = model;
   // Dedupe complete ordered backing sets, not the first shard. Distinct
   // quantized variants can share one metadata/weight shard via symlinks.
-  receipt.key=JSON.stringify(files.map(shard=>shard.path));
+  receipt.key=JSON.stringify(files.map(shard=>shard.identity));
   const { engine, engineWarning, experimentalWires, experimentalFfnWires }=classifyGguf(model);
   return {
     path: file, name: basename(file), architecture: arch, sizeBytes: bytes, shards: count, quant,
@@ -71,8 +77,8 @@ function* candidates(items){
    const group=split?join(dirname(item.path),`${split[1]}-00001-of-${split[2]}${split[3]}`):null;
    if(group&&inspected.has(group))continue;
    let realPath;
-   try{realPath=realpathSync(item.path);}catch{if(group)inspected.add(group);continue;}
-   const key=group??realPath;
+   try{realPath=realpathSync(item.path);}catch{continue;}
+   const key=group??(extname(item.path).toLowerCase()==='.gguf'?item.path:realPath);
    if(inspected.has(key))continue;
    inspected.add(key);
    yield [item.path,realPath];
@@ -90,6 +96,7 @@ export function desktopModels(items){
 }
 
 export async function desktopModelsAsync(items,{signal}={}){
+ signal?.throwIfAborted();
  const models=new Map();
  for(const [input,real] of candidates(items)){
    signal?.throwIfAborted();
@@ -101,13 +108,14 @@ export async function desktopModelsAsync(items,{signal}={}){
  return sortedModels(models);
 }
 
-export async function previewDesktopModel(path, nativePreview) {
+export async function previewDesktopModel(path, nativePreview, {signal}={}) {
+  signal?.throwIfAborted();
   let stat=statSync(path);
   if (stat.isDirectory()) {
     const items = readdirSync(path, { withFileTypes: true })
       .filter(d => (d.isFile() || d.isSymbolicLink()) && !/(?:^|[-_. ])(?:ple|mtp|dflash2?|mmproj|lora|drafter)(?:[-_. ]|$)/i.test(d.name))
       .map(d => ({ kind: 'model', path: join(path, d.name) }));
-    const choices = await desktopModelsAsync(items);
+    const choices = await desktopModelsAsync(items,{signal});
     if (choices.length > 1) return { path, choices };
     if (choices.length === 1) {
       const localModel = choices[0];
@@ -116,9 +124,10 @@ export async function previewDesktopModel(path, nativePreview) {
       stat=statSync(path);
     }
   }
-  if (/\.gguf$/i.test(path) && stat.size) {
-    const localModel = await describeAsync(path);
+  if (/\.gguf$/i.test(path)) {
+    const localModel = await describeAsync(path,undefined,{},signal);
     return { path: localModel.path, localModel };
   }
+  signal?.throwIfAborted();
   return { path, preview: await nativePreview(path) };
 }

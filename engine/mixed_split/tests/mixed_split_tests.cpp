@@ -20,6 +20,7 @@
 #include <sys/socket.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 
@@ -460,6 +461,61 @@ void test_multiple_received_fds() {
     CHECK(count_open_fds() == before);
 }
 
+void test_forged_frame_fields_and_payload_descriptor() {
+    std::string err;
+    SharedRegion region; CHECK(make_region(region));
+    Frame original;original.op=Op::Run;original.seq=123;original.a=1;original.payload={1,2,3,4};
+    Pair encoded;
+    CHECK(send_frame(encoded.host,original,-1,1000,err));
+    uint8_t wire[52]{};
+    CHECK(::recv(encoded.worker,wire,sizeof wire,MSG_WAITALL)==(ssize_t)sizeof wire);
+    for(size_t reserved:{6u,44u}) {
+        Pair s;wire[reserved]=1;
+        CHECK(::send(s.host,wire,sizeof wire,MSG_NOSIGNAL)==(ssize_t)sizeof wire);
+        Frame f;CHECK(recv_frame(s.worker,f,nullptr,1000,err)==Recv::Error);
+        CHECK(err.find("reserved")!=std::string::npos);
+        wire[reserved]=0;
+    }
+    // Ancillary rights attached to a later payload fragment must neither be
+    // silently accepted nor leak an installed descriptor into the worker.
+    {
+        Pair s;
+        CHECK(::send(s.host,wire,48,MSG_NOSIGNAL)==48);
+        const int descriptor=region.descriptor();
+        alignas(cmsghdr) char ctl[CMSG_SPACE(sizeof descriptor)]{};
+        iovec iov{wire+48,4};msghdr msg{};
+        msg.msg_iov=&iov;msg.msg_iovlen=1;msg.msg_control=ctl;msg.msg_controllen=sizeof ctl;
+        auto* c=CMSG_FIRSTHDR(&msg);c->cmsg_level=SOL_SOCKET;c->cmsg_type=SCM_RIGHTS;c->cmsg_len=CMSG_LEN(sizeof descriptor);
+        std::memcpy(CMSG_DATA(c),&descriptor,sizeof descriptor);
+        const int before=count_open_fds();
+        CHECK(::sendmsg(s.host,&msg,MSG_NOSIGNAL)==4);
+        int fd=-1;Frame f;
+        CHECK(recv_frame(s.worker,f,&fd,1000,err)==Recv::Error && fd==-1);
+        CHECK(err.find("ancillary data inside payload")!=std::string::npos);
+        CHECK(count_open_fds()==before);
+    }
+    // A successful hello reply is not arbitrary user-controlled metadata.
+    // Each malformed variant breaks the link, not a recoverable model error.
+    for(int mode=0;mode<5;++mode) {
+        Pair s;
+        std::thread worker([&] {
+            Frame request;int fd=-1;std::string e;
+            CHECK(recv_frame(s.worker,request,&fd,1000,e)==Recv::Ok);
+            if(fd>=0)::close(fd);
+            Frame reply;reply.op=Op::Reply;reply.seq=request.seq;
+            if(mode==0)reply.a=2;
+            if(mode==1)reply.b=1;
+            if(mode==2)reply.c=1;
+            if(mode==3)reply.payload={7};
+            CHECK(send_frame(s.worker,reply,mode==4?region.descriptor():-1,1000,e));
+        });
+        RemoteFrontStage front(s.host,1000);
+        CHECK(!front.hello(test_identity(),region,err) && front.broken());
+        CHECK(err.find(mode==4?"unexpected descriptor":"invalid reply fields")!=std::string::npos);
+        worker.join();
+    }
+}
+
 void test_worker_lost_and_timeout() {
     {   // the worker goes away between two calls
         Pair s;
@@ -635,6 +691,34 @@ void test_worker_device_env(const std::string& mock) {
         CHECK(!WorkerProcess::launch(mock, {"exit3"}, 2000, bad, err));
         CHECK(!bad.started());
         CHECK(err.find("STRATA_MIXED_CUDA_UUID") != std::string::npos);
+    }
+}
+
+void test_worker_closed_stdio(const std::string& mock) {
+    for(unsigned mask=1;mask<8;++mask) {
+        const pid_t pid=fork();CHECK(pid>=0);
+        if(pid==0) {
+            // Isolate inherited stdio changes from every other test. Ensure
+            // the worker never occupies a reserved descriptor in the parent,
+            // and early diagnostics can be written even with stderr absent.
+            for(int fd=0;fd<3;++fd)if(mask&(1u<<fd))::close(fd);
+            if(!(mask&4u)) {
+                int d=::open("/dev/null",O_WRONLY|O_CLOEXEC);
+                if(d<0||::dup2(d,2)<0)::_exit(10);
+                if(d!=2)::close(d);
+                (void)::fcntl(2,F_SETFD,FD_CLOEXEC); // also test CLOEXEC stderr
+            }
+            WorkerProcess w;std::string e;
+            if(!WorkerProcess::launch(mock,{"stdio-probe"},2000,w,e)||w.socket()<=3||!w.finish(e))::_exit(11);
+            for(int fd=0;fd<3;++fd)if((mask&(1u<<fd)) && ::fcntl(fd,F_GETFD)>=0)::_exit(12);
+            WorkerProcess serve;
+            if(!WorkerProcess::launch(mock,{"serve"},2000,serve,e))::_exit(13);
+            SharedRegion r;if(!make_region(r))::_exit(14);
+            RemoteFrontStage front(serve.socket(),1000);
+            if(!front.hello(test_identity(),r,e)||!front.shutdown(e)||!serve.finish(e))::_exit(15);
+            ::_exit(0);
+        }
+        int st=0;CHECK(waitpid(pid,&st,0)==pid && WIFEXITED(st) && WEXITSTATUS(st)==0);
     }
 }
 
@@ -1601,6 +1685,7 @@ int main(int argc, char** argv) {
     test_protocol_errors();
     test_token_frame_bounds_and_contents();
     test_multiple_received_fds();
+    test_forged_frame_fields_and_payload_descriptor();
     test_worker_lost_and_timeout();
     test_send_deadline_when_worker_stops_reading();
     test_control_frame_contract();
@@ -1636,7 +1721,7 @@ int main(int argc, char** argv) {
         const Recv r = recv_frame(s.host, f, nullptr, 0, err);
         CHECK(r == Recv::Error && err.find("timed out") != std::string::npos);
     }
-    if (argc > 1) { test_worker_process(argv[1]); test_worker_device_env(argv[1]); test_worker_stdio(argv[1]); test_serial_prefill_process(argv[1]); }
+    if (argc > 1) { test_worker_process(argv[1]); test_worker_device_env(argv[1]); test_worker_stdio(argv[1]); test_worker_closed_stdio(argv[1]); test_serial_prefill_process(argv[1]); }
     else std::fprintf(stderr, "note: no mock worker path given; the process tests were skipped\n");
     if (g_failed) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failed);

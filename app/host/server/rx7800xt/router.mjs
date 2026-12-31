@@ -42,6 +42,7 @@
  *   - GET  /api/rx7800xt/linux-preflight               -> linux-rocm-preflight.mjs
  *   - GET  /api/rx7800xt/linux-models                  -> linux-model-discovery.mjs
  */
+import { responseLifetime } from "../index-static.mjs";
 import { desktopModelsAsync } from "../desktop-model-picker.mjs";
 import {
   VRAM_CAP_MIB,
@@ -1262,60 +1263,67 @@ export function createRx7800xtRouter({
     }],
 
     ['/api/rx7800xt/linux-models', async (_req, res, url) => {
-      const presetId = url?.searchParams?.get('preset')?.trim() || '';
-      const dirParam = url?.searchParams?.get('dir')?.trim() || '';
-      const baseDirs = dirParam
-        ? [dirParam]
-        : (typeof linuxModelDirsProvider === 'function'
-          ? await linuxModelDirsProvider({ env })
-          : getDefaultLinuxModelDirs({ env }));
-      const customDirs = dirParam ? [] : (getZeroCliSettingsStore().load()?.customModelDirs || []);
-      const dirs = Array.from(new Set([...(Array.isArray(baseDirs) ? baseDirs : []), ...customDirs]));
-      const rawItems = typeof linuxModelDiscoverer === 'function'
-        ? await linuxModelDiscoverer({ dirs })
-        : discoverLinuxModels({ dirs });
-      const discovered = Array.isArray(rawItems) ? rawItems : [];
-      const suggestedPaths = presetId
-        ? matchDiscoveredPathsForPreset(discovered, presetId)
-        : null;
-      const uiPaths = suggestedPaths
-        ? {
-            ...(suggestedPaths.model ? { modelPath: suggestedPaths.model } : {}),
-            ...(suggestedPaths.model && suggestedPaths.model.toLowerCase().endsWith('.mix1')
-              ? { mixPath: suggestedPaths.model }
-              : {}),
-            ...(suggestedPaths.ple ? { plePath: suggestedPaths.ple } : {}),
-            ...(suggestedPaths.drafter ? { drafterPath: suggestedPaths.drafter } : {}),
-          }
-        : {};
-      const modelEntries = discovered
-        .filter((item) => item && item.kind === 'model')
-        .map((item) => {
-          const isMix = typeof item.path === 'string' && item.path.toLowerCase().endsWith('.mix1');
-          const sizeGib = typeof item.sizeBytes === 'number' && Number.isFinite(item.sizeBytes)
-            ? Number((item.sizeBytes / (1024 ** 3)).toFixed(2))
-            : null;
-          return {
-            ...item,
-            id: item.path,
-            label: item.name,
-            sizeGib,
-            modelPath: item.path,
-            ...(isMix ? { mixPath: item.path } : {}),
-            ...(suggestedPaths?.ple && suggestedPaths.model === item.path ? { plePath: suggestedPaths.ple } : {}),
-            ...(suggestedPaths?.drafter && suggestedPaths.model === item.path ? { drafterPath: suggestedPaths.drafter } : {}),
-          };
+      const {signal,cleanup}=responseLifetime(res);
+      try{
+        signal.throwIfAborted();
+        const presetId = url?.searchParams?.get('preset')?.trim() || '';
+        const dirParam = url?.searchParams?.get('dir')?.trim() || '';
+        const baseDirs = dirParam
+          ? [dirParam]
+          : (typeof linuxModelDirsProvider === 'function'
+            ? await linuxModelDirsProvider({ env })
+            : getDefaultLinuxModelDirs({ env }));
+        const customDirs = dirParam ? [] : (getZeroCliSettingsStore().load()?.customModelDirs || []);
+        const dirs = Array.from(new Set([...(Array.isArray(baseDirs) ? baseDirs : []), ...customDirs]));
+        const rawItems = typeof linuxModelDiscoverer === 'function'
+          ? await linuxModelDiscoverer({ dirs })
+          : discoverLinuxModels({ dirs });
+        signal.throwIfAborted();
+        const discovered = Array.isArray(rawItems) ? rawItems : [];
+        const suggestedPaths = presetId
+          ? matchDiscoveredPathsForPreset(discovered, presetId)
+          : null;
+        const uiPaths = suggestedPaths
+          ? {
+              ...(suggestedPaths.model ? { modelPath: suggestedPaths.model } : {}),
+              ...(suggestedPaths.model && suggestedPaths.model.toLowerCase().endsWith('.mix1')
+                ? { mixPath: suggestedPaths.model }
+                : {}),
+              ...(suggestedPaths.ple ? { plePath: suggestedPaths.ple } : {}),
+              ...(suggestedPaths.drafter ? { drafterPath: suggestedPaths.drafter } : {}),
+            }
+          : {};
+        const modelEntries = discovered
+          .filter((item) => item && item.kind === 'model')
+          .map((item) => {
+            const isMix = typeof item.path === 'string' && item.path.toLowerCase().endsWith('.mix1');
+            const sizeGib = typeof item.sizeBytes === 'number' && Number.isFinite(item.sizeBytes)
+              ? Number((item.sizeBytes / (1024 ** 3)).toFixed(2))
+              : null;
+            return {
+              ...item,
+              id: item.path,
+              label: item.name,
+              sizeGib,
+              modelPath: item.path,
+              ...(isMix ? { mixPath: item.path } : {}),
+              ...(suggestedPaths?.ple && suggestedPaths.model === item.path ? { plePath: suggestedPaths.ple } : {}),
+              ...(suggestedPaths?.drafter && suggestedPaths.model === item.path ? { drafterPath: suggestedPaths.drafter } : {}),
+            };
+          });
+        const picker=url?.searchParams?.get("picker") === "1" ? await desktopModelsAsync(discovered,{signal}) : null;
+        signal.throwIfAborted();
+        return sendJson(res, 200, {
+          ok: true,
+          presetId: presetId || null,
+          dirs,
+          models: modelEntries,
+          items: discovered,
+          ...(picker ? { pickerModels: picker } : {}),
+          suggestedPaths,
+          paths: uiPaths,
         });
-      return sendJson(res, 200, {
-        ok: true,
-        presetId: presetId || null,
-        dirs,
-        models: modelEntries,
-        items: discovered,
-        ...(url?.searchParams?.get("picker") === "1" ? { pickerModels: await desktopModelsAsync(discovered) } : {}),
-        suggestedPaths,
-        paths: uiPaths,
-      });
+      }catch(err){if(!signal.aborted)throw err;}finally{cleanup();}
     }],
     ['/api/rx7800xt/gui-actions/autostart', async (_req, res) => {
       const status = getAutostartStatus({

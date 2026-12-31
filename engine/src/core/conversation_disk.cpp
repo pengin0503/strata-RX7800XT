@@ -1747,6 +1747,7 @@ bool ConversationDisk::enqueue(SavedConversation&& image, const char* why, std::
         error = "ConversationDisk disabled (opt_in_enabled=false; mix-s 0-SSD guard)";
         return false;
     }
+    if(!image.stage_images.empty()) {error="conversation_disk: stage images cannot be represented by this format";return false;}
     const int64_t tokens = static_cast<int64_t>(image.live.ids.size());
     if (options_.min_tokens > 0 && tokens < options_.min_tokens) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1763,10 +1764,12 @@ bool ConversationDisk::enqueue(SavedConversation&& image, const char* why, std::
         return false;
     }
     auto run_sync = [&]() {
-        if (options_.before_async_write) options_.before_async_write();
-        const auto t0 = std::chrono::steady_clock::now();
-        size_t written = 0;
-        const bool ok = save_impl(image, /*background=*/false, written, nullptr, error);
+        const auto t0=std::chrono::steady_clock::now();size_t written=0;bool ok=false;
+        try {
+            if(options_.before_async_write)options_.before_async_write();
+            ok=save_impl(image,/*background=*/false,written,nullptr,error);
+        }catch(const std::exception& ex){error=ex.what();}
+        catch(...){error="conversation_disk: unexpected exception in synchronous writer";}
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         size_t files = 0, fbytes = 0;
         {
@@ -1775,8 +1778,10 @@ bool ConversationDisk::enqueue(SavedConversation&& image, const char* why, std::
             files = entries_.size();
             fbytes = folder_bytes_;
         }
-        if (ok && options_.on_async_done)
-            options_.on_async_done(image.live.ids.size(), why ? why : "", written, ms, files, fbytes, {});
+        if(ok && options_.on_async_done) {
+            try {options_.on_async_done(image.live.ids.size(),why?why:"",written,ms,files,fbytes,{});}
+            catch(...) {}
+        }
         return ok;
     };
     if (options_.queue_budget == 0) return run_sync();
@@ -1860,30 +1865,29 @@ void ConversationDisk::writer_loop() {
     restore_start_affinity();
     for (;;) {
         PendingJob job;
+        size_t tokens=0,bytes=0;uint64_t job_id=0;
         {
             std::unique_lock<std::mutex> lk(mu_);
             cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
             if (stop_ && queue_.empty()) break;
             job = std::move(queue_.front());
             queue_.pop_front();
-            in_flight_ = job.meta;
+            tokens=job.meta.live.ids.size();bytes=job.meta.bytes;job_id=job.meta.job_id;
+            in_flight_.emplace(std::move(job.meta));
         }
-        if (options_.before_async_write) options_.before_async_write();
         const auto t0 = std::chrono::steady_clock::now();
         size_t written = 0;
         fs::path published;
         std::string err;
         bool ok = false;
         try {
+            if(options_.before_async_write)options_.before_async_write();
             ok = save_impl(job.image, /*background=*/true, written, &published, err);
         } catch (const std::exception& ex) {
             err = ex.what();
         } catch (...) {
             err = "conversation_disk: unexpected exception in background writer";
         }
-        const size_t tokens = job.meta.live.ids.size();
-        const size_t bytes = job.meta.bytes;
-        const uint64_t job_id = job.meta.job_id;
         std::string why = std::move(job.why);
         // Release host memory before publishing completion so flush() guarantees RAM is freed.
         job.image = SavedConversation{};
@@ -1895,16 +1899,23 @@ void ConversationDisk::writer_loop() {
             stats_.queued_bytes = queued_bytes_;
             if (ok) {
                 ++stats_.written;
-                finished_paths_.push_back({job_id, std::move(published)});
-                if (finished_paths_.size() > 64) finished_paths_.pop_front();
+                try {
+                    finished_paths_.push_back({job_id,std::move(published)});
+                    if(finished_paths_.size()>64)finished_paths_.pop_front();
+                }catch(...) {
+                    // The file is already published/indexed; a missing
+                    // convenience job-ID receipt must not strand the queue.
+                }
             } else {
                 ++stats_.failed;
             }
             files = entries_.size();
             fbytes = folder_bytes_;
         }
-        if (options_.on_async_done)
-            options_.on_async_done(tokens, why, written, ms, files, fbytes, ok ? std::string{} : err);
+        if(options_.on_async_done) {
+            try {options_.on_async_done(tokens,why,written,ms,files,fbytes,ok?std::string{}:err);}
+            catch(...) {} // notification failure is not writer failure; flush still completes
+        }
         {
             std::lock_guard<std::mutex> lk(mu_);
             in_flight_.reset();
@@ -1924,7 +1935,20 @@ bool ConversationDisk::save_impl(const SavedConversation& image, bool background
         error = "ConversationDisk disabled (opt_in_enabled=false; mix-s 0-SSD guard)";
         return false;
     }
+    // Never serialize a partial device->host image or silently omit later
+    // stage images. This legacy opt-in writer is not a fallback for an
+    // unsupported parked-state format.
+    if(!image.stage_images.empty()) {error="conversation_disk: stage images cannot be represented by this format";return false;}
+    for(const auto& kv:image.kv) if(!kv.host_payload_ready()) {
+        error="conversation_disk: background K/V transfer failed";return false;
+    }
+    image.wait_live();
+    auto wait_state=[](const ConversationCheckpoint& c) {
+        c.wait_gdn();for(const auto& part:c.stage_parts)part.wait_gdn();
+    };
+    wait_state(image.live);
     const auto kept = kept_checkpoints(image.checkpoints, options_.checkpoints);
+    for(size_t i:kept)wait_state(image.checkpoints[i]);
     Header h;
     h.fingerprint = options_.fingerprint;
     h.cvec = image.cvec;
@@ -1946,7 +1970,7 @@ bool ConversationDisk::save_impl(const SavedConversation& image, bool background
     auto count_state = [&](const ConversationCheckpoint& c) {
         if (c.stage_parts.size() != options_.stage_parts) return false;
         bool good = count_one(c);
-        for (const auto& part : c.stage_parts) good = good && count_one(part);
+        for (const auto& part : c.stage_parts) good = good && part.stage_parts.empty() && count_one(part);
         return good;
     };
     if (image.live.stage_parts.size() != options_.stage_parts) {

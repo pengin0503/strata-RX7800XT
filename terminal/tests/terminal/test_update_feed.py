@@ -113,6 +113,21 @@ class FeedChecks(unittest.TestCase):
         with self.assertRaisesRegex(feedmod.FeedError, "not trusted"):
             self.load(payload, json.dumps(forged).encode())
 
+    def test_signed_feed_refuses_ambiguous_json_even_with_valid_signature(self):
+        raw = json.dumps(document()).encode()
+        for bad in (raw.replace(b'"sequence": 5', b'"sequence": 4, "sequence": 5'),
+                    raw.replace(b'"schema_version": 1', b'"schema_version": true'),
+                    raw[:-1] + b', "unknown": 1e999}',
+                    raw[:-1] + b', "unknown": ' + b"[" * 20000 + b"0" + b"]" * 20000 + b"}"):
+            with self.subTest(prefix=bad[:80]), self.assertRaises(feedmod.FeedError):
+                self.load(bad, json.dumps(signing.sign_bytes(self.key, bad)).encode())
+
+    def test_signature_document_rejects_duplicate_fields(self):
+        payload, sig = signed(document(), self.key)
+        ambiguous = sig[:-1] + b', "key_id": ' + json.dumps(self.key["key_id"]).encode() + b"}"
+        with self.assertRaisesRegex(feedmod.FeedError, "signature file"):
+            self.load(payload, ambiguous)
+
     def test_a_feed_changed_after_signing_is_refused(self):
         payload, sig = signed(document(), self.key)
         with self.assertRaisesRegex(feedmod.FeedError, "does not match the signed content"):

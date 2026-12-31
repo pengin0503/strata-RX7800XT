@@ -4,11 +4,46 @@
 #include "ampere_ffn_experiments.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <limits>
 #include <xmmintrin.h>
 
 namespace strata::kfd::cuda_ffn {
+
+// Kernel row/column indices use signed 32-bit arithmetic; CUDA repackers
+// use grid.y=K/256 and several batched projections use grid.y=M. Reject
+// impossible geometry before allocation or narrowing.
+[[nodiscard]] constexpr bool valid_cuda_ffn_geometry(uint32_t layers,int32_t h,int32_t i,int32_t batch) noexcept {
+    constexpr int64_t imax=std::numeric_limits<int32_t>::max();
+    return layers&&h>0&&i>0&&h%256==0&&i%256==0&&batch>0&&batch<=65535&&
+        h/256<=65535&&i/256<=65535&&int64_t(h)*batch<=imax&&int64_t(i)*batch<=imax;
+}
+[[nodiscard]] constexpr bool valid_cuda_ffn_host_rows(int32_t rows,int32_t width,size_t elem) noexcept {
+    return rows>0&&width>0&&elem&&uint64_t(rows)*uint64_t(width)<=
+        uint64_t(std::numeric_limits<ptrdiff_t>::max())/elem;
+}
+
+// An enqueue/fence failure may leave DMA or work on more than one stream.
+// Do not reuse any staging slot until destroy/init, even on a recoverable
+// CUDA error. A validation-only rejection never begins an attempt.
+class ExecutionFaultLatch {
+    std::atomic<bool> failed_{false};
+public:
+    [[nodiscard]] bool ready() const noexcept {return !failed_.load(std::memory_order_acquire);}
+    void poison() noexcept {failed_.store(true,std::memory_order_release);}
+    void reset() noexcept {failed_.store(false,std::memory_order_release);}
+};
+class ExecutionAttempt {
+    ExecutionFaultLatch& latch_;
+    bool complete_{false};
+public:
+    explicit ExecutionAttempt(ExecutionFaultLatch& latch) noexcept:latch_(latch){}
+    ~ExecutionAttempt(){if(!complete_)latch_.poison();}
+    ExecutionAttempt(const ExecutionAttempt&)=delete;
+    void complete() noexcept {complete_=true;}
+};
+
 
 // Optional continuation keeps the same two pinned host slot owners across
 // matrices; the caller's one ordered compute stream serializes device scratch.

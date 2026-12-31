@@ -39,7 +39,7 @@ from typing import Any
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 
-from artifact_fingerprint import DEFAULT_CACHE, fingerprint
+from artifact_fingerprint import DEFAULT_CACHE, fingerprint, open_regular, stat_identity
 import kfd_placement_screen as placement
 import kfd_flag_screen as flag_screen
 from kfd_quick_search import screen_cases, long_cases
@@ -79,7 +79,7 @@ WRAP_PROMPT = (
 
 def sha256_file(path: pathlib.Path, chunk_bytes: int = 8 * 1024 * 1024) -> str:
     h = hashlib.sha256()
-    with path.open("rb") as f:
+    with open_regular(path) as f:
         while chunk := f.read(chunk_bytes):
             h.update(chunk)
     return h.hexdigest()
@@ -1045,8 +1045,33 @@ def format_ab_markdown(diff: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def load_prompt_suites(depth_json: pathlib.Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    data = json.loads(depth_json.read_text())
+def load_stable_json(path):
+    """A file argument is not allowed to block on a FIFO or change mid-read."""
+    with open_regular(path) as fd:
+        stamp=stat_identity(os.fstat(fd.fileno()))
+        raw=fd.read()
+        if stamp!=stat_identity(os.fstat(fd.fileno())) or stamp!=stat_identity(path.stat()):
+            raise ValueError(f"JSON input changed during read: {path}")
+    return json.loads(raw)
+
+
+def same_screen_artifacts(baseline, hashes):
+    """Matched screens cannot use exploratory cross-binary parity."""
+    old=baseline.get("hashes")
+    if (not isinstance(old,dict) or baseline.get("artifact_set_stable") is not True
+            or baseline.get("zero_swap_at_bounds") is not True
+            or any(baseline.get("gates",{}).get(k) is not True for k in
+                   ("timings_ok","vram_ok","swap_ok","needle_ok"))):
+        return False
+    mods=old.get("hsaco")
+    return (isinstance(mods,dict) and bool(mods)
+            and set(mods)==set(hashes["hsaco"])
+            and compare_digests(old.get("binary"),hashes["binary"]) is True
+            and all(compare_digests(h,hashes["hsaco"][n]) is True for n,h in mods.items()))
+
+
+def load_prompt_suites(depth_json: pathlib.Path, *, data=None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if data is None:data=load_stable_json(depth_json)
     fixed = [{"id": f"r{i}", "prompt": data["depth"][4 * i]["prompt"]} for i in range(4)]
     chat = [
         {"id": f"c{i}", "prompt": next(x["prompt"] for x in data["chat"] if x["run"] == f"chat-tree-{i}")}
@@ -1055,7 +1080,7 @@ def load_prompt_suites(depth_json: pathlib.Path) -> tuple[list[dict[str, Any]], 
     return fixed, chat
 
 
-def prepare_kl_cases(probe_dir: pathlib.Path, depth_json: pathlib.Path) -> list[tuple[str, str, list[int]]]:
+def prepare_kl_cases(probe_dir: pathlib.Path, depth_json: pathlib.Path, *, data=None) -> list[tuple[str, str, list[int]]]:
     """Validate the fixed-shape probe before the (potentially long) timing suite."""
     if compute_row_kl is None:
         raise ValueError("verify_kld_gate.compute_row_kl unavailable")
@@ -1063,7 +1088,7 @@ def prepare_kl_cases(probe_dir: pathlib.Path, depth_json: pathlib.Path) -> list[
     runner = probe_dir / "runner"
     if not runner.is_file() or not os.access(runner, os.X_OK) or not any(probe_dir.glob("*.hsaco")):
         raise ValueError("--probe-dir needs an executable runner and probe HSACO files")
-    data = json.loads(depth_json.read_text())
+    if data is None:data=load_stable_json(depth_json)
     cases = []
     seen = set()
     for case in data["quality"]:
@@ -1090,6 +1115,7 @@ def run_kl_probe(
     cand_flags: list[str],
     kl_tol: float,
     require_exact_zero: bool,
+    *, guard=lambda:None, timeout=600.,
 ) -> list[dict[str, Any]]:
     if compute_row_kl is None:
         raise RuntimeError("verify_kld_gate.compute_row_kl unavailable")
@@ -1118,18 +1144,29 @@ def run_kl_probe(
                 prompt,
                 *flags,
             ]
-            p = subprocess.run(cmd, env=env, input=seq.tobytes(), capture_output=True, check=True)
+            guard()
+            p = subprocess.run(cmd, env=env, input=seq.tobytes(), capture_output=True, check=True, timeout=timeout)
+            guard()
             arr = np.frombuffer(p.stderr, dtype="<f4").reshape(17, VOCAB_SIZE)
             if not np.isfinite(arr).all():
                 raise ValueError(f"Non-finite logits on case {name}")
             return arr
 
-        ref = run_one(["--prefill1"], full_head=True)
-        cand = run_one(cand_flags, full_head=False)
-        kls = [compute_row_kl(memoryview(a), memoryview(b)) for a, b in zip(ref, cand)]
-        max_kl = max(kls)
-        identical = int((ref == cand).all(axis=1).sum())
-        passed = (max_kl == 0.0 and identical == 17) if require_exact_zero else (max_kl <= kl_tol)
+        try:
+            ref = run_one(["--prefill1"], full_head=True)
+            cand = run_one(cand_flags, full_head=False)
+            same=(ref == cand).all(axis=1)
+            # Exact matches have an analytically zero KL; don't scan the
+            # vocabulary for a second time inside compute_row_kl.
+            kls=[0.0 if equal else compute_row_kl(memoryview(a),memoryview(b))
+                 for equal,a,b in zip(same,ref,cand)]
+            max_kl=max(kls)
+            identical=int(same.sum())
+            passed=(max_kl == 0.0 and identical == 17) if require_exact_zero else (max_kl <= kl_tol)
+            passed=bool(passed and all(math.isfinite(v) and v>=0.0 for v in kls))
+        except (OSError,ValueError,subprocess.SubprocessError) as exc:
+            results.append({"case":name,"pass":False,"reason":type(exc).__name__})
+            break
         results.append(
             {
                 "case": name,
@@ -1139,6 +1176,7 @@ def run_kl_probe(
                 "pass": passed,
             }
         )
+        if not passed:break
     return results
 
 
@@ -1452,6 +1490,7 @@ def main() -> int:
                     help="Require output parity with a report from this runner using matching prompts and models")
     ap.add_argument("--probe-dir", type=pathlib.Path, default=None)
     ap.add_argument("--kl-tol", type=float, default=0.0)
+    ap.add_argument("--probe-timeout",type=float,default=600.,help="seconds per forced KL process including model load")
     ap.add_argument("--output", type=pathlib.Path, default=None)
     args = ap.parse_args()
 
@@ -1483,8 +1522,8 @@ def main() -> int:
     if args.self_test:
         return run_self_test()
     if args.compare_ab is not None:
-        base_doc = json.loads(args.compare_ab[0].read_text(encoding="utf-8"))
-        cand_doc = json.loads(args.compare_ab[1].read_text(encoding="utf-8"))
+        base_doc = load_stable_json(args.compare_ab[0])
+        cand_doc = load_stable_json(args.compare_ab[1])
         if args.require_flag_speed:
             screen = matched_flag_screen(base_doc,cand_doc,args.require_flag_speed)
             print(json.dumps(screen,indent=2))
@@ -1516,6 +1555,8 @@ def main() -> int:
             f"FORBIDDEN ENV: GPU_MAX_HW_QUEUES={os.environ['GPU_MAX_HW_QUEUES']} must be unset (see SSOT ledger)"
         )
 
+    if not math.isfinite(args.probe_timeout) or args.probe_timeout<=0:
+        ap.error("--probe-timeout must be finite and positive")
     if not math.isfinite(args.kl_tol) or args.kl_tol < 0:
         ap.error("--kl-tol must be finite and nonnegative")
     if args.kl_tol and not args.probe_dir:
@@ -1523,7 +1564,8 @@ def main() -> int:
     if args.probe_dir and args.dflash2 != "tree":
         ap.error("This forced 17-row KL probe qualifies --dflash2 tree only")
     try:
-        probe_cases = prepare_kl_cases(args.probe_dir, args.depth_json) if args.probe_dir else []
+        depth_data=load_stable_json(args.depth_json)
+        probe_cases = prepare_kl_cases(args.probe_dir, args.depth_json,data=depth_data) if args.probe_dir else []
     except (OSError, ImportError, KeyError, TypeError, ValueError) as exc:
         ap.error(f"KL preflight: {exc}")
     try:
@@ -1544,8 +1586,13 @@ def main() -> int:
         variant_flags.append("--gpu2-fp32-d2h")
     if args.gpu2_no_graph:
         variant_flags.append("--gpu2-no-graph")
-    fixed_prompts, chat_prompts = load_prompt_suites(args.depth_json)
+    fixed_prompts, chat_prompts = load_prompt_suites(args.depth_json,data=depth_data)
     env = os.environ.copy()
+    from qualification_environment import validate_execution_environment
+    try:
+        validate_execution_environment(env,timed=True)
+    except ValueError as exc:
+        ap.error(str(exc))
     env["STRATA_HIP_SAFE_CAP_MIB"] = env["STRATA_VRAM_CAP_MIB"] = str(args.max_vram_mib)
     env.pop("STRATA_BENCH_FLAG_RECEIPT",None)
     env.pop("STRATA_CUDA_SM86_RECEIPTS",None)
@@ -1572,6 +1619,7 @@ def main() -> int:
     common_options = [args.dflash2, args.ctx, args.shortlist, args.variant, args.wmma_tail,
                       args.kv_2bit, args.fit_batch_kv, args.max_vram_mib]
     zero_swap_start = placement.zero_swap_used()
+    run_pswp_start=read_pswp()
     host_context = placement.placement_context(args.card, common_options, env)
 
     if len(NEEDLE_CASES) != 3:
@@ -1612,7 +1660,7 @@ def main() -> int:
     workload_sha256 = hashlib.sha256(workload_bytes).hexdigest()
     baseline = None
     if args.baseline_json is not None:
-        baseline = json.loads(args.baseline_json.read_text(encoding="utf-8"))
+        baseline = load_stable_json(args.baseline_json)
         if baseline.get("schema_version") != 2:
             ap.error("Regenerate the baseline with this benchmark runner to record schema-2 output hashes")
         workload_match = compare_digests(baseline.get("workload_sha256"), workload_sha256)
@@ -1623,7 +1671,11 @@ def main() -> int:
     if flag_trials and baseline is not None:
         previous=flag_screen.recorded_trial(baseline,active_trial)
         prev_hw=baseline.get("placement_context") or {}
-        if (active_trial is None or previous.get("name")!=active_trial or previous.get("requested")!=0
+        try:
+            opportunity=active_trial is not None and flag_screen.baseline_opportunity(baseline,active_trial,RUN_SUITES)
+        except (ValueError,TypeError,AttributeError) as exc:
+            ap.error(str(exc))
+        if (not opportunity or previous.get("name")!=active_trial or previous.get("requested")!=0
                 or previous.get("other_env_sha256")!=flag_trials[active_trial]["other_env_sha256"]
                 or not (previous.get("observed_processes") or {}).get("batch")
                 or baseline.get("observed_flags")!=(observed_flags if args.observe_flags is not None else None)
@@ -1643,7 +1695,7 @@ def main() -> int:
             ap.error("baseline case identity/output hash missing or inconsistent")
 
     if args.fail_fast:
-        if not zero_swap_start or set(read_pswp()) != set(SWAP_COUNTERS):
+        if not zero_swap_start or set(run_pswp_start) != set(SWAP_COUNTERS):
             ap.error("swap active or counters unavailable")
         total = read_drm_bytes(args.card,"mem_info_vram_total")
         used = read_drm_bytes(args.card,"mem_info_vram_used")
@@ -1676,6 +1728,14 @@ def main() -> int:
         "hsaco": {p.name: record(p) for p in sorted(args.hsaco_dir.glob("*.hsaco"))},
     }
 
+    quality_probe=None
+    if args.probe_dir:
+        quality_probe=dict(runner_sha256=record(args.probe_dir/"runner"),
+                           hsaco={p.name:record(p) for p in sorted(args.probe_dir.glob("*.hsaco"))},
+                           workload_sha256=hashlib.sha256(json.dumps(probe_cases,sort_keys=True).encode()).hexdigest(),
+                           case_count=len(probe_cases),tolerance=args.kl_tol)
+        if not quality_probe["hsaco"]:ap.error("probe HSACO set missing")
+
     if baseline is not None:
         model_matches = compare_model_hashes(baseline.get("hashes") or {}, hashes)
         for key, match in model_matches.items():
@@ -1683,6 +1743,26 @@ def main() -> int:
                 ap.error(f"Regenerate the baseline with this benchmark runner to record the {key} SHA-256")
             if not match:
                 ap.error(f"Baseline {key} SHA-256 differs. Use the same models for parity or --compare-ab for exploratory results")
+
+    if baseline is not None and (args.screen or flag_trials):
+        if not same_screen_artifacts(baseline,hashes):
+            ap.error("matched screen baseline binary, HSACO set, or safety evidence differs; no GPU work started")
+
+    def artifacts_current():
+        return (all(fp.still_current(path) for path,fp in artifacts.items())
+                and {p.name for p in args.hsaco_dir.glob("*.hsaco")}==set(hashes["hsaco"])
+                and (quality_probe is None or
+                     {p.name for p in args.probe_dir.glob("*.hsaco")}==set(quality_probe["hsaco"])))
+
+    def swap_current():
+        return (zero_swap_start and set(run_pswp_start)==set(SWAP_COUNTERS)
+                and read_pswp()==run_pswp_start and placement.zero_swap_used())
+
+    def before_gpu():
+        if not artifacts_current():
+            raise ValueError("benchmark artifact set changed before GPU launch")
+        if args.fail_fast and not swap_current():
+            raise ValueError("swap changed before GPU launch")
 
     load_repack_ib_s: dict[str, float | None] = {}
     gpu2_plans: dict[str, str | None] = {}
@@ -1708,6 +1788,7 @@ def main() -> int:
             ]
             early = ({"guard": BatchEarlyGuard(out_jsonl,batch_items,expect_by_id,baseline_hashes),
                       "max_vram_mib":args.max_vram_mib} if args.fail_fast else {})
+            before_gpu()
             stdout, stderr, peak = run_with_telemetry(cmd, env=env, card=args.card, sample_nv=sample_nv, **early)
             load_repack_ib_s["batch"] = parse_load_repack_ib_s(stdout)
             if sample_nv:
@@ -1752,6 +1833,7 @@ def main() -> int:
             ]
             if case["chat"]:
                 cmd.append("--chat")
+            before_gpu()
             stdout, _, peak = run_with_telemetry(cmd, env=env, card=args.card, sample_nv=sample_nv)
             stats = parse_stats(stdout)
             load_repack_ib_s[cid] = stats.pop("load_repack_ib_s")
@@ -1783,6 +1865,7 @@ def main() -> int:
 
     serve_bench_res: dict[str, Any] | None = None
     if args.serve_bench:
+        before_gpu()
         if args.serve_url:
             serve_bench_res = run_serve_prefix_bench(args.serve_url)
         else:
@@ -1830,11 +1913,16 @@ def main() -> int:
     if baseline is not None:
         _, baseline_mismatches = compare_case_hashes(baseline, run_suites)
 
+    def probe_guard():
+        before_gpu()
+        if not swap_current():raise ValueError("swap changed before/after KL process")
+
     kl_results = (
         run_kl_probe(args.probe_dir, probe_cases,
                      ["--model", str(args.model), "--dflash2-model", str(args.draft_model),
                       "--ctx", str(args.ctx), "--df2-shortlist", str(args.shortlist)],
-                     env, variant_flags, args.kl_tol, args.kl_tol == 0.0)
+                     env, variant_flags, args.kl_tol, args.kl_tol == 0.0,
+                      guard=probe_guard,timeout=args.probe_timeout)
         if args.probe_dir
         else []
     )
@@ -1848,9 +1936,13 @@ def main() -> int:
         baseline_mismatches=baseline_mismatches, max_vram_mib=args.max_vram_mib,
         serve_bench=serve_bench_res, workload_sha256=workload_sha256,
     )
+    if quality_probe is not None:
+        report["quality_probe"]={**quality_probe,"completed_cases":sum("max_kl" in r for r in kl_results),"passed_cases":sum(r["pass"] for r in kl_results)}
+        report["gates"]["kl_ok"]=bool(report["gates"]["kl_ok"] and len(kl_results)==len(probe_cases))
     report["scope"] = "short-placement-screen" if args.screen else "standard-benchmark"
     report["release_gate_eligible"] = False  # qualification is separate
-    report["zero_swap_at_bounds"] = zero_swap_start and placement.zero_swap_used()
+    report["zero_swap_at_bounds"] = swap_current()
+    report["gates"]["swap_ok"] = bool(report["gates"]["swap_ok"] and report["zero_swap_at_bounds"])
     if args.observe_flags is not None:
         report["observed_flags"]=observed_flags
         report["flag_trials"]=flag_trials
@@ -1863,8 +1955,7 @@ def main() -> int:
         report["flag_trial"]=flag_trials[args.observe_flag]
         report["gates"]["flag_adoption_ok"]=bool(flag_trials[args.observe_flag]["observed_processes"])
     report["placement_context"] = host_context
-    report["artifact_set_stable"] = (all(fp.still_current(path) for path, fp in artifacts.items())
-             and {p.name for p in args.hsaco_dir.glob("*.hsaco")} == set(hashes["hsaco"]))
+    report["artifact_set_stable"] = artifacts_current()
     report["gates"]["artifact_set_stable"] = report["artifact_set_stable"]
     report["process_energy"] = summarize_process_energy(process_energy_records)
     report["card"] = args.card

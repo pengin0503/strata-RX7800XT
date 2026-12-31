@@ -342,6 +342,9 @@ void test_dequant_safety_and_unrolled_parity() {
     require(dequantize_row_safe(12, dummy_in, 144, dummy_out, (size_t(1) << 56), def_opts) ==
                 DequantStatus::BufferTooSmall,
             "huge dst_elems must trigger overflow-safe BufferTooSmall");
+    require(dequantize_row_safe(12, dummy_in, std::numeric_limits<size_t>::max(), dummy_out,
+                std::numeric_limits<size_t>::max() & ~size_t{255}, def_opts) ==
+                 DequantStatus::BufferTooSmall, "unrepresentable F32 destination rejected");
     require(dequantize_row_safe(16, dummy_in, 256, dummy_out, 256, strict_opts) == DequantStatus::ForbiddenIq2 &&
                 dequantize_row_safe(17, dummy_in, 256, dummy_out, 256, strict_opts) == DequantStatus::ForbiddenIq2 &&
                 dequantize_row_safe(22, dummy_in, 256, dummy_out, 256, strict_opts) == DequantStatus::ForbiddenIq2,

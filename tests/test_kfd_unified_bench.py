@@ -335,8 +335,9 @@ class BenchmarkCommandTest(unittest.TestCase):
             "depth": [{"prompt": f"prompt {i}"} for i in range(13)],
             "chat": [{"run": f"chat-tree-{i}", "prompt": f"chat {i}"} for i in range(6)],
         }))
+        (self.root/"test.hsaco").write_bytes(b"fixture")
         self.argv = [
-            "kfd_unified_bench.py", "--binary", str(core), "--no-sha-cache", "--model", str(model),
+            "kfd_unified_bench.py", "--hsaco-dir", str(self.root), "--binary", str(core), "--no-sha-cache", "--model", str(model),
             "--draft-model", str(draft), "--depth-json", str(self.depth), "--card", "card1",
         ]
         self.peak = 15000 * 1024**2
@@ -356,6 +357,16 @@ class BenchmarkCommandTest(unittest.TestCase):
             except SystemExit as exc:
                 rc = exc.code
         return rc, stdout.getvalue(), stderr.getvalue()
+
+    def test_screen_rejects_changed_hsaco_before_model_load(self):
+        a,b=self.root/"base.json",self.root/"candidate.json"
+        rc,_,err=self.run_benchmark(a,"--screen")
+        self.assertEqual(rc,0,err)
+        (self.root/"new.hsaco").write_bytes(b"changed")
+        with patch.object(bench,"run_with_telemetry",side_effect=AssertionError("must not launch")):
+            rc,_,err=self.run_benchmark(b,"--screen","--baseline-json",str(a))
+        self.assertEqual(rc,2)
+        self.assertIn("baseline binary, HSACO set",err)
 
     def test_multi_observation_baseline_missing_opportunity_does_not_fail_other_flags(self):
         sorted_name="STRATA_GLIMMER_DF2_SORTED_MERGE"
@@ -466,7 +477,11 @@ class BenchmarkCommandTest(unittest.TestCase):
             rc, _, error = self.run_benchmark(target, '--ctx', '8192', '--shortlist', '48',
                                                '--max-vram-mib', '14000', '--probe-dir', str(probe))
         self.assertEqual(rc, 0, error)
-        self.assertTrue(json.loads(target.read_text())['gates']['kl_ok'])
+        report=json.loads(target.read_text())
+        self.assertTrue(report['gates']['kl_ok'])
+        self.assertEqual(set(report["quality_probe"]["hsaco"]),{"probe.hsaco"})
+        self.assertEqual(len(report["quality_probe"]["workload_sha256"]),64)
+        self.assertEqual(report["quality_probe"]["case_count"],1)
         ref, cand = [json.loads(line) for line in (probe / 'observed').read_text().splitlines()]
         for args, _, cap in [ref, cand]:
             for flag, expected in [('--model', str(self.root / 'model.gguf')),
@@ -476,6 +491,26 @@ class BenchmarkCommandTest(unittest.TestCase):
                 self.assertEqual(args[args.index(flag) + 1], expected)
             self.assertEqual(cap, '14000')
         self.assertEqual((ref[1], cand[1]), ('1', None))
+
+    @unittest.skipUnless(importlib.util.find_spec('numpy'), 'optional KL probe needs NumPy')
+    def test_probe_stops_on_changed_code_object_and_preserves_failure(self):
+        probe=self.root/"probe";probe.mkdir()
+        hsaco=probe/"probe.hsaco";hsaco.touch()
+        runner=probe/"runner"
+        runner.write_text(f"#!{sys.executable}\n"
+                          "import sys,struct,pathlib\n"
+                          "pathlib.Path(__file__).with_name('probe.hsaco').write_bytes(b'changed')\n"
+                          "sys.stderr.buffer.write(struct.pack('<3f',3,2,1)*17)\n")
+        runner.chmod(0o755)
+        conf=json.loads(self.depth.read_text()); conf["quality"]=[{"case":"0","forced":[1]*16}]
+        self.depth.write_text(json.dumps(conf))
+        with patch.object(bench,"VOCAB_SIZE",3):
+            rc,_,err=self.run_benchmark(self.root/"changed.json","--probe-dir",str(probe))
+        self.assertEqual(rc,1,err)
+        report=json.loads((self.root/"changed.json").read_text())
+        self.assertFalse(report["gates"]["artifact_set_stable"])
+        self.assertFalse(report["gates"]["kl_ok"])
+        self.assertEqual(report["kl_probe"][0]["case"],"0")
 
     def test_requested_probe_is_validated_before_any_model_launch(self):
         probe = self.root / "probe"

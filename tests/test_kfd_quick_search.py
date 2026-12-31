@@ -98,6 +98,34 @@ class QuickSearch(unittest.TestCase):
             self.assertFalse(doc["complete"])
             self.assertEqual(doc["trials"][0]["split"],"off")
 
+    def test_campaign_stops_on_artifact_or_hsaco_membership_change(self):
+        import os
+        for kind in ("binary", "hsaco"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as d:
+                root=Path(d)
+                exe=root/"bin"; exe.write_bytes(b"abcd")
+                hsaco=root/"hsaco"; hsaco.mkdir(); (hsaco/"a.hsaco").touch()
+                calls=[]
+                def launch(cmd, timeout):
+                    calls.append(cmd)
+                    if kind=="binary":
+                        st=exe.stat(); exe.write_bytes(b"efgh")
+                        os.utime(exe,ns=(st.st_atime_ns,st.st_mtime_ns))
+                    else:
+                        (hsaco/"new.hsaco").touch()
+                    return 0
+                with patch.object(kfd,"read_pswp",return_value={"pswpin":0,"pswpout":0}), \
+                     patch.object(kfd.placement,"zero_swap_used",return_value=True):
+                    rc=search.run_search(["bench","--binary",str(exe),"--hsaco-dir",str(hsaco)],
+                                         root/"out",["off","auto"],2,10,None,launch)
+                self.assertEqual(rc,1)
+                self.assertEqual(len(calls),1)
+                self.assertIn("artifact",json.loads((root/"out"/"summary.json").read_text())["failure"])
+
+    def test_malformed_rate_vector_rejected_before_next_arm(self):
+        bad={"comparable":True,"rates":{s:{k:{"candidate_over_baseline":10**400} for k in ("prefill","decode")} for s in ("fixed","chat")}}
+        self.assertIsNone(search.vector({}, {}, lambda a,b:bad))
+
     def test_incomplete_or_nonfinite_report_never_ranked(self):
         baseline={"id":"baseline"}
         yes={"comparable":True,"rates":{s:{k:{"candidate_over_baseline":2} for k in ("prefill","decode")} for s in ("fixed","chat")}}

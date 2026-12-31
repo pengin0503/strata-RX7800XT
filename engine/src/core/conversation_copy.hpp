@@ -349,6 +349,7 @@ inline std::vector<T> copy_beating(const std::vector<T>& src) {
 }
 
 inline ConversationCheckpoint copy_checkpoint_beating(const ConversationCheckpoint& c) {
+    c.wait_gdn();
     ConversationCheckpoint o;
     o.ids = copy_beating(c.ids);
     o.imgs = copy_beating(c.imgs);
@@ -368,6 +369,7 @@ inline ConversationCheckpoint copy_checkpoint_beating(const ConversationCheckpoi
 
 /// copy_checkpoint_beating into `o`, a dropped checkpoint's storage (STRATA_CKPT_POOL): the same bytes
 inline void copy_checkpoint_into(ConversationCheckpoint& o, const ConversationCheckpoint& c) {
+    o.wait_gdn();c.wait_gdn();o.gdn_completion=nullptr;
     assign_beating(o.ids, c.ids);
     assign_beating(o.imgs, c.imgs);
     assign_beating(o.gdn, c.gdn);

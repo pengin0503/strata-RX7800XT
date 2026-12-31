@@ -46,7 +46,31 @@ public:
         });
     }
     ConversationBuffer(const ConversationBuffer&) = default;
-    ConversationBuffer& operator=(const ConversationBuffer&) = default;
+    ConversationBuffer& operator=(const ConversationBuffer& other) {
+        if(this==&other)return *this;
+        const size_t old=segments_.size(), count=other.segments_.size();
+        const size_t common=std::min(old,count);
+        // Complete all potentially throwing allocations before changing
+        // logical bytes or offsets. Unlike copy-and-swap, reuse allocated
+        // destination capacity and do not duplicate all existing K/V RAM.
+        segments_.reserve(count);
+        for(size_t i=0;i<common;++i)segments_[i].reserve(other.segments_[i].size());
+        try {
+            for(size_t i=old;i<count;++i)segments_.push_back(other.segments_[i]);
+        } catch (...) {
+            segments_.resize(old);
+            throw;
+        }
+        for(size_t i=0;i<common;++i) {
+            auto& dst=segments_[i];const auto& src=other.segments_[i];
+            dst.resize(src.size()); // capacity above, byte construction cannot throw
+            if(!src.empty())std::memcpy(dst.data(),src.data(),src.size());
+            dst.begin=src.begin;
+        }
+        segments_.resize(count);
+        size_=other.size_;
+        return *this;
+    }
     ConversationBuffer(ConversationBuffer&& other) noexcept
         : segments_(std::move(other.segments_)), size_(std::exchange(other.size_, 0)) {}
     ConversationBuffer& operator=(ConversationBuffer&& other) noexcept {
@@ -96,23 +120,34 @@ public:
             const size_t extra = n - size_ - extend;
             const size_t need = segments_.size() + extra / segment_bytes + (extra % segment_bytes != 0);
             if (need > segments_.capacity()) segments_.reserve(directory_capacity_for(need));
-            if (extend) {
-                if (value) segments_.back().resize(segments_.back().size() + extend, *value);
-                else segments_.back().resize(segments_.back().size() + extend);
-                size_ += extend;
+            const size_t old=segments_.size();
+            size_t planned=size_+extend;
+            // Grow into new allocations before publishing the extension
+            // of the existing last segment or logical size. On OOM, restore
+            // the old image exactly (directory spare capacity may remain).
+            try {
+                while(planned<n) {
+                    const size_t count=std::min(segment_bytes,n-planned);
+                    const size_t previous=segments_.empty()?0:segments_.back().capacity();
+                    Segment segment;
+                    segment.begin=planned;
+                    segment.reserve(segment_capacity(count,previous,growing,held));
+                    if(value)segment.resize(count,*value);
+                    else segment.resize(count);
+                    segments_.push_back(std::move(segment));
+                    planned+=count;
+                    progress_beat();
+                }
+            } catch (...) {
+                segments_.resize(old);
+                throw;
             }
-            while (size_ < n) {
-                const size_t count = std::min(segment_bytes, n - size_);
-                const size_t previous = segments_.empty() ? 0 : segments_.back().capacity();
-                Segment segment;
-                segment.begin = size_; // immutable until this segment is removed
-                segment.reserve(segment_capacity(count, previous, growing, held));
-                if (value) segment.resize(count, *value);
-                else segment.resize(count);
-                segments_.push_back(std::move(segment));
-                size_ += count;
-                progress_beat();   // #2049: zero-filling 16 MiB of fresh pages is slow when the host is paging
+            if(extend) {
+                auto& last=segments_[old-1];
+                if(value)last.resize(last.size()+extend,*value);
+                else last.resize(last.size()+extend);
             }
+            size_=planned;
         } else {
             while (!segments_.empty() && size_ - segments_.back().size() >= n) {
                 size_ -= segments_.back().size();

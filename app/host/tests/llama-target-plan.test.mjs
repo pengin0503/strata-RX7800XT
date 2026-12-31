@@ -55,3 +55,16 @@ test('optional bandwidth model considers both layer orders without changing defa
  assert.throws(()=>planTargetGpu({devices:d,help,model:g,mode:'cuda',ctx:8192,bandwidthGbs:[624,0]}),/bandwidth/i);
  assert.equal(planTargetGpu({devices:d,help,model:{...g,knownWire:false},mode:'cuda',ctx:8192,bandwidthGbs:[624,360]}).partition,null);
 });
+
+test('modeled context envelope uses exact per-layer KV rates and both contiguous orientations',()=>{
+ const d=parseLocalDevices(devices);
+ const g={arch:'a',bytes:22000*MiB,knownWire:true,layerWireBytes:[8000,1500,2000,6500].map(n=>n*MiB),otherWireBytes:4000*MiB,
+  m:{'a.block_count':4,'a.context_length':262144,'a.attention.head_count':8,'a.attention.head_count_kv':{values:[2,2,2,0]},'a.attention.key_length':128,'a.attention.value_length':128}};
+ const p=planTargetGpu({devices:d,help,model:g,mode:'cuda',ctx:32768});
+ assert.equal(p.capacityEstimate.amdOnlyMaxContext,0);
+ assert.ok(p.capacityEstimate.dualMaxContext>32768);
+ assert.equal(p.capacityEstimate.evidence,'wire-and-fp16-attention-budget-only');
+ assert.equal(p.capacityEstimate.runtimeFitVerified,false);
+ assert.equal(p.capacityEstimate.requestedContext,32768);
+ assert.equal(planTargetGpu({devices:d,help,model:{...g,knownWire:false},ctx:32768}).capacityEstimate,null);
+});

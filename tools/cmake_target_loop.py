@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import tempfile
 
@@ -21,7 +22,9 @@ STAMP=".strata_target_loop.json"
 LOCK=".strata_target_loop.lock"
 COMPILERS=("CMAKE_C_COMPILER","CMAKE_CXX_COMPILER","CMAKE_CUDA_COMPILER","CMAKE_HIP_COMPILER",
            "CMAKE_CUDA_HOST_COMPILER","STRATA_OFFLINE_HIPCLANG","STRATA_LLVM_READOBJ",
-           "CMAKE_LINKER","CMAKE_AR","CMAKE_RANLIB")
+           "CMAKE_LINKER","CMAKE_AR","CMAKE_RANLIB",
+           "CMAKE_C_COMPILER_LAUNCHER","CMAKE_CXX_COMPILER_LAUNCHER",
+           "CMAKE_CUDA_COMPILER_LAUNCHER","CMAKE_HIP_COMPILER_LAUNCHER")
 INITIAL_ENV=("CC","CXX","CUDACXX","HIPCXX","HIP_PATH","ROCM_PATH","HIP_CLANG_PATH",
              "CUDA_HOME","CUDA_PATH","CMAKE_TOOLCHAIN_FILE","CMAKE_PREFIX_PATH",
              "CFLAGS","CXXFLAGS","HIPFLAGS","CUDAFLAGS","LDFLAGS")
@@ -43,7 +46,10 @@ def cache_snapshot(build,source):
     for name in COMPILERS:
         p=values.get(name)
         if not p or p.endswith("-NOTFOUND"):continue
-        path=Path(p)
+        # CMake launchers may be a semicolon-separated executable and args.
+        # Only the actual executable is a file, while the full selection is
+        # already bound by the CMake cache.
+        path=Path(p.split(";",1)[0] if name.endswith("_LAUNCHER") else p)
         if not path.is_absolute():
             resolved=shutil.which(p)
             if resolved is None: raise ValueError(f"toolchain {name} unavailable")
@@ -51,6 +57,61 @@ def cache_snapshot(build,source):
         st=path.stat()
         toolchain[name]=[str(path.resolve()),st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns]
     return dict(cache_sha256=hashlib.sha256(raw).hexdigest(),values=values,toolchain=toolchain)
+
+
+def ensure_file_api_query(build):
+    q=build/".cmake/api/v1/query/cmakeFiles-v1"
+    q.parent.mkdir(parents=True,exist_ok=True)
+    if q.exists():
+        if not q.is_file() or q.is_symlink():raise ValueError("invalid CMake file API query")
+        return False
+    q.touch(exist_ok=False)
+    return True
+
+
+def configure_inputs(build,source):
+    """Read CMake's declared actual configure inputs, not a source-tree scan.
+
+    File API paths include nested CMakeLists, included/external modules,
+    generated CMake files and CMAKE_CONFIGURE_DEPENDS. A stable Linux local
+    inode revision catches replacements even when size/mtime are restored.
+    Missing or malformed evidence must not authorize a skipped configure.
+    """
+    reply=build/".cmake/api/v1/reply"
+    try:
+        indexes=sorted(reply.glob("index-*.json"))
+        if not indexes:return None
+        index=json.loads(indexes[-1].read_text())
+        ref=index["reply"]["cmakeFiles-v1"]
+        name=ref["jsonFile"]
+        if Path(name).name!=name or not name.startswith("cmakeFiles-v1-"):return None
+        doc=json.loads((reply/name).read_text())
+        if (doc.get("kind")!="cmakeFiles" or doc.get("version",{}).get("major")!=1
+                or doc.get("paths")!={"source":str(source),"build":str(build)}):return None
+        stamps={}
+        for row in doc["inputs"]:
+            path=Path(row["path"])
+            if not path.is_absolute():path=source/path
+            if path in stamps:continue
+            st=path.stat()
+            if not stat.S_ISREG(st.st_mode):return None
+            stamps[path]=[st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns]
+        if source/"CMakeLists.txt" not in stamps:return None
+        # Keep the actual remembered input set and revisions separate from
+        # generated file API index names (which may change on reconfigure).
+        return {str(path):stamp for path,stamp in sorted(stamps.items())}
+    except (OSError,ValueError,TypeError,KeyError,AttributeError):
+        return None
+
+
+def generated_targets(build):
+    """CMake generators publish target directory paths; no new subprocess."""
+    try:
+        return {Path(row).name.removesuffix(".dir") for row in
+                (build/"CMakeFiles/TargetDirectories.txt").read_text().splitlines()
+                if row.endswith(".dir")}
+    except OSError:
+        return set()
 
 
 def read_stamp(build):
@@ -102,6 +163,8 @@ def run(source,build,defines,targets,jobs,force=False,launch=subprocess.run):
         except BlockingIOError:raise ValueError("build directory is busy; another guarded build is running") from None
         snap=cache_snapshot(build,source)
         stamp=read_stamp(build)
+        new_query=ensure_file_api_query(build)
+        inputs=configure_inputs(build,source) if snap and not new_query else None
         # GNU Make parses its target list before running CMake's regeneration
         # rule. A new target in a changed top-level CMakeLists can otherwise
         # fail on the first multi-target invocation even after regenerating.
@@ -117,7 +180,10 @@ def run(source,build,defines,targets,jobs,force=False,launch=subprocess.run):
             prior=stamp.get("toolchain") or {}
             if any(snap["toolchain"].get(k)!=v for k,v in prior.items()):
                 raise ValueError("toolchain executable changed; use a new build directory")
-        matching=bool(snap and stamp and stamp.get("cache_sha256")==snap["cache_sha256"]
+        known_targets=generated_targets(build)|set(stamp.get("built_targets",[])) if stamp else generated_targets(build)
+        matching=bool(snap and stamp and inputs is not None and set(targets)<=known_targets
+                      and stamp.get("configure_inputs")==inputs
+                      and stamp.get("cache_sha256")==snap["cache_sha256"]
                       and stamp.get("source_cmake_sha256")==source_cmake
                       and stamp.get("defines")==defines and stamp.get("config_env")==config
                       and matching_defines(snap["values"],want))
@@ -128,14 +194,22 @@ def run(source,build,defines,targets,jobs,force=False,launch=subprocess.run):
             snap=cache_snapshot(build,source)
             if snap is None or not matching_defines(snap["values"],want):
                 raise ValueError("configured cache does not match requested definitions")
+            inputs=configure_inputs(build,source)
+            if inputs is None:
+                raise ValueError("CMake did not provide complete configure input evidence")
+            known_targets=generated_targets(build)
         before=snap["toolchain"]
         invoke(["cmake","--build",str(build),"-j",str(jobs),"--target",*targets])
         after=cache_snapshot(build,source)
+        final_inputs=configure_inputs(build,source)
+        if final_inputs!=inputs:
+            raise ValueError("CMake configure input changed during build; artifact unusable")
         if (after is None or before!=after["toolchain"] or not matching_defines(after["values"],want)
                 or hashlib.sha256((source/"CMakeLists.txt").read_bytes()).hexdigest()!=source_cmake):
             raise ValueError("configuration or toolchain changed during build; artifact unusable")
         write_stamp(build,dict(version=1,cache_sha256=after["cache_sha256"],defines=defines,
                                source_cmake_sha256=source_cmake,toolchain=after["toolchain"],
+                               configure_inputs=final_inputs,built_targets=sorted(known_targets|set(targets)),
                                initial_env=initial,config_env=config))
         return dict(configure_runs=configure,build_runs=1,targets=targets)
 

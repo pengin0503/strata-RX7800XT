@@ -11,7 +11,7 @@
 namespace strata::gfx1101 {
 enum class WeightLayout { RawGguf, Tile16 };
 enum class RowFamily { None, KQuantF16, IQ3I8, Q6Wmma, Block32Wmma, Q8Wmma=Block32Wmma };
-enum class KernelSlot { Missing, Q4K, Q5K, Q6K, IQ3XXS, IQ3S, Q8, Q4_0 };
+enum class KernelSlot { Missing, Q4K, Q5K, Q6K, IQ3XXS, IQ3S, Q8, Q4_0, IQ4_NL, Q4_1 };
 struct QuantOp { KernelSlot slot; RowFamily row; bool repack; };
 [[nodiscard]] constexpr QuantOp quant_op(uint32_t wire) noexcept {
     if (wire > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) return {};
@@ -24,25 +24,29 @@ struct QuantOp { KernelSlot slot; RowFamily row; bool repack; };
     case Type::IQ3_S: return {KernelSlot::IQ3S, RowFamily::IQ3I8, true};
     case Type::Q8_0:  return {KernelSlot::Q8, RowFamily::None, true};
     case Type::Q4_0:  return {KernelSlot::Q4_0, RowFamily::None, true};
+    case Type::IQ4_NL:return {KernelSlot::IQ4_NL, RowFamily::None, true};
+    case Type::Q4_1:  return {KernelSlot::Q4_1, RowFamily::None, true};
     default: return {KernelSlot::Missing, RowFamily::None, false};
     }
 }
 // Separate storage recognition from native execution admission: each
 // optional block32 codec needs its own resolved repacker and operator bank.
 struct NativeBlock32Caps {
-    bool q8_0{},q4_0{};
+    bool q8_0{},q4_0{},iq4_nl{},q4_1{};
     // Preserve the previous Q8-only boolean caller contract.
-    constexpr NativeBlock32Caps(bool q8=false,bool q4=false) noexcept : q8_0(q8),q4_0(q4) {}
+    constexpr NativeBlock32Caps(bool q8=false,bool q4=false,bool iq4=false,bool affine=false) noexcept
+        : q8_0(q8),q4_0(q4),iq4_nl(iq4),q4_1(affine) {}
     [[nodiscard]] constexpr bool allows(KernelSlot slot) const noexcept {
-        return (slot==KernelSlot::Q8&&q8_0)||(slot==KernelSlot::Q4_0&&q4_0);
+        return (slot==KernelSlot::Q8&&q8_0)||(slot==KernelSlot::Q4_0&&q4_0)||
+            (slot==KernelSlot::IQ4_NL&&iq4_nl)||(slot==KernelSlot::Q4_1&&q4_1);
     }
 };
 [[nodiscard]] constexpr bool is_block32(KernelSlot slot) noexcept {
-    return slot==KernelSlot::Q8||slot==KernelSlot::Q4_0;
+    return slot==KernelSlot::Q8||slot==KernelSlot::Q4_0||slot==KernelSlot::IQ4_NL||slot==KernelSlot::Q4_1;
 }
 // The driver supplies resolved handles. An absent symbol never falls back to another codec.
 template<class T> struct KernelBank {
-    T q4k{}, q5k{}, q6k{}, iq3xxs{}, iq3s{}, q8{}, q4_0{};
+    T q4k{}, q5k{}, q6k{}, iq3xxs{}, iq3s{}, q8{}, q4_0{}, iq4_nl{}, q4_1{};
     [[nodiscard]] constexpr T get(KernelSlot slot) const noexcept {
         switch(slot) {
         case KernelSlot::Q4K: return q4k;
@@ -52,6 +56,8 @@ template<class T> struct KernelBank {
         case KernelSlot::IQ3S: return iq3s;
         case KernelSlot::Q8: return q8;
         case KernelSlot::Q4_0: return q4_0;
+        case KernelSlot::IQ4_NL: return iq4_nl;
+        case KernelSlot::Q4_1: return q4_1;
         default: return T{};
         }
     }

@@ -114,6 +114,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     focused_recovery_prompt,
     listen_problem,
     reasoning_repeat_coverage,
+    reasoning_repeat_probe,
     rttime_limit_note,
     write_temporary,
 )
@@ -303,7 +304,7 @@ from serve.server_parts.chat_api import (
 from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event,  # noqa: E402
                             Hy4OutputParser, InklingOutputParser, JsonOutputParser, OutputParser,
                             parser_for_template, anthropic_to_messages, anthropic_tools,
-                            forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
+                            forced_call, images_of, literal_tags, mark_think_literals, mark_prompt_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals, thinking_enabled)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
@@ -3821,6 +3822,10 @@ def card_free_mib(index: int | None, amd: bool = False) -> int | None:
         return None
 
 
+class _EmbeddingPaths(set):
+    """Internal maintained set of the exact Paths owned by an image request."""
+
+
 class Vision:
     """The resident image encoder: `strata-vision` (llama.cpp mtmd + the mmproj file) reads `ENC <image> <out>`
     lines and writes each image's embeddings; results are cached by the image's hash, so a conversation that
@@ -4285,19 +4290,67 @@ class Vision:
                 return True
             raise RuntimeError(f"vision RELOAD failed: {err_msg}")
 
-    def all_cached(self, sources: list, *, strict: bool = False) -> bool:
-        """Every picture of `sources` was encoded already (a conversation sends its pictures with each turn): no reader has to run.
-        `strict` checks every picture and reports an unreadable one instead of treating it as uncached, so an elastic reader is not started for it."""
+    @staticmethod
+    def _immutable_source(src):
+        return isinstance(src, bytes) or (isinstance(src, str) and src[:5].lower() == "data:")
+
+    def _cached_embedding(self, key, *, touch=False):
+        # Lock is held. A missing cache file must never be treated as proof
+        # that an elastic GPU reader can stay asleep.
+        item = self.cache.get(key)
+        if item is not None:
+            if not item[0].is_file():
+                del self.cache[key]
+                return None
+            if touch:
+                self.cache[key] = self.cache.pop(key)
+        return item
+
+    def _probe_cached(self, sources, strict, collect, cancel=None):
         try:
             with self.lock:
                 self._ensure_dir()
-                hits = (hashlib.sha256(self.normalize(src if isinstance(src, bytes) else self.load(src))).hexdigest()[:32] in self.cache
-                        for src in sources)
-                return all(list(hits)) if strict else all(hits)
+                ready = True
+                seen = {}
+                keys = [] if collect else None
+                for src in sources:
+                    if cancel is not None and cancel.is_set():
+                        raise ClientGone()
+                    immutable = self._immutable_source(src)
+                    if immutable and src in seen:
+                        key = seen[src]
+                    else:
+                        key = hashlib.sha256(self.normalize(src if isinstance(src, bytes) else self.load(src))).hexdigest()[:32]
+                        if immutable:
+                            seen[src] = key
+                    if self._cached_embedding(key) is None:
+                        if not strict:
+                            return False, None
+                        ready = False
+                    if collect:
+                        keys.append(key)
+                if ready and collect:
+                    # Replay touches in prompt order, just as encode_all
+                    # would. All keys were verified within this same lock.
+                    out = []
+                    for key in keys:
+                        self.cache[key] = self.cache.pop(key)
+                        out.append(self.cache[key])
+                    return True, out
+                return ready, None
         except (ValueError, OSError):
             if strict:
                 raise
-            return False                                # encode() says what is wrong with it
+            return False, None
+
+    def all_cached(self, sources: list, *, strict: bool = False) -> bool:
+        """Strict probes validate every distinct immutable image and every external path even after a miss."""
+        return self._probe_cached(sources, strict, False)[0]
+
+    def cached_batch(self, sources, cancel=None, *, strict=True):
+        """Fully warm batch: combine readiness check and actual cache hits,
+        without loading, normalizing and hashing all pictures again."""
+        return self._probe_cached(sources, strict, True, cancel)[1]
 
     @staticmethod
     def _reap_proc(proc) -> None:
@@ -4678,10 +4731,26 @@ class Vision:
         make room for a later one (#1072: with more than 64 unique images the first was deleted before the request
         had read it).  `cancel` (#1999): a request whose client left does not encode its next pictures."""
         out: list[tuple[Path, int]] = []
+        keep = _EmbeddingPaths()
+        memo = {}
+        # Custom/test encoders may have their own cache contract.
+        native = getattr(self.encode, "__func__", None) is Vision.encode
         for src in sources:
             if cancel is not None and cancel.is_set():
                 raise ClientGone()
-            out.append(self.encode(src, keep=[p for p, _ in out]))
+            entry = None
+            immutable = native and self._immutable_source(src)
+            if immutable:
+                key = memo.get(src)
+                if key is not None:
+                    with self.lock:
+                        entry = self._cached_embedding(key, touch=True)
+            if entry is None:
+                entry = self.encode(src, keep=keep)
+                if immutable:
+                    memo[src] = entry[0].stem
+            out.append(entry)
+            keep.add(entry[0])
         return out
 
     def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
@@ -4693,9 +4762,9 @@ class Vision:
             if self._ensure_dir() and self.alive():
                 self.restart()              # #5755: that reader's cwd is the removed folder, so the file written below is
                                             # invisible to it and every picture would fail until the server is restarted
-            if key in self.cache:
-                self.cache[key] = self.cache.pop(key)                  # most recently used last
-                return self.cache[key]
+            cached = self._cached_embedding(key, touch=True)
+            if cached is not None:
+                return cached
             if self.proc is None or self.proc.stdin is None:           # an elastic encoder not started yet, or one that was unloaded
                 raise ValueError("the picture reader is not running")
             img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
@@ -4732,11 +4801,13 @@ class Vision:
             self.cache[key] = (out, n_img_toks)
             self.warn_if_over_limit(self.cache[key][1])
             if not self.cache_batches:
-                held = {str(p) for p in keep} | {str(out)}
+                # encode_all passes its already maintained Path set. Direct
+                # legacy callers may pass strings or a list of paths.
+                held = keep if isinstance(keep, _EmbeddingPaths) else {Path(p) for p in keep}
                 for old in list(self.cache):                           # oldest first, but never one still in use
                     if len(self.cache) <= 64:
                         break
-                    if str(self.cache[old][0]) not in held:
+                    if self.cache[old][0] != out and self.cache[old][0] not in held:
                         self.cache.pop(old)[0].unlink(missing_ok=True)
             return self.cache[key]
 
@@ -5757,6 +5828,7 @@ class Service:
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
         # #11459: exact digest matches scoped by principal/chat/tools/system; conflicting writes become a miss until evicted.
         self.recent_reasoning: collections.OrderedDict[bytes, str | None] = collections.OrderedDict()
+        self.recent_reasoning_bytes = 0
         self.reasoning_lock = threading.Lock()
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
@@ -6381,6 +6453,26 @@ class Service:
             return bool(fn(sources, strict=strict))
         except TypeError:
             return bool(fn(sources))
+
+    def _encode_vision_batch(self, sources, cancel):
+        # Caller owns the engine turn and optional batch lock. Keep the
+        # previous custom adapter contract; native Vision can use its fully
+        # warm batch receipt without repeating preprocessing.
+        encoded = None
+        if type(self.vision) is Vision:
+            encoded = self.vision.cached_batch(sources, cancel)
+            ready = encoded is not None
+        else:
+            ready = self._vision_all_cached(sources, strict=True)
+        if not ready:
+            self._vision_up()
+        try:
+            return encoded if encoded is not None else (
+                self.vision.encode_all(sources, cancel) if hasattr(self.vision, "encode_all")
+                else [self.vision.encode(src) for src in sources])
+        finally:
+            self.last_image_at = time.time()
+            self._vision_post_encode()
 
     def _vision_up(self):
         """The image turn's start for an elastic encoder that is not running (the caller holds self.fifo): the expert
@@ -7349,11 +7441,11 @@ class Service:
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
-        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+        marked, marked_tools, changed, marks = mark_prompt_literals(messages, tools, self.literals, getattr(self.template, "source", ""))
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         plain = ()
         if changed:
-            prompt, plain = unmark_think_literals(prompt, self.literals)
+            prompt, plain = unmark_think_literals(prompt, marks)
         if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
             return self.prompts.encode(prompt, plain, store)
         return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
@@ -7392,19 +7484,14 @@ class Service:
             cached = getattr(self.vision, "all_cached", None)
             if lock is not None and cached is not None:
                 with lock:
-                    if cached(images):
+                    if type(self.vision) is Vision:
+                        encoded = self.vision.cached_batch(images, cancel, strict=False)
+                    elif cached(images):
                         encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
                                    else [self.vision.encode(src) for src in images])
         if encoded is None:
             with self._turn(cancel), (self.vision.batch() if hasattr(self.vision, "batch") else contextlib.nullcontext()):
-                if not self._vision_all_cached(images, strict=True):
-                    self._vision_up()
-                try:
-                    encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
-                               else [self.vision.encode(src) for src in images])
-                finally:
-                    self.last_image_at = time.time()
-                    self._vision_post_encode()
+                encoded = self._encode_vision_batch(images, cancel)
         out = _expand_picture_ids(ids, pad, start, encoded, self.tok)
         return out, encoded
 
@@ -7414,11 +7501,11 @@ class Service:
             return self._count_prompt_locked(messages, tools, kwargs)
 
     def _count_prompt_locked(self, messages, tools, kwargs):
-        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+        marked, marked_tools, changed, marks = mark_prompt_literals(messages, tools, self.literals, getattr(self.template, "source", ""))
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         plain = ()
         if changed:
-            prompt, plain = unmark_think_literals(prompt, self.literals)
+            prompt, plain = unmark_think_literals(prompt, marks)
         if self.prompts is not None:
             count = getattr(self.prompts, "count", None)
             if count is not None:
@@ -7610,14 +7697,7 @@ class Service:
         with (self._turn(cancel) if images else contextlib.nullcontext()), \
                 (self.vision.batch() if images and hasattr(self.vision, "batch") else contextlib.nullcontext()):
             if images:
-                if not self._vision_all_cached(images, strict=True):
-                    self._vision_up()
-                try:
-                    encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
-                               else [self.vision.encode(src) for src in images])
-                finally:
-                    self.last_image_at = time.time()
-                    self._vision_post_encode()
+                encoded = self._encode_vision_batch(images, cancel)
                 # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
                 # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
                 # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
@@ -7738,7 +7818,7 @@ class Service:
 
         def head_ids(msgs):
             """The ids the rendered `msgs` start with (a message's trailing marker cut at PREFIX_END when it is there)."""
-            marked, marked_tools, changed = mark_think_literals(msgs, tools, self.literals)
+            marked, marked_tools, changed, marks = mark_prompt_literals(msgs, tools, self.literals, getattr(self.template, "source", ""))
             effort = kwargs.get("reasoning_effort")
             off = not thinking_enabled(kwargs)                # render_prompt's rule for #458's effort_end
             kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
@@ -7752,7 +7832,7 @@ class Service:
             if cut >= 0:
                 text = text[:cut]
             if changed:
-                text, plain = unmark_think_literals(text, self.literals)
+                text, plain = unmark_think_literals(text, marks)
                 return self.tok.encode(text, parse_special=True, plain=plain)
             return self.tok.encode(text, parse_special=True)
 
@@ -7858,8 +7938,10 @@ class Service:
         if isinstance(content, list):
             content = "".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
         text = content.strip() if isinstance(content, str) else ""
+        if not calls:
+            return text
         norm = []
-        for c in calls or ():
+        for c in calls:
             if hasattr(c, "name") and hasattr(c, "arguments"):
                 name, args = c.name, c.arguments
             elif isinstance(c, dict):
@@ -7886,24 +7968,35 @@ class Service:
         return hashlib.blake2b(data, digest_size=16).digest()
 
     @classmethod
-    def _turn_digests(cls, messages, scope: bytes = b"") -> list[bytes]:
-        """Bind each answer to the exact prior turns, including system and developer instructions."""
-        h, out = hashlib.blake2b(scope, digest_size=16), []
+    def _iter_answer_digests(cls, messages, scope: bytes = b""):
+        """Stream exact digest chain and assistant key once, for replay and prefix identity."""
+        h = hashlib.blake2b(scope, digest_size=16)
         for m in messages:
             role, content = m.get("role"), m.get("content")
+            answer = None
             if role == "assistant":
-                content = cls._answer_key(content, m.get("tool_calls"))
+                answer = content = cls._answer_key(content, m.get("tool_calls"))
             data = json.dumps([role, content], sort_keys=True, ensure_ascii=False, default=str,
                               separators=(",", ":")).encode("utf-8", "surrogatepass")
-            h.update(len(data).to_bytes(8, "little") + data)
-            out.append(h.digest())
-        return out
+            h.update(len(data).to_bytes(8, "little"))
+            h.update(data)
+            yield h.digest(), answer
+
+    @classmethod
+    def _turn_digests(cls, messages, scope: bytes = b"") -> list[bytes]:
+        """Bind each answer to the exact prior turns, including system and developer instructions."""
+        return [d for d, _ in cls._iter_answer_digests(messages, scope)]
 
     @staticmethod
     def _turn_key(before: bytes, answer: str) -> bytes:
-        return hashlib.blake2b(before + answer.encode("utf-8", "surrogatepass"), digest_size=16).digest()
+        h = hashlib.blake2b(before, digest_size=16)
+        h.update(answer.encode("utf-8", "surrogatepass"))
+        return h.digest()
 
-    TURN_REASONING_MAX = 16384      # turns whose thinking is kept by digest (about 2 KB each)
+    TURN_REASONING_MAX = 16384
+    # Include retained Python string storage, not token or character counts.
+    # Very long thinking must not keep gigabytes across unrelated chats.
+    TURN_REASONING_MAX_BYTES = 64 << 20
 
     def _remember_reasoning(self, ids, thinking, content, calls, reasoning, thread=None):
         """Never choose between different hidden replies with the same visible identity."""
@@ -7915,41 +8008,49 @@ class Service:
         turn = self._turn_key(thread, key)
         with self.reasoning_lock:
             cache = self.recent_reasoning
-            if turn in cache and cache[turn] != reasoning:
-                cache[turn] = None
-            else:
-                cache[turn] = reasoning
-            cache.move_to_end(turn)
-            while len(cache) > self.TURN_REASONING_MAX:
-                cache.popitem(last=False)
+            cached_bytes = getattr(self, "recent_reasoning_bytes", 0) if cache else 0
+            if turn in cache:
+                previous = cache.pop(turn)
+                cached_bytes -= sys.getsizeof(previous)
+                if previous != reasoning:
+                    reasoning = None
+            if sys.getsizeof(reasoning) > self.TURN_REASONING_MAX_BYTES:
+                reasoning = None            # retain ambiguity tombstone, never select another hidden reply
+            cache[turn] = reasoning
+            cached_bytes += sys.getsizeof(reasoning)
+            while cache and (len(cache) > self.TURN_REASONING_MAX
+                             or cached_bytes > self.TURN_REASONING_MAX_BYTES):
+                _, old = cache.popitem(last=False)
+                cached_bytes -= sys.getsizeof(old)
+            self.recent_reasoning_bytes = cached_bytes
 
     def _restore_reasoning(self, messages, scope: bytes = b"", *, preserve: bool = True):
         """Missing, evicted and ambiguous prefixes stay empty. No global text fallback.
         When preserve is False (#11656: preserve_thinking=false), closed historical assistant turns before the
         last user turn are left alone."""
-        digests = self._turn_digests(messages, scope)
         last_user = -1
         if not preserve:
             for idx in range(len(messages) - 1, -1, -1):
                 if messages[idx].get("role") == "user":
                     last_user = idx
                     break
+        # Expensive tool arguments and answer text are serialized/hashed
+        # exactly once, outside the shared reasoning-cache lock. Retain
+        # only candidate turn keys, not N cumulative digests or answer text.
+        before = None
+        candidates = []
+        for i, (m, (digest, answer)) in enumerate(zip(messages, self._iter_answer_digests(messages, scope))):
+            if before is not None and answer and (preserve or i >= last_user) and not (m.get("reasoning_content") or "").strip():
+                candidates.append((m, self._turn_key(before, answer)))
+            before = digest
         with self.reasoning_lock:
-            for i, m in enumerate(messages):
-                if not i or m.get("role") != "assistant" or (m.get("reasoning_content") or "").strip():
-                    continue
-                if not preserve and i < last_user:
-                    continue
-                key = self._answer_key(m.get("content"), m.get("tool_calls"))
-                if not key:
-                    continue
-                turn = self._turn_key(digests[i - 1], key)
+            for m, turn in candidates:
                 r = self.recent_reasoning.get(turn)
                 if r is not None:
                     self.recent_reasoning.move_to_end(turn)
                 if r:
                     m["reasoning_content"] = r
-        return digests[-1] if digests else None
+        return before
 
     def _run_opencc(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
                     declared_only=False, deferred=False, *, raw=False) -> Iterator[tuple[str, object]]:
@@ -8484,12 +8585,12 @@ class Service:
                                         and n >= next_loop_check and not parser.buf and not parser.pending
                                         and not detok_pending()):
                                     next_loop_check = n + LOOP_CHECK_EVERY
-                                    if len(reasoning_chunks) > 1:
-                                        reasoning_joined = "".join(reasoning_chunks)
-                                        reasoning_chunks[:] = [reasoning_joined]
-                                    else:
-                                        reasoning_joined = reasoning_chunks[0] if reasoning_chunks else ""
-                                    repeat_coverage = reasoning_repeat_coverage(reasoning_joined)
+                                    reasoning_joined = ("".join(reasoning_chunks) if len(reasoning_chunks) > 1
+                                                        else reasoning_chunks[0] if reasoning_chunks else "")
+                                    repeat_coverage, retained_at = reasoning_repeat_probe(reasoning_joined)
+                                    # Once the exact history window is full, release obsolete text.
+                                    # The raw token history needed for recovery is separately retained.
+                                    reasoning_chunks[:] = [reasoning_joined[retained_at:]]
                                     if repeat_coverage >= LOOP_COVERAGE:
                                         if loop_recovery_mode == "stop":
                                             looped = True        # #728: end the reply here, as for a repeated token
@@ -9600,7 +9701,7 @@ _SSE_EVENT_PREFIX_CACHE: dict[str, bytes] = {
 
 
 def _format_sse_data_frame(payload) -> bytes:
-    return _SSE_DATA_PREFIX + _encode_compact_json_safe(payload).encode("utf-8") + _SSE_FRAME_SUFFIX
+    return b"".join((_SSE_DATA_PREFIX, _encode_compact_json_safe(payload).encode("utf-8"), _SSE_FRAME_SUFFIX))
 
 
 def _format_sse_event_frame(event_name: str, payload) -> bytes:
@@ -9609,7 +9710,7 @@ def _format_sse_event_frame(event_name: str, payload) -> bytes:
         prefix = f"event: {event_name}\ndata: ".encode("utf-8")
         if len(_SSE_EVENT_PREFIX_CACHE) < 128:
             _SSE_EVENT_PREFIX_CACHE[event_name] = prefix
-    return prefix + _encode_compact_json_safe(payload).encode("utf-8") + _SSE_FRAME_SUFFIX
+    return b"".join((prefix, _encode_compact_json_safe(payload).encode("utf-8"), _SSE_FRAME_SUFFIX))
 
 
 # Wave s11p67: _json_dumps_safe imported from strata_control.json_helpers.
@@ -9689,20 +9790,25 @@ def make_handler(svc: Service):
                         return body.getvalue() if body is not None else b""
                     self.connection.settimeout(wait)
                 line = self.rfile.readline(1025)
-                if not line.endswith(b"\n"):
+                if len(line) > 1024 or not line.endswith(b"\r\n"):
                     raise BadBody(400, "malformed chunked request body")
-                try:
-                    size = int(line.split(b";", 1)[0].strip(), 16)
-                except ValueError:
-                    raise BadBody(400, "malformed chunk size in the request body") from None
-                if size < 0:
+                raw_size = line[:-2].split(b";", 1)[0].strip(b" \t")
+                if not raw_size or raw_size.strip(b"0123456789abcdefABCDEF"):
                     raise BadBody(400, "malformed chunk size in the request body")
+                size = int(raw_size, 16)
                 if size == 0:
                     for _ in range(64):                       # the trailers, including the final blank line
+                        if deadline is not None:
+                            wait = deadline - time.monotonic()
+                            if wait <= 0:
+                                return body.getvalue() if body is not None else b""
+                            self.connection.settimeout(wait)
                         trailer = self.rfile.readline(8193)
                         if trailer == b"\r\n":
                             return body.getvalue() if body is not None else b""
-                        if not trailer.endswith(b"\r\n"):
+                        field, sep, _ = trailer[:-2].partition(b":")
+                        if (len(trailer) > 8192 or not trailer.endswith(b"\r\n") or not sep
+                                or not field or field.strip(b"!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")):
                             raise BadBody(400, "malformed or incomplete chunked request trailers")
                     raise BadBody(400, "too many chunked request trailers")
                 total += size
@@ -9716,7 +9822,8 @@ def make_handler(svc: Service):
                         if wait <= 0:
                             return body.getvalue() if body is not None else b""
                         self.connection.settimeout(wait)
-                    piece = self.rfile.read(min(left, 1 << 20))
+                    read = getattr(self.rfile, "read1", self.rfile.read) if deadline is not None else self.rfile.read
+                    piece = read(min(left, 1 << 20))
                     if not piece:
                         raise BadBody(400, "the chunked request body ended early")
                     left -= len(piece)
@@ -9735,7 +9842,10 @@ def make_handler(svc: Service):
             if len(cl_vals) > 1 and len({str(v).strip() for v in cl_vals}) > 1:
                 raise BadBody(400, "conflicting Content-Length headers")
             try:
-                length = int(str(cl_vals[0]).strip()) if cl_vals else 0
+                raw_length = str(cl_vals[0]).strip() if cl_vals else "0"
+                if not raw_length.isascii() or not raw_length.isdecimal():
+                    raise ValueError()
+                length = int(raw_length)
             except ValueError:
                 raise BadBody(400, "invalid Content-Length") from None
             if length < 0:
@@ -9744,7 +9854,11 @@ def make_handler(svc: Service):
                 self.close_connection = True               # the body is not read: the connection ends with the answer
                 raise BadBody(413, f"the request body is larger than {limit >> 20} MiB "
                                    "(STRATA_MAX_BODY_MIB raises the limit)")
-            return self.rfile.read(length)
+            body = self.rfile.read(length)
+            if len(body) != length:
+                self.close_connection = True
+                raise BadBody(400, "the request body ended before Content-Length")
+            return body
 
         def _drain_body(self):
             """An answer sent before the body was read (a 401, a 403, /load, a method with no handler) must not close

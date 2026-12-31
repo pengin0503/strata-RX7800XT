@@ -29,8 +29,11 @@ bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& 
 // No CUDA calls or destination writes. Used for whole-session prevalidation.
 bool conversation_kv_validate(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                               int64_t upto, bool include_index, std::string& error);
+// queued=true defers DMA and residency refresh to the current thread/device
+// private stream. Caller must drain it before releasing image/state, including
+// error/exception exits. Default retains the synchronous per-layer behavior.
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
-                             int64_t upto, bool include_index, std::string& error);
+                             int64_t upto, bool include_index, std::string& error, bool queued = false);
 // conversation_kv_save(from) + conversation_kv_restore(to) without a host image, for two states of the same layout.
 // The copies are complete on return; the residency refresh is queued on the legacy stream like the restore's.
 // `queued`: the copies are only queued on the private copy stream, the refresh is ordered after them on the device,
@@ -42,8 +45,15 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
 // past `upto` in the restored pages hold the image's later tokens until a request writes them, as after a whole
 // restore followed by a rewind to a checkpoint.
 bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
-                                    int64_t captured, int64_t upto, bool include_index, std::string& error);
-// Diagnostic read-back after a synchronized restore. Uses 64 KiB of stack
+                                    int64_t captured, int64_t upto, bool include_index, std::string& error, bool queued = false);
+// Optional stage-wide host-authoritative restore. The caller has joined
+// snapshot transfers, validated the whole image and fenced the device. When
+// handled=false, nothing was written: use the normal per-layer path. When
+// handled=true, the caller owns the queued private-stream completion guard.
+bool conversation_kv_restore_host_batch(const SavedConversation& image, const SessionState& state,
+                                        const ModelGeometry& g, const QsaState* draft, int64_t captured,
+                                        int64_t upto, bool& handled, std::string& error);
+// Diagnostic read-back after a synchronized restore. Uses bounded scratch
 // workspace, compares authoritative bytes and resident draft-ring pages, and
 // fingerprints the authoritative payload only. Never changes model state.
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,

@@ -49,15 +49,27 @@ inference using matched A/B before adopting a speed claim.
 
 ## Experimental native Block32 projection admission
 
-The Q4_0 and Q8_0 projection adapters are recognized by graph/role geometry,
+The Q4_0, Q8_0, IQ4_NL and Q4_1 projection adapters are recognized by graph/role geometry,
 not by the GGUF file's overall quantization label. They do not broaden the
 Glimmer graph, tokenizer, embedding or output-head contract.
 
 - Q4_0: `STRATA_KFD_Q4_0_PROJECTION=1`.
 - Q8_0: `STRATA_KFD_Q8_PROJECTION=1`.
-- A possible mixed CUDA split additionally requires
-  `STRATA_CUDA_SM86_Q4_0_FFN=1` or `STRATA_CUDA_SM86_Q8_FFN=1`, respectively,
-  and the corresponding compiled CUDA adapter. To test only AMD, select GPU2 off.
+- IQ4_NL: `STRATA_KFD_IQ4_NL_PROJECTION=1`.
+- Q4_1: `STRATA_KFD_Q4_1_PROJECTION=1`.
+- A mixed CUDA split additionally needs the corresponding compiled CUDA adapter
+  and `STRATA_CUDA_SM86_Q4_0_FFN=1`, `STRATA_CUDA_SM86_Q8_FFN=1`,
+  `STRATA_CUDA_SM86_IQ4_NL_FFN=1` or `STRATA_CUDA_SM86_Q4_1_FFN=1`
+  for formats actually used by FFN projections. Attention-only experimental
+  formats do not require an unrelated CUDA FFN adapter. To test only AMD, select GPU2 off.
+  `STRATA_KFD_BLOCK32_FUSED_GU=1` is separately opt-in for the compatible native
+  same-codec Gate/Up plus F16 SiLU consumer.
+
+Desktop's projection registry is generated from the native C++ manifest by
+`python3 tools/sync_native_projection_registry.py`. It checks actual symbols,
+flags and module identities, not counts alone. Large headers are inspected in
+a bounded worker and concurrent previews of the same set share a scan; validated
+summaries are reused only while the file identities remain current.
 
 With these explicit flags, the Desktop picker can display an experimental
 native candidate. Auto asks the installed KFD executable for
@@ -76,3 +88,8 @@ bandwidths if available. The score is serialized recognized wire+attention
 bytes divided by the input bandwidths, not predicted decode throughput.
 Unset retains the previous placement policy. The same full-offload receipts
 are still required, and unknown geometry never becomes a measured claim.
+
+For a recognized external-model tensor ledger, the preview also reports an
+advisory attention-context capacity envelope for AMD alone and both contiguous
+GPU orders. The bound uses actual wire bytes and per-layer KV geometry; it is
+not a memory-fit receipt and never silently reduces the requested context.

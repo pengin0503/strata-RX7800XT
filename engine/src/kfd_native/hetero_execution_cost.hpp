@@ -3,12 +3,66 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <string_view>
 
 namespace strata::kfd::hetero {
 
 // Shared preflight for native relay only (not external layer splitting).
 inline constexpr uint64_t kCudaUploadSlotBytes = 4u << 20;
 inline constexpr int32_t kCudaFfnBatch = 64;
+// Explicit options, not unbounded tuning. A shorter actual prefill horizon
+// automatically selects the largest useful supported batch within the cap.
+[[nodiscard]] constexpr int32_t requested_cuda_relay_batch(const char* flag) noexcept {
+    if(!flag||!*flag)return kCudaFfnBatch;
+    const std::string_view s(flag);
+    return s=="64"?64:s=="128"?128:s=="256"?256:0;
+}
+[[nodiscard]] constexpr int32_t effective_cuda_relay_batch(int32_t requested,int32_t max_pf) noexcept {
+    if((requested!=64&&requested!=128&&requested!=256)||max_pf<=0)return 0;
+    return requested==256&&max_pf>=256?256:requested>=128&&max_pf>=128?128:64;
+}
+// The compact scratch lifetime is independent of row count, but the
+// wide native relay must explicitly qualify the previously unmeasured
+// 128/256 rows. Standalone callers keep the old <=64 admission.
+[[nodiscard]] constexpr bool select_cuda_compact_scratch(int32_t batch,bool requested,
+                                                         bool wide_requested,bool preserve_tail) noexcept {
+    return requested&&batch>0&&(batch<=kCudaFfnBatch||
+        (wide_requested&&preserve_tail&&(batch==128||batch==256)));
+}
+struct CudaRelayChunk {
+    int32_t offset{},rows{};
+};
+// Only complete legacy 64-row tiles may be merged. Preserve a final
+// <64-row piece as a separate call, including the scalar M=1 path, and
+// preserve the historical explicit standalone batching unless requested.
+struct CudaRelayChunkPlan {
+    int32_t rows{},batch{};
+    bool preserve_tail{};
+    constexpr CudaRelayChunkPlan(int32_t m,int32_t b,bool preserve) noexcept:rows(m),batch(b),preserve_tail(preserve){}
+    [[nodiscard]] constexpr bool valid() const noexcept {
+        return rows>0&&batch>0&&(!preserve_tail||batch==128||batch==256);
+    }
+    [[nodiscard]] constexpr bool merge() const noexcept {
+        return preserve_tail&&batch>kCudaFfnBatch&&rows>kCudaFfnBatch;
+    }
+    [[nodiscard]] constexpr int32_t full_rows() const noexcept {
+        return merge()?(rows/kCudaFfnBatch)*kCudaFfnBatch:rows;
+    }
+    [[nodiscard]] constexpr int32_t full_chunks() const noexcept {
+        return valid()?1+(full_rows()-1)/batch:0;
+    }
+    [[nodiscard]] constexpr int32_t count() const noexcept {
+        return valid()?full_chunks()+int32_t(full_rows()<rows):0;
+    }
+    [[nodiscard]] constexpr CudaRelayChunk chunk(int32_t i) const noexcept {
+        if(i<0||i>=count())return {};
+        const int32_t full=full_rows();
+        if(i==full_chunks())return {full,rows-full};
+        const int32_t offset=i*batch;
+        return {offset,std::min(batch,full-offset)};
+    }
+};
+
 inline constexpr int32_t kCudaLmMaxRows = 32;
 inline constexpr int32_t kCudaLmChunkRows = 4096;
 // Whole Tile8 groups; the optional pipelined path owns one device stage
@@ -56,7 +110,7 @@ struct HeteroExecutionShape {
 
     [[nodiscard]] constexpr bool valid() const noexcept {
         return hidden && hidden % 256 == 0 && layers && layers <= 64 &&
-               cuda_batch && cuda_batch <= 64;
+               cuda_batch&&(cuda_batch<=64||cuda_batch==128||cuda_batch==256);
     }
     static constexpr uint64_t sat_mul(uint64_t a, uint64_t b) noexcept {
         return b && a > std::numeric_limits<uint64_t>::max() / b
@@ -65,6 +119,10 @@ struct HeteroExecutionShape {
     static constexpr uint64_t sat_add(uint64_t a, uint64_t b) noexcept {
         return a > std::numeric_limits<uint64_t>::max() - b
             ? std::numeric_limits<uint64_t>::max() : a+b;
+    }
+    [[nodiscard]] constexpr int32_t cuda_chunks(uint32_t rows) const noexcept {
+        return valid()&&rows<=uint32_t(std::numeric_limits<int32_t>::max())?
+            CudaRelayChunkPlan(int32_t(rows),int32_t(cuda_batch),cuda_batch>64).count():0;
     }
     [[nodiscard]] constexpr uint64_t relay_bytes(uint32_t rows, bool fp16_return) const noexcept {
         if (!valid()) return 0;

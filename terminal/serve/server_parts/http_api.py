@@ -692,6 +692,8 @@ def _read_lora_json_body(handler) -> tuple[dict | None, tuple[int, dict] | None]
             if length > _MAX_LORA_BODY_BYTES:
                 raise BadBody(413, f"request body exceeds {_MAX_LORA_BODY_BYTES} bytes")
             raw = handler.rfile.read(length) if length > 0 else b""
+            if len(raw) != length:
+                raise BadBody(400, "the request body ended before Content-Length")
     except BadBody as exc:
         return None, _error_response(exc.status, str(exc))
     except (ValueError, OSError) as exc:
@@ -794,8 +796,8 @@ def format_sse_frame(payload, event: str | None = None) -> bytes:
             prefix = b"event: " + ev_str.encode("utf-8") + b"\ndata: "
             if len(_SSE_EVENT_PREFIX_CACHE) < _SSE_EVENT_PREFIX_CACHE_MAX:
                 _SSE_EVENT_PREFIX_CACHE[ev_str] = prefix
-        return prefix + data_bytes + _SSE_FRAME_END
-    return _SSE_DATA_PREFIX + data_bytes + _SSE_FRAME_END
+        return b"".join((prefix, data_bytes, _SSE_FRAME_END))
+    return b"".join((_SSE_DATA_PREFIX, data_bytes, _SSE_FRAME_END))
 
 
 def find_printable_utf8_boundary(buf: bytes | bytearray | memoryview) -> int:
@@ -875,14 +877,26 @@ class _CoalescingSseWfile:
             return
         # SocketWriter writes everything; file-like proxies may only accept
         # a prefix. Never clear unread bytes, or replay already written bytes.
-        while buf:
-            n = self._raw.write(buf)
-            if not n or n < 0:
-                raise BlockingIOError("SSE writer made no progress")
-            if n >= len(buf):
-                buf.clear()
-            else:
-                del buf[:n]
+        nbuf = len(buf)
+        sent = self._raw.write(buf)
+        if not isinstance(sent, int) or sent <= 0 or sent > nbuf:
+            raise BlockingIOError("SSE writer made no progress")
+        if sent < nbuf:
+            # The common full-write path needs no new view. On partial
+            # writes, advance a view instead of repeatedly resizing buf.
+            with memoryview(buf) as data:
+                try:
+                    while sent < nbuf:
+                        with data[sent:] as remaining:
+                            n = self._raw.write(remaining)
+                        if not isinstance(n, int) or n <= 0 or n > nbuf - sent:
+                            raise BlockingIOError("SSE writer made no progress")
+                        sent += n
+                finally:
+                    data.release()
+                    del buf[:sent]
+        else:
+            buf.clear()
         self._raw.flush()
         self._last_flush = time.monotonic() if now is None else now
 
@@ -970,6 +984,8 @@ def _wrap_lora_routes(handler_cls):
                     if length > 16 * 1024 * 1024:
                         raise BadBody(413, "request body too large")
                     raw = self.rfile.read(length) if length > 0 else b""
+                    if len(raw) != length:
+                        raise BadBody(400, "the request body ended before Content-Length")
                     self.rfile = io.BytesIO(raw)
                 return raw
             except BadBody:

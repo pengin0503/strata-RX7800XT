@@ -521,13 +521,15 @@ bool conversation_covers(const ConversationCheckpoint& c, const std::vector<Toke
                          const std::vector<ConversationImageKey>& images) {
     const size_t n = ids.size();
     if (n == 0 || c.ids.size() < n) return false;
-    if (!detail::probe_points_match(c.ids, ids, n) || !detail::fast_token_prefix_equal(c.ids, ids, n)) return false;
+    if (!detail::probe_points_match(c.ids, ids, n)) return false;
     size_t j = 0;
     for (const auto& image : c.imgs) {
         if (image.start >= (int64_t) n) continue;
         if (j == images.size() || !(images[j++] == image)) return false;
     }
-    return j == images.size();
+    // Image identities are also necessary. Reject a foreign image before
+    // reading the full token prefix (which can be a million tokens).
+    return j == images.size() && detail::fast_token_prefix_equal(c.ids, ids, n);
 }
 
 // Reject length and endpoint mismatches before walking a long shared
@@ -543,19 +545,21 @@ int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<T
                             const std::vector<ConversationImageKey>& images) {
     const size_t n = c.ids.size();
     // The last prompt token always starts the next verify window.
-    if (!conversation_prefix_possible(c, prompt) || !detail::fast_token_prefix_equal(c.ids, prompt, n)) return 0;
+    if (!conversation_prefix_possible(c, prompt)) return 0;
     size_t j = 0;
     for (const auto& image : images) {
         if (image.start >= (int64_t) n) continue;
         if (j == c.imgs.size() || !(c.imgs[j++] == image)) return 0;
     }
     if (j != c.imgs.size()) return 0;
-    return (int64_t) n;
+    return detail::fast_token_prefix_equal(c.ids, prompt, n) ? (int64_t) n : 0;
 }
 
 // Checkpoints can be unsorted, from different branches, or tied. Try the
 // longest plausible one first: a match dominates every shorter candidate.
-// On a false lead retain the original strict, first-on-tie full scan.
+// A false lead can otherwise force O(sum of all prefix lengths) token reads
+// while every shorter, already dominated candidate succeeds. Preserve strict
+// first-on-tie and allocation-free lookup when trying the next longest.
 template<class Token>
 const ConversationCheckpoint* conversation_checkpoint_above(const std::vector<ConversationCheckpoint>& checks,
                                                             const std::vector<Token>& prompt,
@@ -570,6 +574,41 @@ const ConversationCheckpoint* conversation_checkpoint_above(const std::vector<Co
         if (c.ids.size() == prompt.size() - 1) break;
     }
     if (!lead || conversation_prefix(*lead, prompt, images)) return lead;
+    const auto shorter = [](const auto& a, const auto& b) { return a.ids.size() < b.ids.size(); };
+    if (std::is_sorted(checks.begin(), checks.end(), shorter)) {
+        // Real checkpoint chains normally arrive sorted by extent. Visit
+        // equal-length groups from longest to shortest, but each group in
+        // its original order. No allocation, including very long chains.
+        for (size_t end = checks.size(); end > 0;) {
+            const size_t n = checks[end - 1].ids.size();
+            if ((int64_t)n <= floor) break;
+            size_t begin = end - 1;
+            while (begin > 0 && checks[begin - 1].ids.size() == n) --begin;
+            for (size_t i = begin; i < end; ++i)
+                if (&checks[i] != lead && conversation_prefix(checks[i], prompt, images)) return &checks[i];
+            end = begin;
+        }
+        return nullptr;
+    }
+    // Small unsorted sibling chains get the same descending search using a
+    // bounded stack directory (no shared state or allocation). For rare
+    // larger unsorted directories preserve the existing linear fallback.
+    std::array<const ConversationCheckpoint*, 64> plausible;
+    size_t count = 0;
+    bool overflow = false;
+    for (const auto& c : checks) {
+        if (&c == lead || (int64_t)c.ids.size() <= floor || !conversation_prefix_possible(c, prompt)) continue;
+        if (count == plausible.size()) { overflow = true; break; }
+        plausible[count++] = &c;
+    }
+    if (!overflow) {
+        std::sort(plausible.begin(), plausible.begin() + count, [](const auto* a, const auto* b) {
+            return a->ids.size() != b->ids.size() ? a->ids.size() > b->ids.size() : a < b;
+        });
+        for (size_t i = 0; i < count; ++i)
+            if (conversation_prefix(*plausible[i], prompt, images)) return plausible[i];
+        return nullptr;
+    }
     const ConversationCheckpoint* best = nullptr;
     for (const auto& c : checks) {
         if (&c == lead || (int64_t) c.ids.size() <= floor) continue;

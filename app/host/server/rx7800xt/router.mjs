@@ -42,7 +42,7 @@
  *   - GET  /api/rx7800xt/linux-preflight               -> linux-rocm-preflight.mjs
  *   - GET  /api/rx7800xt/linux-models                  -> linux-model-discovery.mjs
  */
-import { desktopModels } from "../desktop-model-picker.mjs";
+import { desktopModelsAsync } from "../desktop-model-picker.mjs";
 import {
   VRAM_CAP_MIB,
   RAM_HARD_CAP_GIB,
@@ -1312,7 +1312,7 @@ export function createRx7800xtRouter({
         dirs,
         models: modelEntries,
         items: discovered,
-        ...(url?.searchParams?.get("picker") === "1" ? { pickerModels: desktopModels(discovered) } : {}),
+        ...(url?.searchParams?.get("picker") === "1" ? { pickerModels: await desktopModelsAsync(discovered) } : {}),
         suggestedPaths,
         paths: uiPaths,
       });

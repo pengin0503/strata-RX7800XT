@@ -320,6 +320,18 @@ test('wire IDs and model file-type labels are separate for new quantizations',t=
  assert.deepEqual(readGGUF(removed).unknownTypes,[31]);
 });
 
+test('opaque native artifacts bind the descriptor identity without reading payload',t=>{
+ const root=fixture(t),file=join(root,'custom.strata');
+ const bytes=Buffer.concat([Buffer.from([0x53,0x54,0x52,0x41,0x54,0x41,0,1]),Buffer.alloc(56)]);
+ writeFileSync(file,bytes);
+ const {variant}=inspectLocalModel(file);
+ assert.equal(typeof variant.local.files[0].identity,'string');
+ const models=createLocalModels(root);models.add({variant});assert.equal(models.ready(variant),true);
+ const replacement=join(root,'next');writeFileSync(replacement,bytes);
+ const old=statSync(file);utimesSync(replacement,old.atime,old.mtime);renameSync(replacement,file);
+ assert.equal(models.ready(variant),false);
+});
+
 test('.mix files are listed in browseLocalModels and accepted by inspectLocalModel',t=>{
  const root=fixture(t),mixFile=join(root,'Qwen4-35B-A3B-mix-s.mix');
  const payload=Buffer.alloc(256,0x4d);

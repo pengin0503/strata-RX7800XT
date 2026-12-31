@@ -36,6 +36,20 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(reasoning_repeat_coverage(' '.join(str(i) for i in range(4000))), 0)
         self.assertGreater(reasoning_repeat_coverage(self.loop), .9)
 
+    def test_streamed_retained_history_matches_full_reply_after_many_checks(self):
+        from serve.server_parts.base import reasoning_repeat_probe
+        text = " ".join(f"{i}Σα🙂" for i in range(70000))
+        text += " " + ("review argument one two three four five six seven eight nine ten eleven. " * 90)
+        full, retained = "", ""
+        for i in range(0, len(text), 19007):
+            delta = text[i:i + 19007]
+            full += delta
+            retained += delta
+            actual, keep = reasoning_repeat_probe(retained)
+            self.assertEqual(actual, reasoning_repeat_coverage(full))
+            retained = retained[keep:]
+        self.assertLess(len(retained), len(full) * 0.7)
+
     def test_history_limit_is_not_a_full_reply_scan(self):
         from unittest.mock import patch
         from serve.server_parts import base

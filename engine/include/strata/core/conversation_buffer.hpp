@@ -80,8 +80,10 @@ public:
                 segments_.empty() ? 0 : segments_.back().capacity(), size_ != 0, size_))) return SIZE_MAX;
         size_t count = segments_.size();
         if (!add(count, full + (tail != 0))) return SIZE_MAX;
-        if (count > segments_.capacity() &&
-            (count > SIZE_MAX / sizeof(Segment) || !add(total, count * sizeof(Segment)))) return SIZE_MAX;
+        if (count > segments_.capacity()) {
+            const size_t cap = directory_capacity_for(count);
+            if (cap > SIZE_MAX / sizeof(Segment) || !add(total, cap * sizeof(Segment))) return SIZE_MAX;
+        }
         return total;
     }
     void resize(size_t n, uint8_t value = 0) { resize_impl(n, &value); }
@@ -92,7 +94,8 @@ public:
             const size_t spare = segments_.empty() ? 0 : segments_.back().capacity() - segments_.back().size();
             const size_t extend = std::min(n - size_, spare);
             const size_t extra = n - size_ - extend;
-            segments_.reserve(segments_.size() + extra / segment_bytes + (extra % segment_bytes != 0));
+            const size_t need = segments_.size() + extra / segment_bytes + (extra % segment_bytes != 0);
+            if (need > segments_.capacity()) segments_.reserve(directory_capacity_for(need));
             if (extend) {
                 if (value) segments_.back().resize(segments_.back().size() + extend, *value);
                 else segments_.back().resize(segments_.back().size() + extend);
@@ -102,6 +105,7 @@ public:
                 const size_t count = std::min(segment_bytes, n - size_);
                 const size_t previous = segments_.empty() ? 0 : segments_.back().capacity();
                 Segment segment;
+                segment.begin = size_; // immutable until this segment is removed
                 segment.reserve(segment_capacity(count, previous, growing, held));
                 if (value) segment.resize(count, *value);
                 else segment.resize(count);
@@ -173,7 +177,20 @@ private:
         template<class U> void construct(U* p) { ::new ((void*) p) U; }
         template<class U, class... A> void construct(U* p, A&&... a) { ::new ((void*) p) U(std::forward<A>(a)...); }
     };
-    using Segment = std::vector<uint8_t, DefaultInit<uint8_t>>;
+    struct Segment : std::vector<uint8_t, DefaultInit<uint8_t>> {
+        size_t begin = 0; // logical offset; part of existing accounted directory
+    };
+    size_t directory_capacity_for(size_t need) const noexcept {
+        const size_t cur = segments_.capacity();
+        if (need <= cur || segments_.empty()) return need;
+        // Fresh capture still reserves exactly. A long incremental chain
+        // grows geometrically, avoiding a directory reallocation per new
+        // payload segment. allocation_peak accounts for the same reserve.
+        const size_t extra = cur / 2 + 1;
+        const size_t limit = segments_.max_size();
+        const size_t grown = extra > limit - cur ? limit : cur + extra;
+        return std::max(need, grown);
+    }
     // A fresh capture allocates exactly its payload. Later appends reserve
     // geometrically growing segments, bounded by 16 MiB. Small chat turns then
     // extend the final allocation instead of adding one transfer per turn.
@@ -193,16 +210,22 @@ private:
     }
     template<class Self, class Fn> static bool visit_impl(Self& self, size_t offset, size_t count, Fn fn) {
         if (offset > self.size_ || count > self.size_ - offset) return false;
-        size_t begin = 0;
-        for (auto& segment : self.segments_) {
-            if (!count) break;
-            const size_t end = begin + segment.size();
-            if (offset < end) {
-                const size_t n = std::min(count, end - offset);
-                if (!fn(segment.data() + (offset - begin), n, offset)) return false;
-                offset += n; count -= n;
-            }
-            begin = end;
+        if (!count) return true;
+        // Full sequential visits retain the simple first-segment path;
+        // random/partial ranges (exact exchange, readback and compression)
+        // seek in O(log segments) instead of rescanning leading segments.
+        auto it = self.segments_.begin();
+        if (offset != 0) {
+            it = std::upper_bound(it, self.segments_.end(), offset,
+                                  [](size_t pos, const Segment& s) { return pos < s.begin; });
+            if (it == self.segments_.begin()) return false;
+            --it;
+        }
+        for (; count && it != self.segments_.end(); ++it) {
+            auto& segment = *it;
+            const size_t n = std::min(count, segment.size() - (offset - segment.begin));
+            if (!fn(segment.data() + (offset - segment.begin), n, offset)) return false;
+            offset += n; count -= n;
         }
         return count == 0;
     }

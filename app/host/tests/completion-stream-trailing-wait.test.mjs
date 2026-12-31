@@ -221,3 +221,22 @@ test('a synchronous reader abort with rejection is observed without an orphaned 
  const reader={read(){controller.abort();return Promise.reject(new Error('reader error after abort'));},cancel(){cancel++;return Promise.resolve();}};
  await assert.rejects(readCompletionStream({reader,signal:controller.signal}));await tick();assert.equal(cancel,1);
 });
+
+
+test('parser-owned failure cancels a still-open engine stream',async()=>{
+ const src=controlledReader(['data: {"error":{"message":"failed"}}\n\n']);
+ await assert.rejects(readCompletionStream({reader:src.reader}),/failed/);
+ assert.equal(src.cancelCalls,1);
+ const other=controlledReader([delta('hello')]);
+ await assert.rejects(readCompletionStream({reader:other.reader,onEvent(){throw new Error('observer failure');}}),/observer failure/);
+ assert.equal(other.cancelCalls,1);
+});
+
+test('large highly fragmented SSE lines preserve exact data and CRLF boundaries',async()=>{
+ const content='日本語/😀'.repeat(6000);
+ const bytes=Buffer.from(delta(content,'stop').replaceAll('\n','\r\n')+'data: [DONE]\r\n\r\n');
+ let cursor=0,seen=[];
+ const reader={read(){if(cursor>=bytes.length)return {done:true};const start=cursor;cursor+=7;return {done:false,value:bytes.subarray(start,cursor)};}};
+ const result=await readCompletionStream({reader,onEvent:e=>seen.push(e)});
+ assert.equal(result.doneSignal,true);assert.equal(seen.length,1);assert.equal(seen[0].choices[0].delta.content,content);
+});

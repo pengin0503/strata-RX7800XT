@@ -226,3 +226,109 @@ A new standalone fixture target therefore triggers one configure before
 a multi-target GNU Make invocation, instead of hitting a stale Makefile's
 "no rule to make target" on the first run; stable subsequent builds still
 skip explicit configure and retain CMake's own dependency checks.
+
+
+The incremental guard also queries the CMake File API once to record actual
+configure inputs: nested CMakeLists, external/toolchain includes, generated
+CMake inputs and CMAKE_CONFIGURE_DEPENDS. It does not scan the entire source
+tree. A changed or absent input (including replacement with preserved mtime)
+or a previously unknown target triggers configure before Make parses its
+target list. A change during the build rejects the result. Compiler-launcher
+executables are part of the toolchain revision check. Warm unchanged builds
+still run CMake's native dependency/CONFIGURE_DEPENDS glob checks, but skip
+the explicit configure call.
+
+Native KFD also selects validated IQ4_NL and Q4_1 fixed projection fixtures
+(`--iq4-nl` / `--q4-1` on the shared standalone benchmark). The generated
+runtime capability registry must agree with the fixture's exact wire, required
+HSACO files and base symbols; a recognized but absent/mismatched native
+registration is reported rather than tested as admitted. Each new format
+builds and reads its own one HSACO, which also contains its optional M1
+direct symbol. No old Q4/Q8 module is needed for these new modes.
+
+Each format retains all 145,840 M16/M32/CPU comparisons plus full raw/repacked
+byte comparison. IQ4_NL uses the canonical nonlinear nibble table; Q4_1
+retains independent scale/min sanitation and one FP16 rounding of the affine
+weight. The dyadic integer CPU reference is checked against an independently
+decoded sequential float reference on all four formats. Reused output
+buffers are poisoned before every comparison launch to prevent an omitted
+write from matching a stale earlier row. These are model-free numerical
+admission checks, not a performance comparison to an unsupported OFF route.
+
+
+The native SM86 fixture now supports all sixteen ordered gate/up pairs and
+all four down formats among Q4_0, Q8_0, IQ4_NL and Q4_1. The generated native
+capability registry must admit every wire with its exact enable flag before
+the model-derived fixture is scheduled. The default intake keeps every case
+of the selected legacy/new preset suites and additionally schedules any
+actual compatible triplet those presets did not cover. Use
+`--native-cuda-exact` for a shorter, explicitly actual-triplet-only screen;
+`--native-cuda-share-x` additionally checks the synthetic shared-X bitwise
+OFF/ON result, not speed.
+
+Identical synthetic triplets are deduplicated across related models and
+scheduled in groups of at most eight in one process/device session. A
+successful complete batch must provide every numerical lane, actual UUID,
+per-triplet completion and matching final count. Same-boot prior proof now
+reuses only matching individual triplets from complete batches, allowing
+overlapping model updates to execute only the missing triplets in a new
+process. All legacy preset CLI suites are still available; no old numerical
+threshold or test lane was removed. No prior GPU timing is reused.
+
+
+### One native fixture command for both boards
+
+For a standalone build configured with both `STRATA_BUILD_OFFLINE_HSACO=ON`
+and `STRATA_KFD_ENABLE_CUDA_SM86=ON`, use:
+
+```sh
+python3 tools/model_kernel_plan.py /path/new-model.gguf --backend native-both \
+  --execute --build-dir build-dual --build-selected --nvidia-uuid GPU-...
+```
+
+Model metadata is read once and only the union of the selected native KFD
+projection and SM86 FFN fixture targets is incrementally built in one
+invocation. Both backend runners use the same explicit CMake options as
+their standalone commands. All required local artifacts and selected
+physical boards are checked before any fixture process starts; the two
+backend suites run serially and share a global no-swap/board-stability
+boundary. Unselected backends are not probed. Prior synthetic receipts do
+not contribute current board time. A successful aggregate does not claim
+that the actual model, mixed-GPU inference or placement is qualified.
+
+### Header ledger before downloading a model
+
+A complete one-model operator ledger from the read-only header inspector
+can drive the same synthetic fixture plan, including an actual HF directory
+inspection with no tensor payload download:
+
+```sh
+python3 terminal/tools/quant_formats.py --hf org/repo revision directory \\
+  --model-set path/model.gguf --operator-ledger --json operator-ledger.json
+python3 tools/model_kernel_plan.py --operator-ledger operator-ledger.json --backend native-both --native-cuda-exact
+```
+
+Repeat `--operator-ledger` for up to eight related model reports. Duplicate
+report bytes are grouped once. The bounded schema, one-model grouping,
+complete operator directory, wire/block geometry, declared storage bytes,
+unique exact role/layer roster and shape compatibility must agree; broad
+roles without an exact operator name are not promoted to a weight triplet.
+Unknown formats remain uncovered. Local and ledger paths use the same
+primitive grouping rather than reconstructing a model. The ledger remains
+advisory and `payload_verified=false`; synthetic `--execute` may test the
+fixed hardware primitive independently but can never certify the original
+model payload, runtime graph or actual speed.
+
+
+Add `--kfd-fused-gu` (or standalone `--fused-gu`) for the optional
+same-codec native fused Gate/Up F16 SiLU candidate. It retains all previous
+projection checks and repacks a second, distinct synthetic weight matrix.
+The production planner must choose the actual fused symbol and both
+candidate and independent legacy Gate/Up plus SiLU dispatches must complete
+their fences. Every F16 output for all nine supported M rows (112,080 per
+format), plus eight M1 direct row cases when requested, must match the
+legacy result bitwise. Independent CPU checks cover both projections,
+repacked bytes are checked separately, and poisoned outputs reject stale
+or incomplete writes. The additional fused and baseline-SiLU module
+identities and mode are part of the receipt cache key. This is numerical
+primitive parity, not full-model flag adoption or speed.

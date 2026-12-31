@@ -1,0 +1,59 @@
+[
+  {
+    "wire": 2,
+    "name": "Q4_0",
+    "enable_env": "STRATA_KFD_Q4_0_PROJECTION",
+    "cuda_enable_env": "STRATA_CUDA_SM86_Q4_0_FFN",
+    "required_hsaco": [
+      "glimmer_q4_0_projection_gfx1101.gfx1101.hsaco"
+    ],
+    "required_symbols": [
+      "glimmer_repack_q4_0_tile16_kernel",
+      "glimmer_q4_0_tile16_m16_kernel",
+      "glimmer_q4_0_tile16_m32_kernel"
+    ]
+  },
+  {
+    "wire": 3,
+    "name": "Q4_1",
+    "enable_env": "STRATA_KFD_Q4_1_PROJECTION",
+    "cuda_enable_env": "STRATA_CUDA_SM86_Q4_1_FFN",
+    "required_hsaco": [
+      "glimmer_q4_1_projection_gfx1101.gfx1101.hsaco"
+    ],
+    "required_symbols": [
+      "glimmer_repack_q4_1_tile16_kernel",
+      "glimmer_q4_1_tile16_m16_kernel",
+      "glimmer_q4_1_tile16_m32_kernel"
+    ]
+  },
+  {
+    "wire": 8,
+    "name": "Q8_0",
+    "enable_env": "STRATA_KFD_Q8_PROJECTION",
+    "cuda_enable_env": "STRATA_CUDA_SM86_Q8_FFN",
+    "required_hsaco": [
+      "glimmer_dflash2_gfx1101.gfx1101.hsaco",
+      "glimmer_q8_projection_gfx1101.gfx1101.hsaco"
+    ],
+    "required_symbols": [
+      "29repack_q8_0_tile16_soa_kernel",
+      "df2_gemm_wmma_q8_0_tile16_kernel",
+      "glimmer_q8_tile16_m32_kernel"
+    ]
+  },
+  {
+    "wire": 20,
+    "name": "IQ4_NL",
+    "enable_env": "STRATA_KFD_IQ4_NL_PROJECTION",
+    "cuda_enable_env": "STRATA_CUDA_SM86_IQ4_NL_FFN",
+    "required_hsaco": [
+      "glimmer_iq4_nl_projection_gfx1101.gfx1101.hsaco"
+    ],
+    "required_symbols": [
+      "glimmer_repack_iq4_nl_tile16_kernel",
+      "glimmer_iq4_nl_tile16_m16_kernel",
+      "glimmer_iq4_nl_tile16_m32_kernel"
+    ]
+  }
+]

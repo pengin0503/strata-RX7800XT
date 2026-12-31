@@ -446,24 +446,34 @@ __global__ void repack_q8_0_tile8_kernel(const uint8_t* __restrict__ src,
 
 // Q4_0 physical block32: preserve the paired low/high nibbles in
 // each lane word. The two MMA halves share one coalesced 32-bit read.
-__global__ void repack_q4_0_tile8_kernel(const uint8_t* __restrict__ src,
+template<class Layout,bool Affine>
+__device__ __forceinline__ void repack_nibble_tile8(const uint8_t* __restrict__ src,
                                          uint8_t* __restrict__ dst,int N,int nb) {
     const int grp=blockIdx.x,kb=blockIdx.y,lane=threadIdx.x,g=lane>>2,k4=lane&3;
     const int row=grp*8+g;
     if(row>=N||kb>=nb)return;
-    auto* tile=dst+(static_cast<size_t>(grp)*nb+kb)*Q4Tile8::tile_bytes;
+    auto* tile=dst+(static_cast<size_t>(grp)*nb+kb)*Layout::tile_bytes;
 #pragma unroll
     for(int sub=0;sub<8;++sub) {
-        const auto* raw=src+Q4Tile8::raw_offset(row,nb,kb,sub);
+        const auto* raw=src+Layout::raw_offset(row,nb,kb,sub);
         if(k4==0) {
             uint16_t d;memcpy(&d,raw,2);
-            *reinterpret_cast<uint16_t*>(tile+Q4Tile8::scale_offset(sub,g))=d;
+            *reinterpret_cast<uint16_t*>(tile+Layout::scale_offset(sub,g))=d;
+            if constexpr(Affine){uint16_t m;memcpy(&m,raw+2,2);
+                *reinterpret_cast<uint16_t*>(tile+Layout::min_offset(sub,g))=m;}
         }
         uint32_t q=0;
 #pragma unroll
-        for(int i=0;i<4;++i)q|=static_cast<uint32_t>(raw[2+Q4Tile8::code_index(k4,i)])<<(8*i);
-        *reinterpret_cast<uint32_t*>(tile+Q4Tile8::word_offset(sub,lane))=q;
+        for(int i=0;i<4;++i)q|=static_cast<uint32_t>(raw[(Affine?4:2)+Layout::code_index(k4,i)])<<(8*i);
+        *reinterpret_cast<uint32_t*>(tile+Layout::word_offset(sub,lane))=q;
     }
+}
+
+__global__ void repack_q4_0_tile8_kernel(const uint8_t* __restrict__ src,uint8_t* __restrict__ dst,int N,int nb) {
+    repack_nibble_tile8<Q4Tile8,false>(src,dst,N,nb);
+}
+__global__ void repack_q4_1_tile8_kernel(const uint8_t* src,uint8_t* dst,int N,int nb) {
+    repack_nibble_tile8<Q41Tile8,true>(src,dst,N,nb);
 }
 
 // ============================================================================
@@ -1204,19 +1214,42 @@ ffn_gu_silu_m1_q4k_kernel(
 // Match the existing gfx1101 Tile16 Q8_0 WMMA value contract: ignore
 // nonfinite scale bits, expand signed bytes in F32 then round weights to F16.
 // Finite scales may still overflow half exactly as on the AMD path.
-template<uint32_t QT> using Block32Tile=std::conditional_t<QT==kGgmlQ8_0,Q8Tile8,Q4Tile8>;
+template<uint32_t QT> using Block32Tile=std::conditional_t<QT==kGgmlQ8_0,Q8Tile8,
+                                      std::conditional_t<QT==kGgmlQ4_1,Q41Tile8,Q4Tile8>>;
+template<uint32_t QT> using Block32Scale=std::conditional_t<QT==kGgmlQ4_1,float2,float>;
 template<uint32_t QT>
-__device__ __forceinline__ float block32_scale(const uint8_t* tile,int sub,int g) {
+__device__ __forceinline__ Block32Scale<QT> block32_scale(const uint8_t* tile,int sub,int g) {
     using Layout=Block32Tile<QT>;
     const auto bits=*reinterpret_cast<const uint16_t*>(tile+Layout::scale_offset(sub,g));
-    return Layout::finite_scale(bits)?__half2float(__ushort_as_half(bits)):0.0f;
+    const float d=Layout::finite_scale(bits)?__half2float(__ushort_as_half(bits)):0.0f;
+    if constexpr(QT==kGgmlQ4_1) {
+        const auto mb=*reinterpret_cast<const uint16_t*>(tile+Layout::min_offset(sub,g));
+        return make_float2(d,Layout::finite_scale(mb)?__half2float(__ushort_as_half(mb)):0.0f);
+    } else return d;
+}
+// Expand four signed IQ4_NL values for one half16. Canonical table
+// words are immediate values, so no divergent global/constant LUT loads.
+// The PRMT method matches the existing dense_i8_tc nonlinear codebook.
+__device__ __forceinline__ uint32_t iq4nl_block32_codes(uint32_t q,int half) {
+    constexpr uint32_t w0=kIq4NlPackedW0,w1=kIq4NlPackedW1,w2=kIq4NlPackedW2,w3=kIq4NlPackedW3;
+    // Explicitly clear the selector sign-replication bit: the same
+    // program is valid for both the intrinsic and PRMT generic semantics.
+    const uint32_t low=Iq4NlSelectors::low(q),sel=Iq4NlSelectors::high(q);
+    const uint32_t lo0=__byte_perm(w0,w1,low),hi0=__byte_perm(w2,w3,low);
+    const uint32_t t0=__byte_perm(lo0,hi0,sel);
+    const uint32_t lo1=__byte_perm(w0,w1,low>>16),hi1=__byte_perm(w2,w3,low>>16);
+    const uint32_t t1=__byte_perm(lo1,hi1,sel>>16);
+    return half?__byte_perm(t0,t1,0x7531):__byte_perm(t0,t1,0x6420);
 }
 template<uint32_t QT>
 __device__ __forceinline__ uint32_t block32_word(const uint8_t* tile,int sub,int half,int lane) {
     if constexpr(QT==kGgmlQ8_0)
         return *reinterpret_cast<const uint32_t*>(tile+Q8Tile8::word_offset(sub,half,lane));
-    else
-        return *reinterpret_cast<const uint32_t*>(tile+Q4Tile8::word_offset(sub,lane));
+    else {
+        const auto q=*reinterpret_cast<const uint32_t*>(tile+Block32Tile<QT>::word_offset(sub,lane));
+        if constexpr(QT==kGgmlIq4Nl)return iq4nl_block32_codes(q,half);
+        else return q;
+    }
 }
 __device__ __forceinline__ uint32_t q8_half2_pair(float d,uint32_t q,int i) {
     const float a=d*static_cast<float>(static_cast<int8_t>(q>>(8*i)));
@@ -1224,15 +1257,20 @@ __device__ __forceinline__ uint32_t q8_half2_pair(float d,uint32_t q,int i) {
     return pack_half2_u32(a,b);
 }
 template<uint32_t QT>
-__device__ __forceinline__ uint32_t block32_half2_pair(float d,uint32_t q,int half,int i) {
-    if constexpr(QT==kGgmlQ8_0)return q8_half2_pair(d,q,i);
-    else return pack_half2_u32(d*static_cast<float>(Q4Tile8::signed_code(q,half,i)),
-                               d*static_cast<float>(Q4Tile8::signed_code(q,half,i+1)));
+__device__ __forceinline__ uint32_t block32_half2_pair(Block32Scale<QT> d,uint32_t q,int half,int i) {
+    if constexpr(QT==kGgmlQ8_0||QT==kGgmlIq4Nl)return q8_half2_pair(d,q,i);
+    else if constexpr(QT==kGgmlQ4_1) {
+        // A finite binary16 scale times a 4-bit integer is exactly
+        // representable in F32; adding m with fma preserves the affine RN.
+        return pack_half2_u32(fmaf(d.x,float(Q4Tile8::raw_nibble(q,half,i)),d.y),
+                              fmaf(d.x,float(Q4Tile8::raw_nibble(q,half,i+1)),d.y));
+    } else return pack_half2_u32(d*static_cast<float>(Q4Tile8::signed_code(q,half,i)),
+                                 d*static_cast<float>(Q4Tile8::signed_code(q,half,i+1)));
 }
 template<uint32_t QT>
 __device__ __forceinline__ float dot_m1_block32(const uint8_t* w,const uint16_t* x,int K,
                                                 int grp,int lane,int g,int k4) {
-    static_assert(QT==kGgmlQ8_0||QT==kGgmlQ4_0);
+    static_assert(ampere_block32_type(QT));
     using Layout=Block32Tile<QT>;
     const int nb=K/256;
     const auto* base=w+static_cast<size_t>(grp)*nb*Layout::tile_bytes;
@@ -1241,7 +1279,7 @@ __device__ __forceinline__ float dot_m1_block32(const uint8_t* w,const uint16_t*
         const auto* tile=base+static_cast<size_t>(kb)*Layout::tile_bytes;
 #pragma unroll
         for(int sub=0;sub<8;++sub) {
-            const float d=block32_scale<QT>(tile,sub,g);
+            const auto d=block32_scale<QT>(tile,sub,g);
 #pragma unroll
             for(int h=0;h<2;++h) {
                 const auto q=block32_word<QT>(tile,sub,h,lane);
@@ -1279,9 +1317,18 @@ __global__ void ffn_down_m1_q4_0_kernel(const uint8_t* w,const uint16_t* x,float
 }
 
 template<uint32_t QT>
+__global__ void ffn_down_m1_block32_kernel(const uint8_t* w,const uint16_t* x,float* y,int N,int K) {
+    const int tid=threadIdx.x,warp=tid>>5,lane=tid&31,g=lane>>2,k4=lane&3;
+    const int grp=blockIdx.x*4+warp,row=grp*8+g;
+    if(row>=N)return;
+    const float val=dot_m1_block32<QT>(w,x,K,grp,lane,g,k4);
+    if(k4==0)y[row]=val;
+}
+
+template<uint32_t QT>
 __device__ __forceinline__ float fp16_gate_dot_m1(const uint8_t* W,const uint16_t* Xf16,int K,int grp8,int lane,int g,int k4) {
     if constexpr(QT==kGgmlQ6K)return dot_m1_q6k(W,Xf16,K,grp8,lane,g,k4);
-    else if constexpr(QT==kGgmlQ8_0||QT==kGgmlQ4_0)return dot_m1_block32<QT>(W,Xf16,K,grp8,lane,g,k4);
+    else if constexpr(ampere_block32_type(QT))return dot_m1_block32<QT>(W,Xf16,K,grp8,lane,g,k4);
     else return dot_m1_q45k<QT==kGgmlQ5K>(W,Xf16,K,grp8,lane,g,k4);
 }
 
@@ -1299,7 +1346,8 @@ __device__ __forceinline__ float2 dot_m1_block32_pair(const uint8_t* wg,const ui
         const auto* ut=ub+static_cast<size_t>(kb)*Block32Tile<Up>::tile_bytes;
 #pragma unroll
         for(int sub=0;sub<8;++sub) {
-            const float dg=block32_scale<Gate>(gt,sub,g),du=block32_scale<Up>(ut,sub,g);
+            const auto dg=block32_scale<Gate>(gt,sub,g);
+            const auto du=block32_scale<Up>(ut,sub,g);
 #pragma unroll
             for(int h=0;h<2;++h) {
                 const auto qg=block32_word<Gate>(gt,sub,h,lane),qu=block32_word<Up>(ut,sub,h,lane);
@@ -1833,7 +1881,7 @@ __device__ __forceinline__ void accumulate_block32_tile(const uint8_t* tile,cons
                                                   float (&acc)[MT][4],int lane,int g,int k4) {
 #pragma unroll
     for(int sub=0;sub<8;++sub) {
-        const float d=block32_scale<QT>(tile,sub,g);
+        const auto d=block32_scale<QT>(tile,sub,g);
 #pragma unroll
         for(int half=0;half<2;++half) {
             const auto q=block32_word<QT>(tile,sub,half,lane);
@@ -2594,7 +2642,7 @@ ffn_gu_silu_mma_q45k_xor_kernel(
 template<uint32_t QT,int MT>
 __device__ __forceinline__ void accumulate_fp16_gate_tile(const uint8_t* tile,const uint16_t (&x)[MT][16][256],float (&acc)[MT][4],int lane,int g,int k4) {
     if constexpr(QT==kGgmlQ6K)accumulate_q6_tile<MT>(tile,x,acc,lane,g,k4);
-    else if constexpr(QT==kGgmlQ8_0||QT==kGgmlQ4_0)accumulate_block32_tile<MT,QT>(tile,x,acc,lane,g,k4);
+    else if constexpr(ampere_block32_type(QT))accumulate_block32_tile<MT,QT>(tile,x,acc,lane,g,k4);
     else accumulate_q45_tile<QT==kGgmlQ5K,MT>(tile,x,acc,lane,g,k4);
 }
 
@@ -2603,6 +2651,8 @@ __device__ __forceinline__ void accumulate_fp16_gate_tile(const uint8_t* tile,co
 constexpr size_t kFp16TileQ4=8*raw_block_bytes(kGgmlQ4K);
 constexpr size_t kFp16TileQ5=8*raw_block_bytes(kGgmlQ5K);
 constexpr size_t kFp16TileQ6=8*raw_block_bytes(kGgmlQ6K);
+template<uint32_t QT> constexpr size_t kFp16Tile=ampere_block32_type(QT)?Block32Tile<QT>::tile_bytes:
+    QT==kGgmlQ6K?kFp16TileQ6:QT==kGgmlQ5K?kFp16TileQ5:kFp16TileQ4;
 static_assert(kFp16TileQ4==1152 && kFp16TileQ5==1408 && kFp16TileQ6==1680);
 // Q6-involving Gate/Up uses one activation staging tile but retains each
 // format's original MMA accumulation order and unchanged SiLU epilogue.
@@ -2614,7 +2664,8 @@ __device__ __forceinline__ void accumulate_block32_pair(const uint8_t* gt,const 
     const uint16_t (&xs)[MT][16][256],float (&ag)[MT][4],float (&au)[MT][4],int lane,int g,int k4) {
 #pragma unroll
     for(int sub=0;sub<8;++sub) {
-        const float dg=block32_scale<Gate>(gt,sub,g),du=block32_scale<Up>(ut,sub,g);
+        const auto dg=block32_scale<Gate>(gt,sub,g);
+            const auto du=block32_scale<Up>(ut,sub,g);
 #pragma unroll
         for(int h=0;h<2;++h) {
             const auto qg=block32_word<Gate>(gt,sub,h,lane),qu=block32_word<Up>(ut,sub,h,lane);
@@ -2648,8 +2699,8 @@ __global__ void __launch_bounds__(128,MT>=4?2:3) ffn_gu_silu_mma_q6mixed_xor_ker
     const int m_tile_base=blockIdx.y*16*MT,grp8=blockIdx.x*4+warp;
     const bool valid=grp8*8<N;
     const int nb=K>>8;
-    constexpr size_t tile_g=Gate==kGgmlQ4_0?Q4Tile8::tile_bytes:Gate==kGgmlQ8_0?Q8Tile8::tile_bytes:Gate==kGgmlQ6K?kFp16TileQ6:Gate==kGgmlQ5K?kFp16TileQ5:kFp16TileQ4;
-    constexpr size_t tile_u=Up==kGgmlQ4_0?Q4Tile8::tile_bytes:Up==kGgmlQ8_0?Q8Tile8::tile_bytes:Up==kGgmlQ6K?kFp16TileQ6:Up==kGgmlQ5K?kFp16TileQ5:kFp16TileQ4;
+    constexpr size_t tile_g=kFp16Tile<Gate>;
+    constexpr size_t tile_u=kFp16Tile<Up>;
     const uint8_t* wg=valid?Wg+static_cast<size_t>(grp8)*nb*tile_g:nullptr;
     const uint8_t* wu=valid?Wu+static_cast<size_t>(grp8)*nb*tile_u:nullptr;
     float ag[MT][4]{},au[MT][4]{};
@@ -2715,8 +2766,8 @@ __global__ void __launch_bounds__(256,2) ffn_gu_silu_mma_q6mixed_pair_warp_kerne
     const int m_tile_base=blockIdx.y*16*MT,grp8=blockIdx.x*4+(warp&3);
     const bool valid=grp8*8<N;
     const int nb=K>>8;
-    constexpr size_t tile_g=Gate==kGgmlQ4_0?Q4Tile8::tile_bytes:Gate==kGgmlQ8_0?Q8Tile8::tile_bytes:Gate==kGgmlQ6K?kFp16TileQ6:Gate==kGgmlQ5K?kFp16TileQ5:kFp16TileQ4;
-    constexpr size_t tile_u=Up==kGgmlQ4_0?Q4Tile8::tile_bytes:Up==kGgmlQ8_0?Q8Tile8::tile_bytes:Up==kGgmlQ6K?kFp16TileQ6:Up==kGgmlQ5K?kFp16TileQ5:kFp16TileQ4;
+    constexpr size_t tile_g=kFp16Tile<Gate>;
+    constexpr size_t tile_u=kFp16Tile<Up>;
     const uint8_t* w=valid?(proj?Wu+static_cast<size_t>(grp8)*nb*tile_u:Wg+static_cast<size_t>(grp8)*nb*tile_g):nullptr;
     float acc[MT][4]{};
     for(int kb=0;kb<nb;++kb) {
@@ -2834,6 +2885,7 @@ struct CudaFfnEngine::Impl {
     int32_t  H{0};
     int32_t  I_nv{0};
     int32_t  max_batch{64};
+    bool     preserve_legacy_tail{false};
     bool     use_fp16_d2h{false};
     bool     initialized{false};
     bool     fuse_mixed_m1{false};
@@ -2848,6 +2900,7 @@ struct CudaFfnEngine::Impl {
     bool     tail48{false};
     bool     q8_ffn{false};
     bool     q4_0_ffn{false};
+    bool     iq4_nl_ffn{false},q4_1_ffn{false};
     bool     block32_m1_share{false},block32_mma_share{false};
 
     uint64_t vram_used{0};
@@ -2905,6 +2958,25 @@ struct CudaFfnEngine::Impl {
         return I8RelayChunk{rows, H}.scales(d_x_i8[slot]);
     }
 
+    void launch_block32_m1(uint32_t qt,const uint8_t* w,const uint16_t* x,float* y,
+                           int N,int K,cudaStream_t st) {
+        const uint32_t gx=static_cast<uint32_t>(N/32);
+        (void)visit_block32(qt,[&](auto q) {
+            constexpr uint32_t QT=decltype(q)::value;
+            if constexpr(QT==kGgmlQ8_0)ffn_down_m1_q8_0_kernel<<<gx,128,0,st>>>(w,x,y,N,K);
+            else if constexpr(QT==kGgmlQ4_0)ffn_down_m1_q4_0_kernel<<<gx,128,0,st>>>(w,x,y,N,K);
+            else ffn_down_m1_block32_kernel<QT><<<gx,128,0,st>>>(w,x,y,N,K);
+        });
+    }
+    template<int MT,bool AsyncStage=false>
+    void launch_block32_mma(uint32_t qt,const uint8_t* w,const uint16_t* x,float* y,uint16_t* y16,
+                            int M,int N,int K,dim3 grid,cudaStream_t st) {
+        (void)visit_block32(qt,[&](auto q) {
+            constexpr uint32_t QT=decltype(q)::value;
+            ffn_down_mma_block32_xor_kernel<MT,AsyncStage,QT><<<grid,128,0,st>>>(w,x,y,y16,M,N,K);
+        });
+    }
+
     template <int MT>
     void launch_down_mt(const LayerDev& lv, int32_t M,
                         int slot, cudaStream_t st, AmpereExecutionReceipt& receipt, bool out_f16 = false) {
@@ -2948,15 +3020,11 @@ struct CudaFfnEngine::Impl {
             if constexpr(MT==1) {
                 receipt.note_cp(true,cp_async_mt1);
                 if(cp_async_mt1) {
-                    if(lv.qt_down==kGgmlQ4_0)
-                        ffn_down_mma_block32_xor_kernel<MT,true,kGgmlQ4_0><<<grid,128,0,st>>>(lv.d_down,d_h_f16,dy,dy16,M,H,I_nv);
-                    else ffn_down_mma_block32_xor_kernel<MT,true><<<grid,128,0,st>>>(lv.d_down,d_h_f16,dy,dy16,M,H,I_nv);
+                    launch_block32_mma<MT,true>(lv.qt_down,lv.d_down,d_h_f16,dy,dy16,M,H,I_nv,grid,st);
                     return;
                 }
             }
-            if(lv.qt_down==kGgmlQ4_0)
-                ffn_down_mma_block32_xor_kernel<MT,false,kGgmlQ4_0><<<grid,128,0,st>>>(lv.d_down,d_h_f16,dy,dy16,M,H,I_nv);
-            else ffn_down_mma_block32_xor_kernel<MT><<<grid,128,0,st>>>(lv.d_down,d_h_f16,dy,dy16,M,H,I_nv);
+            launch_block32_mma<MT>(lv.qt_down,lv.d_down,d_h_f16,dy,dy16,M,H,I_nv,grid,st);
         } else {
             const dim3 grid(static_cast<uint32_t>(H / 32), gy);
             if constexpr (MT == 1) {
@@ -2989,10 +3057,8 @@ struct CudaFfnEngine::Impl {
             } else if (lv.qt_down == kGgmlQ5K) {
                 ffn_down_m1_q45k_kernel<true><<<gx, 128, 0, st>>>(
                     lv.d_down, d_h_f16, dy, H, I_nv);
-            } else if(lv.qt_down==kGgmlQ8_0) {
-                ffn_down_m1_q8_0_kernel<<<gx,128,0,st>>>(lv.d_down,d_h_f16,dy,H,I_nv);
-            } else if(lv.qt_down==kGgmlQ4_0) {
-                ffn_down_m1_q4_0_kernel<<<gx,128,0,st>>>(lv.d_down,d_h_f16,dy,H,I_nv);
+            } else if(ampere_block32_type(lv.qt_down)) {
+                launch_block32_m1(lv.qt_down,lv.d_down,d_h_f16,dy,H,I_nv,st);
             } else {
                 ffn_down_m1_q6k_kernel<<<gx, 128, 0, st>>>(
                     lv.d_down, d_h_f16, dy, H, I_nv);
@@ -3076,12 +3142,8 @@ struct CudaFfnEngine::Impl {
                     ffn_down_mma_q45k_xor_kernel<true, MT, true><<<grid, 128, 0, st>>>(w, d_x_f16[slot], y, nullptr, M, I_nv, H);
                     return;
                 }
-                if(qt==kGgmlQ8_0) {
-                    ffn_down_mma_block32_xor_kernel<MT,true><<<grid,128,0,st>>>(w,d_x_f16[slot],y,nullptr,M,I_nv,H);
-                    return;
-                }
-                if(qt==kGgmlQ4_0) {
-                    ffn_down_mma_block32_xor_kernel<MT,true,kGgmlQ4_0><<<grid,128,0,st>>>(w,d_x_f16[slot],y,nullptr,M,I_nv,H);
+                if(ampere_block32_type(qt)) {
+                    launch_block32_mma<MT,true>(qt,w,d_x_f16[slot],y,nullptr,M,I_nv,H,grid,st);
                     return;
                 }
                 if (qt == kGgmlQ6K) {
@@ -3099,8 +3161,7 @@ struct CudaFfnEngine::Impl {
         }
         else if (qt == kGgmlQ4K) ffn_down_mma_q45k_xor_kernel<false, MT><<<grid, 128, 0, st>>>(w, d_x_f16[slot], y, nullptr, M, I_nv, H);
         else if (qt == kGgmlQ5K) ffn_down_mma_q45k_xor_kernel<true, MT><<<grid, 128, 0, st>>>(w, d_x_f16[slot], y, nullptr, M, I_nv, H);
-        else if(qt==kGgmlQ8_0)ffn_down_mma_block32_xor_kernel<MT><<<grid,128,0,st>>>(w,d_x_f16[slot],y,nullptr,M,I_nv,H);
-        else if(qt==kGgmlQ4_0)ffn_down_mma_block32_xor_kernel<MT,false,kGgmlQ4_0><<<grid,128,0,st>>>(w,d_x_f16[slot],y,nullptr,M,I_nv,H);
+        else if(ampere_block32_type(qt))launch_block32_mma<MT>(qt,w,d_x_f16[slot],y,nullptr,M,I_nv,H,grid,st);
         else ffn_down_mma_q6k_xor_kernel<MT><<<grid, 128, 0, st>>>(w, d_x_f16[slot], y, nullptr, M, I_nv, H);
     }
 
@@ -3199,16 +3260,10 @@ struct CudaFfnEngine::Impl {
             using Q4=std::integral_constant<uint32_t,kGgmlQ4K>;
             using Q5=std::integral_constant<uint32_t,kGgmlQ5K>;
             using Q6=std::integral_constant<uint32_t,kGgmlQ6K>;
-            using Q8=std::integral_constant<uint32_t,kGgmlQ8_0>;
-            using Q40=std::integral_constant<uint32_t,kGgmlQ4_0>;
             if(block32_pair) {
-                if(lv.qt_gate==kGgmlQ8_0) {
-                    if(lv.qt_up==kGgmlQ8_0)run(Q8{},Q8{});
-                    else run(Q8{},Q40{});
-                } else {
-                    if(lv.qt_up==kGgmlQ8_0)run(Q40{},Q8{});
-                    else run(Q40{},Q40{});
-                }
+                (void)visit_block32(lv.qt_gate,[&](auto g) {
+                    (void)visit_block32(lv.qt_up,[&](auto u){run(g,u);});
+                });
             } else if(lv.qt_gate==kGgmlQ6K) {
                 if(lv.qt_up==kGgmlQ6K)run(Q6{},Q6{});
                 else if(lv.qt_up==kGgmlQ4K)run(Q6{},Q4{});
@@ -3252,8 +3307,7 @@ struct CudaFfnEngine::Impl {
                 else if (qt == kGgmlIq3S) ffn_down_m1_iq3_kernel<kGgmlIq3S><<<gx, 128, 0, st>>>(w, d_x_i8[slot], device_scales(slot, M), y, I_nv, H);
                 else if (qt == kGgmlQ4K) ffn_down_m1_q45k_kernel<false><<<gx, 128, 0, st>>>(w, d_x_f16[slot], y, I_nv, H);
                 else if (qt == kGgmlQ5K) ffn_down_m1_q45k_kernel<true><<<gx, 128, 0, st>>>(w, d_x_f16[slot], y, I_nv, H);
-                else if(qt==kGgmlQ8_0)ffn_down_m1_q8_0_kernel<<<gx,128,0,st>>>(w,d_x_f16[slot],y,I_nv,H);
-                else if(qt==kGgmlQ4_0)ffn_down_m1_q4_0_kernel<<<gx,128,0,st>>>(w,d_x_f16[slot],y,I_nv,H);
+                else if(ampere_block32_type(qt))launch_block32_m1(qt,w,d_x_f16[slot],y,I_nv,H,st);
                 else ffn_down_m1_q6k_kernel<<<gx, 128, 0, st>>>(w, d_x_f16[slot], y, I_nv, H);
             } else if (M <= 16) {
                 launch_proj_mt<1>(w, qt, y, M, slot, st, receipt,row_major);
@@ -3454,10 +3508,15 @@ DeviceInfo CudaFfnEngine::probe_best() {
     return best;
 }
 
-bool CudaFfnEngine::init(int device_index, uint32_t num_layers, int32_t H, int32_t I_nv,
-                         int32_t max_batch, bool use_fp16_d2h, std::string* err) {
+bool CudaFfnEngine::init(int device_index,uint32_t num_layers,int32_t H,int32_t I_nv,
+                         int32_t max_batch,bool use_fp16_d2h,std::string* err) {
+    return init(device_index,num_layers,H,I_nv,max_batch,use_fp16_d2h,err,false);
+}
+bool CudaFfnEngine::init(int device_index,uint32_t num_layers,int32_t H,int32_t I_nv,
+                         int32_t max_batch,bool use_fp16_d2h,std::string* err,bool preserve_legacy_tail) {
     destroy();
-    if (num_layers == 0 || H <= 0 || I_nv <= 0 || (H & 255) != 0 || (I_nv & 255) != 0 || max_batch < 1) {
+    if (num_layers == 0 || H <= 0 || I_nv <= 0 || (H & 255) != 0 || (I_nv & 255) != 0 || max_batch < 1 ||
+        (preserve_legacy_tail && max_batch!=128 && max_batch!=256)) {
         if (err) *err = "Invalid CudaFfnEngine dimensions (H and I_nv must be positive multiples of 256)";
         return false;
     }
@@ -3475,12 +3534,15 @@ bool CudaFfnEngine::init(int device_index, uint32_t num_layers, int32_t H, int32
     d.H            = H;
     d.I_nv         = I_nv;
     d.max_batch    = max_batch;
+    d.preserve_legacy_tail=preserve_legacy_tail;
     d.use_fp16_d2h = use_fp16_d2h;
     d.fuse_mixed_m1 = ampere_opt_in(std::getenv("STRATA_CUDA_SM86_FUSE_Q45_M1"));
     d.fuse_q6_gu=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_FUSE_Q6_GU"));
     d.cp_async_mt1 = ampere_opt_in(std::getenv("STRATA_CUDA_SM86_CP_ASYNC_MT1"));
-    d.compact_scratch = max_batch <= hetero::kCudaFfnBatch &&
-        ampere_opt_in(std::getenv("STRATA_CUDA_SM86_COMPACT_SCRATCH"));
+    d.compact_scratch=hetero::select_cuda_compact_scratch(max_batch,
+        ampere_opt_in(std::getenv("STRATA_CUDA_SM86_COMPACT_SCRATCH")),
+        ampere_opt_in(std::getenv("STRATA_CUDA_SM86_COMPACT_WIDE_SCRATCH")),
+        preserve_legacy_tail);
     d.collect_receipts=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_RECEIPTS")) && register_ampere_receipts();
     d.lm_upload_pipe=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_LM_STAGE_PIPE"));
     d.layer_upload_pipe=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_LAYER_UPLOAD_PIPE"));
@@ -3489,6 +3551,8 @@ bool CudaFfnEngine::init(int device_index, uint32_t num_layers, int32_t H, int32
     d.tail48=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_TAIL48"));
     d.q8_ffn=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_Q8_FFN"));
     d.q4_0_ffn=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_Q4_0_FFN"));
+    d.iq4_nl_ffn=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_IQ4_NL_FFN"));
+    d.q4_1_ffn=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_Q4_1_FFN"));
     d.block32_m1_share=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_BLOCK32_M1_SHARE_X"));
     d.block32_mma_share=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_BLOCK32_MMA_SHARE_X"));
     d.layers.assign(num_layers, Impl::LayerDev{});
@@ -3566,17 +3630,19 @@ bool CudaFfnEngine::init(int device_index, uint32_t num_layers, int32_t H, int32
     set_max_smem(reinterpret_cast<const void*>(ffn_down_mma_q45k_xor_kernel<false, 4>));
     set_max_smem(reinterpret_cast<const void*>(ffn_down_mma_q45k_xor_kernel<true, 4>));
     set_max_smem(reinterpret_cast<const void*>(ffn_down_mma_q6k_xor_kernel<4>));
-    if(d.q8_ffn) {
-        set_max_smem(reinterpret_cast<const void*>(ffn_down_mma_block32_xor_kernel<4>));
-        set_max_smem(reinterpret_cast<const void*>(ffn_gu_silu_mma_q6mixed_pair_warp_kernel<kGgmlQ8_0,kGgmlQ8_0>));
-    }
-    if(d.q4_0_ffn) {
-        set_max_smem(reinterpret_cast<const void*>(ffn_down_mma_block32_xor_kernel<4,false,kGgmlQ4_0>));
-        set_max_smem(reinterpret_cast<const void*>(ffn_gu_silu_mma_q6mixed_pair_warp_kernel<kGgmlQ4_0,kGgmlQ4_0>));
-        if(d.q8_ffn) {
-            set_max_smem(reinterpret_cast<const void*>(ffn_gu_silu_mma_q6mixed_pair_warp_kernel<kGgmlQ8_0,kGgmlQ4_0>));
-            set_max_smem(reinterpret_cast<const void*>(ffn_gu_silu_mma_q6mixed_pair_warp_kernel<kGgmlQ4_0,kGgmlQ8_0>));
-        }
+    // Same visitor drives device function attributes as actual execution.
+    // Only configure candidate formats that were explicitly enabled.
+    constexpr uint32_t block32_types[]{kGgmlQ4_0,kGgmlQ8_0,kGgmlIq4Nl,kGgmlQ4_1};
+    auto admitted=[&](uint32_t q){return is_supported_quant(q,d.q8_ffn,d.q4_0_ffn,d.iq4_nl_ffn,d.q4_1_ffn);};
+    for(uint32_t g:block32_types)if(admitted(g)) {
+        (void)visit_block32(g,[&](auto gt) {
+            constexpr uint32_t G=decltype(gt)::value;
+            set_max_smem(reinterpret_cast<const void*>(ffn_down_mma_block32_xor_kernel<4,false,G>));
+            for(uint32_t u:block32_types)if(admitted(u))(void)visit_block32(u,[&](auto ut) {
+                constexpr uint32_t U=decltype(ut)::value;
+                set_max_smem(reinterpret_cast<const void*>(ffn_gu_silu_mma_q6mixed_pair_warp_kernel<G,U>));
+            });
+        });
     }
     if(d.fuse_q6_gu) {
         set_max_smem(reinterpret_cast<const void*>(ffn_gu_silu_mma_q6mixed_pair_warp_kernel<kGgmlQ6K,kGgmlQ6K>));
@@ -3620,8 +3686,8 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
         if(err)*err="Previous incomplete CUDA FFN upload: destroy engine before retry";
         return false;
     }
-    if (!is_supported_quant(desc.qt_gate,d.q8_ffn,d.q4_0_ffn) || !is_supported_quant(desc.qt_up,d.q8_ffn,d.q4_0_ffn) ||
-        !is_supported_quant(desc.qt_down,d.q8_ffn,d.q4_0_ffn)) {
+    if (!is_supported_quant(desc.qt_gate,d.q8_ffn,d.q4_0_ffn,d.iq4_nl_ffn,d.q4_1_ffn) || !is_supported_quant(desc.qt_up,d.q8_ffn,d.q4_0_ffn,d.iq4_nl_ffn,d.q4_1_ffn) ||
+        !is_supported_quant(desc.qt_down,d.q8_ffn,d.q4_0_ffn,d.iq4_nl_ffn,d.q4_1_ffn)) {
         if (err) *err = "Unsupported GGML quant type for RTX 3060 FFN";
         return false;
     }
@@ -3734,8 +3800,10 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
                 repack_q6k_tile8_kernel<<<grid, 32, 0, d.stream_comp>>>(d.d_repack_tmp, dst, rows, K / 256);
             else if(qt==kGgmlQ8_0 && d.q8_ffn)
                 repack_q8_0_tile8_kernel<<<grid,32,0,d.stream_comp>>>(d.d_repack_tmp,dst,rows,K/256);
-            else if(qt==kGgmlQ4_0 && d.q4_0_ffn)
+            else if((qt==kGgmlQ4_0&&d.q4_0_ffn)||(qt==kGgmlIq4Nl&&d.iq4_nl_ffn))
                 repack_q4_0_tile8_kernel<<<grid,32,0,d.stream_comp>>>(d.d_repack_tmp,dst,rows,K/256);
+            else if(qt==kGgmlQ4_1&&d.q4_1_ffn)
+                repack_q4_1_tile8_kernel<<<grid,32,0,d.stream_comp>>>(d.d_repack_tmp,dst,rows,K/256);
             else return false;
             ce = cudaGetLastError();
             return ce == cudaSuccess;
@@ -4028,8 +4096,10 @@ bool CudaFfnEngine::run_layer_i8_batched(uint32_t layer_idx, int32_t M,
     const auto tw0 = std::chrono::steady_clock::now();
     if (stats) *stats = {};
 
+    const hetero::CudaRelayChunkPlan chunks(M,d.max_batch,d.preserve_legacy_tail);
+    if(!chunks.valid())return false;
     // A single chunk needs no cross-stream events or double buffering.
-    if (M <= d.max_batch) {
+    if (chunks.count()==1) {
         const I8RelayChunk chunk{M, d.H};
         const bool keep_rows = chunk.stage(d.h_x_i8[0], host_x_i8, host_x_sc, M, 0, sc_row_major,
                                            lv.qt_gate,lv.qt_up,d.native_row_scales);
@@ -4077,12 +4147,12 @@ bool CudaFfnEngine::run_layer_i8_batched(uint32_t layer_idx, int32_t M,
         std::memcpy(dst, src, y_b);
     };
 
-    const int32_t nchunks = 1 + (M - 1) / d.max_batch;
+    const int32_t nchunks=chunks.count();
 
-    for (int32_t ci = 0; ci < nchunks; ++ci) {
-        const int s = ci & 1;
-        const int32_t m0 = ci * d.max_batch;
-        const int32_t mc = std::min(d.max_batch, M - m0);
+    for (int32_t ci=0;ci<nchunks;++ci) {
+        const int s=ci&1;
+        const auto c=chunks.chunk(ci);
+        const int32_t m0=c.offset,mc=c.rows;
 
         // The previous compute consumed both input arrays. Its return copy
         // uses separate buffers, so H2D(ci) can overlap D2H(ci - 2).
@@ -4111,7 +4181,8 @@ bool CudaFfnEngine::run_layer_i8_batched(uint32_t layer_idx, int32_t M,
         // Wait for the previous D2H before reading/overwriting pinned h_y[s] (overlaps with launch_down).
         if (ci >= 2) {
             if (cudaEventSynchronize(d.ev_d2h_done[s]) != cudaSuccess) return false;
-            copy_out(s, (ci - 2) * d.max_batch, d.max_batch);
+            const auto prior=chunks.chunk(ci-2);
+            copy_out(s,prior.offset,prior.rows);
         }
 
         // Stage 3: D2H on stream_d2h (overlapped with next chunk's Compute + H2D!)
@@ -4127,9 +4198,9 @@ bool CudaFfnEngine::run_layer_i8_batched(uint32_t layer_idx, int32_t M,
     // The single-chunk case returned above. Drain the two live chunks.
     for (int ci = nchunks - 2; ci < nchunks; ++ci) {
         const int s = ci & 1;
-        const int first = ci * d.max_batch;
+        const auto tail=chunks.chunk(ci);
         if (cudaEventSynchronize(d.ev_d2h_done[s]) != cudaSuccess) return false;
-        copy_out(s, first, std::min(d.max_batch, M - first));
+        copy_out(s,tail.offset,tail.rows);
     }
 
     auto tw1 = std::chrono::steady_clock::now();
@@ -4153,14 +4224,16 @@ bool CudaFfnEngine::run_layer_f16(uint32_t layer_idx, int32_t M,
     const int nb32 = d.H >> 5;
 
     auto tw0 = std::chrono::steady_clock::now();
-    const int32_t nchunks = (M + d.max_batch - 1) / d.max_batch;
+    const hetero::CudaRelayChunkPlan chunks(M,d.max_batch,d.preserve_legacy_tail);
+    if(!chunks.valid())return false;
+    const int32_t nchunks=chunks.count();
     struct PendingChunk { int32_t m0{0}; int32_t mc{0}; bool active{false}; };
     PendingChunk slot_state[2]{};
 
     for (int32_t ci = 0; ci < nchunks; ++ci) {
         const int s = ci & 1;
-        const int32_t m0 = ci * d.max_batch;
-        const int32_t mc = std::min(d.max_batch, M - m0);
+        const auto c=chunks.chunk(ci);
+        const int32_t m0=c.offset,mc=c.rows;
 
         if (slot_state[s].active) {
             if (cudaEventSynchronize(d.ev_d2h_done[s]) != cudaSuccess) return false;

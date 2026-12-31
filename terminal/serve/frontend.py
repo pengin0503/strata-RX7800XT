@@ -22,6 +22,7 @@ import math
 import logging
 import os
 import re
+import sys
 import threading
 import uuid
 from collections import OrderedDict
@@ -540,9 +541,23 @@ class _LiteralMarker:
         if isinstance(value, str):
             return self.mark(value)
         if isinstance(value, dict):
-            return {k: self.deep(x) for k, x in value.items()}
+            out = None
+            for k, x in value.items():
+                marked = self.deep(x)
+                if marked is not x:
+                    if out is None:
+                        out = value.copy()
+                    out[k] = marked
+            return value if out is None else out
         if isinstance(value, list):
-            return [self.deep(x) for x in value]
+            out = None
+            for i, x in enumerate(value):
+                marked = self.deep(x)
+                if marked is not x:
+                    if out is None:
+                        out = value.copy()
+                    out[i] = marked
+            return value if out is None else out
         return value
 
     def has(self, value) -> bool:
@@ -614,11 +629,20 @@ def _keep_tool_result_wrap(content, marker: _LiteralMarker):
         return head + marker.mark(text[i:j]) + tail
 
     if isinstance(content, str):
-        body = content.strip()
-        if len(body) >= len(o) + len(c) and body.startswith(o) and body.endswith(c):
-            return wrap(content, True, True)
+        # Avoid stripping/copying an arbitrary huge message that never
+        # contains the boundary delimiters.
+        if o in content and c in content:
+            body = content.strip()
+            if len(body) >= len(o) + len(c) and body.startswith(o) and body.endswith(c):
+                return wrap(content, True, True)
         return None
-    if not (isinstance(content, list) and content and all(isinstance(x, dict) and "text" in x for x in content)):
+    if not (isinstance(content, list) and content):
+        return None
+    first = content[0].get("text") if isinstance(content[0], dict) else None
+    last = content[-1].get("text") if isinstance(content[-1], dict) else None
+    if (not isinstance(first, str) or not isinstance(last, str) or o not in first or c not in last):
+        return None
+    if not all(isinstance(x, dict) and "text" in x for x in content):
         return None
     texts = [x["text"] for x in content]
     if not all(isinstance(t, str) for t in texts):
@@ -641,27 +665,35 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     marker = _get_literal_marker(tags)
     if not marker.has(messages) and not marker.has(tools):
         return messages, tools, False
-    out = []
+    out = None
     own = None
-    for m in messages:
-        m = dict(m)
-        content, role = m.get("content"), m.get("role")
+    for i, message in enumerate(messages):
+        content, role = message.get("content"), message.get("role")
         mine = marker
         if role == "assistant":
             if own is None:
                 own = _get_assistant_marker(tags)
             mine = own
         kept = _keep_tool_result_wrap(content, marker) if role == "user" else None
-        if role == "assistant" and isinstance(content, str) and content.lstrip().startswith("<think>") \
-                and "</think>" in content:
-            i, j = content.index("<think>") + len("<think>"), content.index("</think>")
-            kept = (content[:i] + mine.mark(content[i:j]) + "</think>" +
-                    mine.mark(content[j + len("</think>"):]))
-        for k, v in m.items():
-            if k != "role":
-                m[k] = kept if k == "content" and kept is not None else mine.deep(v)
-        out.append(m)
-    return out, marker.deep(tools), True
+        if role == "assistant" and isinstance(content, str) and "<think>" in content \
+                and "</think>" in content and content.lstrip().startswith("<think>"):
+            lo, hi = content.index("<think>") + len("<think>"), content.index("</think>")
+            kept = (content[:lo] + mine.mark(content[lo:hi]) + "</think>" +
+                    mine.mark(content[hi + len("</think>"):]))
+        changed = None
+        for k, v in message.items():
+            if k == "role":
+                continue
+            x = kept if k == "content" and kept is not None else mine.deep(v)
+            if x is not v:
+                if changed is None:
+                    changed = message.copy()
+                changed[k] = x
+        if changed is not None:
+            if out is None:
+                out = list(messages)
+            out[i] = changed
+    return messages if out is None else out, marker.deep(tools), True
 
 
 _THINK_MARK_RE = re.compile("|".join(THINK_MARKS))
@@ -671,6 +703,55 @@ _THINK_MARK_RE = re.compile("|".join(THINK_MARKS))
 def _cached_unmark_spec(items: tuple[tuple[str, str], ...]):
     marks = {v: k for k, v in items}
     return marks, re.compile("|".join(map(re.escape, marks)))
+
+
+_PRIVATE_SCALAR_RE = re.compile(r"[\U000F0000-\U000FFFFD\U00100000-\U0010FFFD]")
+
+
+def _private_scalars(value, used):
+    if isinstance(value, str):
+        # CPython's compact Unicode representation uses four bytes per
+        # scalar iff any supplementary code point is present. A strict
+        # lower bound on storage suffices to exclude supplementary private
+        # sentinels without scanning 1M-token BMP/ASCII conversations.
+        # Other runtimes, subclasses and ambiguous short strings use regex.
+        if value.isascii() or (type(value) is str and sys.implementation.name == "cpython"
+                               and sys.getsizeof(value) < 4 * len(value)):
+            return
+        used.update(_PRIVATE_SCALAR_RE.findall(value))
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            _private_scalars(k, used)
+            _private_scalars(v, used)
+    elif isinstance(value, (tuple, list)):
+        for part in value:
+            _private_scalars(part, used)
+
+
+def mark_prompt_literals(messages, tools, tags, template_source=""):
+    """Request-local sentinel collision protection for generated model prompts.
+
+    Preserve existing private-use characters in files and chat text, even when
+    another part quotes model control tokens. Use the same mapping for unmark.
+    """
+    marked, marked_tools, changed = mark_think_literals(messages, tools, tags)
+    if not changed:
+        return marked, marked_tools, changed, tags
+    used = set()
+    _private_scalars(messages, used)
+    _private_scalars(tools, used)
+    _private_scalars(template_source, used)
+    _private_scalars(tuple(tags), used)
+    if used.isdisjoint(tags.values()):
+        return marked, marked_tools, changed, tags
+    occupied = used | set(tags.values())
+    free = (chr(c) for start, end in ((0xF0000, 0xFFFFE), (0x100000, 0x10FFFE))
+            for c in range(start, end) if chr(c) not in occupied)
+    revised = {tag: next(free, None) if mark in used else mark for tag, mark in tags.items()}
+    if None in revised.values():
+        raise ValueError("prompt contains every reserved private-use marker; cannot preserve literal control tokens")
+    marked, marked_tools, changed = mark_think_literals(messages, tools, revised)
+    return marked, marked_tools, changed, revised
 
 
 def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> tuple[str, list[tuple[int, int]]]:
@@ -689,6 +770,8 @@ def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> t
         spans.append((n, n + len(tag)))
         n += len(tag)
         pos = m.end()
+    if not spans:
+        return prompt, []
     out.append(prompt[pos:])
     return "".join(out), spans
 

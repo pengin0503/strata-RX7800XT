@@ -384,6 +384,31 @@ class EmptyConversation(unittest.TestCase):
 
 
 class LiteralTagFastPath(unittest.TestCase):
+    def test_copy_on_change_excludes_unrelated_history_subtrees(self):
+        tools = [{"function": {"parameters": {"description": "plain schema"}}}]
+        history = [{"role": "user", "content": [{"text": "normal", "type": "text"}]} for _ in range(500)]
+        messages = history + [{"role": "user", "content": [{"text": "quote <|x|>"}, {"text": "keep"}]}]
+        marked, t, yes = mark_think_literals(messages, tools, literal_tags(["<|x|>"]))
+        self.assertTrue(yes)
+        self.assertIs(t, tools)
+        self.assertTrue(all(a is b for a, b in zip(marked[:-1], history)))
+        self.assertIs(marked[-1]["content"][1], messages[-1]["content"][1])
+
+    def test_natural_private_scalar_collision_in_message_and_template_source(self):
+        from serve.frontend import mark_prompt_literals
+        base = literal_tags(["<|x|>"])
+        sample = base["<|x|>"] + " 日本語 <|x|>"
+        title = base["<think>"] + " <think>"
+        msgs, _, changed, actual = mark_prompt_literals([{"role": "user", "content": sample},
+                                                         {"role": "tool", "content": title}], None, base,
+                                                        base["</think>"])
+        self.assertTrue(changed)
+        self.assertNotEqual(actual["<|x|>"], base["<|x|>"])
+        raw = msgs[0]["content"] + msgs[1]["content"]
+        text, plain = unmark_think_literals(raw, actual)
+        self.assertEqual(text, sample + title)
+        self.assertEqual([text[a:b] for a,b in plain], ["<|x|>", "<think>"])
+
     def test_replay_marks_user_control_tokens_and_preserves_assistant_thinking(self):
         tags = literal_tags([f"<|control_{i}|>" for i in range(50)])
         messages = [{"role": "user", "content": [{"type": "text", "text": "あ" * 5 + "<|control_5|>"}],

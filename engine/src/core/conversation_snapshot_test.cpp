@@ -359,7 +359,9 @@ void full_swap(int fmt, size_t a_tokens, size_t b_tokens) {
 }
 
 void full_session(int fmt, int mode, int experts, int draft_mode = 2) {
-    Fixture main(fmt,mode), draft(fmt==3?kKvInt8:fmt,draft_mode,false);
+    const char* host_batch_env=std::getenv("STRATA_KV_RESTORE_HOST_BATCH");
+    const bool host_batch=host_batch_env && std::strcmp(host_batch_env,"1")==0;
+    Fixture main(fmt,mode,host_batch), draft(fmt==3?kKvInt8:fmt,draft_mode,host_batch);
     auto& g=main.g;
     g.n_layers=4; g.n_expert=experts;
     g.ssm_state_size=2; g.ssm_v_heads=2; g.ssm_conv_channels=8;
@@ -453,6 +455,13 @@ void full_session(int fmt, int mode, int experts, int draft_mode = 2) {
     check(snap_save(restored,view,ss,g,draft.state,err),"capture B after refused restore");
     check(restored.live.gdn==b.live.gdn && restored.live.dead==b.live.dead &&
           equal(restored.kv[0],b.kv[0]) && equal(restored.kv[1],b.kv[1]),"refusal preserves all tested state");
+    if (host_batch && mode==1 && draft_mode==2 && !a.kv.front().dev_tag && !a.kv.back().dev_tag) {
+        bool handled=false;
+        cuda_check(cudaDeviceSynchronize());
+        check(conversation_kv_restore_host_batch(a,ss,g,&draft.state,65,65,handled,err) && handled,
+              "host-authoritative multi-layer restore actually admits the batched path");
+        cuda_check(cudaDeviceSynchronize());
+    }
     check(conversation_snapshot_restore(a,ss,g,draft.state,err)==ConversationRestore::restored,"restore complete A");
     check(snap_save(restored,view,ss,g,draft.state,err),"capture restored A");
     check(restored.live.gdn==a.live.gdn && restored.live.ple==a.live.ple && restored.live.tails==a.live.tails &&

@@ -137,12 +137,12 @@ inline uint16_t f32_to_fp16_bits_canonical(float f) noexcept {
   return strata::quant::fp32_to_fp16(f);
 }
 
-// Computes packed byte footprint for `num_params` weights in a given QuantFormatSpec.
-// Fixed-wire descriptors use exact block bytes; planning-only formats retain
-// nominal integer ceiling arithmetic. Both include allocation alignment.
-inline uint64_t packed_weight_bytes(uint64_t num_params,
-                                    const QuantFormatSpec& spec,
-                                    bool* overflow = nullptr) {
+// Compute the actual packed payload once. Fixed-wire descriptors use
+// exact block bytes; planning-only formats retain nominal ceiling arithmetic.
+// Allocation padding is a separate role, not another quantization pass.
+inline uint64_t packed_weight_payload_bytes(uint64_t num_params,
+                                            const QuantFormatSpec& spec,
+                                            bool* overflow=nullptr) {
   if (num_params == 0 || spec.block_size == 0) return 0;
   uint64_t total = 0;
   if (spec.exact_block_bytes != 0U) {
@@ -182,8 +182,13 @@ inline uint64_t packed_weight_bytes(uint64_t num_params,
     }
     total = payload_bytes + scale_bytes;
   }
-  if (spec.alignment_bytes > 1) {
-    const uint64_t align = static_cast<uint64_t>(spec.alignment_bytes);
+  return total;
+}
+
+inline uint64_t align_packed_weight_bytes(uint64_t total,uint32_t alignment_bytes,
+                                          bool* overflow=nullptr) noexcept {
+  if (alignment_bytes > 1) {
+    const uint64_t align = static_cast<uint64_t>(alignment_bytes);
     const uint64_t rem = total % align;
     if (rem != 0) {
       const uint64_t pad = align - rem;
@@ -195,6 +200,20 @@ inline uint64_t packed_weight_bytes(uint64_t num_params,
     }
   }
   return total;
+}
+
+// Existing allocation-size API. The payload arithmetic is also shared by
+// preflight validators which need both unpadded and padded byte counts.
+inline uint64_t packed_weight_bytes(uint64_t num_params,
+                                    const QuantFormatSpec& spec,
+                                    bool* overflow=nullptr) {
+  bool ovf=false;
+  const uint64_t total=packed_weight_payload_bytes(num_params,spec,&ovf);
+  if(ovf) {
+    if(overflow) *overflow=true;
+    return total;
+  }
+  return align_packed_weight_bytes(total,spec.alignment_bytes,overflow);
 }
 
 class QuantCodecRegistry {

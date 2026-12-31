@@ -189,12 +189,14 @@ class AutoSAMTracker:
         self._ring: List[str] = [""] * self.window_size
         self._seq: int = 0
         self._positions: Dict[str, Deque[int]] = {}
+        self._pairs: Dict[str, Dict[str, Deque[int]]] = {}
         self._recent_matches: Deque[int] = deque(maxlen=16)
         self._repeated_count: int = 0
 
     def reset(self) -> None:
         self._seq = 0
         self._positions.clear()
+        self._pairs.clear()
         self._recent_matches.clear()
         self._repeated_count = 0
 
@@ -214,6 +216,7 @@ class AutoSAMTracker:
         ring = self._ring
         win = self.window_size
         positions = self._positions
+        pairs = self._pairs
         recent = self._recent_matches
         recent_maxlen = recent.maxlen or 16
         for tok in new_tokens:
@@ -222,11 +225,31 @@ class AutoSAMTracker:
             slot = seq % win
             if seq >= win:
                 evict_tok = ring[slot]
+                # The pair ending one token after the evicted token no
+                # longer belongs entirely to the live history.
+                if pairs:
+                    pair_index = pairs.get(ring[(slot + 1) % win])
+                    if pair_index is not None:
+                        q_pair = pair_index[evict_tok]
+                        q_pair.popleft()
+                        if not q_pair:
+                            del pair_index[evict_tok]
                 evict_dq = positions[evict_tok]
                 evict_dq.popleft()
+                if pairs and len(evict_dq) < 16:
+                    pairs.pop(evict_tok, None)
                 if not evict_dq:
                     del positions[evict_tok]
             ring[slot] = tok
+            if pairs:
+                pair_index = pairs.get(tok)
+                if pair_index is not None and seq:
+                    preceding = ring[(seq - 1) % win]
+                    pq = pair_index.get(preceding)
+                    if pq is None:
+                        pair_index[preceding] = deque((seq,))
+                    else:
+                        pq.append(seq)
             dq = positions.get(tok)
             if dq is None:
                 positions[tok] = deque((seq,))
@@ -252,11 +275,46 @@ class AutoSAMTracker:
             return 0
         ring = self._ring
         base = seq - n
-        max_len = self.max_ngram if self.max_ngram < n else n
-        best = 0
-        for pos in reversed(pos_dq):
+        max_len = min(self.max_ngram, n)
+        index = self._pairs.get(next_tok)
+        initial = 1
+        if index is None and len(pos_dq) >= 32:
+            # Dense periodic text often matches the most recent occurrence
+            # all the way to max_len. Test that cheap exact candidate before
+            # allocating or maintaining a new pair index.
+            pos = pos_dq[-1]
             idx = pos - base
             length = 1
+            while length < max_len and length <= idx and ring[(pos - length) % win] == ring[(seq - length) % win]:
+                length += 1
+            if length == max_len:
+                return length
+            # Only frequent ending tokens with a genuine candidate walk
+            # need an index. Diverse text keeps the direct scan.
+            index = {}
+            for pos in pos_dq:
+                if pos == base:
+                    continue
+                previous = ring[(pos - 1) % win]
+                q = index.get(previous)
+                if q is None:
+                    index[previous] = deque((pos,))
+                else:
+                    q.append(pos)
+            self._pairs[next_tok] = index
+        if index is not None:
+            candidates = index.get(ring[(seq - 1) % win])
+            if not candidates:
+                return 1
+            initial = 2
+            if max_len <= initial:
+                return initial
+        else:
+            candidates = pos_dq
+        best = 0
+        for pos in reversed(candidates):
+            idx = pos - base
+            length = initial
             while length < max_len and length <= idx and ring[(pos - length) % win] == ring[(seq - length) % win]:
                 length += 1
             if length > best:

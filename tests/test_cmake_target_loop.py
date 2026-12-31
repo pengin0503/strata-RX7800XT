@@ -44,6 +44,41 @@ class Incremental(unittest.TestCase):
             self.assertTrue((build/"three").exists())
             self.assertEqual(c.run(src,build,["FEATURE=ON"],["three"],2)["configure_runs"],0)
 
+    def test_nested_and_external_configure_inputs_changed_without_top_level_edit(self):
+        import os, subprocess
+        if not shutil.which("make"):self.skipTest("requires Unix Makefiles")
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);src=self.make(root);build=root/"build";sub=src/"sub";sub.mkdir()
+            external=root/"external.cmake";external.write_text('add_custom_target(alpha COMMAND ${CMAKE_COMMAND} -E touch "${CMAKE_BINARY_DIR}/alpha")\n')
+            (sub/"CMakeLists.txt").write_text(f'include("{external}")\n')
+            with (src/"CMakeLists.txt").open("a") as out:out.write("add_subdirectory(sub)\n")
+            subprocess.run(["cmake","-G","Unix Makefiles","-S",str(src),"-B",str(build)],check=True,capture_output=True)
+            c.run(src,build,["FEATURE=ON"],["alpha"],2)
+            old=external.stat()
+            external.write_text(external.read_text().replace("alpha","bravo"))
+            os.utime(external,ns=(old.st_atime_ns,old.st_mtime_ns))
+            result=c.run(src,build,["FEATURE=ON"],["one","bravo"],2)
+            self.assertEqual(result["configure_runs"],1)
+            self.assertTrue((build/"bravo").exists())
+            self.assertEqual(c.run(src,build,["FEATURE=ON"],["bravo"],2)["configure_runs"],0)
+            # Editing a nested CMakeLists, not the external include or root.
+            with (sub/"CMakeLists.txt").open("a") as out:out.write('add_custom_target(nested)\n')
+            self.assertEqual(c.run(src,build,["FEATURE=ON"],["one","nested"],2)["configure_runs"],1)
+
+    def test_dependency_change_during_build_refuses_stamp(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);src=self.make(root);build=root/"build"
+            inc=src/"extra.cmake";inc.write_text("set(HELLO 1)\n")
+            with (src/"CMakeLists.txt").open("a") as f:f.write("include(extra.cmake)\n")
+            c.run(src,build,["FEATURE=ON"],["one"],1)
+            def launch(argv,**kwargs):
+                proc=subprocess.run(argv,**kwargs)
+                if "--build" in argv:inc.write_text("set(HELLO 2)\n")
+                return proc
+            with self.assertRaisesRegex(ValueError,"configure input"):
+                c.run(src,build,["FEATURE=ON"],["one"],1,launch=launch)
+
     def test_wrong_checkout_refused_and_manual_reconfigure_detected(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d);src=self.make(root);build=root/"build"
@@ -62,6 +97,16 @@ class Incremental(unittest.TestCase):
             exe.write_bytes(b"second")
             with self.assertRaisesRegex(ValueError,"toolchain"):
                 c.run(src,build,opts,["one"],2)
+
+    def test_changed_compiler_launcher_refuses_previous_artifacts(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);src=self.make(root);build=root/"build"
+            wrapper=root/"launcher";wrapper.write_bytes(b"first")
+            opts=["FEATURE=ON",f"CMAKE_CXX_COMPILER_LAUNCHER:STRING={wrapper};--arg"]
+            c.run(src,build,opts,["one"],1)
+            wrapper.write_bytes(b"second")
+            with self.assertRaisesRegex(ValueError,"toolchain"):
+                c.run(src,build,opts,["one"],1)
 
 if __name__=="__main__":
     unittest.main()

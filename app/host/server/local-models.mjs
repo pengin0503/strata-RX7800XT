@@ -1,10 +1,11 @@
 /** Local GGUF, STRATA, and MIX references. Adding/removing a reference never copies or deletes the user's weights. */
-import { accessSync, closeSync, constants, mkdirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { basename, dirname, extname, isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
 import { ggufStatIdentity, readGGUF } from './gguf.mjs';
 import { modelFileTypes as QUANTS } from './gguf-wire-registry.mjs';
+import { inspectInWorker, withInspectionSignal } from './gguf-inspection-service.mjs';
 
 const STRATA_MAGIC = Buffer.from([0x53, 0x54, 0x52, 0x41, 0x54, 0x41, 0x00, 0x01]);
 export const STRATA_MIN_BYTES = 32;
@@ -116,7 +117,7 @@ function putGgufSet(key,model) {
 }
 
 // A launcher needs the actual shard set, independent of Strata memory estimation.
-export function inspectGgufSet(file) {
+function ggufSetSelection(file) {
   const ext = extname(file).toLowerCase();
   if (ext !== '.gguf') throw new Error('Select a .strata, .mix, .mix1, or .gguf model file. Folders and adapters cannot be loaded as a chat model.');
   if (/^mmproj/i.test(basename(file))) throw new Error('This is a picture reader (mmproj), not a model. Choose the model’s own .gguf file; a model that reads pictures needs its reader in the same folder.');
@@ -129,9 +130,14 @@ export function inspectGgufSet(file) {
     if (ordinal < 1 || ordinal > count || count > 256) throw new Error('Invalid GGUF shard number.');
     firstAlias = join(requestedShardDir, `${split[1]}-00001-of-${split[3]}${split[4]}`);
   }
+  return {split,firstAlias,requestedShardDir};
+}
+
+export function inspectGgufSet(file,{cache=true}={}) {
+  const {split,firstAlias,requestedShardDir}=ggufSetSelection(file);
   // The cached complete set already revalidates every alias and inode. Do
   // not stat/access the requested shard and resolve the first shard twice.
-  const cached = getGgufSet(firstAlias);
+  const cached = cache?getGgufSet(firstAlias):null;
   if (cached) return cached;
   // A complete lexical set is a prerequisite for any expensive tokenizer
   // scan. Resolve each member once, including actual inode identity so hard
@@ -217,14 +223,48 @@ export function inspectGgufSet(file) {
   const name = clean(m['general.name']) || basename(launchFile).replace(/-00001-of-\d{5}/, '').replace(/\.gguf$/i, '');
   const quant = QUANTS[m['general.file_type']] ?? 'GGUF';
   knownWire=knownWire&&layerWireBytes.length>0&&layerWireBytes.every(n=>Number.isSafeInteger(n)&&n>0)&&Number.isSafeInteger(otherWireBytes);
-  return putGgufSet(firstAlias,{ file:launchFile, arch, m, version:selected.version, count, files, names, parameters, bytes, name, quant, layerWireBytes, otherWireBytes, knownWire, tensorTypes:[...tensorTypes].sort((a,b)=>a-b), nativeRoles });
+  const result={ file:launchFile, arch, m, version:selected.version, count, files, names, parameters, bytes, name, quant, layerWireBytes, otherWireBytes, knownWire, tensorTypes:[...tensorTypes].sort((a,b)=>a-b), nativeRoles };
+  return cache?putGgufSet(firstAlias,result):result;
+}
+
+// Large real GGUFs may contain hundreds of thousands of tokenizer entries.
+// Keep the same validated summary and warm cache while moving the cold scan
+// to one reusable worker. Tiny fixtures/auxiliary metadata stay synchronous.
+export async function inspectGgufSetAsync(file,{signal}={}) {
+  signal?.throwIfAborted();
+  const {firstAlias,split}=ggufSetSelection(file);
+  const cached=getGgufSet(firstAlias);
+  if(cached)return cached;
+  // stat the first lexical member; the worker validates every member and the
+  // actual descriptor before reading any bytes.
+  let size;
+  try{size=statSync(firstAlias).size;}catch{return inspectGgufSet(file);}
+  if(size<8*1024**2&&(!split||Number(split[3])<=4))return inspectGgufSet(file);
+  const model=await withInspectionSignal(inspectInWorker(firstAlias),signal);
+  signal?.throwIfAborted();
+  assertGgufSetCurrent(model);
+  // Never give two coalesced consumers the same mutable summary object.
+  const existing=getGgufSet(firstAlias);
+  if(existing)return existing;
+  putGgufSet(firstAlias,model);
+  return copyGgufSummary(model);
 }
 
 export function inspectLocalModel(input) {
   const filePath = fullPath(input,true);
   if (/\.strata$/i.test(filePath)) return inspectStrataFile(filePath);
   if (/\.mix1?$/i.test(filePath)) return inspectMixFile(filePath);
-  const { file, arch, m, count, files, names, parameters, bytes, name, quant } = inspectGgufSet(filePath);
+  return inspectLocalGgufModel(inspectGgufSet(filePath));
+}
+
+export async function inspectLocalModelAsync(input,{signal}={}) {
+  const filePath=fullPath(input,true);
+  if (/\.strata$/i.test(filePath)) return inspectStrataFile(filePath);
+  if (/\.mix1?$/i.test(filePath)) return inspectMixFile(filePath);
+  return inspectLocalGgufModel(await inspectGgufSetAsync(filePath,{signal}));
+}
+
+function inspectLocalGgufModel({ file, arch, m, count, files, names, parameters, bytes, name, quant }) {
   const hasTokenizer = Boolean(m['tokenizer.ggml.model'] && m['tokenizer.ggml.tokens']?.count);
   const integer = (key, min, max, fallback) => {
     const value = m[key];
@@ -287,28 +327,40 @@ export function customLabel(value) {
   return label || undefined;
 }
 
+// Bounded header/identity read for opaque native artifacts. The actual
+// engine still validates their graph. Avoid path/stat races and blocking a
+// nonregular source; never read model payload bytes for a preview.
+function inspectOpaqueFile(file,minBytes,ext,magic=null){
+ const fd=openSync(file,constants.O_RDONLY|constants.O_NONBLOCK);
+ try{
+   const exact=fstatSync(fd,{bigint:true}),identity=ggufStatIdentity(exact);
+   if(!exact.isFile())throw new Error(`Select the model’s ${ext} file, rather than its folder.`);
+   if(exact.size<BigInt(minBytes)||exact.size>BigInt(Number.MAX_SAFE_INTEGER))throw new Error(`This ${ext} file is empty, cut short, or too large to inspect.`);
+   if(magic){
+     const head=Buffer.allocUnsafe(magic.length);
+     let got=0;
+     while(got<head.length){
+       const n=readSync(fd,head,got,head.length-got,got);
+       if(n<=0)throw new Error('This file has a truncated STRATA header.');
+       got+=n;
+     }
+     if(!head.equals(magic))throw new Error('This file does not begin with a STRATA header. Choose a complete .strata model file.');
+   }
+   if(ggufStatIdentity(fstatSync(fd,{bigint:true}))!==identity||ggufStatIdentity(statSync(file,{bigint:true}))!==identity)
+     throw new Error('The model changed during header inspection.');
+   const ms=ns=>Number(ns/1000000n)+Number(ns%1000000n)/1000000;
+   return {size:Number(exact.size),mtimeMs:ms(exact.mtimeNs),ctimeMs:ms(exact.ctimeNs),identity};
+ }finally{closeSync(fd);}
+}
+
 /** A local .strata file: only its 8-byte magic and its size are read (no tensor parse; Strata's engine reads the manifest when it loads). */
 function inspectStrataFile(file) {
-  const stat = statSync(file);
-  if (!stat.isFile()) throw new Error('Select the model’s .strata file, rather than its folder.');
   if (/vision|engram/i.test(basename(file))) throw new Error('This is a picture reader or helper shard, not a model. Choose the model’s own .strata file; Strata finds helper files next to it.');
-  accessSync(file, constants.R_OK);
-  if (stat.size < STRATA_MIN_BYTES) throw new Error('This .strata file is empty or cut short.');
-  const head = Buffer.alloc(STRATA_MAGIC.length);
-  const fd = openSync(file, 'r');
-  let bytesRead = 0;
-  try {
-    bytesRead = readSync(fd, head, 0, head.length, 0);
-  } finally {
-    closeSync(fd);
-  }
-  if (bytesRead !== STRATA_MAGIC.length || !head.equals(STRATA_MAGIC)) {
-    throw new Error('This file does not begin with a STRATA header. Choose a complete .strata model file.');
-  }
+  const stat=inspectOpaqueFile(file,STRATA_MIN_BYTES,'.strata',STRATA_MAGIC);
   const name = cleanLabel(basename(file).replace(/\.strata$/i, '')) || 'Local model';
   const id = `local-${createHash('sha256').update(file).digest('hex').slice(0, 24)}`;
   const gb = stat.size / 1024 ** 3;
-  const local = { path: file, files: [{ path: file, bytes: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs }], architecture: 'strata', hasChatTemplate: false, contextLength: 32768, shards: 1, metadataSignature: createHash('sha256').update(`${stat.size}:${basename(file)}`).digest('hex') };
+  const local = { path: file, files: [{ path: file, bytes: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, identity:stat.identity }], architecture: 'strata', hasChatTemplate: false, contextLength: 32768, shards: 1, metadataSignature: createHash('sha256').update(`${stat.size}:${basename(file)}`).digest('hex') };
   const variant = {
     id, name, family: 'Local models', quant: 'STRATA', label: `${name} · STRATA`, params: '',
     blurb: 'Local model file. Engine compatibility is checked when loading.', role: 'option', tier: 'local',
@@ -321,15 +373,12 @@ function inspectStrataFile(file) {
 
 /** A local .mix file: verified as a readable non-empty file (no tensor parse; Strata's mix engine reads its manifest when it loads). */
 function inspectMixFile(file) {
-  const stat = statSync(file);
-  if (!stat.isFile()) throw new Error('Select the model’s .mix file, rather than its folder.');
   if (/vision|engram/i.test(basename(file))) throw new Error('This is a picture reader or helper shard, not a model. Choose the model’s own .mix file; Strata finds helper files next to it.');
-  accessSync(file, constants.R_OK);
-  if (stat.size < MIX_MIN_BYTES) throw new Error('This .mix file is empty or cut short.');
+  const stat=inspectOpaqueFile(file,MIX_MIN_BYTES,'.mix');
   const name = cleanLabel(basename(file).replace(/\.mix1?$/i, '')) || 'Local model';
   const id = `local-${createHash('sha256').update(file).digest('hex').slice(0, 24)}`;
   const gb = stat.size / 1024 ** 3;
-  const local = { path: file, files: [{ path: file, bytes: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs }], architecture: 'mix', hasChatTemplate: false, contextLength: 32768, shards: 1, metadataSignature: createHash('sha256').update(`${stat.size}:${basename(file)}`).digest('hex') };
+  const local = { path: file, files: [{ path: file, bytes: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, identity:stat.identity }], architecture: 'mix', hasChatTemplate: false, contextLength: 32768, shards: 1, metadataSignature: createHash('sha256').update(`${stat.size}:${basename(file)}`).digest('hex') };
   const variant = {
     id, name, family: 'Local models', quant: 'MIX', label: `${name} · MIX`, params: '',
     blurb: 'Local model file. Engine compatibility is checked when loading.', role: 'option', tier: 'local',
@@ -355,7 +404,7 @@ export function createLocalModels(dataDir) {
         typeof v?.id === 'string' && v.id.startsWith('local-')
         && isSafeAbsolutePath(v.local?.path)
         && Array.isArray(v.local?.files) && v.local.files.length > 0
-        && v.local.files.every(f => isSafeAbsolutePath(f?.path))
+        && v.local.files.every(f => isSafeAbsolutePath(f?.path)&&(f.alias===undefined||isSafeAbsolutePath(f.alias)))
       );
     }
   } catch {}
@@ -376,7 +425,7 @@ export function createLocalModels(dataDir) {
     remove: id => persist(records.filter(v => v.id !== id)),
     ready: v => Array.isArray(v?.local?.files) && v.local.files.length > 0 && v.local.files.every(f => {
       try {
-        if (!isSafeAbsolutePath(f?.path)) return false;
+        if (!isSafeAbsolutePath(f?.path)||(f.alias!==undefined&&!isSafeAbsolutePath(f.alias))) return false;
         if (typeof f.identity==='string') return currentGgufFile(f);
         const s = statSync(f.path);
         return s.isFile() && s.size === f.bytes && s.mtimeMs === f.mtimeMs && s.ctimeMs === f.ctimeMs;

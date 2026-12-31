@@ -113,6 +113,43 @@ int main() {
         check(err.empty() && n == 2 && both, "distinct names: the file opens and find() sees both tensors");
     }
     {
+        const auto path=write_gguf({"short.weight","other.weight"});
+        const auto refuses=[](auto&& action) {
+            try { action(); } catch(const std::runtime_error&) { return true; }
+            return false;
+        };
+        {
+            const strata::GgufFile g(path.string(),strata::GgufFile::Mapping::OnPayload);
+            const auto* valid=g.find("short.weight");
+            check(valid && g.tensor_data(*valid)!=nullptr,"complete F32 payload still maps");
+            auto forged=*valid;
+            forged.shape={UINT64_MAX,2};
+            check(refuses([&]{(void)g.tensor_data(forged);}),"overflowing tensor cannot expose a raw pointer");
+            forged.shape={24};
+            check(refuses([&]{(void)g.tensor_data(forged);}),"declared full tensor exceeding file refused before pointer publication");
+            check(g.diagnostic_tensor_prefix(forged,32)!=nullptr &&
+                  refuses([&]{(void)g.diagnostic_tensor_prefix(forged,65);}),
+                  "explicit diagnostics allow only the physically available prefix");
+            forged.offset=1;
+            forged.shape={8};
+            check(refuses([&]{(void)g.tensor_data(forged);}),"unaligned tensor offset cannot reach typed execution paths");
+            forged.shape={8};
+            forged.offset=64;
+            check(refuses([&]{(void)g.tensor_data(forged);}),"nonempty tensor at EOF refused");
+            forged.offset=0;
+            forged.type=12;
+            forged.shape={128,2};
+            check(refuses([&]{(void)g.tensor_data(forged);}),"incomplete quantized row refused even when total aligned");
+            forged.type=255;
+            forged.shape={8};
+            check(refuses([&]{(void)g.tensor_data(forged);}),"unknown physical geometry cannot expose read pointer");
+            forged.type=43;
+            check(g.tensor_data(forged)!=nullptr && strata::tensor_payload_bytes(forged)==0,
+                  "physical-only F8 span can be inspected without legacy compute admission");
+        }
+        std::filesystem::remove(path);
+    }
+    {
         const auto path = write_gguf({"blk.0.attn_q.weight", "blk.0.attn_q.weight"});
         std::string err;
         try {

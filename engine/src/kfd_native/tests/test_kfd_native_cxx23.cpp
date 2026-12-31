@@ -18,6 +18,8 @@
 #include "strata/kernels/df2_topk_sorted_runs.hpp"
 #include "strata/kernels/df2_sm86_work_plan.hpp"
 #include "cuda_ffn_relay.hpp"
+#include "strata/quant/fp16.hpp"
+#include <cmath>
 #include "strata/ngram/cuda_ple_compact.hpp"
 #include "strata/core/cuda_dflash2_packet.hpp"
 #include "kfd_sdma_pipeline.hpp"
@@ -907,10 +909,10 @@ static void test_ffn_down_inputs() {
     std::cout<<"entry norm host epilogues: "<<compared<<" values exact\n";
 
 
-    constexpr uint32_t types[]={12,13,14,18,21,8,2,0xffffffffu};
+    constexpr uint32_t types[]={12,13,14,18,21,8,2,3,20,0xffffffffu};
     for(unsigned a:types)for(unsigned b:types)for(unsigned c:types)for(unsigned d:types){
         const bool all_iq=(a==18||a==21)&&(b==18||b==21)&&(c==18||c==21)&&(d==18||d==21);
-        const auto fp16=[](uint32_t t){return t==2||t==8||(t>=12&&t<=14);};
+        const auto fp16=[](uint32_t t){return t==2||t==3||t==8||t==20||(t>=12&&t<=14);};
         const bool all_fp16=fp16(a)&&fp16(b)&&fp16(c)&&fp16(d);
         auto demand=row_activation_demand(a,b,c,d);
         KFD_CHECK(demand.packed_only()==all_iq);
@@ -1035,6 +1037,183 @@ static void test_mma_outputs() {
     for (int r = 0; r < 16; ++r)
         for (int c = 0; c < 32; ++c)
             KFD_CHECK(tile[r][MmaOutput::shared_column(r, c)] == r * 32 + c + 1);
+}
+
+static void test_cuda_wide_compact_layout() {
+    using namespace hetero;
+    for(int batch:{16,64,128,256,512})for(bool requested:{false,true})
+     for(bool extended:{false,true})for(bool preserve:{false,true}) {
+        const bool expected=requested&&(batch<=64||(extended&&preserve&&(batch==128||batch==256)));
+        KFD_CHECK(select_cuda_compact_scratch(batch,requested,extended,preserve)==expected);
+    }
+    for(uint32_t rows:{128u,256u})for(uint32_t width:{256u,6144u}) {
+        const CudaFfnIntermediateLayout layout{rows,width};
+        const uint64_t e=uint64_t(rows)*width;
+        KFD_CHECK(layout.total_bytes(false,true)-layout.total_bytes(true,false)==9*e+e/8);
+        KFD_CHECK(layout.total_bytes(false,true)-layout.total_bytes(true,true)==e+e/8);
+        const HeteroExecutionShape full{4096,52,rows,false,true};
+        const HeteroExecutionShape compact{4096,52,rows,true,false};
+        KFD_CHECK(full.valid()&&compact.valid());
+        KFD_CHECK(full.cuda_scratch_bytes(width)-compact.cuda_scratch_bytes(width)==9*e+e/8);
+        KFD_CHECK(full.cuda_host_bytes()==compact.cuda_host_bytes());
+        // Stream comp is serial across chunks. For either output type
+        // the *live* code and scale spans are disjoint at the max-batch
+        // scale offset, including a 1-row partial tail.
+        for(uint32_t m:{1u,17u,64u,128u,256u})if(m<=rows) {
+            const uint64_t code_live=uint64_t(m)*width;
+            const uint64_t scale_live=uint64_t(m)*(width/32)*4;
+            const uint64_t half_live=2*code_live;
+            KFD_CHECK(code_live<=layout.i8_bytes());
+            KFD_CHECK(layout.i8_bytes()+scale_live<=layout.compact_bytes());
+            KFD_CHECK(half_live<=layout.compact_bytes());
+        }
+    }
+}
+
+static void test_cuda_relay_batch_plan() {
+    using namespace hetero;
+    KFD_CHECK(requested_cuda_relay_batch(nullptr)==64);
+    KFD_CHECK(requested_cuda_relay_batch("")==64);
+    KFD_CHECK(requested_cuda_relay_batch("64")==64);
+    KFD_CHECK(requested_cuda_relay_batch("128")==128);
+    KFD_CHECK(requested_cuda_relay_batch("256")==256);
+    for(const char* bad:{"0","1","65","512","128x"," 128","-128","0128"})
+        KFD_CHECK(requested_cuda_relay_batch(bad)==0);
+    KFD_CHECK(effective_cuda_relay_batch(256,32)==64);
+    KFD_CHECK(effective_cuda_relay_batch(256,128)==128);
+    KFD_CHECK(effective_cuda_relay_batch(256,512)==256);
+    KFD_CHECK(effective_cuda_relay_batch(128,256)==128);
+    KFD_CHECK(effective_cuda_relay_batch(65,512)==0);
+    for(int rows=1;rows<=2048;++rows)for(int batch:{64,128,256}) {
+        const CudaRelayChunkPlan p(rows,batch,batch>64);
+        KFD_CHECK(p.valid() && p.count()>0);
+        int total=0;
+        for(int i=0;i<p.count();++i) {
+            const auto c=p.chunk(i);
+            KFD_CHECK(c.offset==total && c.rows>0 && c.rows<=batch);
+            if(batch>64 && rows>64 && c.rows%64)
+                KFD_CHECK(i+1==p.count() && c.rows==rows%64);
+            total+=c.rows;
+        }
+        KFD_CHECK(total==rows);
+        const auto old_tail=CudaRelayChunkPlan(rows,64,false).chunk((rows-1)/64);
+        if(rows%64)KFD_CHECK(p.chunk(p.count()-1).rows==old_tail.rows);
+    }
+    KFD_CHECK(CudaRelayChunkPlan(512,64,false).count()==8);
+    KFD_CHECK(CudaRelayChunkPlan(512,128,true).count()==4);
+    KFD_CHECK(CudaRelayChunkPlan(512,256,true).count()==2);
+    KFD_CHECK(CudaRelayChunkPlan(129,256,true).count()==2);
+    KFD_CHECK(CudaRelayChunkPlan(129,256,true).chunk(1).rows==1);
+    KFD_CHECK(CudaRelayChunkPlan(96,128,true).chunk(1).rows==32);
+    KFD_CHECK(CudaRelayChunkPlan(96,128,false).count()==1); // legacy explicit standalone batch
+    constexpr HeteroExecutionShape old{4096,52,64,false,true};
+    constexpr HeteroExecutionShape wide{4096,52,256,false,true};
+    constexpr HeteroExecutionShape compact{4096,52,256,true,false};
+    KFD_CHECK(old.valid()&&wide.valid()&&compact.valid());
+    KFD_CHECK(wide.cuda_scratch_bytes(6144)==4*old.cuda_scratch_bytes(6144));
+    KFD_CHECK(wide.cuda_host_bytes()>(old.cuda_host_bytes()));
+    KFD_CHECK(wide.relay_bytes(512,true)==old.relay_bytes(512,true));
+    KFD_CHECK(wide.cuda_chunks(513)==3 && old.cuda_chunks(513)==9);
+}
+
+static void test_cuda_iq4nl_q41_contract() {
+    using namespace cuda_ffn;
+    KFD_CHECK(kGgmlIq4Nl==20&&raw_block_bytes(kGgmlIq4Nl)==144);
+    KFD_CHECK(kGgmlQ4_1==3&&raw_block_bytes(kGgmlQ4_1)==160);
+    KFD_CHECK(!is_supported_quant(kGgmlIq4Nl,true,true,false,true));
+    KFD_CHECK(!is_supported_quant(kGgmlQ4_1,true,true,true,false));
+    KFD_CHECK(is_supported_quant(kGgmlIq4Nl,false,false,true,false));
+    KFD_CHECK(is_supported_quant(kGgmlQ4_1,false,false,false,true));
+    KFD_CHECK(!is_supported_quant(255,true,true,true,true));
+    KFD_CHECK(ffn_quant::matrix_bytes(kGgmlIq4Nl,256,512)==256u*288u);
+    KFD_CHECK(ffn_quant::matrix_bytes(kGgmlQ4_1,256,512)==256u*320u);
+    KFD_CHECK(!ffn_quant::matrix_bytes(kGgmlQ4_1,256,32));
+    KFD_CHECK(!ampere_fuse_q6_gu(true,kGgmlIq4Nl,kGgmlQ6K));
+    KFD_CHECK(!ampere_fuse_q6_gu(true,kGgmlQ6K,kGgmlQ4_1));
+    constexpr uint32_t types[]{kGgmlQ4_0,kGgmlQ8_0,kGgmlIq4Nl,kGgmlQ4_1};
+    for(auto a:types)for(auto b:types) {
+        KFD_CHECK(ampere_block32_pair(a,b));
+        KFD_CHECK(!ampere_needs_generic_gu(false,1,a,b,false));
+        KFD_CHECK(ampere_block32_mma_share_eligible(32,a,b));
+    }
+    uint32_t visited=0;
+    for(auto qt:types) {
+        KFD_CHECK(visit_block32(qt,[&](auto t){visited=decltype(t)::value;}));
+        KFD_CHECK(visited==qt);
+    }
+    KFD_CHECK(!visit_block32(255,[&](auto){KFD_CHECK(false);}));
+    // IQ4_NL is the same compact wire reordering as Q4_0, but canonical
+    // nonlinear lookup, never q-8; retain both nibbles for every lane.
+    constexpr uint32_t packed_ref[]{0xBFAD9881u,0xF6EADDCFu,0x26190D01u,0x71594535u};
+    for(int group=0;group<4;++group)KFD_CHECK(Iq4NlCodebook::packed_word(group)==packed_ref[group]);
+    for(unsigned word_byte=0;word_byte<256;++word_byte)for(int h=0;h<2;++h)for(int i=0;i<4;++i) {
+        const int q=(word_byte>>(4*h))&15;
+        KFD_CHECK(Q4Tile8::raw_nibble(word_byte<<(i*8),h,i)==q);
+        KFD_CHECK(Iq4NlCodebook::value(q)==static_cast<int8_t>(packed_ref[q/4]>>(8*(q%4))));
+    }
+    // Model PRMT selectors independently, including sign-replication bit,
+    // for all 16-bit nibble patterns in both halves of the lane word.
+    auto perm=[](uint32_t a,uint32_t b,uint32_t sel) {
+        const uint64_t bytes=uint64_t(a)|(uint64_t(b)<<32);
+        uint32_t out=0;
+        for(int i=0;i<4;++i) {
+            const uint32_t k=(sel>>(i*4))&15;
+            uint32_t v=(bytes>>((k&7)*8))&255;
+            if(k&8)v=(v&128)?255:0;
+            out|=v<<(8*i);
+        }
+        return out;
+    };
+    for(uint32_t i=0;i<65536;++i) {
+        const uint32_t q=i|((i^0x9bad)<<16),lo=Iq4NlSelectors::low(q),hi=Iq4NlSelectors::high(q);
+        const auto t0=perm(perm(packed_ref[0],packed_ref[1],lo),perm(packed_ref[2],packed_ref[3],lo),hi);
+        const auto t1=perm(perm(packed_ref[0],packed_ref[1],lo>>16),perm(packed_ref[2],packed_ref[3],lo>>16),hi>>16);
+        for(int half=0;half<2;++half) {
+            const auto code=perm(t0,t1,half?0x7531:0x6420);
+            for(int k=0;k<4;++k)KFD_CHECK(int(static_cast<int8_t>(code>>(k*8)))==
+                Iq4NlCodebook::value((q>>(k*8+half*4))&15));
+        }
+    }
+    // Independently check FP16 round-to-nearest value expansion and
+    // the affine fma identity for all wire scales, signed zero, extrema,
+    // overflow and independently nonfinite minima.
+    using strata::quant::fp16_to_fp32;using strata::quant::fp32_to_fp16;
+    constexpr uint16_t mins[]{0,0x8000,1,0x8001,0x3c00,0xbc00,0x7bff,0xfbff,0x7c00,0x7e01};
+    auto finite=[](uint16_t h){const float v=fp16_to_fp32(h);return std::isfinite(v)?v:0.f;};
+    for(unsigned h=0;h<65536;++h) {
+        const float d=finite(uint16_t(h));
+        for(int q=0;q<16;++q) {
+            const float nonlinear=d*float(Iq4NlCodebook::value(q));
+            KFD_CHECK(fp32_to_fp16(nonlinear)==std::bit_cast<uint16_t>(static_cast<_Float16>(nonlinear)));
+            for(uint16_t mb:mins) {
+                const float m=finite(mb);
+                volatile float product=d*float(q);
+                const float split=product+m,fused=std::fma(d,float(q),m);
+                KFD_CHECK(fp32_to_fp16(split)==fp32_to_fp16(fused));
+                KFD_CHECK(fp32_to_fp16(fused)==std::bit_cast<uint16_t>(static_cast<_Float16>(fused)));
+            }
+        }
+    }
+    std::array<uint8_t,Q41Tile8::tile_bytes> raw{},tile{},roundtrip{};
+    std::array<unsigned,Q41Tile8::tile_bytes> rs{},ts{};
+    for(size_t i=0;i<raw.size();++i)raw[i]=static_cast<uint8_t>(i*37+(i>>2));
+    auto move=[&](size_t a,size_t b) {
+        KFD_CHECK(a<raw.size()&&b<tile.size());++rs[a];++ts[b];
+        tile[b]=raw[a];roundtrip[a]=tile[b];
+    };
+    for(int s=0;s<8;++s)for(int lane=0;lane<32;++lane) {
+        const int row=lane/4,k4=lane%4;
+        if(k4==0)for(int i=0;i<2;++i) {
+            move(Q41Tile8::raw_offset(row,1,0,s)+i,Q41Tile8::scale_offset(s,row)+i);
+            move(Q41Tile8::raw_offset(row,1,0,s)+2+i,Q41Tile8::min_offset(s,row)+i);
+        }
+        for(int i=0;i<4;++i)
+            move(Q41Tile8::raw_offset(row,1,0,s)+4+Q41Tile8::code_index(k4,i),Q41Tile8::word_offset(s,lane)+i);
+    }
+    KFD_CHECK(raw==roundtrip);
+    for(size_t i=0;i<raw.size();++i)KFD_CHECK(rs[i]==1&&ts[i]==1);
+    for(int r=0;r<32;++r)for(int kb=0;kb<3;++kb)for(int s=0;s<8;++s)
+        KFD_CHECK(Q41Tile8::raw_offset(r,3,kb,s)==(size_t(r)*24+kb*8+s)*20);
 }
 
 static void test_cuda_block32_shared_x_contract() {
@@ -1945,7 +2124,7 @@ static void test_split_upload() {
     using namespace hetero;
     constexpr uint64_t dims[] = {1024, 8};
     constexpr uint64_t transposed[] = {8, 1024};
-    for (auto qt : {2u,8u,12u, 13u, 14u, 18u, 21u}) {
+    for (auto qt : {2u,3u,8u,12u,13u,14u,18u,20u,21u}) {
         const auto block = ggml_raw_block_bytes(qt);
         const auto bytes = block * 4 * 8;
         KFD_CHECK(valid_split_weight(dims, bytes, qt, 8, 1024));
@@ -2122,6 +2301,9 @@ int main() {
     test_split_upload();
     test_ampere_stage_contract();
     test_ampere_q6_fused_contract();
+    test_cuda_wide_compact_layout();
+    test_cuda_relay_batch_plan();
+    test_cuda_iq4nl_q41_contract();
     test_cuda_block32_shared_x_contract();
     test_cuda_q4_0_tile8_contract();
     test_cuda_q8_tile8_contract();

@@ -246,7 +246,7 @@ bool send_frame(int fd, const Frame& f, int pass_fd, int timeout_ms, std::string
 
 namespace {
 bool is_token_op(Op op) {
-    return op == Op::Run || op == Op::PlRun || op == Op::Prefill || op == Op::PfStart;
+    return op == Op::Run || op == Op::PlRun || op == Op::Prefill || op == Op::PfStart || op == Op::PfSync;
 }
 
 bool valid_token_range(int64_t n, int64_t pos, int64_t limit, size_t bytes) {
@@ -503,7 +503,7 @@ int serve_loop(int fd, FrontBackend& backend, std::string& err, bool greeted, Li
             // An interleaved request cannot resume an earlier partial image.
             images = {};
         }
-        if (f.op != Op::PfStart && f.op != Op::PfWait) pf_pending = -1;   // (the backend waits for the chunk first)
+        if (f.op != Op::PfStart && f.op != Op::PfWait && f.op != Op::PfSync) pf_pending = -1;   // (the backend waits for the chunk first)
         switch (f.op) {
         case Op::Run: {
             const int64_t T = f.a, pos0 = f.b;
@@ -562,7 +562,8 @@ int serve_loop(int fd, FrontBackend& backend, std::string& err, bool greeted, Li
             ok = backend.prefill(tok.data(), n, pos0, f.c != 0, e);
             break;
         }
-        case Op::PfStart: {
+        case Op::PfStart:
+        case Op::PfSync: {
             const int64_t n = f.a, pos0 = f.b, buf = f.c;
             if (!valid_token_range(n, pos0, id.max_context, payload_len) || buf < 0 || buf > 1) {
                 e = "bad prompt chunk";
@@ -572,7 +573,15 @@ int serve_loop(int fd, FrontBackend& backend, std::string& err, bool greeted, Li
             if (pf_pending >= 0) { e = "a prompt chunk is still in flight"; break; }
             pl_t[0] = pl_t[1] = 0;
             ok = backend.prefill_start(tok.data(), n, pos0, (int) buf, e);
-            if (ok) pf_pending = (int) buf;
+            if (ok) {
+                if (f.op == Op::PfSync) {
+                    // Same worker start/settle and same shared slot as two
+                    // separate calls, no early successful reply.
+                    ok = backend.prefill_wait((int) buf, e);
+                } else {
+                    pf_pending = (int) buf;
+                }
+            }
             break;
         }
         case Op::PfWait: {
@@ -913,6 +922,15 @@ bool RemoteFrontStage::prefill_start(const int32_t* tokens, int64_t n, int64_t p
         return false;
     }
     return call_raw(Op::PfStart, n, pos0, buf, tokens, (size_t) n * sizeof(int32_t), -1, err);
+}
+
+bool RemoteFrontStage::prefill_sync_slot(const int32_t* tokens, int64_t n, int64_t pos0, int buf, std::string& err) {
+    if (!greeted_) { err = "front link: no hello yet"; return false; }
+    if (n < 1 || tokens == nullptr || buf < 0 || buf > 1 || uint64_t(n) > kLinkMaxPayload / sizeof(int32_t)) {
+        err = "front link: bad prompt chunk";
+        return false;
+    }
+    return call_raw(Op::PfSync, n, pos0, buf, tokens, (size_t) n * sizeof(int32_t), -1, err);
 }
 
 bool RemoteFrontStage::prefill_wait(int buf, std::string& err) {

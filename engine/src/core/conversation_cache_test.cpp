@@ -278,6 +278,25 @@ static void checked_prefix_lookup() {
         count_allocations = false;
         check(found == winner && allocation_count == 0, "longest exact checkpoint with no lookup allocation");
     }
+    // Longest candidate is a false endpoint/probe hit. Remaining chain has
+    // exact shorter matches and an equal-length sibling. Test the sorted,
+    // small unsorted and over-capacity unsorted paths without allocation.
+    for (size_t count : {17u, 129u}) for (bool sorted : {false,true}) {
+        std::vector<int32_t> ids(8193,123);
+        std::vector<ConversationCheckpoint> chain(count+2);
+        for (size_t i=0;i<count;++i) chain[i].ids.assign(ids.begin(),ids.begin()+32*(i+1));
+        chain[count].ids = chain[count-1].ids; // same extent; first-on-tie
+        chain.back().ids.assign(ids.begin(),ids.begin()+32*(count+1));
+        chain.back().ids[3]^=1; // not one of the endpoint probes
+        if (!sorted) std::swap(chain[0], chain[count-2]);
+        const auto* wanted = &chain[count-1];
+        allocation_count=0; count_allocations=true;
+        const auto* hit=conversation_checkpoint_above(chain,ids,{},0);
+        count_allocations=false;
+        check(hit==wanted && !allocation_count,"false lead falls back to longest exact prefix without allocations");
+        chain[count-1].imgs={{2,42}}; // foreign image must fail even with identical tokens
+        check(conversation_checkpoint_above(chain,ids,{},0)==&chain[count],"equal-extent sibling with matching images wins");
+    }
     ConversationCache cache(1 << 20, 4);
     auto s = image({1,2,3,4});
     s.checkpoints.resize(2);
@@ -621,6 +640,54 @@ int main() {
         size_t segments = 0;
         bytes.visit(0, bytes.size(), [&](const uint8_t*, size_t, size_t) { ++segments; return true; });
         check(segments <= 64, "256 turns of 1 MiB take far fewer than 256 segments");
+    }
+    {
+        // Variable-size segment boundaries survive growth/rewind/copy;
+        // seeking at the exact boundary or across it reads only that range.
+        ConversationBuffer b;
+        const size_t seg=ConversationBuffer::segment_bytes;
+        b.resize(seg+31,9);
+        b.resize(2*seg+47,10);
+        b.resize(2*seg+47+137,11);
+        std::vector<uint8_t> oracle(2*seg+47+137,11);
+        std::fill(oracle.begin(),oracle.begin()+seg+31,9);
+        std::fill(oracle.begin()+seg+31,oracle.begin()+2*seg+47,10);
+        auto validate=[&](const ConversationBuffer& src) {
+            std::mt19937 rng(1931);
+            for (int i=0;i<512;++i) {
+                size_t at=i<4 ? (i==0?0:i==1?seg-19:i==2?seg+17:2*seg+29) : rng()%src.size();
+                size_t n=std::min<size_t>(63,src.size()-at);
+                uint8_t dst[63]{};
+                check(src.read(dst,at,n) && std::equal(dst,dst+n,oracle.begin()+at),"indexed segment range matches oracle");
+            }
+        };
+        validate(b);
+        auto copy=b; validate(copy);
+        b.resize(seg+33);
+        b.resize(2*seg+47+137,77);
+        std::fill(oracle.begin()+seg+33,oracle.end(),77);
+        validate(b);
+        ConversationBuffer moved=std::move(b);
+        validate(moved);
+        check(b.empty() && b.read(nullptr,0,0) && !b.read(nullptr,0,1),"moved buffer retains empty range contract");
+        bool visited=false;
+        check(!moved.visit(seg+17,63,[&](auto*,size_t,size_t){visited=true;return false;}) && visited,"indexed visitor respects callback abort");
+    }
+    {
+        // New segment allocations need at most logarithmically many directory
+        // reallocations; untouched reservation avoids committing payload RAM.
+        ConversationBuffer b;
+        const size_t step=ConversationBuffer::segment_bytes;
+        size_t peak_allocs=0;
+        for (size_t i=1;i<=64;++i) {
+            const auto peak=b.allocation_peak(i*step);
+            allocation_count=0; count_allocations=true;
+            b.resize_for_overwrite(i*step);
+            count_allocations=false;
+            peak_allocs+=allocation_count;
+            check(b.bytes()<=peak,"geometric directory growth remains within transient allocation estimate");
+        }
+        check(peak_allocs<=80,"64 payload segments require at most 16 directory allocations");
     }
     {
         ConversationKv layer;

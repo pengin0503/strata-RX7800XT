@@ -7,6 +7,7 @@
 #include "glimmer_device_common.cuh"
 #include "strata/gfx1101/wave32_dpp.cuh"
 #include "strata/common/gfx1101_tile16_block32.hpp"
+#include "strata/quant/iq4nl_codebook.h"
 
 namespace strata::glimmer::hip_common {
 using Q8Frag=gfx_half16_t;
@@ -30,5 +31,24 @@ __device__ __forceinline__ Q8Frag load_block32_m1_a(
         frag.u[0]={0u,0u,0u,0u};frag.u[1]={0u,0u,0u,0u};
     }
     return frag.h;
+}
+// IQ4_NL four signed bytes from four nibble indices. Codebook words are
+// compile-time packed from the canonical generated table. RDNA3 v_perm
+// needs only three lookups, not four dynamically indexed memory loads.
+constexpr uint32_t iq4nl_word(uint32_t group) noexcept {
+    constexpr int8_t codes[]={STRATA_IQ4NL_CODEBOOK_VALUES};
+    uint32_t result=0;
+    for(uint32_t i=0;i<4;++i)result|=uint32_t(uint8_t(codes[group*4+i]))<<(8*i);
+    return result;
+}
+static_assert(iq4nl_word(0)==0xBFAD9881u&&iq4nl_word(1)==0xF6EADDCFu&&
+              iq4nl_word(2)==0x26190D01u&&iq4nl_word(3)==0x71594535u);
+__device__ __forceinline__ uint32_t iq4nl_lookup_four(uint32_t nibbles) {
+    constexpr uint32_t c0=iq4nl_word(0),c1=iq4nl_word(1),
+                       c2=iq4nl_word(2),c3=iq4nl_word(3);
+    const uint32_t index=nibbles&0x07070707u;
+    const uint32_t lo=__builtin_amdgcn_perm(c1,c0,index);
+    const uint32_t hi=__builtin_amdgcn_perm(c3,c2,index);
+    return __builtin_amdgcn_perm(hi,lo,0x03020100u|((nibbles&0x08080808u)>>1));
 }
 } // namespace strata::glimmer::hip_common

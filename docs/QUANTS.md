@@ -16,6 +16,18 @@ For a different architecture, add `--json layout.json` to extract its actual per
 bound only when the role ledger is sufficient, with explicit expert-hit and union parameters available. Unknown/unclassified
 roles remain visibly incomplete rather than becoming zero-cost native support.
 
+For a newly released Hub model, inventory the pinned tree before requesting any GGUF header:
+```sh
+python terminal/tools/quant_formats.py --hf OWNER/REPO REVISION DIRECTORY --list-only --json inventory.json
+python terminal/tools/quant_formats.py --hf OWNER/REPO REVISION DIRECTORY --model-set EXACT_SET_PATH --operator-ledger --json layout.json
+```
+The inventory includes complete and incomplete shard sets and total listed bytes, without weight or header range requests.
+The second command validates the selected set only and records exact role, wire ID, matrix shape, layer membership and
+wire-byte evidence; incomplete or unrecognized geometry is not proof of native execution. For subsequent detailed
+inspections, optionally pass `--range-cache /dev/shm/strata-gguf-headers --range-cache-mib 128` (trusted dedicated directory).
+Only pinned-revision exact ranges are cached, with bounded storage and integrity checks; the report separates
+`header_cached_bytes` from `header_transfer_bytes`. This is an intake cache, not an inference weight/KV spill mechanism.
+
 The routed experts (gate, up, down; 512 per layer, 10 used per token) are where the files differ:
 
 | File | Download | Routed gate / up | Routed down | Routed experts | Per token (10 experts x 48 layers) |

@@ -16,7 +16,7 @@ import { migrateSetup } from './setup.mjs';
 import { storeFailure } from './chat-store.mjs';
 import { indexChat, removeChatIndex, searchChatIndex, syncChatIndex } from './chat-search.mjs';
 import { benchmarkFilename, normalizeBenchmarkReport, sanitizeBenchmarkForCard } from './benchmark-card.mjs';
-import { browseLocalModels, inspectLocalModel } from './local-models.mjs';
+import { browseLocalModels, inspectLocalModelAsync } from './local-models.mjs';
 import { CONTEXT_TOKENS, VARIANTS, localModels, variant } from './catalog.mjs';
 import { checkUpdates, checkComponentUpdates, engineFirstRun } from './updates.mjs';
 import { appVersionToShow } from './app-version.mjs';
@@ -536,14 +536,16 @@ export function createCoreApiRoutes(ctx) {
       catch (err) { return error(res, 400, err.message); }
     }],
     ['POST /api/local-models/inspect', async (req, res) => {
-      try { const body = await readJsonObject(req); return json(res, 200, inspectLocalModel(body.path)); }
+      try { const body = await readJsonObject(req); return json(res, 200, await inspectLocalModelAsync(body.path)); }
       catch (err) { return error(res, 400, err.message); }
     }],
     ['POST /api/local-models', async (req, res) => {
       const body = await readJsonObject(req);
       if (state.storageChanging) return error(res, 409, 'Wait for the model folder check to finish.');
       try {
-        const preview = inspectLocalModel(body.path), previous = variant(preview.variant.id);
+        const preview=await inspectLocalModelAsync(body.path);
+        if(state.storageChanging)return error(res,409,'Wait for the model folder check to finish.');
+        const previous=variant(preview.variant.id);
         if (body.name !== undefined) {
           if (typeof body.name !== 'string' || !body.name.trim() || body.name.length > 160) return error(res, 400, 'Enter a display name up to 160 characters.');
           preview.variant.name = body.name.replace(CTRL_CHARS_RE, ' ').trim();

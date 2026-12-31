@@ -1,5 +1,6 @@
 /** Tiny, structurally valid fixtures. They are never real inference weights. */
 import { truncateSync, writeFileSync } from 'node:fs';
+import { tensorSizes } from '../../server/gguf-wire-registry.mjs';
 const u32=n=>{const b=Buffer.alloc(4);b.writeUInt32LE(n);return b;};
 const u64=n=>{const b=Buffer.alloc(8);b.writeBigUInt64LE(BigInt(n));return b;};
 const string=s=>Buffer.concat([u64(Buffer.byteLength(s)),Buffer.from(s)]);
@@ -36,10 +37,10 @@ export function nativeGgufFixture(file,kind,change = t => t, overrides = {}) {
       attn_q:[6656,4096],attn_k:[6656,256],attn_v:[6656,256],attn_gate:[6656,4096],attn_output:[4096,6656],
       ffn_gate:[6656,19968],ffn_up:[6656,19968],ffn_down:[19968,6656]}))tensors.push([`blk.${i}.${role}.weight`,12,shape]);
   }
-  let offset=0;const stride={0:[1,4],2:[32,18],8:[32,34],12:[256,144],14:[256,210],18:[256,98],21:[256,110]};
+  let offset=0;
   const dir=tensors.map(change).map(([name,type,dims])=>{
     const entry=Buffer.concat([string(name),u32(dims.length),...dims.map(u64),u32(type),u64(offset)]);
-    const [width,bytes]=stride[type]??[1,1];
+    const [width,bytes]=tensorSizes[type]??[1,1];
     offset=Math.ceil((offset+dims.reduce((a,b)=>a*b,1)/width*bytes)/32)*32;
     return entry;
   });

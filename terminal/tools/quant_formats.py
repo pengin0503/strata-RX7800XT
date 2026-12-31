@@ -12,6 +12,9 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
+import stat
+from contextlib import contextmanager
 import io
 import json
 import os
@@ -35,6 +38,103 @@ ROLES = [
 ]
 
 
+class HeaderRangeCache:
+    """Optional bounded cache of already fetched ranges at immutable Hub SHAs.
+
+    Stored ranges are re-parsed by the same strict GGUF reader on every use.
+    Digests detect local accidental corruption; this is not a whole-model
+    provenance proof. Use a dedicated trusted cache directory, not model storage.
+    """
+    _NAME=re.compile(r"[a-f0-9]{64}\.range\Z")
+    _PINNED=re.compile(r"/resolve/[a-f0-9]{40}/")
+    MAX_FILES=4096
+
+    def __init__(self,directory: pathlib.Path,max_bytes: int=128<<20):
+        if type(max_bytes) is not int or not 0<max_bytes<=1<<30:
+            raise ValueError("range cache must be bounded to 1 GiB or less")
+        try:
+            import fcntl
+        except ImportError:
+            raise ValueError("range cache needs POSIX file locking") from None
+        self.fcntl=fcntl
+        self.directory=pathlib.Path(directory)
+        self.directory.mkdir(parents=True,exist_ok=True)
+        self.max_bytes=max_bytes
+
+    def _path(self,url,size,start,length):
+        parsed=urllib.parse.urlsplit(url)
+        if parsed.scheme!="https" or parsed.netloc!="huggingface.co" or not self._PINNED.search(parsed.path):
+            raise ValueError("range cache requires an immutable Hugging Face revision")
+        if (any(type(n) is not int for n in (size,start,length)) or start<0 or
+            length<=0 or length>RangeFile.CHUNK or start+length>min(size,RangeFile.HEADER_LIMIT)):
+            raise ValueError("unbounded cache range")
+        key=hashlib.sha256(json.dumps([url,size,start,length],separators=(",",":")).encode()).hexdigest()
+        return self.directory/(key+".range")
+
+    @contextmanager
+    def _locked(self):
+        fd=os.open(self.directory/".header-range-cache.lock",os.O_CREAT|os.O_RDWR|getattr(os,"O_NOFOLLOW",0),0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):raise ValueError("invalid range cache lock")
+            self.fcntl.flock(fd,self.fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    def get(self,url,size,start,length):
+        path=self._path(url,size,start,length)
+        if length+32>self.max_bytes:return None
+        try:
+            fd=os.open(path,os.O_RDONLY|getattr(os,"O_NONBLOCK",0)|getattr(os,"O_NOFOLLOW",0))
+            with os.fdopen(fd,"rb") as source:
+                info=os.fstat(source.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size!=length+32:return None
+                digest=source.read(32);data=source.read(length+1)
+                if len(data)!=length or hashlib.sha256(data).digest()!=digest:return None
+            try:os.utime(path,None,follow_symlinks=False)
+            except OSError:pass
+            return data
+        except OSError:
+            return None
+
+    def put(self,url,size,start,data):
+        path=self._path(url,size,start,len(data));charge=len(data)+32
+        if charge>self.max_bytes:return
+        tmp=None
+        try:
+            with self._locked():
+                if self.get(url,size,start,len(data)) is not None:return
+                entries=[];used=0
+                with os.scandir(self.directory) as scan:
+                    for e in scan:
+                        if not self._NAME.fullmatch(e.name) or e.name==path.name:continue
+                        s=e.stat(follow_symlinks=False)
+                        if stat.S_ISREG(s.st_mode):
+                            entries.append((s.st_mtime_ns,e.name,s.st_size));used+=s.st_size
+                if used+charge>self.max_bytes or len(entries)>=self.MAX_FILES:
+                    # Evict only cache-owned files, never arbitrary neighbours.
+                    entries.sort()
+                    remaining=len(entries)
+                    for _,name,n in entries:
+                        if used+charge<=self.max_bytes and remaining<self.MAX_FILES:break
+                        (self.directory/name).unlink();used-=n;remaining-=1
+                    if used+charge>self.max_bytes or remaining>=self.MAX_FILES:return
+                with tempfile.NamedTemporaryFile("wb",dir=self.directory,prefix=".gguf-header-",delete=False) as f:
+                    tmp=pathlib.Path(f.name)
+                    f.write(hashlib.sha256(data).digest());f.write(data)
+                    f.flush();os.fsync(f.fileno())
+                os.replace(tmp,path);tmp=None
+        except OSError:
+            # Optional metadata cache: a full/unavailable disk must not force
+            # a valid remote header to fail. The caller's transfer receipt
+            # still reports only actual cache hits.
+            pass
+        finally:
+            if tmp is not None:
+                try:tmp.unlink()
+                except OSError:pass
+
+
 class RangeFile(io.RawIOBase):
     """Bounded forward/random read of header bytes, never a full download.
 
@@ -47,13 +147,15 @@ class RangeFile(io.RawIOBase):
     CHUNK = 4 << 20
     HEADER_LIMIT = 256 << 20
 
-    def __init__(self, url: str, size: int):
+    def __init__(self, url: str, size: int, range_cache=None):
         super().__init__()
         if urllib.parse.urlsplit(url).scheme != "https" or type(size) is not int or size < 0:
             raise ValueError("invalid HTTPS range source or size")
         self.url, self.size, self.limit = url, size, min(size, self.HEADER_LIMIT)
         self.pos, self.buf, self.buf_at = 0, b"", 0
         self.downloaded = 0
+        self.cached = 0
+        self.range_cache=range_cache
 
     def _fill(self) -> None:
         start = self.pos
@@ -62,6 +164,16 @@ class RangeFile(io.RawIOBase):
         sequential = bool(self.buf) and start == self.buf_at + len(self.buf)
         want = min(self.CHUNK, len(self.buf) * 2 if sequential else self.FIRST_CHUNK)
         end = min(start + want, self.limit) - 1
+        data=self.range_cache.get(self.url,self.size,start,end-start+1) if self.range_cache is not None else None
+        if data is not None:
+            self.cached+=len(data)
+        else:
+            data=self._network_range(start,end)
+            if self.range_cache is not None:
+                self.range_cache.put(self.url,self.size,start,data)
+        self.buf,self.buf_at=data,start
+
+    def _network_range(self,start,end):
         req = urllib.request.Request(self.url, headers={"Range": f"bytes={start}-{end}",
                                                         "Accept-Encoding": "identity"})
         with urllib.request.urlopen(req, timeout=120) as resp:
@@ -82,7 +194,7 @@ class RangeFile(io.RawIOBase):
             self.downloaded += len(data)
             if len(data) != length:
                 raise ValueError("range response body length differs from Content-Range")
-        self.buf, self.buf_at = data, start
+        return data
 
     def read(self, n: int = -1) -> bytes:
         if n < 0 or self.pos + n > self.limit:
@@ -188,8 +300,7 @@ def _tree_pages(url):
                 raise ValueError("Hugging Face pagination attempted to change the pinned tree")
 
 
-def hf_headers(repo: str, rev: str, d: str) -> list[Header]:
-    from concurrent.futures import ThreadPoolExecutor
+def _hf_entries(repo: str, rev: str, d: str, *, limit: int):
     repo, folder = _hf_path(repo), _hf_path(d, empty=True)
     sha = _revision(repo, rev)
     suffix = "/" + folder if folder else ""
@@ -207,15 +318,67 @@ def hf_headers(repo: str, rev: str, d: str) -> list[Header]:
         if folder and not encoded.startswith(folder + "/"):
             raise ValueError("Hugging Face returned a file outside the selected model folder")
         entries[path] = (encoded, size)
-        if len(entries) > 256:
+        if len(entries) > limit:
             raise ValueError("too many GGUF files; choose a narrower model folder")
+    return repo,sha,entries
+
+
+def _named_model_sets(entries):
+    groups={}
+    for path,(_,size) in entries.items():
+        p=pathlib.PurePosixPath(path)
+        match=_SHARD.fullmatch(p.name)
+        if match:
+            base,num,total,ext=match.groups();num,total=int(num),int(total)
+            if not 1<=num<=total<=256:
+                raise ValueError(f"invalid GGUF shard name: {p.name}")
+            key=str(p.with_name(f"{base}-00001-of-{total:05}{ext}"))
+        else:
+            key,num,total=path,1,1
+        group=groups.setdefault(key,{"model_set":key,"expected_shards":total,"entries":{}})
+        if num in group["entries"]:
+            raise ValueError("duplicate GGUF shard ordinal")
+        group["entries"][num]=(path,size)
+    return groups
+
+
+def hf_inventory(repo: str, rev: str, d: str) -> dict:
+    """Pinned tree-only inventory. No GGUF range or weight request is made."""
+    _,sha,entries=_hf_entries(repo,rev,d,limit=4096)
+    groups=_named_model_sets(entries)
+    result=[]
+    for key,group in sorted(groups.items()):
+        members=group["entries"]
+        missing=[i for i in range(1,group["expected_shards"]+1) if i not in members]
+        result.append({"model_set":key,"expected_shards":group["expected_shards"],
+                       "present_shards":len(members),"present_bytes":sum(size for _,size in members.values()),
+                       "files":[path for path,_ in sorted(members.values())],
+                       "missing_ordinals":missing,"complete_named_set":not missing})
+    return {"repository":repo,"resolved_revision":sha,"directory":d,
+            "header_inspected":False,"header_transfer_bytes":0,"model_sets":result}
+
+
+def hf_headers(repo: str, rev: str, d: str, *, model_set: str | None = None, range_cache=None) -> list[Header]:
+    from concurrent.futures import ThreadPoolExecutor
+    repo,sha,entries=_hf_entries(repo,rev,d,limit=4096 if model_set is not None else 256)
+    if model_set is not None:
+        groups=_named_model_sets(entries)
+        match=groups.get(model_set)
+        if match is None:
+            match=next((g for g in groups.values() if any(p==model_set for p,_ in g["entries"].values())),None)
+        if match is None:
+            raise ValueError("selected GGUF model set is not present in the pinned tree")
+        if len(match["entries"])!=match["expected_shards"]:
+            raise ValueError("selected GGUF model set is incomplete")
+        entries={p:entries[p] for p,_ in match["entries"].values()}
     def read_entry(pair):
         path, (encoded, size) = pair
         url = f"https://huggingface.co/{repo}/resolve/{sha}/{encoded}"
-        with RangeFile(url, size) as source:
+        with RangeFile(url, size,range_cache) as source:
             header = Header(path, source, size)
             header.resolved_revision = sha
             header.downloaded_header_bytes = source.downloaded
+            header.cached_header_bytes=source.cached
             return header
     if not entries:
         return []
@@ -329,14 +492,20 @@ def ranges(layers: list[int]) -> str:
 
 _ROLE_PATTERNS = [(role,re.compile(pattern)) for role,pattern in ROLES]
 _ROUTED = ("routed gate","routed up","routed down")
+_OPERATOR_ROLE = re.compile(r"blk\.\d+\.(ffn_(?:gate|up|down)(?:_shexp|_exps)?|attn_(?:q|k|v|qkv|gate|output))\.weight\Z")
+_MAX_OPERATOR_GROUPS=8192
+_MAX_OPERATOR_LAYER_ENTRIES=65536
 
 
-def summarize(heads: list[Header]) -> dict:
+def summarize(heads: list[Header], *, operator_ledger=False) -> dict:
     groups=validate_groups(heads)
     roles: dict[str, dict[str, dict]] = {}
     layer_types={}
     routing={}
     all_exact=True
+    operators={}
+    operator_complete=True
+    layer_entries=0
     # Keep declared routing geometry only when consistent across the supplied set.
     arch=next((h.metadata.get("general.architecture") for h in heads if h.metadata.get("general.architecture")),None)
     decl_key=arch+".expert_used_count" if isinstance(arch,str) else ""
@@ -351,6 +520,25 @@ def summarize(heads: list[Header]) -> dict:
             all_exact=all_exact and n is not None
             r=roles.setdefault(role,{}).setdefault(t.type_name,{"layers":set(),"bytes":0,"n":0,"unknown_tensors":0})
             r["layers"].add(layer);r["bytes"]+=n or 0;r["n"]+=1;r["unknown_tensors"]+=n is None
+            if operator_ledger:
+                match=_OPERATOR_ROLE.fullmatch(t.name)
+                op=match.group(1) if match else role
+                key=(op,t.type_id,tuple(t.shape))
+                row=operators.get(key)
+                if row is None and len(operators)<_MAX_OPERATOR_GROUPS:
+                    row=operators[key]={"role":op,"type_id":t.type_id,"shape":list(t.shape),
+                                        "count":0,"layers":set(),"wire_bytes":0,"unknown_tensors":0}
+                if row is None:
+                    operator_complete=False
+                else:
+                    row["count"]+=1
+                    row["wire_bytes"]+=n or 0
+                    row["unknown_tensors"]+=n is None
+                    if layer not in row["layers"]:
+                        if layer_entries<_MAX_OPERATOR_LAYER_ENTRIES:
+                            row["layers"].add(layer);layer_entries+=1
+                        else:
+                            operator_complete=False
             if role in _ROUTED:
                 layer_types.setdefault(layer,{}).setdefault(role.split()[1],set()).add(t.type_name)
                 layer_info=routing.setdefault(layer,{"roles":set(),"expert_roles":set(),"experts":set(),"routed_wire_bytes":0,"wire_exact":True})
@@ -370,10 +558,16 @@ def summarize(heads: list[Header]) -> dict:
         complete=layer>=0 and r["roles"]==set(_ROUTED) and r["expert_roles"]==set(_ROUTED) and count is not None and active is not None and r["wire_exact"]
         routing_layers[layer]={"expert_count":count,"experts_used":active,"routed_wire_bytes":r["routed_wire_bytes"],"complete":complete}
     revisions={getattr(h,"resolved_revision",None) for h in heads}
-    return {"roles": roles, "per_layer": per_layer, "routing_layers":routing_layers,
+    result={"roles": roles, "per_layer": per_layer, "routing_layers":routing_layers,
             "wire_exact":all_exact,"model_groups":len(groups),
             "resolved_revision":next(iter(revisions)) if len(revisions)==1 else None,
-            "header_transfer_bytes":sum(getattr(h,"downloaded_header_bytes",0) for h in heads)}
+            "header_transfer_bytes":sum(getattr(h,"downloaded_header_bytes",0) for h in heads),
+            "header_cached_bytes":sum(getattr(h,"cached_header_bytes",0) for h in heads)}
+    if operator_ledger:
+        result.update(operator_ledger_schema=1,operator_ledger_complete=operator_complete,
+                      operator_shapes=[{**row,"layers":sorted(row["layers"])} for _,row in sorted(operators.items())],
+                      operator_evidence="directory-only-not-runtime-admission")
+    return result
 
 
 def render(name: str, s: dict) -> str:
@@ -396,46 +590,71 @@ def render(name: str, s: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _write_json(path, value):
+    out_path=pathlib.Path(path)
+    out_path.parent.mkdir(parents=True,exist_ok=True)
+    tmp_path=None
+    try:
+        with tempfile.NamedTemporaryFile("w",encoding="utf-8",dir=str(out_path.parent),prefix=f".{out_path.name}.",suffix=".tmp",delete=False) as fh:
+            tmp_path=fh.name
+            fh.write(json.dumps(value,indent=1))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path,out_path)
+    except BaseException:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("paths", nargs="*")
     ap.add_argument("--hf", nargs=3, metavar=("REPO", "REV", "DIR"))
     ap.add_argument("--name")
     ap.add_argument("--json")
+    ap.add_argument("--list-only",action="store_true",help="pinned Hub tree inventory; no GGUF header requests")
+    ap.add_argument("--model-set",help="inspect only this exact Hub tree path or named shard-set ID")
+    ap.add_argument("--operator-ledger",action="store_true",help="include compact exact role/wire/shape groups in JSON")
+    ap.add_argument("--range-cache",type=pathlib.Path,help="optional trusted bounded directory for immutable Hub header ranges")
+    ap.add_argument("--range-cache-mib",type=int,default=128)
     a = ap.parse_args()
+    if (a.list_only or a.model_set is not None) and not a.hf:
+        ap.error("--list-only and --model-set require --hf")
+    if a.list_only and a.model_set is not None:
+        ap.error("choose --list-only or --model-set")
+    if a.operator_ledger and (not a.json or a.list_only):
+        ap.error("--operator-ledger needs --json and a header inspection")
+    if a.range_cache is not None and (not a.hf or a.list_only):
+        ap.error("--range-cache needs a detailed Hub header inspection")
     if a.hf:
         if a.paths:
             ap.error("choose either local paths or --hf, not both")
-        heads = hf_headers(*a.hf)
-        name = a.name or a.hf[2]
+        if a.list_only:
+            inv=hf_inventory(*a.hf)
+            if a.json:_write_json(a.json,inv)
+            sys.stdout.write(json.dumps(inv,indent=1)+"\n")
+            return 0
+        cache=HeaderRangeCache(a.range_cache,a.range_cache_mib<<20) if a.range_cache is not None else None
+        heads = hf_headers(*a.hf,model_set=a.model_set,range_cache=cache)
+        name = a.name or a.model_set or a.hf[2]
     else:
         heads = local_headers(a.paths)
         name = a.name or heads[0].path.parent.name
-    s = summarize(heads)
+    s = summarize(heads,operator_ledger=a.operator_ledger)
     sys.stdout.write(render(name, s))
     if a.json:
         js = {"roles": {r: {t: {"layers": sorted(v["layers"]), "bytes": v["bytes"], "n": v["n"], "unknown_tensors":v["unknown_tensors"]}
                             for t, v in d.items()} for r, d in s["roles"].items()},
               "per_layer": {str(k): v for k, v in sorted(s["per_layer"].items())},
               "routing_layers":s["routing_layers"],"wire_exact":s["wire_exact"],"model_groups":s["model_groups"],
-              "resolved_revision":s["resolved_revision"],"header_transfer_bytes":s["header_transfer_bytes"]}
-        out_path = pathlib.Path(a.json)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = None
-        try:
-            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(out_path.parent), prefix=f".{out_path.name}.", suffix=".tmp", delete=False) as fh:
-                tmp_path = fh.name
-                fh.write(json.dumps(js, indent=1))
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_path, out_path)
-        except BaseException:
-            if tmp_path:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-            raise
+              "resolved_revision":s["resolved_revision"],"header_transfer_bytes":s["header_transfer_bytes"],"header_cached_bytes":s["header_cached_bytes"]}
+        if a.operator_ledger:
+            js.update({key:s[key] for key in ("operator_ledger_schema","operator_ledger_complete","operator_shapes","operator_evidence")})
+        _write_json(a.json,js)
     return 0
 
 

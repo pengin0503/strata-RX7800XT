@@ -481,11 +481,27 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
     if (!sync(error)) return ConversationRestore::transfer_failed;
     const int64_t upto = (int64_t) image.live.ids.size();
     const size_t layers = owned_qsa(ss);
-    for (size_t j = 0; j < layers; ++j)
-        if (!conversation_kv_restore(image.kv[j], owned(ss, j), g, upto, true, error))
+    // No change to the admitted layouts or transferred bytes. Opt-in until
+    // measured on real hardware: one stage-wide private-stream completion
+    // instead of one host wait per K/V layer. The guard covers a late layer
+    // error as well as exceptions, before any borrowed image can be freed.
+    PrivateStreamGuard guard;
+    const bool queued = (layers || draft) && ::strata::platform::env_bool("STRATA_KV_RESTORE_QUEUED", false);
+    guard.armed = queued;
+    bool host_batch = false;
+    if (queued && ::strata::platform::env_bool("STRATA_KV_RESTORE_HOST_BATCH", false) &&
+        !conversation_kv_restore_host_batch(image,ss,g,draft,upto,upto,host_batch,error))
+        return ConversationRestore::transfer_failed;
+    if (!host_batch) {
+        for (size_t j = 0; j < layers; ++j)
+            if (!conversation_kv_restore(image.kv[j], owned(ss, j), g, upto, true, error, queued))
+                return ConversationRestore::transfer_failed;
+        if (draft && !conversation_kv_restore(image.kv.back(), *draft, g, upto, false, error, queued))
             return ConversationRestore::transfer_failed;
-    if ((draft && !conversation_kv_restore(image.kv.back(), *draft, g, upto, false, error)) ||
-        !conversation_checkpoint_restore(image.live, ss, g, error)) return ConversationRestore::transfer_failed;
+    }
+    if (queued && !sync_private_stream(error)) return ConversationRestore::transfer_failed;
+    guard.armed = false;
+    if (!conversation_checkpoint_restore(image.live, ss, g, error)) return ConversationRestore::transfer_failed;
     return ConversationRestore::restored;
 }
 
@@ -547,10 +563,21 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
     }
     if (!sync(error)) return ConversationRestore::transfer_failed;
     const size_t layers = owned_qsa(ss);
-    for (size_t j = 0; j < layers; ++j)
-        if (!conversation_kv_restore_prefix(image.kv[j], owned(ss, j), g, captured, upto, true, error))
-            return ConversationRestore::transfer_failed;
-    if (draft && !conversation_kv_restore_prefix(image.kv.back(), *draft, g, captured, upto, false, error))
+    PrivateStreamGuard guard;
+    const bool queued = (layers || draft) && ::strata::platform::env_bool("STRATA_KV_RESTORE_QUEUED", false);
+    guard.armed = queued;
+    bool host_batch = false;
+    if (queued && ::strata::platform::env_bool("STRATA_KV_RESTORE_HOST_BATCH", false) &&
+        !conversation_kv_restore_host_batch(image,ss,g,draft,captured,upto,host_batch,error))
         return ConversationRestore::transfer_failed;
+    if (!host_batch) {
+        for (size_t j = 0; j < layers; ++j)
+            if (!conversation_kv_restore_prefix(image.kv[j], owned(ss, j), g, captured, upto, true, error, queued))
+                return ConversationRestore::transfer_failed;
+        if (draft && !conversation_kv_restore_prefix(image.kv.back(), *draft, g, captured, upto, false, error, queued))
+            return ConversationRestore::transfer_failed;
+    }
+    if (queued && !sync_private_stream(error)) return ConversationRestore::transfer_failed;
+    guard.armed = false;
     return ConversationRestore::restored;
 }

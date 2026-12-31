@@ -7,7 +7,7 @@ void glimmer_q8_tile16_m32_kernel(const uint8_t* __restrict__ W,
     const uint16_t* __restrict__ X,float* __restrict__ Y,int M,int N,int K,
     float output_mult,float softcap) {
   constexpr int kRows=32;
-  constexpr bool kQ4=false;
+  constexpr auto kWire=strata::quant::Type::Q8_0;
   constexpr bool kDirectM1=false;
 #include "glimmer_block32_tile16_projection.inl"
 }

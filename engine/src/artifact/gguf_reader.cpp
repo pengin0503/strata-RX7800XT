@@ -11,12 +11,6 @@ struct OffsetEntry {
     size_t index;
 };
 
-inline uint64_t payload_bytes_from_geometry(const strata::TensorInfo& t, int el, int by) noexcept {
-    if (el <= 0 || by <= 0 || t.shape.empty() || !t.shape[0]) return 0;
-    return strata::quant::fixed_block_wire_bytes(static_cast<uint32_t>(el), static_cast<uint32_t>(by),
-                                                 t.elements(), t.shape[0]).value_or(0);
-}
-
 inline bool is_aligned_offset(uint64_t offset, uint64_t align, bool align_is_pot) noexcept {
     if (align == 0) return false;
     return align_is_pot ? ((offset & (align - 1)) == 0) : ((offset % align) == 0);
@@ -24,13 +18,13 @@ inline bool is_aligned_offset(uint64_t offset, uint64_t align, bool align_is_pot
 
 inline void check_tensor_bracket(const strata::TensorInfo& t, uint64_t next_tensor_offset, bool has_next,
                                  uint64_t payload_bytes, uint64_t align, bool align_is_pot,
-                                 size_t& bad, size_t& unknown) noexcept {
-    int el = 0, by = 0;
-    if (!strata::block_geometry(t.type, el, by)) {
+                                 size_t& bad, size_t& unknown,bool physical_only) noexcept {
+    if (!strata::quant::gguf_wire_layout(t.type) ||
+        (!physical_only && !strata::artifact_gguf_geometry_admitted(t.type))) {
         ++unknown;
         return;
     }
-    const uint64_t nb = payload_bytes_from_geometry(t, el, by);
+    const uint64_t nb = strata::tensor_wire_payload_bytes(t);
     if (!nb || !is_aligned_offset(t.offset, align, align_is_pot) ||
         t.offset > payload_bytes || nb > payload_bytes - t.offset) {
         ++bad;
@@ -53,11 +47,13 @@ inline void check_tensor_bracket(const strata::TensorInfo& t, uint64_t next_tens
 // header-cache hits skip eager payload mmap/madvise overhead.
 int main(int argc, char** argv) {
     if (argc < 2 || argc > 3 || argv == nullptr || argv[1] == nullptr || argv[1][0] == '\0' ||
-        (argc == 3 && (argv[2] == nullptr || std::strcmp(argv[2], "--check") != 0))) {
-        std::printf("usage: gguf_reader <file.gguf> [--check]\n");
+        (argc == 3 && (argv[2] == nullptr || (std::strcmp(argv[2], "--check") != 0 &&
+                                               std::strcmp(argv[2], "--check-wire") != 0)))) {
+        std::printf("usage: gguf_reader <file.gguf> [--check | --check-wire]\n");
         return 2;
     }
     const bool check = argc == 3;
+    const bool physical_only=check && std::strcmp(argv[2],"--check-wire")==0;
     try {
         strata::GgufFile g(argv[1], strata::GgufFile::Mapping::OnPayload);
         const auto& tensors = g.tensors();
@@ -101,7 +97,7 @@ int main(int argc, char** argv) {
                     const bool has_next = (i + 1 < n);
                     const uint64_t next_off = has_next ? tensors[i + 1].offset : payload_bytes;
                     check_tensor_bracket(tensors[i], next_off, has_next, payload_bytes, align, align_is_pot,
-                                         bad, unknown);
+                                         bad, unknown,physical_only);
                 }
             } else {
                 // Fallback for out-of-order tensor directories: sort compact (offset, index) pairs
@@ -119,11 +115,15 @@ int main(int argc, char** argv) {
                     const bool has_next = (i + 1 < n);
                     const uint64_t next_off = has_next ? ordered[i + 1].offset : payload_bytes;
                     check_tensor_bracket(tensors[ordered[i].index], next_off, has_next, payload_bytes,
-                                         align, align_is_pot, bad, unknown);
+                                         align, align_is_pot, bad, unknown,physical_only);
                 }
             }
 
             std::printf("  geometry bracket: %zu out of range, %zu types unknown\n", bad, unknown);
+            if(physical_only) {
+                std::printf("  physical wire inspection only; no model or backend execution admission\n");
+                return bad||unknown ? 1 : 0;
+            }
             const auto* no = g.get("split.no");
             const auto* count = g.get("split.count");
             const bool non_first_shard = !g.get("general.architecture") &&

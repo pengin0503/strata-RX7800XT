@@ -503,10 +503,9 @@ inline TensorValidationResult validate_tensor_extent_impl(const TensorExtent& t,
       res.expected_min_bytes = *bytes;
       res.expected_aligned_bytes = *bytes;
     } else {
-      QuantFormatSpec unaligned_spec = *spec;
-      unaligned_spec.alignment_bytes = 1;
-      res.expected_min_bytes = packed_weight_bytes(res.num_elements, unaligned_spec, &ovf);
-      res.expected_aligned_bytes = packed_weight_bytes(res.num_elements, *spec, &ovf);
+      res.expected_min_bytes=packed_weight_payload_bytes(res.num_elements,*spec,&ovf);
+      res.expected_aligned_bytes=ovf ? res.expected_min_bytes
+          : align_packed_weight_bytes(res.expected_min_bytes,spec->alignment_bytes,&ovf);
     }
     if (ovf) {
       res.overflow_detected = true;
@@ -654,6 +653,32 @@ class MiniJsonParser {
     return false;
   }
 
+  // Scan complete ordinary byte spans a machine word at a time. Quote,
+  // backslash and controls are the only events requiring the existing
+  // scalar JSON string state machine. Bytewise arithmetic can yield an
+  // extra hit adjacent to an event (borrow), never a missed event.
+  void scan_plain_string(std::string& out) {
+    constexpr uint64_t ones=0x0101010101010101ULL;
+    constexpr uint64_t high=0x8080808080808080ULL;
+    const auto has_zero=[&](uint64_t word) {
+      return ((word-ones)&~word&high)!=0;
+    };
+    const size_t begin=pos_;
+    while(src_.size()-pos_>=sizeof(uint64_t)) {
+      uint64_t word;
+      std::memcpy(&word,src_.data()+pos_,sizeof(word));
+      if(has_zero(word^ones*uint64_t('"')) || has_zero(word^ones*uint64_t('\\')) ||
+         (((word-ones*0x20U)&~word&high)!=0)) break;
+      pos_+=sizeof(word);
+    }
+    while(pos_<src_.size()) {
+      const auto c=static_cast<unsigned char>(src_[pos_]);
+      if(c=='"'||c=='\\'||c<0x20U) break;
+      ++pos_;
+    }
+    out.append(src_.substr(begin,pos_-begin));
+  }
+
   bool parse_string(std::string& out, std::string* err) {
     out.clear();
     if (pos_ >= src_.size() || src_[pos_] != '"') {
@@ -662,6 +687,8 @@ class MiniJsonParser {
     }
     ++pos_;
     while (pos_ < src_.size()) {
+      scan_plain_string(out);
+      if (pos_==src_.size()) break;
       const char c = src_[pos_++];
       if (c == '"') return true;
       if (c == '\\') {
@@ -745,11 +772,9 @@ class MiniJsonParser {
             return false;
         }
       } else {
-        if (static_cast<unsigned char>(c) < 0x20U) {
-          if (err) *err = "unescaped control character in JSON string";
-          return false;
-        }
-        out.push_back(c);
+        // Plain scan stops only at a quote, escape or raw control.
+        if (err) *err = "unescaped control character in JSON string";
+        return false;
       }
     }
     if (err) *err = "unterminated JSON string";
@@ -1031,12 +1056,21 @@ inline bool parse_safetensors_index_json(std::string_view json_text,
     }
   }
 
-  const auto* wm = root.find("weight_map");
+  auto wm_it=strata::common::find_string(root.obj_val,"weight_map");
+  auto* wm=wm_it==root.obj_val.end()?nullptr:&wm_it->second;
   if (!wm || wm->kind != detail::JsonValue::Kind::Object) {
     if (err) *err = "safetensors index missing 'weight_map' object";
     return false;
   }
-  for (const auto& [tname, sval] : wm->obj_val) {
+  out.weight_map.reserve(wm->obj_val.size());
+  // The JSON tree dies here. Transfer its already-owned filename and
+  // tensor-name allocations instead of holding a duplicate index in RAM.
+  // Validate each member before moving it, and release each old JSON node
+  // immediately rather than accumulating two complete maps.
+  while(!wm->obj_val.empty()) {
+    auto node=wm->obj_val.extract(wm->obj_val.begin());
+    const auto& tname=node.key();
+    auto& sval=node.mapped();
     if (sval.kind != detail::JsonValue::Kind::String || sval.str_val.empty() ||
         sval.str_val == "." || sval.str_val == ".." ||
         sval.str_val.find('\0') != std::string::npos ||
@@ -1045,7 +1079,7 @@ inline bool parse_safetensors_index_json(std::string_view json_text,
       if (err) *err = "invalid shard filename in weight_map for tensor: " + tname;
       return false;
     }
-    out.weight_map.emplace(tname, sval.str_val);
+    out.weight_map.emplace(std::move(node.key()), std::move(sval.str_val));
   }
   return true;
 }

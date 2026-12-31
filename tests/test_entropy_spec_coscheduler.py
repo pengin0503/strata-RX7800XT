@@ -209,5 +209,40 @@ class TestEntropySpecCoScheduler(unittest.TestCase):
         self.assertEqual(len(payload["workloads"]), 4)
 
 
+class FrequentSuffixIndex(unittest.TestCase):
+    def test_window_wrap_activation_deactivation_and_reset(self):
+        from terminal.serve.entropy_spec_coscheduler import AutoSAMTracker
+        from collections import deque
+        import random
+        rng = random.Random(801)
+        for win in (16, 33, 64, 256):
+            for depth in (3, 8, 24):
+                tracker = AutoSAMTracker(win, depth)
+                hist, recent = deque(maxlen=win), deque(maxlen=16)
+                seq = ["common" if i % 2 else f"unique{i}" for i in range(600)]
+                seq += [f"uniqueagain{i}" for i in range(600)]
+                seq += rng.choices(["common","a","b","c","tail","next"], weights=[20,2,1,2,3,1], k=600)
+                for i, tok in enumerate(seq):
+                    if i == 900:
+                        tracker.reset()
+                        hist.clear()
+                        recent.clear()
+                    words = list(hist)
+                    n = len(words)
+                    best = 0
+                    if n >= 2:
+                        for j, v in enumerate(words):
+                            if v != tok:
+                                continue
+                            k = 1
+                            while k < min(depth,n) and k <= j and words[j-k] == words[n-k]:
+                                k += 1
+                            best = max(best,k)
+                    recent.append(best)
+                    expected = best, sum(x >= 2 for x in recent) / len(recent)
+                    self.assertEqual(tracker.observe(tok), expected)
+                    hist.append(tok)
+
+
 if __name__ == "__main__":
     unittest.main()

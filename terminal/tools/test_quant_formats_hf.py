@@ -99,6 +99,29 @@ class RangeAdmission(unittest.TestCase):
             self.assertLessEqual(len(f.buf),f.CHUNK)
             self.assertEqual(len(calls),2)
 
+    def test_pinned_range_cache_reuses_only_verified_windows_and_respects_budget(self):
+        import tempfile
+        data=shard()
+        with tempfile.TemporaryDirectory() as tmp:
+            cache=Q.HeaderRangeCache(Path(tmp),max_bytes=1024)
+            with serve({"m.gguf":data}):
+                first=Q.hf_headers("org/repo","rev","dir",range_cache=cache)[0]
+            self.assertGreater(first.downloaded_header_bytes,0)
+            with serve({"m.gguf":data}),mock.patch.object(Q.RangeFile,"_network_range",side_effect=AssertionError("cache miss")):
+                second=Q.hf_headers("org/repo","rev","dir",range_cache=cache)[0]
+            self.assertEqual(second.downloaded_header_bytes,0)
+            self.assertEqual(second.cached_header_bytes,first.downloaded_header_bytes)
+            stored=next(Path(tmp).glob("*.range"))
+            raw=bytearray(stored.read_bytes());raw[-1]^=1;stored.write_bytes(raw)
+            with serve({"m.gguf":data}):
+                repaired=Q.hf_headers("org/repo","rev","dir",range_cache=cache)[0]
+            self.assertGreater(repaired.downloaded_header_bytes,0)
+            self.assertEqual(repaired.cached_header_bytes,0)
+            for i in range(20):
+                cache.put("https://huggingface.co/org/r/resolve/"+("ab"*20)+f"/{i}.gguf",200,0,bytes(200))
+            self.assertLessEqual(sum(p.stat().st_size for p in Path(tmp).glob("*.range")),1024)
+            self.assertIsNone(cache.get("https://huggingface.co/org/r/resolve/"+("cd"*20)+"/19.gguf",200,0,200))
+
     def test_rejects_wrong_content_range_and_oversize_body(self):
         size=100
         for header,body in [('bytes 1-99/100',bytes(100)),('bytes 0-99/100',bytes(101)),('bytes 0-99/101',bytes(100))]:
@@ -136,6 +159,24 @@ class PinnedHeaderGroups(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'incomplete'):
                 Q.hf_headers('org/repo','rev','dir')
 
+    def test_inventory_zero_ranges_and_selected_variant_ignores_incomplete_other_set(self):
+        data=shard()
+        files={"m-Q4.gguf":data,"m-Q8.gguf":data,"partial-00001-of-00002.gguf":data}
+        with serve(files), mock.patch.object(Q.RangeFile,"_fill",side_effect=AssertionError("inventory fetched header")):
+            inv=Q.hf_inventory("org/repo","rev","dir")
+        self.assertEqual(inv["resolved_revision"],"ab"*20)
+        self.assertFalse(inv["header_inspected"])
+        groups={g["model_set"]:g for g in inv["model_sets"]}
+        self.assertEqual(groups["dir/m-Q4.gguf"]["present_bytes"],len(data))
+        self.assertTrue(groups["dir/m-Q8.gguf"]["complete_named_set"])
+        self.assertEqual(groups["dir/partial-00001-of-00002.gguf"]["missing_ordinals"],[2])
+        with serve(files):
+            heads=Q.hf_headers("org/repo","rev","dir",model_set="dir/m-Q8.gguf")
+            self.assertEqual(len(heads),1)
+            self.assertEqual(heads[0].path.name,"m-Q8.gguf")
+            with self.assertRaisesRegex(ValueError,"incomplete"):Q.hf_headers("org/repo","rev","dir",model_set="dir/partial-00001-of-00002.gguf")
+            with self.assertRaisesRegex(ValueError,"not present"):Q.hf_headers("org/repo","rev","dir",model_set="dir/absent.gguf")
+
     def test_local_selects_siblings_and_routing_actual_shapes(self):
         import tempfile
         def build(name, layer):
@@ -148,7 +189,12 @@ class PinnedHeaderGroups(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)/'m-00001-of-00002.gguf';q=Path(tmp)/'m-00002-of-00002.gguf';p.write_bytes(build(p.name,0));q.write_bytes(build(q.name,1))
             heads=Q.local_headers([str(q)]);self.assertEqual(len(heads),2)
-            result=Q.summarize(heads);self.assertTrue(result['wire_exact']);self.assertEqual(result['model_groups'],1)
+            result=Q.summarize(heads,operator_ledger=True);self.assertTrue(result['wire_exact']);self.assertEqual(result['model_groups'],1)
+            self.assertTrue(result["operator_ledger_complete"]);self.assertEqual(len(result["operator_shapes"]),3)
+            gate=next(r for r in result["operator_shapes"] if r["role"]=="ffn_gate_exps")
+            self.assertEqual((gate["shape"],gate["type_id"],gate["count"],gate["layers"],gate["wire_bytes"]),([32,2,4],8,2,[0,1],544))
+            with mock.patch.object(Q,"_MAX_OPERATOR_GROUPS",1):
+                self.assertFalse(Q.summarize(heads,operator_ledger=True)["operator_ledger_complete"])
             self.assertTrue(result['routing_layers'][0]['complete']);self.assertEqual(result['routing_layers'][0]['expert_count'],4);self.assertEqual(result['routing_layers'][0]['experts_used'],2)
             p.unlink()
             with self.assertRaisesRegex(ValueError,'missing'):Q.local_headers([str(q)])

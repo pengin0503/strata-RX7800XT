@@ -192,6 +192,39 @@ class ByteUnicodeTable {
     return true;
   }
 
+  // GPT-2 spellings decode to a byte sequence no longer than the source:
+  // each mapped Unicode codepoint becomes one byte, while unknown or
+  // malformed sequences are left intact. Compact in place and leave an
+  // ordinary ASCII-only spelling completely untouched.
+  void utf8_to_bytes_inplace(std::string& text) const noexcept {
+    size_t read=0;
+    const size_t n=text.size();
+    while(read<n && static_cast<uint8_t>(text[read])<0x80U) ++read;
+    if(read==n) return;
+    size_t write=read;
+    while(read<n) {
+      const auto c0=static_cast<uint8_t>(text[read]);
+      if(c0<0x80U) {
+        text[write++]=text[read++];
+        continue;
+      }
+      uint32_t cp=0;
+      size_t adv=0;
+      if(!decode_one_utf8(std::string_view(text).substr(read),cp,adv)) {
+        text[write++]=text[read++];
+        continue;
+      }
+      if(cp<cp_to_byte_.size() && cp_to_byte_[cp]!=kUnmapped) {
+        text[write++]=static_cast<char>(cp_to_byte_[cp]);
+      } else {
+        if(write!=read) std::memmove(text.data()+write,text.data()+read,adv);
+        write+=adv;
+      }
+      read+=adv;
+    }
+    text.resize(write);
+  }
+
  private:
   static constexpr uint16_t kUnmapped = 0x100U;
   static std::string encode_codepoint(uint32_t cp) {
@@ -436,7 +469,6 @@ class GlimmerBpeTokenizer {
 
     // Encoding now uses integer IDs only. Keep the raw bytes for decoding in
     // place of the GPT-2 spelling. Special tokens retain their literal spelling.
-    std::string raw;
     for (size_t i = 0; i < vocab_.size(); ++i) {
       if (is_special(i)) {
         if (!vocab_[i].empty()) {
@@ -452,8 +484,7 @@ class GlimmerBpeTokenizer {
           bucket.push_back(static_cast<int32_t>(i));
         }
       } else {
-        (void)bytes.utf8_to_bytes(vocab_[i], raw);
-        vocab_[i].assign(raw);
+        bytes.utf8_to_bytes_inplace(vocab_[i]);
       }
     }
     for (auto& bucket : special_buckets_) {
@@ -905,11 +936,6 @@ class GlimmerBpeTokenizer {
     static constexpr uint32_t kRankBits = 21U;
     static constexpr uint64_t kRankMask = (uint64_t{1} << kRankBits) - 1U;
 
-    void clear() noexcept {
-      count_ = 0U;
-      if (!slots_.empty()) std::fill(slots_.begin(), slots_.end(), kEmptySlot);
-    }
-
     void reserve(size_t expected) {
       size_t cap = 16U;
       const size_t want = expected >= (std::numeric_limits<size_t>::max() / 2U)
@@ -918,6 +944,7 @@ class GlimmerBpeTokenizer {
       while (cap < want) cap <<= 1U;
       slots_.assign(cap, kEmptySlot);
       mask_ = cap - 1U;
+      count_ = 0;
     }
 
     void prefetch(uint64_t key) const noexcept {
@@ -999,7 +1026,6 @@ class GlimmerBpeTokenizer {
       }
       rules_.clear();
       rules_.reserve(merges.size());
-      merge_ranks_.clear();
       merge_ranks_.reserve(merges.size());
       // Batch the random vocab/merge table probes so their cache misses can
       // overlap via software prefetch. Results are still committed in exact
@@ -1082,7 +1108,6 @@ class GlimmerBpeTokenizer {
 
     rules_.clear();
     rules_.reserve(merges.size());
-    merge_ranks_.clear();
     merge_ranks_.reserve(merges.size());
     std::string joined;
     for (std::string_view m : merges) {
@@ -1113,14 +1138,29 @@ class GlimmerBpeTokenizer {
   void rebuild_byte_pair_ranks() {
     constexpr size_t kPairCount = 256u * 256u;
     byte_pair_ranks_.assign(kPairCount, FlatMergeRanks::kNotFound);
-    for (size_t a = 0U; a < 256U; ++a) {
-      if (byte_ids_[a] < 0) continue;
-      for (size_t b = 0U; b < 256U; ++b) {
-        if (byte_ids_[b] < 0) continue;
-        const uint64_t key = pack_pair(static_cast<uint32_t>(byte_ids_[a]),
-                                       static_cast<uint32_t>(byte_ids_[b]));
-        byte_pair_ranks_[(a << 8U) | b] = merge_ranks_.find(key);
-      }
+    if (rules_.empty()) return;
+    // Accepted rules are already deduplicated and in exact rank order.
+    // Byte spellings are bijective, so each initial byte has its own ID.
+    // Walk the compact accepted-rule vector rather than hashing all 65,536
+    // possible byte pairs, most of which do not have a merge.
+    const int32_t last_byte_id=*std::max_element(byte_ids_.begin(),byte_ids_.end());
+    if (last_byte_id<0) return;
+    // Do not allocate a large dense reverse table for a sparse/nonstandard
+    // token order. Even in that case the old bounded algorithm stays exact.
+    if (last_byte_id>=65536) {
+      for(size_t a=0;a<256;++a) if(byte_ids_[a]>=0)
+        for(size_t b=0;b<256;++b) if(byte_ids_[b]>=0)
+          byte_pair_ranks_[(a<<8U)|b]=merge_ranks_.find(pack_pair(byte_ids_[a],byte_ids_[b]));
+      return;
+    }
+    std::vector<int16_t> bytes_by_id(size_t(last_byte_id)+1,int16_t(-1));
+    for(size_t byte=0;byte<256;++byte)
+      if(byte_ids_[byte]>=0) bytes_by_id[size_t(byte_ids_[byte])]=static_cast<int16_t>(byte);
+    for(size_t rank=0;rank<rules_.size();++rank) {
+      const auto& r=rules_[rank];
+      if(r.left>last_byte_id || r.right>last_byte_id) continue;
+      const int16_t a=bytes_by_id[size_t(r.left)], b=bytes_by_id[size_t(r.right)];
+      if(a>=0 && b>=0) byte_pair_ranks_[(size_t(a)<<8U)|size_t(b)] = static_cast<uint32_t>(rank);
     }
   }
 

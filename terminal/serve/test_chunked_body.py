@@ -160,6 +160,24 @@ class ChunkedBody(unittest.TestCase):
         trailers = b"X-Trailer: " + b"x" * 8193 + CRLF
         self.assert_settings_body_rejected(b"Transfer-Encoding: chunked" + CRLF, chunked(body, trailers=trailers))
 
+    def test_truncated_fixed_body_does_not_apply_valid_json_prefix(self):
+        body = json.dumps({"defaults": {"temperature": 0.5}}).encode()
+        self.assert_settings_body_rejected(b"Content-Length: %d" % (len(body) + 1) + CRLF, body)
+
+    def test_reject_non_decimal_lengths_and_python_only_hex_spellings(self):
+        body = json.dumps({"defaults": {"temperature": 0.5}}).encode()
+        for size in (b"+" + str(len(body)).encode(), b"0_" + str(len(body)).encode()):
+            self.assert_settings_body_rejected(b"Content-Length: " + size + CRLF, body)
+        for size in (b"+%x" % len(body), b"0x%x" % len(body), b"0_%x" % len(body)):
+            self.assert_settings_body_rejected(b"Transfer-Encoding: chunked" + CRLF,
+                                                size + CRLF + body + CRLF + b"0" + CRLF + CRLF)
+
+    def test_reject_invalid_trailer_header(self):
+        body = json.dumps({"defaults": {"temperature": 0.5}}).encode()
+        for trailer in (b"NoColon", b"White Space:invalid", b":empty"):
+            self.assert_settings_body_rejected(b"Transfer-Encoding: chunked" + CRLF,
+                                                chunked(body, trailers=trailer + CRLF))
+
     def test_complete_settings_bodies_still_apply(self):
         previous = dict(self.svc.shared)
         self.addCleanup(self.svc.set_shared, previous)

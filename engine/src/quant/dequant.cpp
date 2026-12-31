@@ -12,6 +12,7 @@
 
 #include "strata/quant/dequant.hpp"
 #include "strata/quant/isa.hpp"
+#include "strata/quant/gguf_wire_layout.hpp"
 
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
 #include <immintrin.h>
@@ -23,9 +24,29 @@ namespace {
 
 using DequantFn = void (*)(const void*, float*, int64_t);
 
-template <typename BlockT, void (*Fn)(const BlockT* STRATA_RESTRICT, float* STRATA_RESTRICT, int64_t)>
+template <Type T, typename BlockT, void (*Fn)(const BlockT* STRATA_RESTRICT, float* STRATA_RESTRICT, int64_t)>
 void dequant_adapt(const void* src, float* dst, int64_t n) {
     if (src == nullptr || dst == nullptr || n <= 0) [[unlikely]] return;
+    constexpr auto layout=[] {
+        for (const auto& entry : kGgufWireLayouts)
+            if (entry.id==static_cast<uint32_t>(T)) return entry;
+        return GgufWireLayout{};
+    }();
+    static_assert(layout.elements>0 && layout.bytes==sizeof(BlockT),"CPU decode block disagrees with physical wire layout");
+    if constexpr (alignof(BlockT)>1) {
+        // Packed payloads can be embedded at arbitrary byte offsets. Copy
+        // only in the rare unaligned case; the ordinary mapped/aligned
+        // row takes the same vectorizable whole-row reference path.
+        if (reinterpret_cast<uintptr_t>(src)%alignof(BlockT)) [[unlikely]] {
+            const auto* p=static_cast<const uint8_t*>(src);
+            for (int64_t i=0;i<n;i+=layout.elements,p+=sizeof(BlockT)) {
+                BlockT local;
+                std::memcpy(&local,p,sizeof(local));
+                Fn(&local,dst+i,layout.elements);
+            }
+            return;
+        }
+    }
     Fn(static_cast<const BlockT*>(src), dst, n);
 }
 
@@ -51,20 +72,37 @@ inline void get_scale_min_k4(int j, const uint8_t* STRATA_RESTRICT q, uint8_t* S
     }
 }
 
+// A float sign flip, not a signed-byte conversion: preserve signed zero
+// and IEEE NaN payload bits, including when the block scale is negative.
+inline float xor_grid_sign(float v, uint8_t signs, unsigned bit) noexcept {
+    uint32_t bits;
+    std::memcpy(&bits,&v,4);
+    bits ^= (uint32_t(signs) << (31u-bit)) & 0x80000000u;
+    std::memcpy(&v,&bits,4);
+    return v;
+}
+template<bool Branchless=false>
 inline void decode_signed_grid8(float dl, const uint8_t* STRATA_RESTRICT grid, uint8_t signs, float* STRATA_RESTRICT y) {
     for (int j = 0; j < 8; ++j) {
         const float v = dl * grid[j];
-        y[j] = (signs & kmask_iq2xs[j]) ? -v : v;
+        if constexpr (Branchless) y[j] = xor_grid_sign(v,signs,j);
+        else y[j] = (signs & kmask_iq2xs[j]) ? -v : v;
     }
 }
 
+template<bool Branchless=false>
 inline void decode_signed_grid4x2(float db, const uint8_t* STRATA_RESTRICT grid1, const uint8_t* STRATA_RESTRICT grid2,
                                   uint8_t signs, float* STRATA_RESTRICT y) {
     for (int j = 0; j < 4; ++j) {
         const float v0 = db * grid1[j];
         const float v1 = db * grid2[j];
-        y[j + 0] = (signs & kmask_iq2xs[j + 0]) ? -v0 : v0;
-        y[j + 4] = (signs & kmask_iq2xs[j + 4]) ? -v1 : v1;
+        if constexpr (Branchless) {
+            y[j+0] = xor_grid_sign(v0,signs,j);
+            y[j+4] = xor_grid_sign(v1,signs,j+4);
+        } else {
+            y[j + 0] = (signs & kmask_iq2xs[j + 0]) ? -v0 : v0;
+            y[j + 4] = (signs & kmask_iq2xs[j + 4]) ? -v1 : v1;
+        }
     }
 }
 
@@ -409,6 +447,7 @@ void dequant_q6_K(const block_q6_K* STRATA_RESTRICT x, float* STRATA_RESTRICT y,
     }
 }
 
+template<bool Branchless=false>
 void dequant_iq2_xxs(const block_iq2_xxs* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
     STRATA_DEQUANT_GUARD(QK_K);
 
@@ -424,13 +463,14 @@ void dequant_iq2_xxs(const block_iq2_xxs* STRATA_RESTRICT x, float* STRATA_RESTR
             for (int l = 0; l < 4; ++l) {
                 const uint8_t* grid = reinterpret_cast<const uint8_t*>(iq2xxs_grid + aux8[l]);
                 const uint8_t  signs = ksigns_iq2xs[(aux32[1] >> (7 * l)) & 127];
-                decode_signed_grid8(db, grid, signs, y);
+                decode_signed_grid8<Branchless>(db, grid, signs, y);
                 y += 8;
             }
         }
     }
 }
 
+template<bool Branchless=false>
 void dequant_iq2_xs(const block_iq2_xs* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
     STRATA_DEQUANT_GUARD(QK_K);
 
@@ -444,13 +484,14 @@ void dequant_iq2_xs(const block_iq2_xs* STRATA_RESTRICT x, float* STRATA_RESTRIC
             for (int l = 0; l < 4; ++l) {
                 const uint8_t* grid = reinterpret_cast<const uint8_t*>(iq2xs_grid + (x[i].qs[4 * ib32 + l] & 511));
                 const uint8_t  signs = ksigns_iq2xs[x[i].qs[4 * ib32 + l] >> 9];
-                decode_signed_grid8(db[l / 2], grid, signs, y);
+                decode_signed_grid8<Branchless>(db[l / 2], grid, signs, y);
                 y += 8;
             }
         }
     }
 }
 
+template<bool Branchless=false>
 void dequant_iq2_s(const block_iq2_s* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
     STRATA_DEQUANT_GUARD(QK_K);
 
@@ -467,7 +508,7 @@ void dequant_iq2_s(const block_iq2_s* STRATA_RESTRICT x, float* STRATA_RESTRICT 
             db[1] = d * (0.5f + (x[i].scales[ib32] >>  4)) * 0.25f;
             for (int l = 0; l < 4; ++l) {
                 const uint8_t* grid = reinterpret_cast<const uint8_t*>(iq2s_grid + (qs[l] | ((qh[ib32] << (8 - 2 * l)) & 0x300)));
-                decode_signed_grid8(db[l / 2], grid, signs[l], y);
+                decode_signed_grid8<Branchless>(db[l / 2], grid, signs[l], y);
                 y += 8;
             }
             qs += 4;
@@ -476,6 +517,7 @@ void dequant_iq2_s(const block_iq2_s* STRATA_RESTRICT x, float* STRATA_RESTRICT 
     }
 }
 
+template<bool Branchless=false>
 void dequant_iq3_xxs(const block_iq3_xxs* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
     STRATA_DEQUANT_GUARD(QK_K);
 
@@ -494,7 +536,7 @@ void dequant_iq3_xxs(const block_iq3_xxs* STRATA_RESTRICT x, float* STRATA_RESTR
                 const uint8_t  signs = ksigns_iq2xs[(aux32 >> (7 * l)) & 127];
                 const uint8_t* grid1 = reinterpret_cast<const uint8_t*>(iq3xxs_grid + qs[2 * l + 0]);
                 const uint8_t* grid2 = reinterpret_cast<const uint8_t*>(iq3xxs_grid + qs[2 * l + 1]);
-                decode_signed_grid4x2(db, grid1, grid2, signs, y);
+                decode_signed_grid4x2<Branchless>(db, grid1, grid2, signs, y);
                 y += 8;
             }
             qs += 8;
@@ -502,16 +544,18 @@ void dequant_iq3_xxs(const block_iq3_xxs* STRATA_RESTRICT x, float* STRATA_RESTR
     }
 }
 
+template<bool Branchless=false>
 inline void decode_iq3_s_sub32(float db, uint8_t qh_byte, const uint8_t* STRATA_RESTRICT qs,
                                const uint8_t* STRATA_RESTRICT signs, float* STRATA_RESTRICT y) {
     for (int l = 0; l < 4; ++l) {
         const uint8_t* grid1 = reinterpret_cast<const uint8_t*>(iq3s_grid + (qs[2 * l + 0] | ((qh_byte << (8 - 2 * l)) & 256)));
         const uint8_t* grid2 = reinterpret_cast<const uint8_t*>(iq3s_grid + (qs[2 * l + 1] | ((qh_byte << (7 - 2 * l)) & 256)));
-        decode_signed_grid4x2(db, grid1, grid2, signs[l], y);
+        decode_signed_grid4x2<Branchless>(db, grid1, grid2, signs[l], y);
         y += 8;
     }
 }
 
+template<bool Branchless=false>
 void dequant_iq3_s(const block_iq3_s* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
     STRATA_DEQUANT_GUARD(QK_K);
 
@@ -526,11 +570,11 @@ void dequant_iq3_s(const block_iq3_s* STRATA_RESTRICT x, float* STRATA_RESTRICT 
         for (int ib32 = 0; ib32 < QK_K / 32; ib32 += 2) {
             const float db1 = d * (1 + 2 * (x[i].scales[ib32 / 2] & 0xf));
             const float db2 = d * (1 + 2 * (x[i].scales[ib32 / 2] >>  4));
-            decode_iq3_s_sub32(db1, qh[0], qs, signs, y);
+            decode_iq3_s_sub32<Branchless>(db1, qh[0], qs, signs, y);
             y += 32;
             qs += 8;
             signs += 4;
-            decode_iq3_s_sub32(db2, qh[1], qs, signs, y);
+            decode_iq3_s_sub32<Branchless>(db2, qh[1], qs, signs, y);
             y += 32;
             qh += 2;
             qs += 8;
@@ -642,28 +686,28 @@ constexpr size_t kDequantLutSize = 48;
 struct DequantLut {
     DequantFn fn[kDequantLutSize]{};
     constexpr DequantLut() noexcept {
-        fn[static_cast<size_t>(Type::Q2_0)]    = &dequant_adapt<block_q2_0,    dequant_q2_0>;
-        fn[static_cast<size_t>(Type::Q4_0)]    = &dequant_adapt<block_q4_0,    dequant_q4_0>;
-        fn[static_cast<size_t>(Type::Q4_1)]    = &dequant_adapt<block_q4_1,    dequant_q4_1>;
-        fn[static_cast<size_t>(Type::Q5_0)]    = &dequant_adapt<block_q5_0,    dequant_q5_0>;
-        fn[static_cast<size_t>(Type::Q5_1)]    = &dequant_adapt<block_q5_1,    dequant_q5_1>;
-        fn[static_cast<size_t>(Type::Q8_0)]    = &dequant_adapt<block_q8_0,    dequant_q8_0>;
-        fn[static_cast<size_t>(Type::MXFP4)]   = &dequant_adapt<block_mxfp4,   dequant_mxfp4>;
-        fn[static_cast<size_t>(Type::NVFP4)]   = &dequant_adapt<block_nvfp4,   dequant_nvfp4>;
-        fn[static_cast<size_t>(Type::Q2_K)]    = &dequant_adapt<block_q2_K,    dequant_q2_K>;
-        fn[static_cast<size_t>(Type::Q3_K)]    = &dequant_adapt<block_q3_K,    dequant_q3_K>;
-        fn[static_cast<size_t>(Type::Q4_K)]    = &dequant_adapt<block_q4_K,    dequant_q4_K>;
-        fn[static_cast<size_t>(Type::Q5_K)]    = &dequant_adapt<block_q5_K,    dequant_q5_K>;
-        fn[static_cast<size_t>(Type::Q6_K)]    = &dequant_adapt<block_q6_K,    dequant_q6_K>;
-        fn[static_cast<size_t>(Type::IQ2_XXS)] = &dequant_adapt<block_iq2_xxs, dequant_iq2_xxs>;
-        fn[static_cast<size_t>(Type::IQ2_XS)]  = &dequant_adapt<block_iq2_xs,  dequant_iq2_xs>;
-        fn[static_cast<size_t>(Type::IQ2_S)]   = &dequant_adapt<block_iq2_s,   dequant_iq2_s>;
-        fn[static_cast<size_t>(Type::IQ3_XXS)] = &dequant_adapt<block_iq3_xxs, dequant_iq3_xxs>;
-        fn[static_cast<size_t>(Type::IQ3_S)]   = &dequant_adapt<block_iq3_s,   dequant_iq3_s>;
-        fn[static_cast<size_t>(Type::IQ1_S)]   = &dequant_adapt<block_iq1_s,   dequant_iq1_s>;
-        fn[static_cast<size_t>(Type::IQ1_M)]   = &dequant_adapt<block_iq1_m,   dequant_iq1_m>;
-        fn[static_cast<size_t>(Type::IQ4_NL)]  = &dequant_adapt<block_iq4_nl,  dequant_iq4_nl>;
-        fn[static_cast<size_t>(Type::IQ4_XS)]  = &dequant_adapt<block_iq4_xs,  dequant_iq4_xs>;
+        fn[static_cast<size_t>(Type::Q2_0)]    = &dequant_adapt<Type::Q2_0, block_q2_0,    dequant_q2_0>;
+        fn[static_cast<size_t>(Type::Q4_0)]    = &dequant_adapt<Type::Q4_0, block_q4_0,    dequant_q4_0>;
+        fn[static_cast<size_t>(Type::Q4_1)]    = &dequant_adapt<Type::Q4_1, block_q4_1,    dequant_q4_1>;
+        fn[static_cast<size_t>(Type::Q5_0)]    = &dequant_adapt<Type::Q5_0, block_q5_0,    dequant_q5_0>;
+        fn[static_cast<size_t>(Type::Q5_1)]    = &dequant_adapt<Type::Q5_1, block_q5_1,    dequant_q5_1>;
+        fn[static_cast<size_t>(Type::Q8_0)]    = &dequant_adapt<Type::Q8_0, block_q8_0,    dequant_q8_0>;
+        fn[static_cast<size_t>(Type::MXFP4)]   = &dequant_adapt<Type::MXFP4, block_mxfp4,   dequant_mxfp4>;
+        fn[static_cast<size_t>(Type::NVFP4)]   = &dequant_adapt<Type::NVFP4, block_nvfp4,   dequant_nvfp4>;
+        fn[static_cast<size_t>(Type::Q2_K)]    = &dequant_adapt<Type::Q2_K, block_q2_K,    dequant_q2_K>;
+        fn[static_cast<size_t>(Type::Q3_K)]    = &dequant_adapt<Type::Q3_K, block_q3_K,    dequant_q3_K>;
+        fn[static_cast<size_t>(Type::Q4_K)]    = &dequant_adapt<Type::Q4_K, block_q4_K,    dequant_q4_K>;
+        fn[static_cast<size_t>(Type::Q5_K)]    = &dequant_adapt<Type::Q5_K, block_q5_K,    dequant_q5_K>;
+        fn[static_cast<size_t>(Type::Q6_K)]    = &dequant_adapt<Type::Q6_K, block_q6_K,    dequant_q6_K>;
+        fn[static_cast<size_t>(Type::IQ2_XXS)] = &dequant_adapt<Type::IQ2_XXS, block_iq2_xxs, dequant_iq2_xxs<false>>;
+        fn[static_cast<size_t>(Type::IQ2_XS)]  = &dequant_adapt<Type::IQ2_XS, block_iq2_xs,  dequant_iq2_xs<false>>;
+        fn[static_cast<size_t>(Type::IQ2_S)]   = &dequant_adapt<Type::IQ2_S, block_iq2_s,   dequant_iq2_s<false>>;
+        fn[static_cast<size_t>(Type::IQ3_XXS)] = &dequant_adapt<Type::IQ3_XXS, block_iq3_xxs, dequant_iq3_xxs<false>>;
+        fn[static_cast<size_t>(Type::IQ3_S)]   = &dequant_adapt<Type::IQ3_S, block_iq3_s,   dequant_iq3_s<false>>;
+        fn[static_cast<size_t>(Type::IQ1_S)]   = &dequant_adapt<Type::IQ1_S, block_iq1_s,   dequant_iq1_s>;
+        fn[static_cast<size_t>(Type::IQ1_M)]   = &dequant_adapt<Type::IQ1_M, block_iq1_m,   dequant_iq1_m>;
+        fn[static_cast<size_t>(Type::IQ4_NL)]  = &dequant_adapt<Type::IQ4_NL, block_iq4_nl,  dequant_iq4_nl>;
+        fn[static_cast<size_t>(Type::IQ4_XS)]  = &dequant_adapt<Type::IQ4_XS, block_iq4_xs,  dequant_iq4_xs>;
     }
 };
 
@@ -675,6 +719,19 @@ inline DequantFn dequant_fn_for(Type t) noexcept {
         return kDequantLut.fn[idx];
     }
     return nullptr;
+}
+
+// All IQ2/IQ3 codebook formats share sign-plane expansion. Resolve
+// the branch-free version only once per prepared matrix.
+DequantFn prepared_grid_decoder(Type type) noexcept {
+    switch(type) {
+    case Type::IQ2_XXS: return dequant_adapt<Type::IQ2_XXS, block_iq2_xxs, dequant_iq2_xxs<true>>;
+    case Type::IQ2_XS: return dequant_adapt<Type::IQ2_XS, block_iq2_xs, dequant_iq2_xs<true>>;
+    case Type::IQ2_S: return dequant_adapt<Type::IQ2_S, block_iq2_s, dequant_iq2_s<true>>;
+    case Type::IQ3_XXS: return dequant_adapt<Type::IQ3_XXS, block_iq3_xxs, dequant_iq3_xxs<true>>;
+    case Type::IQ3_S: return dequant_adapt<Type::IQ3_S, block_iq3_s, dequant_iq3_s<true>>;
+    default: return nullptr;
+    }
 }
 
 void copy_f32_row(const void* src, float* dst, int64_t n) {
@@ -866,6 +923,81 @@ void dequant_prepared_q2_0_avx2(const void* src, float* dst, int64_t n) {
         store_scaled16(_mm_unpackhi_epi16(ab_hi,cd_hi),scale,dst+i+48);
     }
 }
+// K-quant 2-bit planes are stored as 32 bytes per 128 values. Each
+// extracted plane has two independently scaled groups of 16 consecutive
+// values. Q3_K uses the same planes plus its inverted sign/high-bit mask.
+__attribute__((target("avx2")))
+inline __m128i kquant_plane16(__m128i packed, int shift) {
+    return _mm_and_si128(_mm_srl_epi16(packed,_mm_cvtsi32_si128(shift)),_mm_set1_epi8(3));
+}
+__attribute__((target("avx2")))
+inline void store_affine16(__m128i codes, float scale, float minimum, float* dst) {
+    const __m256 d=_mm256_set1_ps(scale), m=_mm256_set1_ps(minimum);
+    _mm256_storeu_ps(dst,_mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(codes)),d),m));
+    _mm256_storeu_ps(dst+8,_mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(codes,8))),d),m));
+}
+__attribute__((target("avx2")))
+void dequant_prepared_q2_K_avx2(const void* src, float* dst, int64_t n) {
+    const auto* raw=static_cast<const uint8_t*>(src);
+    for (int64_t i=0;i<n;i+=QK_K,raw+=sizeof(block_q2_K)) {
+        const uint16_t d_bits=load_half_bits(raw+offsetof(block_q2_K,d));
+        const uint16_t m_bits=load_half_bits(raw+offsetof(block_q2_K,dmin));
+        if (nonfinite_half(d_bits)||nonfinite_half(m_bits)) [[unlikely]] {
+            block_q2_K local;
+            std::memcpy(&local,raw,sizeof(local));
+            dequant_q2_K(&local,dst+i,QK_K);
+            continue;
+        }
+        const float d=fp16_to_fp32(d_bits), m=fp16_to_fp32(m_bits);
+        const auto* scales=raw+offsetof(block_q2_K,scales);
+        const auto* q=raw+offsetof(block_q2_K,qs);
+        for (int half=0;half<2;++half) {
+            const __m128i q0=_mm_loadu_si128(reinterpret_cast<const __m128i*>(q+half*32));
+            const __m128i q1=_mm_loadu_si128(reinterpret_cast<const __m128i*>(q+half*32+16));
+            for (int plane=0;plane<4;++plane) {
+                const uint8_t sc0=scales[half*8+plane*2],sc1=scales[half*8+plane*2+1];
+                store_affine16(kquant_plane16(q0,plane*2),d*(sc0&15),m*(sc0>>4),dst+i+half*128+plane*32);
+                store_affine16(kquant_plane16(q1,plane*2),d*(sc1&15),m*(sc1>>4),dst+i+half*128+plane*32+16);
+            }
+        }
+    }
+}
+__attribute__((target("avx2")))
+void dequant_prepared_q3_K_avx2(const void* src,float* dst,int64_t n) {
+    const auto* raw=static_cast<const uint8_t*>(src);
+    for (int64_t i=0;i<n;i+=QK_K,raw+=sizeof(block_q3_K)) {
+        const uint16_t h=load_half_bits(raw+offsetof(block_q3_K,d));
+        if (nonfinite_half(h)) [[unlikely]] {
+            block_q3_K local;
+            std::memcpy(&local,raw,sizeof(local));
+            dequant_q3_K(&local,dst+i,QK_K);
+            continue;
+        }
+        const float d=fp16_to_fp32(h);
+        const auto* sc=raw+offsetof(block_q3_K,scales);
+        const auto* q=raw+offsetof(block_q3_K,qs);
+        const auto* hm=raw+offsetof(block_q3_K,hmask);
+        const __m128i hm0=_mm_loadu_si128(reinterpret_cast<const __m128i*>(hm));
+        const __m128i hm1=_mm_loadu_si128(reinterpret_cast<const __m128i*>(hm+16));
+        const __m128i zero=_mm_setzero_si128(),four=_mm_set1_epi8(4);
+        for (int half=0;half<2;++half) {
+            const __m128i q0=_mm_loadu_si128(reinterpret_cast<const __m128i*>(q+half*32));
+            const __m128i q1=_mm_loadu_si128(reinterpret_cast<const __m128i*>(q+half*32+16));
+            for (int plane=0;plane<4;++plane) {
+                const int sub=half*8+plane*2;
+                const __m128i mask=_mm_set1_epi8(static_cast<char>(1u<<(half*4+plane)));
+                const __m128i correction0=_mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(hm0,mask),zero),four);
+                const __m128i correction1=_mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(hm1,mask),zero),four);
+                // The low nibbles are grouped in the first eight bytes;
+                // four two-bit scale planes occupy the last four bytes.
+                const int sc0=((sc[sub%8]>>(4*(sub/8)))&15)|(((sc[8+sub%4]>>(2*(sub/4)))&3)<<4);
+                const int sc1=((sc[(sub+1)%8]>>(4*((sub+1)/8)))&15)|(((sc[8+(sub+1)%4]>>(2*((sub+1)/4)))&3)<<4);
+                store_scaled16(_mm_sub_epi8(kquant_plane16(q0,plane*2),correction0),_mm256_set1_ps(d*(sc0-32)),dst+i+sub*16);
+                store_scaled16(_mm_sub_epi8(kquant_plane16(q1,plane*2),correction1),_mm256_set1_ps(d*(sc1-32)),dst+i+(sub+1)*16);
+            }
+        }
+    }
+}
 DequantFn prepared_quant_avx2(Type type) noexcept {
     switch(type) {
     // Q8_0 / Q4_0's existing scalar loops are already efficiently
@@ -875,6 +1007,8 @@ DequantFn prepared_quant_avx2(Type type) noexcept {
     case Type::NVFP4: return dequant_prepared_nvfp4_avx2;
     case Type::IQ4_XS: return dequant_prepared_iq4_xs_avx2;
     case Type::Q2_0: return dequant_prepared_q2_0_avx2;
+    case Type::Q2_K: return dequant_prepared_q2_K_avx2;
+    case Type::Q3_K: return dequant_prepared_q3_K_avx2;
     default: return nullptr;
     }
 }
@@ -912,6 +1046,7 @@ PreparedF32RowDecoder prepare_f32_row_decoder(Type type, int64_t elements, HalfN
     else if (type == Type::BF16) fn = expand_bf16_row;
     else if (type == Type::F16) fn = half_nan == HalfNanPolicy::PreservePayload
                                       ? expand_f16_row<true> : expand_f16_row<false>;
+    else if (const auto grid = prepared_grid_decoder(type)) fn=grid;
 #if defined(STRATA_PREPARED_HALF_X86)
     if (elements >= 8 && (type == Type::F16 || type == Type::BF16)) {
         // Select once at plan construction, not per row. The same CPU

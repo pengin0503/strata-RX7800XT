@@ -154,6 +154,23 @@ class EventStream(unittest.TestCase):
         writer.flush(force=True)
         self.assertEqual(raw.getvalue(), b"abcdefgh")
 
+    def test_partial_write_exception_preserves_only_unsent_suffix(self):
+        class Short(io.BytesIO):
+            failed = False
+            writes = 0
+            def write(self, b):
+                self.writes += 1
+                if self.writes == 2:
+                    raise BlockingIOError("stalled")
+                return super().write(b[:3])
+        raw = Short()
+        writer = api._CoalescingSseWfile(raw, .25)
+        with self.assertRaises(BlockingIOError):
+            writer.write(b"abcdefgh")
+        self.assertEqual(raw.getvalue(), b"abc")
+        writer.flush(force=True)
+        self.assertEqual(raw.getvalue(), b"abcdefgh")
+
     def test_zero_origin_first_frame_not_held_and_empty_flush_does_not_move_window(self):
         raw = io.BytesIO()
         writer = api._CoalescingSseWfile(raw, .25)

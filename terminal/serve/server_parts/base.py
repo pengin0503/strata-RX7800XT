@@ -179,7 +179,7 @@ LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads
 _RE_WORD_OR_PUNCT = re.compile(r"\w+|[^\w\s]")
 
 
-def reasoning_repeat_coverage(text):
+def reasoning_repeat_probe(text):
     """Coverage of recent words by 12-word passages seen at least three times.
 
     Only reasoning is supplied. The history (the last LOOP_HISTORY_WORDS words) detects repeated verification passes
@@ -197,16 +197,17 @@ def reasoning_repeat_coverage(text):
             p = tail.find(head, 1, head_end)
             while 1 <= p <= LOOP_TAIL_PERIOD:
                 if tail[p:] == tail[:-p]:
-                    return 1.0
+                    return 1.0, 0
                 p = tail.find(head, p + 1, head_end)
         elif any(tail[p:] == tail[:-p] for p in range(1, LOOP_TAIL_PERIOD + 1)):
-            return 1.0
+            return 1.0, 0
     # Don't lowercase and split a million-token history every 512 tokens.
     # A space or newline is both a word boundary and a context break for
     # Unicode lowercasing (e.g. final sigma). Read older disjoint blocks
     # until the *entire* history window is present. No safe cut (a very
     # long word): scan the remainder as in the full-history reference.
     blocks, end, left = [], len(text), LOOP_HISTORY_WORDS
+    retained_at = 0
     while end and left:
         probe = end - 8 * LOOP_HISTORY_WORDS
         cut = -1
@@ -219,11 +220,17 @@ def reasoning_repeat_coverage(text):
             words = words[-left:]
         blocks.append(words)
         left -= len(words)
+        retained_at = cut + 1
         end = max(0, cut)
+    # Every discarded byte is earlier than the bounded word history. The
+    # cut is at a real space/newline, so future appends cannot change any
+    # word boundary or contextual Unicode lowercase in the retained block.
+    if left or retained_at > len(text) - LOOP_TAIL_CHARS:
+        retained_at = 0
     words = blocks[0] if len(blocks) == 1 else [w for block in reversed(blocks) for w in block]
     width, window = 12, 2000
     if len(words) < window:
-        return 0.0
+        return 0.0, retained_at
     # Only grams beginning inside the recent window can cover it. Count
     # older matches (including grams crossing start), not unrelated history.
     start = len(words) - window
@@ -234,13 +241,14 @@ def reasoning_repeat_coverage(text):
         # twelve-word slice, tuple and hash in long diverse histories.
         if start >= window:
             first = {g[0] for g, n in counts.items() if n < 3}
+            first_two = {(g[0], g[1]) for g, n in counts.items() if n < 3}
             need_scan = bool(first)
         else:
             first = None
             need_scan = any(n < 3 for n in counts.values())
         if need_scan:
             for i in range(start):
-                if first is not None and words[i] not in first:
+                if first is not None and (words[i] not in first or (words[i], words[i + 1]) not in first_two):
                     continue
                 gram = tuple(words[i:i + width])
                 n = counts.get(gram)
@@ -251,7 +259,12 @@ def reasoning_repeat_coverage(text):
         if counts[gram] >= 3:
             covered += i + width - max(i, end)
             end = i + width
-    return covered / window
+    return covered / window, retained_at
+
+
+def reasoning_repeat_coverage(text):
+    """Single-shot compatibility entry point."""
+    return reasoning_repeat_probe(text)[0]
 
 
 def focused_recovery_prompt(tok, ids, generated):

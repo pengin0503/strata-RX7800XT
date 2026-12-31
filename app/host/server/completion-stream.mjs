@@ -53,6 +53,7 @@ export async function readCompletionStream({
   let trailTimedOut = false;
   let frames = 0;
   let invalidFrames = 0;
+  let failed=false;
 
   const clearTrail = () => {
     if (trailTimer !== null) {
@@ -234,11 +235,14 @@ export async function readCompletionStream({
     if (trailTimedOut && strictFrames && (pending.trim() || eventParts.length)) {
       throw new Error('Partial output is preserved: incomplete SSE trailer at deadline.');
     }
+  } catch(err){
+    failed=true;
+    throw err;
   } finally {
     clearTrail();
     signal?.removeEventListener('abort', onAbort);
     activeAbort = null;
-    if (cancelOnTermination && (trailTimedOut || signal?.aborted)) await cancelBounded();
+    if (cancelOnTermination && (failed || trailTimedOut || signal?.aborted)) await cancelBounded();
   }
   return { doneSignal, finishReason, trailTimedOut, eofBeforeDone, frames, invalidFrames };
 }

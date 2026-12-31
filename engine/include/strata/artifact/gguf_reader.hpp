@@ -78,6 +78,15 @@ struct TensorInfo {
     const char* type_name() const { return ggml_type_name(type); }
 };
 
+// Physical byte extent is independent of legacy native compute admission.
+// Newly recognized wire formats can be inspected safely before any backend
+// claims execution support; malformed rows never share a packing block.
+inline uint64_t tensor_wire_payload_bytes(const TensorInfo& t) noexcept {
+    const auto* wire=quant::gguf_wire_layout(t.type);
+    if(!wire || t.shape.empty() || !t.shape[0]) return 0;
+    return quant::fixed_block_wire_bytes(wire->elements,wire->bytes,t.elements(),t.shape[0]).value_or(0);
+}
+
 // A bounds-checked cursor over the mmapped header region. Every read is checked, so a truncated or
 // corrupt file produces a precise error rather than a segfault.
 class Cursor {
@@ -325,9 +334,24 @@ public:
         auto it = header_->meta.find(key);
         return it == header_->meta.end() ? nullptr : &it->second;
     }
+    bool payload_range_in_bounds(uint64_t offset,uint64_t bytes) const noexcept {
+        if (!bytes || header_->data_start>size_) return false;
+        const uint64_t payload=size_-header_->data_start;
+        return offset<=payload && bytes<=payload-offset;
+    }
     const uint8_t* tensor_data(const TensorInfo& t) const {
-        if (header_->data_start > size_ || t.offset > size_ - header_->data_start)
-            throw std::runtime_error("GGUF: tensor offset out of bounds for " + t.name);
+        const uint64_t bytes=tensor_wire_payload_bytes(t);
+        if (!bytes) throw std::runtime_error("GGUF: unknown or malformed tensor wire geometry for " + t.name);
+        if (t.offset%header_->alignment != 0)
+            throw std::runtime_error("GGUF: unaligned tensor offset for " + t.name);
+        return diagnostic_tensor_prefix(t,bytes);
+    }
+    // A bounded diagnostic read of a *specified* byte prefix of a potentially
+    // incomplete file. Inference loaders must request the complete tensor
+    // above, never silently claim the entire tensor is present from an offset.
+    const uint8_t* diagnostic_tensor_prefix(const TensorInfo& t,uint64_t bytes) const {
+        if (!payload_range_in_bounds(t.offset,bytes))
+            throw std::runtime_error("GGUF: tensor byte range out of bounds for " + t.name);
 #ifndef _WIN32
         // Map the already-stamped descriptor, never a second path lookup. Keep concurrent readers safe.
         if (deferred_) std::call_once(map_once_, [this] { map_payload(); });
@@ -699,8 +723,7 @@ public:
         if (s >= shards_.size()) return false;
         const GgufFile& g = *shards_[s];
         const uint64_t bytes = tensor_payload_bytes(t);
-        const uint64_t payload = g.file_size() - g.data_start();
-        return bytes != 0 && t.offset <= payload && bytes <= payload - t.offset;
+        return t.offset%g.alignment()==0 && g.payload_range_in_bounds(t.offset,bytes);
     }
 
 private:

@@ -1,6 +1,7 @@
-// Shared entry body: kRows=16/32, kQ4 selects exact wire layout at compile time.
+// Shared entry body: kRows=16/32, kWire selects exact codec at compile time.
   constexpr int BM=kRows,STRIDE=264;
-  using Layout=std::conditional_t<kQ4,strata::gfx1101::Tile16Q4_0,strata::gfx1101::Tile16Q8>;
+  using Layout=strata::gfx1101::Tile16Block32<kWire>;
+  constexpr bool kQ4=kWire!=strata::quant::Type::Q8_0;
   __shared__ _Float16 s_X[BM][STRIDE];
   const int tid=threadIdx.x,wave=tid>>5,lane=tid&31,lane16=lane&15,hi=lane>>4;
   const int grp=blockIdx.x*4+wave,n_row=grp*16+lane16,m_base=blockIdx.y*BM;
@@ -26,23 +27,7 @@
 #pragma unroll 1
       for(int s=0;s<8;++s) {
         const uint8_t* sub=super+size_t(s)*Layout::subtile_bytes;
-        const float raw=__half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(sub)[lane16]));
-        const float d=isfinite(raw)?raw:0.f;
-        const uint4 q16=reinterpret_cast<const uint4*>(sub+Layout::scale_plane_bytes)[kQ4?lane16:lane];
-        const uint32_t words[4]={q16.x,q16.y,q16.z,q16.w};
-        Q8Frag b0;
-#pragma unroll
-        for(int j=0;j<4;++j) {
-#pragma unroll
-          for(int i=0;i<4;++i) {
-            if constexpr(kQ4) {
-              const int code=static_cast<int>((words[j]>>(i*8+hi*4))&15u)-8;
-              b0[j*4+i]=static_cast<_Float16>(d*float(code));
-            } else {
-              b0[j*4+i]=static_cast<_Float16>(d*float(static_cast<int8_t>(words[j]>>(i*8))));
-            }
-          }
-        }
+#include "glimmer_block32_dequant_frag.inl"
         const Q8Frag b1=exchange_q8_frag(b0);
         const int k0=hi?16:0,k1=hi?0:16;
 #pragma unroll

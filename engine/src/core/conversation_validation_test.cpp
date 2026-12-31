@@ -17,13 +17,21 @@
 // initializing CUDA or deliberately poisoning a real device context. This is
 // host-backend fault injection, not a claim of hardware-failure recovery.
 namespace {
-int copy_calls = 0, sync_calls = 0, fail_copy = 0, fail_sync = 0;
+int copy_calls = 0, sync_calls = 0, stream_sync_calls = 0, fail_copy = 0, fail_sync = 0;
+bool defer_mock = false;
+struct PendingCopy { void* dst; const void* src; size_t bytes; };
+std::vector<PendingCopy> pending_mock;
+void drain_mock() {
+    for (auto& p : pending_mock) std::memcpy(p.dst, p.src, p.bytes);
+    pending_mock.clear();
+}
 size_t copied_bytes = 0;
 }
 extern "C" cudaError_t __wrap_cudaMemcpy(void* dst, const void* src, size_t n, cudaMemcpyKind) {
     if (++copy_calls == fail_copy) return cudaErrorInvalidValue;
     copied_bytes += n;
-    std::memcpy(dst, src, n);
+    if (defer_mock) pending_mock.push_back({dst, src, n});
+    else std::memcpy(dst, src, n);
     return cudaSuccess;
 }
 // the snapshot/checkpoint copies go through a private non-blocking stream (conversation_copy.hpp)
@@ -34,9 +42,11 @@ extern "C" cudaError_t __wrap_cudaStreamCreateWithFlags(cudaStream_t* s, unsigne
 extern "C" cudaError_t __wrap_cudaMemcpyAsync(void* dst, const void* src, size_t n, cudaMemcpyKind, cudaStream_t) {
     return __wrap_cudaMemcpy(dst, src, n, cudaMemcpyDefault);
 }
-extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t) { return cudaSuccess; }
+extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t) { ++stream_sync_calls; drain_mock(); return cudaSuccess; }
 extern "C" cudaError_t __wrap_cudaDeviceSynchronize() {
-    return ++sync_calls == fail_sync ? cudaErrorUnknown : cudaSuccess;
+    if (++sync_calls == fail_sync) return cudaErrorUnknown;
+    drain_mock();
+    return cudaSuccess;
 }
 extern "C" cudaError_t __wrap_cudaGetLastError() { return cudaSuccess; }
 #endif
@@ -253,7 +263,7 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
         for (auto* p : {&first,&last,&draft}) for (auto& bytes : p->data) std::fill(bytes.begin(),bytes.end(),0xa5);
         std::fill(gdn.begin(),gdn.end(),0xa5); std::fill(history.begin(),history.end(),0xa5);
         ss.ple_prev[0] = ss.ple_prev[1] = -1;
-        copy_calls = sync_calls = fail_copy = fail_sync = 0;
+        copy_calls = sync_calls = stream_sync_calls = fail_copy = fail_sync = 0;
     };
     reset(); fail_sync = 1;
     check(conversation_snapshot_restore(image,ss,g,draft.st,error)==ConversationRestore::transfer_failed,
@@ -276,6 +286,49 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
           "injected host transfer backend completes a valid restore");
     check(gdn==image.live.gdn && history==image.live.ple && ss.ple_prev[0]==8 && ss.ple_prev[1]==9,
           "successful restore publishes correct running state and PLE window");
+    // Run the actual full/prefix restore with genuinely deferred DMA. A
+    // successful result must have drained all borrowed input bytes, and a
+    // later-layer submission failure must drain earlier layers as well.
+    const char* old_env = std::getenv("STRATA_KV_RESTORE_QUEUED");
+    const std::string old_restore = old_env ? old_env : "";
+    const bool had_env = old_env != nullptr;
+    for (bool prefix : {false, true}) {
+        std::array<std::array<std::vector<uint8_t>, 8>, 3> expected;
+        int old_fences = 0;
+        size_t old_bytes = 0;
+        int old_copies = 0;
+        for (bool queued : {false, true}) {
+            reset(); copied_bytes = 0;
+            ::setenv("STRATA_KV_RESTORE_QUEUED", queued ? "1" : "0", 1);
+            defer_mock = true;
+            const auto result = prefix ? conversation_snapshot_restore_prefix(image,5,ss,g,draft.st,error)
+                                       : conversation_snapshot_restore(image,ss,g,draft.st,error);
+            defer_mock = false;
+            check(result==ConversationRestore::restored && pending_mock.empty(), "stage-wide queued restore completes deferred DMA");
+            if (!queued) {
+                expected = {first.data,last.data,draft.data};
+                old_fences = stream_sync_calls;
+                old_bytes = copied_bytes; old_copies = copy_calls;
+            } else {
+                check(expected[0]==first.data && expected[1]==last.data && expected[2]==draft.data &&
+                      old_bytes==copied_bytes && old_copies==copy_calls,
+                      "stage-wide queued restore preserves all bytes and copy extents");
+                check(old_fences-stream_sync_calls == (zero_qsa ? 0 : 2),
+                      "stage-wide restore removes one private fence per extra layer");
+            }
+        }
+    }
+    reset();
+    fail_copy = 3;
+    defer_mock = true;
+    check(conversation_snapshot_restore(image,ss,g,draft.st,error)==ConversationRestore::transfer_failed && pending_mock.empty(),
+          "queued restore drains earlier submissions after injected later copy failure");
+    defer_mock = false;
+    if (had_env) ::setenv("STRATA_KV_RESTORE_QUEUED", old_restore.c_str(), 1);
+    else ::unsetenv("STRATA_KV_RESTORE_QUEUED");
+    reset();
+    check(conversation_snapshot_restore(image,ss,g,draft.st,error)==ConversationRestore::restored,
+          "successful restore after failed queued transfer");
     uint64_t fingerprint = 0;
     check(conversation_kv_verify(image.kv.back(),draft.st,g,9,false,fingerprint,error), "read-back verifies complete draft payload");
     draft.data[0][0] ^= 1;

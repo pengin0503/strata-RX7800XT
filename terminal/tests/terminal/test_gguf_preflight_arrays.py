@@ -98,6 +98,21 @@ class ValidatedDirectoryReuse(unittest.TestCase):
             self.assertEqual(gp.tensor_types(p),{"blk.0.attn_k.weight":0})
             self.assertEqual(gp.general_name(p),"Changed!")
 
+    def test_repeated_summary_reuses_verified_header_but_not_caller_mutations(self):
+        from tests.terminal.test_models_unrestricted_rx7800xt import build_gguf
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"STRATA_NATIVE_HELPERS":"off"}):
+            p=Path(d)/"model.gguf"
+            p.write_bytes(build_gguf(architecture="llama"))
+            original=gp.inspect_metadata(p)
+            original["tensor_types"]["forged"]=99
+            original["architecture"]="forged"
+            with mock.patch.object(gp._Reader,"take",side_effect=AssertionError("unneeded repeated header read")):
+                fresh=gp.inspect_metadata(p)
+                self.assertEqual(fresh["architecture"],"llama")
+                self.assertNotIn("forged",fresh["tensor_types"])
+            p.write_bytes(build_gguf(architecture="qwen"))
+            self.assertEqual(gp.inspect_metadata(p)["architecture"],"qwen")
+
     @unittest.skipUnless(hasattr(os,"mkfifo"),"POSIX FIFO")
     def test_advisory_hints_reject_nonregular_source(self):
         with tempfile.TemporaryDirectory() as d:

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // Independent SM86 adaptations of activation-sharing / async staging ideas.
 #include "cuda_ffn_sm86.hpp"
+#include "strata/quant/iq4nl_codebook.h"
+#include <type_traits>
 namespace strata::kfd::cuda_ffn {
 [[nodiscard]] inline bool ampere_opt_in(const char* flag) noexcept {
     return flag && flag[0] == '1' && flag[1] == '\0';
@@ -15,15 +17,30 @@ namespace strata::kfd::cuda_ffn {
 // Native FP16 MMA/scalar projections already support these three K formats.
 // The Q6-involving pair reuses their exact accumulation and SiLU epilogue.
 [[nodiscard]] constexpr bool ampere_fuse_q6_gu(bool enabled,uint32_t gate,uint32_t up) noexcept {
-    return enabled && (gate==kGgmlQ6K || up==kGgmlQ6K) &&
-           ffn_quant::format(gate).uses_fp16() && ffn_quant::format(up).uses_fp16() &&
-           gate!=kGgmlQ8_0 && up!=kGgmlQ8_0 &&
-           gate!=kGgmlQ4_0 && up!=kGgmlQ4_0;
+    const auto k_quant=[](uint32_t q) {
+        const auto f=ffn_quant::format(q).family;
+        return f==ffn_quant::Family::q45||f==ffn_quant::Family::q6;
+    };
+    return enabled&&(gate==kGgmlQ6K||up==kGgmlQ6K)&&k_quant(gate)&&k_quant(up);
 }
 // Physical block32 weights all use the identical FP16 input/staging
 // contract and can share one fused gate/up activation tile.
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
 [[nodiscard]] constexpr bool ampere_block32_type(uint32_t qt) noexcept {
-    return qt==kGgmlQ8_0 || qt==kGgmlQ4_0;
+    return qt==kGgmlQ8_0||qt==kGgmlQ4_0||qt==kGgmlIq4Nl||qt==kGgmlQ4_1;
+}
+// Single dispatch registry for scalar/MMA/paired GU/SMEM configuration.
+// Unknown values never become a template fallback.
+template<class Fn> constexpr bool visit_block32(uint32_t qt,Fn&& run) {
+    switch(qt) {
+        case kGgmlQ4_0:run(std::integral_constant<uint32_t,kGgmlQ4_0>{});return true;
+        case kGgmlQ8_0:run(std::integral_constant<uint32_t,kGgmlQ8_0>{});return true;
+        case kGgmlIq4Nl:run(std::integral_constant<uint32_t,kGgmlIq4Nl>{});return true;
+        case kGgmlQ4_1:run(std::integral_constant<uint32_t,kGgmlQ4_1>{});return true;
+        default:return false;
+    }
 }
 [[nodiscard]] constexpr bool ampere_block32_pair(uint32_t gate,uint32_t up) noexcept {
     return ampere_block32_type(gate)&&ampere_block32_type(up);
@@ -152,11 +169,46 @@ struct Q4Tile8:Block32Tile8Base<18> {
     STRATA_AMPERE_HD static constexpr int word_offset(int s,int lane) noexcept {
         return s*subblock_bytes+16+lane*4;
     }
+    STRATA_AMPERE_HD static constexpr int raw_nibble(uint32_t word,int half,int i) noexcept {
+        return int((word>>(i*8+half*4))&15u);
+    }
     STRATA_AMPERE_HD static constexpr int signed_code(uint32_t word,int half,int i) noexcept {
-        return int((word>>(i*8+half*4))&15u)-8;
+        return raw_nibble(word,half,i)-8;
     }
 };
+// Q4_1 preserves its independent affine minimum alongside scale.
+// 16 B scales + 16 B minima + 128 B nibble-paired lane words.
+struct Q41Tile8:Block32Tile8Base<20> {
+    STRATA_AMPERE_HD static constexpr int min_offset(int s,int row) noexcept {
+        return s*subblock_bytes+16+2*row;
+    }
+    STRATA_AMPERE_HD static constexpr int word_offset(int s,int lane) noexcept {
+        return s*subblock_bytes+32+lane*4;
+    }
+};
+// Packed immediate values derive from the common SSOT, not a second LUT.
+struct Iq4NlCodebook {
+    static constexpr int8_t values[16]={STRATA_IQ4NL_CODEBOOK_VALUES};
+    static constexpr int value(int q) noexcept {return values[q];}
+    static constexpr uint32_t packed_word(int group) noexcept {
+        uint32_t w=0;
+        for(int i=0;i<4;++i)w|=uint32_t(uint8_t(values[group*4+i]))<<(8*i);
+        return w;
+    }
+};
+inline constexpr uint32_t kIq4NlPackedW0=Iq4NlCodebook::packed_word(0),
+    kIq4NlPackedW1=Iq4NlCodebook::packed_word(1),kIq4NlPackedW2=Iq4NlCodebook::packed_word(2),
+    kIq4NlPackedW3=Iq4NlCodebook::packed_word(3);
+struct Iq4NlSelectors {
+    STRATA_AMPERE_HD static constexpr uint32_t low(uint32_t q) noexcept {return q&0x77777777u;}
+    STRATA_AMPERE_HD static constexpr uint32_t high(uint32_t q) noexcept {
+        return 0x32103210u|((q&0x88888888u)>>1);
+    }
+};
+
 static_assert(Q8Tile8::tile_bytes==2176 && raw_block_bytes(kGgmlQ8_0)*8==Q8Tile8::tile_bytes);
 static_assert(Q4Tile8::tile_bytes==1152 && raw_block_bytes(kGgmlQ4_0)*8==Q4Tile8::tile_bytes);
+static_assert(raw_block_bytes(kGgmlIq4Nl)*8==Q4Tile8::tile_bytes);
+static_assert(Q41Tile8::tile_bytes==1280&&raw_block_bytes(kGgmlQ4_1)*8==Q41Tile8::tile_bytes);
 #undef STRATA_AMPERE_HD
 } // namespace strata::kfd::cuda_ffn

@@ -5,6 +5,7 @@
 #include "strata/mixed_split/front_handoff.hpp"
 #include "strata/mixed_split/front_placement.hpp"
 #include "strata/mixed_split/front_runner.hpp"
+#include "strata/mixed_split/position_delta.hpp"
 #include "strata/mixed_split/worker_process.hpp"
 
 #include <atomic>
@@ -394,7 +395,7 @@ void test_token_frame_bounds_and_contents() {
     const int64_t wrap_n = (INT64_C(1) << 62) + 1;
     CHECK(!front.prefill(&t, wrap_n, 0, true, err));
     CHECK(!front.prefill_start(&t, wrap_n, 0, 0, err));
-    for (auto op : {Op::Run, Op::PlRun, Op::Prefill, Op::PfStart}) {
+    for (auto op : {Op::Run, Op::PlRun, Op::Prefill, Op::PfStart, Op::PfSync}) {
         Frame malformed;
         malformed.op = op;
         malformed.seq = 999;
@@ -1330,6 +1331,29 @@ void test_window_runner() {
     WindowRunner r;
     std::string err;
     CHECK(r.settle(err));                                   // nothing ran yet
+    // Inline capture remains alive across the early launch reply, and is
+    // destroyed before settle publishes completion. Heap fallback for a
+    // big captured job has the identical ownership contract.
+    for (bool large : {false,true}) {
+        std::shared_ptr<int> held=std::make_shared<int>(123);
+        std::weak_ptr<int> observe=held;
+        std::atomic<bool> finish{false};
+        auto body=[p=std::move(held),&finish](const std::function<void()>& launched,std::string&) {
+            launched();
+            while(!finish.load()) std::this_thread::yield();
+            return *p==123;
+        };
+        if (large) {
+            struct Large { char pad[200]; } padding{};
+            padding.pad[199]=19;
+            CHECK(r.start([f=std::move(body),padding](const std::function<void()>& launched,std::string& e) mutable {
+                return padding.pad[199]==19 && f(launched,e);
+            },err));
+        } else CHECK(r.start(std::move(body),err));
+        CHECK(!observe.expired() && r.busy());
+        finish.store(true);
+        CHECK(r.settle(err) && observe.expired());
+    }
     std::atomic<int> stage{0};
     std::atomic<bool> go{false};
     CHECK(r.start([&](const std::function<void()>& launched, std::string&) {
@@ -1421,6 +1445,134 @@ void test_prefill_ahead() {
     if (backend.calls != want) for (const std::string& c : backend.calls) std::fprintf(stderr, "  call: %s\n", c.c_str());
 }
 
+// A read-ahead miss uses the same selected slot and position as the
+// two-RPC path. A successful reply must follow the worker's actual wait,
+// not merely the start receipt. Already in-flight chunks are not replaced.
+void test_prefill_sync_slot() {
+    struct Backend : test::BookBackend {
+        int pending = -1;
+        std::atomic<bool> inject{false};
+        float value = 0;
+        bool prefill_start(const int32_t* ids, int64_t n, int64_t pos, int buf, std::string& e) override {
+            fail_next_pf=inject.exchange(false);
+            if (!test::BookBackend::prefill_start(ids,n,pos,buf,e)) return false;
+            pending = buf;
+            value = (float)ids[n-1] + .75f;
+            static_cast<float*>(region.slot(buf ? 5 : 2))[0] = -1234.f;
+            return true;
+        }
+        bool prefill_wait(int buf, std::string& e) override {
+            if (!test::BookBackend::prefill_wait(buf,e)) { pending=-1; return false; }
+            if (pending != buf) { e="no deferred slot"; return false; }
+            static_cast<float*>(region.slot(buf ? 5 : 2))[0] = value;
+            pending=-1;
+            return true;
+        }
+    } backend;
+    Pair s;
+    SharedRegion region;
+    std::string err,serr;
+    CHECK(SharedRegion::create({512,64,4096,512,64,4096},region,err));
+    int rc=-1;
+    std::thread worker([&] { rc=serve_front(s.worker,backend,serr); });
+    RemoteFrontStage front(s.host,5000);
+    CHECK(front.hello(test_identity(),region,err));
+    const int32_t a[]={1,2,3}, b[]={4,5}, c[]={6,7};
+    CHECK(front.prefill_sync_slot(a,3,0,0,err));
+    CHECK(static_cast<float*>(region.slot(2))[0] == 3.75f);
+    CHECK(!front.prefill_wait(0,err)); // no pending chunk after the combined fence
+    CHECK(front.prefill_start(b,2,3,1,err));
+    CHECK(static_cast<float*>(region.slot(5))[0] == -1234.f);
+    CHECK(!front.prefill_sync_slot(c,2,5,0,err)); // cannot discard a real in-flight read
+    CHECK(front.prefill_wait(1,err));
+    CHECK(static_cast<float*>(region.slot(5))[0] == 5.75f);
+    CHECK(front.prefill_sync_slot(c,2,5,1,err)); // miss may use either slot
+    CHECK(static_cast<float*>(region.slot(2))[0] == 3.75f && static_cast<float*>(region.slot(5))[0] == 7.75f);
+    CHECK(!front.prefill_sync_slot(c,2,7,2,err)); // invalid local parity
+    CHECK(!front.prefill_sync_slot(c,2,6,0,err)); // wrong history
+    backend.inject.store(true);
+    CHECK(!front.prefill_sync_slot(c,2,7,0,err)); // actual completion failure
+    CHECK(err=="stub prompt failure");
+    CHECK(!front.prefill_wait(0,err));
+    CHECK(front.session(SessionOp::Reset,0,0,err));
+    CHECK(front.prefill_sync_slot(a,3,0,1,err));
+    CHECK(static_cast<float*>(region.slot(5))[0] == 3.75f);
+    CHECK(front.shutdown(err));
+    worker.join();
+    CHECK(rc==0 && backend.pending==-1);
+    CHECK(backend.book.history()==std::vector<int32_t>({1,2,3}));
+    // A combined call has exactly one request frame, no hidden second RPC.
+    Pair wire;
+    std::thread peer([&] {
+        Frame f; int got=-1; std::string e;
+        CHECK(recv_frame(wire.worker,f,&got,1000,e)==Recv::Ok && f.op==Op::Hello);
+        if(got>=0) ::close(got);
+        Frame reply; reply.op=Op::Reply; reply.seq=f.seq;
+        CHECK(send_frame(wire.worker,reply,-1,1000,e));
+        CHECK(recv_frame(wire.worker,f,nullptr,1000,e)==Recv::Ok && f.op==Op::PfSync && f.a==3 && f.b==0 && f.c==1);
+        CHECK(f.payload.size()==sizeof a && std::memcmp(f.payload.data(),a,sizeof a)==0);
+        reply.seq=f.seq;
+        CHECK(send_frame(wire.worker,reply,-1,1000,e));
+        CHECK(recv_frame(wire.worker,f,nullptr,1000,e)==Recv::Ok && f.op==Op::Shutdown);
+        reply.seq=f.seq;
+        CHECK(send_frame(wire.worker,reply,-1,1000,e));
+    });
+    RemoteFrontStage remote(wire.host,1000);
+    CHECK(remote.hello(test_identity(),region,err));
+    CHECK(remote.prefill_sync_slot(a,3,0,1,err));
+    CHECK(remote.shutdown(err));
+    peer.join();
+}
+
+void test_position_delta() {
+    std::vector<int32_t> base(32769*3), next;
+    for(size_t i=0;i<base.size();++i)base[i]=static_cast<int32_t>(i/3);
+    auto verify=[&](const std::vector<int32_t>& a,const std::vector<int32_t>& b,PositionDelta expected) {
+        const auto d=position_delta(a,b);
+        CHECK(d.first==expected.first && d.count==expected.count);
+        auto got=a;
+        if(d.count)std::copy_n(b.begin()+d.first,d.count,got.begin()+d.first);
+        CHECK(got==b);
+    };
+    verify(base,base,{});
+    for(size_t row:{0u,1u,1023u,1024u,1025u,32768u}) {
+        next=base;next[row*3+2]^=1;
+        verify(base,next,{row*3,3});
+        const auto reset=identity_position_delta(next);
+        CHECK(reset.first==row*3 && reset.count==3 && next==base);
+    }
+    next=base;next[1023*3]^=1;next[1027*3+1]^=1;
+    verify(base,next,{1023*3,5*3});
+    next[32768*3+2]^=1;
+    verify(base,next,{1023*3,(32769-1023)*3});
+    CHECK(std::memcmp(base.data(),next.data(),base.size()*sizeof(int32_t))!=0);
+    const auto reset=identity_position_delta(next);
+    CHECK(reset.first==1023*3 && reset.count==(32769-1023)*3 && next==base);
+    CHECK(identity_position_delta(next).count==0);
+    // Two devices, second failed after writing one row. The next upload
+    // must repair the FULL device identity, not a delta against host bytes.
+    std::vector<int32_t> d0=base,d1=base;
+    next=base;next[3073]^=1;
+    auto delta=position_delta(base,next);
+    int calls=0;
+    auto fault=[&](PositionDelta range) {
+        ++calls;
+        if(calls==1) {
+            std::copy_n(next.begin()+range.first,range.count,d0.begin()+range.first);
+            d1.back()=123; // a partial/uncertain write anywhere in the table
+            return false;
+        }
+        CHECK(range.first==0 && range.count==next.size());
+        d0=d1=next;
+        return true;
+    };
+    CHECK(upload_position_or_identity(next,delta,fault)==PositionUploadResult::repaired_identity);
+    CHECK(calls==2 && next==base && d0==base && d1==base);
+    calls=0;next[3]^=1;
+    CHECK(upload_position_or_identity(next,{3,3},[&](PositionDelta){++calls;return false;})==PositionUploadResult::unrecoverable);
+    CHECK(calls==2);
+}
+
 int main(int argc, char** argv) {
     test_front_placement();
     test_token_key();
@@ -1428,6 +1580,8 @@ int main(int argc, char** argv) {
     test_long_session_prefix_keys();
     test_pipelined_link();
     test_prefill_ahead();
+    test_prefill_sync_slot();
+    test_position_delta();
     test_window_runner();
     test_session_ops();
 

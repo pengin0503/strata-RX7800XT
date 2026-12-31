@@ -331,12 +331,19 @@ class OnDemandReader(unittest.TestCase):
         v = self.vision(d)
         png = bytes([0x89]) + b"PNG" + bytes([13, 10, 26, 10]) + b"rest"
         v.dir = d
+        (d / "x.sve").write_bytes(b"embedding fixture")
         v.cache["k"] = (d / "x.sve", 3)
         import hashlib
         v.cache[hashlib.sha256(png).hexdigest()[:32]] = (d / "x.sve", 3)
         self.assertTrue(v.all_cached([png]))
         self.assertFalse(v.all_cached([png + b"x"]))
         self.assertFalse(v.all_cached(["/no/such/file.png"]))   # an error is encode()'s to report
+        with mock.patch.object(v, "normalize", wraps=v.normalize) as normalized:
+            self.assertTrue(v.all_cached([png] * 1024, strict=True))
+            self.assertEqual(normalized.call_count, 1)
+        (d / "x.sve").unlink()
+        self.assertFalse(v.all_cached([png], strict=True))
+
 
 
 class OnDemandByDefault(unittest.TestCase):
@@ -462,3 +469,28 @@ class OnDemandByDefault(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class WarmBatchReceipt(unittest.TestCase):
+    def test_native_warm_batch_normalizes_each_unique_data_blob_once(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as td:
+            v = Vision({"exe": "mock", "mmproj": "m", "model": "t", "gpu": False}, lazy=True)
+            v.dir = Path(td)
+            a, b = b"test-a", b"test-b"
+            for raw in (a, b):
+                key = hashlib.sha256(raw).hexdigest()[:32]
+                path = v.dir / (key + ".sve")
+                path.write_bytes(b"encoded")
+                v.cache[key] = (path, 3)
+            before = list(v.cache)
+            with mock.patch.object(v, "normalize", side_effect=lambda x: x) as norm:
+                encoded = v.cached_batch([a, b, a] * 128)
+                self.assertEqual(norm.call_count, 2)
+                self.assertEqual(len(encoded), 384)
+                self.assertEqual(list(v.cache), before[::-1])
+                norm.reset_mock()
+                self.assertEqual(v.encode_all([a, b, a] * 128), encoded)
+                self.assertEqual(norm.call_count, 2)
+                (v.cache[before[0]][0]).unlink()
+                self.assertIsNone(v.cached_batch([a, b], strict=True))
+                self.assertEqual(len(v.cache), 1)

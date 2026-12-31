@@ -132,6 +132,40 @@ class KfdModelFixture(unittest.TestCase):
                 self.assertEqual(len(plan["kfd_q8_projection"]["artifact_sha256"]),3)
                 self.assertEqual(len(plan["kfd_q4_projection"]["artifact_sha256"]),2)
 
+    def test_new_format_modes_require_registry_and_bind_only_their_own_module(self):
+        device={"gpu_id":55,"render_minor":128}
+        rows="".join(f"[PASS] M={m} S={s}\n" for m,s in q.CASES)
+        for fmt,wire,size in (("IQ4_NL",20,46080),("Q4_1",3,51200)):
+            cfg=q.FORMATS[fmt]
+            model={"dense":[{"wire_id":wire,"format":fmt,"shape_counts":[{"shape":[2048,3072],"tensors":1}]}]}
+            self.assertFalse(q.select(model,fmt,{})["selected"])
+            registry={wire:{"name":fmt,"required_hsaco":list(cfg["hsaco"]),"required_symbols":list(cfg["symbols"])}}
+            with patch.object(q,"load_registry",return_value=registry):
+                plan=q.describe(model,direct=True)[fmt]
+            self.assertTrue(plan["selected"])
+            self.assertEqual(plan["build_targets"],[cfg["target"]])
+            self.assertEqual(q.fixture_modules(fmt,True),list(cfg["hsaco"]))
+            log=rows+f"[STRATA FIXTURE] kfd-block32-v2 format={fmt} gpu_id=55 render_minor=128 repack_bytes={size}\n{fmt} Tile16 M32 parity PASS, 145840 GPU/CPU and bitwise M16 comparisons\n"
+            self.assertTrue(q.receipt_ok(device,log,fmt))
+            self.assertFalse(q.receipt_ok(device,log.replace(f"repack_bytes={size}","repack_bytes=87040"),fmt))
+            self.assertTrue(q.receipt_ok(device,log+f"[STRATA FIXTURE] kfd-block32-m1-direct-v1 format={fmt} selected=8 compared=640\n",fmt,True))
+
+    def test_fused_gu_receipt_requires_distinct_mode_actual_counts_and_extra_hsaco(self):
+        device={"gpu_id":55,"render_minor":128}
+        rows="".join(f"[PASS] M={m} S={s}\n" for m,s in q.CASES)
+        normal=rows+"[STRATA FIXTURE] kfd-block32-v2 format=Q4_0 gpu_id=55 render_minor=128 repack_bytes=46080\nQ4_0 Tile16 M32 parity PASS, 145840 GPU/CPU and bitwise M16 comparisons\n"
+        gu="[STRATA FIXTURE] kfd-block32-fused-gu-v1 format=Q4_0 selected=9 compared=112080 repack_up_bytes=46080\n"
+        self.assertTrue(q.receipt_ok(device,normal+gu,"Q4_0",gu=True))
+        self.assertFalse(q.receipt_ok(device,normal,"Q4_0",gu=True))
+        self.assertFalse(q.receipt_ok(device,normal+gu,"Q4_0"))
+        self.assertFalse(q.receipt_ok(device,normal+"[STRATA FIXTURE] kfd-block32-fused-gu-v1 malformed\n","Q4_0"))
+        self.assertFalse(q.receipt_ok(device,normal+gu.replace("selected=9","selected=8"),"Q4_0",gu=True))
+        m1="[STRATA FIXTURE] kfd-block32-m1-direct-v1 format=Q4_0 selected=8 compared=640\n"
+        self.assertTrue(q.receipt_ok(device,normal+m1+gu.replace("selected=9","selected=17").replace("112080","112720"),"Q4_0",True,True))
+        self.assertIn(q.GU_HSACO,q.fixture_modules("Q4_0",True,True))
+        self.assertIn(q.HSACO[0],q.fixture_modules("Q4_0",False,True))
+        self.assertNotIn(q.GU_HSACO,q.fixture_modules("Q4_0",False,False))
+
     def test_native_device_fails_closed_ambiguous_or_other_gpu(self):
         with tempfile.TemporaryDirectory() as d:
             r=Path(d);nodes=r/"nodes";nodes.mkdir();drm=r/"drm";drm.mkdir()

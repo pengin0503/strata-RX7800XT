@@ -608,7 +608,18 @@ int main(int argc, char** argv) {
 #else
         constexpr bool compiled_cuda_q8=false;
 #endif
-        write_native_projection_capabilities(std::cout,compiled_cuda_q4_0,compiled_cuda_q8);
+#if defined(STRATA_KFD_HAS_CUDA_SM86) && defined(STRATA_CUDA_SM86_IQ4_NL_FFN_IMPLEMENTED) && STRATA_CUDA_SM86_IQ4_NL_FFN_IMPLEMENTED
+        constexpr bool compiled_cuda_iq4_nl=true;
+#else
+        constexpr bool compiled_cuda_iq4_nl=false;
+#endif
+#if defined(STRATA_KFD_HAS_CUDA_SM86) && defined(STRATA_CUDA_SM86_Q4_1_FFN_IMPLEMENTED) && STRATA_CUDA_SM86_Q4_1_FFN_IMPLEMENTED
+        constexpr bool compiled_cuda_q4_1=true;
+#else
+        constexpr bool compiled_cuda_q4_1=false;
+#endif
+        write_native_projection_capabilities(std::cout,compiled_cuda_q4_0,compiled_cuda_q8,
+            compiled_cuda_iq4_nl,compiled_cuda_q4_1);
         return 0;
     }
 
@@ -1046,10 +1057,26 @@ int main(int argc, char** argv) {
     const bool has_q4_0_projection=q4_0_proj_requested&&!skip_repack&&static_cast<bool>(
         reg.load_file(drv,hsaco_dir+"/"+kNativeQ4_0.projection_hsaco));
 
+    const char* iq4_nl_proj_env=std::getenv(kNativeIq4Nl.enable_env);
+    const bool iq4_nl_proj_requested=iq4_nl_proj_env&&std::strcmp(iq4_nl_proj_env,"1")==0;
+    const bool has_iq4_nl_projection=iq4_nl_proj_requested&&!skip_repack&&static_cast<bool>(
+        reg.load_file(drv,hsaco_dir+"/"+kNativeIq4Nl.projection_hsaco));
+
+    const char* q4_1_proj_env=std::getenv(kNativeQ4_1.enable_env);
+    const bool q4_1_proj_requested=q4_1_proj_env&&std::strcmp(q4_1_proj_env,"1")==0;
+    const bool has_q4_1_projection=q4_1_proj_requested&&!skip_repack&&static_cast<bool>(
+        reg.load_file(drv,hsaco_dir+"/"+kNativeQ4_1.projection_hsaco));
+
     const char* block32_m1_env=std::getenv(kBlock32M1Flag);
     const bool block32_m1_requested=block32_m1_env&&std::strcmp(block32_m1_env,"1")==0;
     const bool has_block32_m1=block32_m1_requested&&(has_q8_projection||has_q4_0_projection)&&
         static_cast<bool>(reg.load_file(drv,hsaco_dir+"/"+kBlock32M1Hsaco));
+
+    const char* block32_gu_env=std::getenv("STRATA_KFD_BLOCK32_FUSED_GU");
+    const bool block32_gu_requested=block32_gu_env&&std::strcmp(block32_gu_env,"1")==0;
+    const bool has_block32_gu=block32_gu_requested&&
+        (has_q8_projection||has_q4_0_projection||has_iq4_nl_projection||has_q4_1_projection)&&
+        static_cast<bool>(reg.load_file(drv,hsaco_dir+"/glimmer_block32_gu_gfx1101.gfx1101.hsaco"));
 
     // Resolve all required production Glimmer kernels (all verified 0-scratch & Wave32)
     const auto* k_embd_iq3s  = reg.find("24embd_iq3s_batched_kernel");
@@ -1185,7 +1212,22 @@ int main(int argc, char** argv) {
         valid_native_variant(k_rep_q4_0,sizeof(RepackTile16Args));
     if(q4_0_proj_requested&&!q4_0_native_ready)
         std::cerr<<"[WARN] Q4_0 native projection ABI/layout unavailable; Q4_0 target weights will be rejected\n";
-    const strata::gfx1101::NativeBlock32Caps block32_caps{q8_native_ready,q4_0_native_ready};
+    const auto* k_rep_iq4_nl=has_iq4_nl_projection?reg.find(kNativeIq4Nl.repack_symbol):nullptr;
+    const auto* k_iq4_nl_m16=has_iq4_nl_projection?reg.find(kNativeIq4Nl.m16_symbol):nullptr;
+    const auto* k_iq4_nl_m32=has_iq4_nl_projection?reg.find(kNativeIq4Nl.m32_symbol):nullptr;
+    const bool iq4_nl_native_ready=valid_native_variant(k_iq4_nl_m16,q8_karg)&&
+        valid_native_variant(k_iq4_nl_m32,q8_karg)&&valid_native_variant(k_rep_iq4_nl,sizeof(RepackTile16Args));
+    if(iq4_nl_proj_requested&&!iq4_nl_native_ready)
+        std::cerr<<"[WARN] IQ4_NL native projection ABI/layout unavailable; IQ4_NL target weights will be rejected\n";
+    const auto* k_rep_q4_1=has_q4_1_projection?reg.find(kNativeQ4_1.repack_symbol):nullptr;
+    const auto* k_q4_1_m16=has_q4_1_projection?reg.find(kNativeQ4_1.m16_symbol):nullptr;
+    const auto* k_q4_1_m32=has_q4_1_projection?reg.find(kNativeQ4_1.m32_symbol):nullptr;
+    const bool q4_1_native_ready=valid_native_variant(k_q4_1_m16,q8_karg)&&
+        valid_native_variant(k_q4_1_m32,q8_karg)&&valid_native_variant(k_rep_q4_1,sizeof(RepackTile16Args));
+    if(q4_1_proj_requested&&!q4_1_native_ready)
+        std::cerr<<"[WARN] Q4_1 native projection ABI/layout unavailable; Q4_1 target weights will be rejected\n";
+    const strata::gfx1101::NativeBlock32Caps block32_caps{q8_native_ready,q4_0_native_ready,
+        iq4_nl_native_ready,q4_1_native_ready};
     const auto* q8_m1_candidate=has_block32_m1&&q8_native_ready?reg.find(kQ8M1Direct):nullptr;
     const auto* q4_0_m1_candidate=has_block32_m1&&q4_0_native_ready?reg.find(kQ4_0M1Direct):nullptr;
     const auto eligible_direct_m1=[&](const elf::ResolvedKernel* k){
@@ -1193,6 +1235,34 @@ int main(int argc, char** argv) {
     };
     const auto* k_q8_m1=eligible_direct_m1(q8_m1_candidate)?q8_m1_candidate:nullptr;
     const auto* k_q4_0_m1=eligible_direct_m1(q4_0_m1_candidate)?q4_0_m1_candidate:nullptr;
+    const auto* iq4_nl_m1_candidate=block32_m1_requested&&iq4_nl_native_ready?reg.find(kIq4NlM1Direct):nullptr;
+    const auto* q4_1_m1_candidate=block32_m1_requested&&q4_1_native_ready?reg.find(kQ4_1M1Direct):nullptr;
+    const auto* k_iq4_nl_m1=eligible_direct_m1(iq4_nl_m1_candidate)?iq4_nl_m1_candidate:nullptr;
+    const auto* k_q4_1_m1=eligible_direct_m1(q4_1_m1_candidate)?q4_1_m1_candidate:nullptr;
+    const strata::gfx1101::KernelBank<const elf::ResolvedKernel*> block32_m1_bank{
+        nullptr,nullptr,nullptr,nullptr,nullptr,k_q8_m1,k_q4_0_m1,k_iq4_nl_m1,k_q4_1_m1};
+    const strata::gfx1101::KernelBank<const elf::ResolvedKernel*> block32_m16_bank{
+        nullptr,nullptr,nullptr,nullptr,nullptr,k_q8_m16,k_q4_0_m16,k_iq4_nl_m16,k_q4_1_m16};
+
+    using GuKernel=const elf::ResolvedKernel*;
+    const auto resolve_block32_gu=[&](bool codec_ready,const char* name) {
+        Block32GuKernels<GuKernel> ks{};
+        if(!has_block32_gu||!codec_ready)return ks;
+        const auto resolve=[&](const char* suffix,uint32_t exact_lds)->GuKernel {
+            const auto* k=reg.find(std::string("glimmer_")+name+"_gu_"+suffix+"_kernel");
+            return valid_native_variant(k,sizeof(Block32GuArgs))&&
+                k->group_segment_fixed_size==exact_lds?k:nullptr;
+        };
+        ks.m16=resolve("m16",8448);ks.m32=resolve("m32",16896);ks.m1=resolve("m1_direct",0);
+        return ks;
+    };
+    const strata::gfx1101::KernelBank<Block32GuKernels<GuKernel>> block32_gu_bank{
+        {},{},{},{},{},resolve_block32_gu(q8_native_ready,"q8"),
+        resolve_block32_gu(q4_0_native_ready,"q4_0"),
+        resolve_block32_gu(iq4_nl_native_ready,"iq4_nl"),
+        resolve_block32_gu(q4_1_native_ready,"q4_1")};
+    if(block32_gu_requested&&!has_block32_gu)
+        std::cerr<<"[WARN] Block32 fused gate/up unavailable; retaining separate projections\n";
 
     const auto* k_post_f16_i8 = reg.find("55post_norm_res_next_norm_batched_f16_i8_vec4_1024_kernel");
     const auto* k_post_half_only=half_only_norm_requested&&has_native_norm?reg.find("glimmer_postnorm_half_i8_only_kernel"):nullptr;
@@ -1638,7 +1708,16 @@ int main(int argc, char** argv) {
     if (gpu2_cuda) {
         nv_gpu_name = nv_dev.name;
         nv_vram_total_bytes = nv_dev.total_vram_bytes;
-        const bool compact_scratch = cuda_ffn::ampere_opt_in(std::getenv("STRATA_CUDA_SM86_COMPACT_SCRATCH"));
+        const int32_t requested_batch=hetero::requested_cuda_relay_batch(std::getenv("STRATA_CUDA_SM86_RELAY_BATCH"));
+        const int32_t cuda_batch=hetero::effective_cuda_relay_batch(requested_batch,max_prefill_m);
+        if(!cuda_batch) {
+            std::cerr<<"[FAIL] STRATA_CUDA_SM86_RELAY_BATCH must be 64, 128, or 256\n";
+            return 1;
+        }
+        const bool compact_scratch=hetero::select_cuda_compact_scratch(cuda_batch,
+            cuda_ffn::ampere_opt_in(std::getenv("STRATA_CUDA_SM86_COMPACT_SCRATCH")),
+            cuda_ffn::ampere_opt_in(std::getenv("STRATA_CUDA_SM86_COMPACT_WIDE_SCRATCH")),
+            cuda_batch>hetero::kCudaFfnBatch);
         const bool fuse_mixed_m1 = cuda_ffn::ampere_opt_in(std::getenv("STRATA_CUDA_SM86_FUSE_Q45_M1"));
         const bool fuse_q6_gu=cuda_ffn::ampere_opt_in(std::getenv("STRATA_CUDA_SM86_FUSE_Q6_GU"));
         bool generic_gu = false;
@@ -1654,6 +1733,18 @@ int main(int argc, char** argv) {
 #else
         const bool q4_0_hetero_ready=false;
 #endif
+#if defined(STRATA_CUDA_SM86_IQ4_NL_FFN_IMPLEMENTED) && STRATA_CUDA_SM86_IQ4_NL_FFN_IMPLEMENTED
+        const bool iq4_nl_hetero_ready=iq4_nl_native_ready&&
+            cuda_ffn::ampere_opt_in(std::getenv(kNativeIq4Nl.cuda_enable_env));
+#else
+        const bool iq4_nl_hetero_ready=false;
+#endif
+#if defined(STRATA_CUDA_SM86_Q4_1_FFN_IMPLEMENTED) && STRATA_CUDA_SM86_Q4_1_FFN_IMPLEMENTED
+        const bool q4_1_hetero_ready=q4_1_native_ready&&
+            cuda_ffn::ampere_opt_in(std::getenv(kNativeQ4_1.cuda_enable_env));
+#else
+        const bool q4_1_hetero_ready=false;
+#endif
         uint64_t sum_ffn_bytes = 0;
         uint64_t sum_non_ffn_bytes = tok_embd_buf->size;
         for (uint32_t l = 0; l < L; ++l) {
@@ -1665,6 +1756,8 @@ int main(int argc, char** argv) {
                 const auto* tv=weights[role];
                 if (!tv || (static_cast<uint32_t>(tv->ggml_type)==ffn_quant::kGgmlQ8_0&&!q8_hetero_ready) ||
                     (static_cast<uint32_t>(tv->ggml_type)==ffn_quant::kGgmlQ4_0&&!q4_0_hetero_ready) ||
+                    (static_cast<uint32_t>(tv->ggml_type)==ffn_quant::kGgmlIq4Nl&&!iq4_nl_hetero_ready) ||
+                    (static_cast<uint32_t>(tv->ggml_type)==ffn_quant::kGgmlQ4_1&&!q4_1_hetero_ready) ||
                     !hetero::valid_split_weight(tv->dims, tv->byte_size,
                         static_cast<uint32_t>(tv->ggml_type), rows, cols) ||
                     tv->byte_size > std::numeric_limits<uint64_t>::max() - sum_ffn_bytes) {
@@ -1687,7 +1780,8 @@ int main(int argc, char** argv) {
         const bool force_no_lm_split = no_lm_split_env && no_lm_split_env[0] == '1';
         const bool lm_stage_pipe=cuda_ffn::ampere_opt_in(std::getenv("STRATA_CUDA_SM86_LM_STAGE_PIPE"));
         const hetero::HeteroExecutionShape exec_shape{
-            static_cast<uint32_t>(H), static_cast<uint32_t>(L), hetero::kCudaFfnBatch, compact_scratch, generic_gu,lm_stage_pipe};
+            static_cast<uint32_t>(H),static_cast<uint32_t>(L),static_cast<uint32_t>(cuda_batch),
+            compact_scratch,generic_gu,lm_stage_pipe};
         uint64_t nv_lm_host_bytes = 0;
         uint64_t nv_lm_reserve_bytes = 0ull;
         if (!force_no_lm_split && dump_logits_path.empty() &&
@@ -1822,11 +1916,13 @@ int main(int argc, char** argv) {
                   << exec_shape.relay_bytes(max_prefill_m, true) << "/"
                   << exec_shape.relay_bytes(max_prefill_m, false) << " B; CUDA scratch "
                   << (exec_shape.cuda_scratch_bytes(hetero_plan.I_nv) >> 20) << " MiB; host pin +"
-                  << (additional_pin >> 20) << " MiB\n";
+                  << (additional_pin >> 20) << " MiB; CUDA relay batch requested="<<requested_batch
+                  <<" effective="<<cuda_batch<<" PF chunks="<<exec_shape.cuda_chunks(max_prefill_m)
+                  <<" compact="<<(compact_scratch?"yes":"no")<<"\n";
         std::string herr;
         if (!hetero_rt.init(drv, nv_dev.device_index, L, H, hetero_plan.I_nv, /*max_i8_m=*/32,
                             std::max<int32_t>(max_prefill_m, 64), hetero_plan.verify_fp16_d2h,
-                            &herr, zero_init)) {
+                            &herr,zero_init,cuda_batch)) {
             std::cerr << "[FAIL] Hetero2GpuRuntime init: " << herr << "\n";
             return 1;
         }
@@ -1869,7 +1965,8 @@ int main(int argc, char** argv) {
     uint32_t rp_seq = slot->seq_verify_done;
     const strata::gfx1101::KernelBank<const elf::ResolvedKernel*> repack_kernels{
         k_rep_q4k, k_rep_q5k, k_rep_q6k, k_rep_iq3xxs, k_rep_iq3s, k_rep_q8_0,
-        q4_0_native_ready?k_rep_q4_0:nullptr};
+        q4_0_native_ready?k_rep_q4_0:nullptr,iq4_nl_native_ready?k_rep_iq4_nl:nullptr,
+        q4_1_native_ready?k_rep_q4_1:nullptr};
     const auto repack_kernel_for = [&](uint32_t qt) {
         return repack_kernels.get(strata::gfx1101::quant_op(qt).slot);
     };
@@ -2416,7 +2513,7 @@ int main(int argc, char** argv) {
         auto repack_one = [&](uint64_t w_va, uint32_t qt, uint64_t bytes, int32_t N, int32_t K) -> bool {
             const elf::ResolvedKernel* rk = repack_kernel_for(qt);
             if (!rk) {
-                if (qt == ffn_quant::kGgmlQ8_0 || qt==ffn_quant::kGgmlQ4_0) {
+                if (strata::gfx1101::is_block32(strata::gfx1101::quant_op(qt).slot)) {
                     std::cerr << "[FAIL] block32 tensor requires its exact native Tile16 repacker\n";
                     return false;
                 }
@@ -2663,8 +2760,8 @@ int main(int argc, char** argv) {
         if (!run_one("rmsnorm0", *k_rmsnorm, 1, 1, 1, 256, 1, 1, RmsNormArgs{d_x->gpu_va, 0ull, d_x->gpu_va, H, eps_pre})) return 1;
         if (!run_one("rmsnorm_an", *k_rmsnorm, 1, 1, 1, 256, 1, 1, RmsNormArgs{d_x->gpu_va, lv.attn_norm, d_norm->gpu_va, H, eps_pre})) return 1;
         if (!run_one("f32_to_f16", *k_f32_to_f16, ((H+1)/2+255)/256, 1, 1, 256, 1, 1, F32ToF16Args{d_norm->gpu_va, d_xf16->gpu_va, H})) return 1;
-        if(lv.qt_k==ffn_quant::kGgmlQ8_0||lv.qt_k==ffn_quant::kGgmlQ4_0) {
-            const auto* rk=lv.qt_k==ffn_quant::kGgmlQ8_0?k_q8_m16:k_q4_0_m16;
+        if(strata::gfx1101::is_block32(strata::gfx1101::quant_op(lv.qt_k).slot)) {
+            const auto* rk=block32_m16_bank.get(strata::gfx1101::quant_op(lv.qt_k).slot);
             if(!block32_caps.allows(strata::gfx1101::quant_op(lv.qt_k).slot)||!rk||
                 !run_one("proj_k(block32)",*rk,(KV+63)/64,1,1,128,1,1,
                 strata::gfx1101::GemmWmmaQ4kArgs{lv.w_k,d_xf16->gpu_va,d_k_va,1,KV,H,1.f,0.f}))return 1;
@@ -2675,8 +2772,8 @@ int main(int argc, char** argv) {
         if (!run_one("post_f16", *k_post_f16, 1, 1, 1, 256, 1, 1, PostNormResNextNormF16Args{d_x->gpu_va, d_proj_out_va, lv.post_attn_norm, lv.ffn_norm, d_norm->gpu_va, d_xf16->gpu_va, H, eps_post, eps_pre})) return 1;
         if (!run_one("lm_q6k", *k_lm_q6k, static_cast<uint32_t>(lm_tiles), 1, 1, 64, 1, 1, LmHeadQ6kArgmaxArgs{out_w_buf->gpu_va, d_xf16->gpu_va, d_part_val->gpu_va, d_part_idx->gpu_va, 1, lm_v_amd, H, lm_tiles, out_mult})) return 1;
         if (!run_one("lm_red", *k_lm_red, 1, 1, 1, 256, 1, 1, ReduceLmHeadArgmaxArgs{d_part_val->gpu_va, d_part_idx->gpu_va, lm_tiles, 0, argmax_va})) return 1;
-        if(lv.qt_q==ffn_quant::kGgmlQ8_0||lv.qt_q==ffn_quant::kGgmlQ4_0) {
-            const auto* rk=lv.qt_q==ffn_quant::kGgmlQ8_0?k_q8_m16:k_q4_0_m16;
+        if(strata::gfx1101::is_block32(strata::gfx1101::quant_op(lv.qt_q).slot)) {
+            const auto* rk=block32_m16_bank.get(strata::gfx1101::quant_op(lv.qt_q).slot);
             if(!block32_caps.allows(strata::gfx1101::quant_op(lv.qt_q).slot)||!rk||
                 !run_one("proj_q(block32)",*rk,(Q+63)/64,1,1,128,1,1,
                 strata::gfx1101::GemmWmmaQ4kArgs{lv.w_q,d_xf16->gpu_va,d_q_va,1,Q,H,1.f,0.f}))return 1;
@@ -2861,6 +2958,20 @@ int main(int argc, char** argv) {
             SiluHalfI8Args{d_ffn_gate_va,d_ffn_up_va,plan.out,plan.scale,m,I_amd}))return false;
         ++count;return true;
     };
+    const auto choose_block32_gu=[&](int32_t m,const LayerVram& lv,bool down_f16) {
+        const auto slot=strata::gfx1101::quant_op(lv.qt_ffn_gate).slot;
+        // Retain the same staging mode as the independent M1 projections.
+        const bool direct=m==1&&block32_m1_requested&&block32_m1_bank.get(slot);
+        return block32_gu_plan(has_block32_gu,block32_caps,lv.qt_ffn_gate,lv.qt_ffn_up,
+            static_cast<uint32_t>(m),I_amd,H,down_f16,direct,block32_gu_bank.get(slot),
+            {d_xf16->gpu_va,d_xf16->size},{d_ffn_gate_va,layout.up},lv.w_ffn_gate,lv.w_ffn_up);
+    };
+    const auto emit_block32_gu=[&](pm4::StaticIB& dst,int32_t m,const LayerVram& lv,
+            Block32GuPlan<GuKernel> plan,uint32_t& count)->bool {
+        if(!HsacoRegistry::emit_kernel(dst,arena,drv,*plan.kernel,plan.gx,plan.gy,1u,128u,1u,1u,
+            Block32GuArgs{lv.w_ffn_gate,lv.w_ffn_up,d_xf16->gpu_va,plan.out,m,I_amd,H}))return false;
+        ++count;return true;
+    };
     // Gate/up writes are visible on entry. Store SiLU directly as FP16, then
     // recycle both FP32 buffers only after all SiLU readers have finished.
     const auto emit_separate_silu = [&](pm4::StaticIB& dst, int32_t m, FfnDownInputs down,
@@ -2996,7 +3107,9 @@ int main(int argc, char** argv) {
         const strata::gfx1101::KernelBank<const elf::ResolvedKernel*> row_kernels{
             k_gemv_q4k, k_gemv_q5k, k_wmma_q6k, k_gemv_xxs, k_gemv_iq3s,
             q8_native_ready?(rows<=16?k_q8_m16:k_q8_m32):nullptr,
-            q4_0_native_ready?(rows<=16?k_q4_0_m16:k_q4_0_m32):nullptr};
+            q4_0_native_ready?(rows<=16?k_q4_0_m16:k_q4_0_m32):nullptr,
+            iq4_nl_native_ready?(rows<=16?k_iq4_nl_m16:k_iq4_nl_m32):nullptr,
+            q4_1_native_ready?(rows<=16?k_q4_1_m16:k_q4_1_m32):nullptr};
         // A declared wire type is insufficient: bind liveness to the actual
         // selected shape/layout and projection kernel. Unknown remains live.
         const auto row_projection_ready=[&](uint32_t qt,int32_t N) {
@@ -3024,8 +3137,7 @@ int main(int argc, char** argv) {
                           << " M=" << rows << " N=" << N << " K=" << K << "\n";
                 return false;
             }
-            const auto* direct=plan->slot==KernelSlot::Q8?k_q8_m1:
-                plan->slot==KernelSlot::Q4_0?k_q4_0_m1:nullptr;
+            const auto* direct=block32_m1_bank.get(plan->slot);
             const auto* selected=select_block32_direct_m1(*plan,rows,block32_m1_requested,
                 row_kernels.get(plan->slot),direct,w_va,x_f16_va,y_f32_va);
             const auto& kernel = *selected;
@@ -3331,6 +3443,8 @@ int main(int argc, char** argv) {
             // temporaries for quantized output and scales, as in M=16.
             auto down = ffn_down_inputs(lv.qt_ffn_down, k_gu != nullptr,
                                               d_xf16->gpu_va, d_ffn_gate_va, d_ffn_up_va);
+            const auto block32_gu=choose_block32_gu(m,lv,
+                !down.needs_quantize()&&ffn_quant::format(lv.qt_ffn_down).uses_fp16());
             if (k_gu != nullptr) {
                 if (!HsacoRegistry::emit_kernel(
                     ib, arena, drv, *k_gu, static_cast<uint32_t>((I_amd + 31) / 32) * iq_groups, 1u, 1u, 64u, 1u, 1u,
@@ -3338,6 +3452,9 @@ int main(int argc, char** argv) {
                         lv.w_ffn_gate, lv.w_ffn_up, d_xi8->gpu_va, d_xscale->gpu_va,
                         0ull, down.f16, down.i8, down.scale, I_amd, H})) return 1;
                 ++dispatches;
+            } else if(block32_gu) {
+                down.f16=block32_gu->out;
+                if(!emit_block32_gu(ib,m,lv,*block32_gu,dispatches))return 1;
             } else {
                 if (!emit_row_proj(lv.w_ffn_gate, lv.qt_ffn_gate, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_ffn_gate_va, I_amd, H)) return 1;
                 if (!emit_row_proj(lv.w_ffn_up, lv.qt_ffn_up, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_ffn_up_va, I_amd, H)) return 1;
@@ -3488,7 +3605,9 @@ int main(int argc, char** argv) {
             {k_wmma_xxs_pf64,k_wmma_xxs_xor128_128,k_wmma_xxs_xor128_256,nullptr},
             {k_wmma_iq3s_pf64,k_wmma_iq3s_pf128_128,k_wmma_iq3s_pf128_256,nullptr},
             {q8_native_ready?k_q8_m32:nullptr,nullptr,nullptr,nullptr},
-            {q4_0_native_ready?k_q4_0_m32:nullptr,nullptr,nullptr,nullptr}};
+            {q4_0_native_ready?k_q4_0_m32:nullptr,nullptr,nullptr,nullptr},
+            {iq4_nl_native_ready?k_iq4_nl_m32:nullptr,nullptr,nullptr,nullptr},
+            {q4_1_native_ready?k_q4_1_m32:nullptr,nullptr,nullptr,nullptr}};
         const auto& topo=drv.topology();
         const uint32_t cu_count=topo.simd_per_cu && topo.simd_count%topo.simd_per_cu==0 ?
             topo.simd_count/topo.simd_per_cu : 0;
@@ -3676,7 +3795,13 @@ int main(int argc, char** argv) {
             uint64_t down_x_f16_va = d_xf16->gpu_va;
             const bool wide_ffn = use_wide_ffn_projection(rows, I_amd);
             const auto* k_gu128 = rows >= 128u && rows % 128u == 0u ? wide_gu(lv) : nullptr;
-            if (k_gu128 != nullptr) {
+            const auto block32_gu=choose_block32_gu(m,lv,true);
+            if(block32_gu) {
+                down_x_f16_va=block32_gu->out;
+                if(!emit_block32_gu(ib,m,lv,*block32_gu,dispatches))return 1;
+                ib.emit_intra_chain_barrier();
+                { uint32_t t1=pf_mark(); pf_rec("ffn_gu_block32",pf_cur,t1); pf_cur=t1; }
+            } else if (k_gu128 != nullptr) {
                 const uint32_t gx = static_cast<uint32_t>((I_amd + 127) / 128);
                 down_x_f16_va = d_ffn_gate_va;
                 if (!HsacoRegistry::emit_kernel(
@@ -3942,7 +4067,9 @@ int main(int argc, char** argv) {
     const strata::gfx1101::KernelBank<const elf::ResolvedKernel*> verify_kernels{
         k_wmma_q4k,k_wmma_q5k,k_wmma_q6k,k_wmma_xxs_i8,k_wmma_iq3s_i8,
         q8_native_ready?(verify_m<=16?k_q8_m16:k_q8_m32):nullptr,
-        q4_0_native_ready?(verify_m<=16?k_q4_0_m16:k_q4_0_m32):nullptr};
+        q4_0_native_ready?(verify_m<=16?k_q4_0_m16:k_q4_0_m32):nullptr,
+        iq4_nl_native_ready?(verify_m<=16?k_iq4_nl_m16:k_iq4_nl_m32):nullptr,
+        q4_1_native_ready?(verify_m<=16?k_q4_1_m16:k_q4_1_m32):nullptr};
     auto emit_proj_m16 = [&](pm4::StaticIB& dst_ib, uint64_t w_va, uint32_t qt,
                              uint64_t x_f16_va, uint64_t x_i8_va, uint64_t x_sc_va,
                              uint64_t y_f32_va, int32_t N, int32_t K, int32_t M = 16, uint32_t sk = 1u) -> bool {
@@ -4262,6 +4389,8 @@ int main(int argc, char** argv) {
         const bool fused_xs_ss = (lv.qt_ffn_gate == 18u || lv.qt_ffn_gate == 21u) && lv.qt_ffn_up == 21u;
         auto down = ffn_down_inputs(lv.qt_ffn_down, fused_xx || fused_xs_ss,
                                     d_xf16->gpu_va, d_ffn_gate_va, d_ffn_up_va);
+        const auto block32_gu=choose_block32_gu(verify_m,lv,
+            !down.needs_quantize()&&ffn_quant::format(lv.qt_ffn_down).uses_fp16());
         const char* gu_tag = "ffn_gu_other";
         {
             const uint32_t gx_i = static_cast<uint32_t>((I_amd + 63) / 64);
@@ -4283,6 +4412,10 @@ int main(int argc, char** argv) {
                         lv.w_ffn_gate, lv.w_ffn_up, d_xi8->gpu_va, d_xscale->gpu_va,
                         0ull, down.f16, down.i8, down.scale, verify_m, I_amd, H})) { std::cerr << "[FAIL] KFD emit_kernel failed\n"; return 1; }
                 ++v16_kernels;
+            } else if(block32_gu) {
+                gu_tag="ffn_gu_block32";
+                down.f16=block32_gu->out;
+                if(!emit_block32_gu(cur_ib,verify_m,lv,*block32_gu,v16_kernels))return 1;
             } else if (verify_m <= 16 && k_wmma_q4k_gu &&
                        lv.qt_ffn_gate == 12u && lv.qt_ffn_up == 12u &&
                        !down.needs_quantize()) {

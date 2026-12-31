@@ -296,6 +296,42 @@ class ConversationScopedReasoning(unittest.TestCase):
         self.svc.TURN_REASONING_MAX = 16384
         self.svc.tok = types.SimpleNamespace(decode=lambda ids: "")
 
+    def test_byte_budget_evicts_lru_unicode_and_never_restores_oversized_ambiguity(self):
+        import sys
+        svc = self.svc
+        r = "🙂" * 512
+        svc.TURN_REASONING_MAX_BYTES = 3 * sys.getsizeof(r)
+        keys = []
+        for i in range(4):
+            msgs = [{"role": "user", "content": str(i)}, {"role": "assistant", "content": "answer"}]
+            before = svc._turn_digests(msgs[:1])[-1]
+            keys.append((msgs, before))
+            svc._remember_reasoning([], True, "answer", [], r + str(i), thread=before)
+        self.assertLessEqual(svc.recent_reasoning_bytes, svc.TURN_REASONING_MAX_BYTES)
+        self.assertEqual(svc.recent_reasoning_bytes, sum(sys.getsizeof(x) for x in svc.recent_reasoning.values()))
+        oldest, _ = keys[0]
+        svc._restore_reasoning(oldest)
+        self.assertNotIn("reasoning_content", oldest[1])
+        newest, before = keys[-1]
+        svc._restore_reasoning(newest)
+        self.assertEqual(newest[-1]["reasoning_content"], r+"3")
+        svc._remember_reasoning([], True, "answer", [], r * 100, thread=before)
+        svc._remember_reasoning([], True, "answer", [], "different", thread=before)
+        newest[-1].pop("reasoning_content")
+        svc._restore_reasoning(newest)
+        self.assertNotIn("reasoning_content", newest[-1])
+
+    def test_replay_canonicalizes_each_visible_answer_once(self):
+        from unittest import mock
+        msgs = [{"role": "user", "content": "q"}]
+        for i in range(30):
+            msgs.append({"role": "assistant", "content": str(i), "tool_calls": [
+                {"function": {"name": "f", "arguments": {"v": [1,2,3]}}}]})
+        expected = self.svc._turn_digests(msgs)[-1]
+        with mock.patch.object(type(self.svc), "_answer_key", wraps=self.svc._answer_key) as key:
+            self.assertEqual(self.svc._restore_reasoning(msgs), expected)
+            self.assertEqual(key.call_count, 30)
+
     def test_exact_digest_scope_and_conflict(self):
         s1 = self.svc._reasoning_scope({}, "keyA", [])
         s2 = self.svc._reasoning_scope({}, "keyB", [])

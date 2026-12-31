@@ -12,6 +12,8 @@ namespace strata::kfd::cuda_ffn {
 // Retain the CUDA API names while sharing the wire/activation contract with KFD.
 using ffn_quant::kGgmlQ8_0;
 using ffn_quant::kGgmlQ4_0;
+using ffn_quant::kGgmlQ4_1;
+using ffn_quant::kGgmlIq4Nl;
 using ffn_quant::kGgmlQ4K;
 using ffn_quant::kGgmlQ5K;
 using ffn_quant::kGgmlQ6K;
@@ -24,10 +26,15 @@ inline constexpr uint64_t raw_block_bytes(uint32_t qt) noexcept {
 // Wire support alone never opts an unmeasured Q8 kernel into loading.
 #define STRATA_CUDA_SM86_Q8_FFN_IMPLEMENTED 1
 #define STRATA_CUDA_SM86_Q4_0_FFN_IMPLEMENTED 1
-inline constexpr bool is_supported_quant(uint32_t qt, bool q8_enabled=false,bool q4_0_enabled=false) noexcept {
+#define STRATA_CUDA_SM86_IQ4_NL_FFN_IMPLEMENTED 1
+#define STRATA_CUDA_SM86_Q4_1_FFN_IMPLEMENTED 1
+inline constexpr bool is_supported_quant(uint32_t qt,bool q8_enabled=false,bool q4_0_enabled=false,
+                                         bool iq4_nl_enabled=false,bool q4_1_enabled=false) noexcept {
     switch(qt) {
         case kGgmlQ8_0:return q8_enabled && raw_block_bytes(qt)==272;
         case kGgmlQ4_0:return q4_0_enabled && raw_block_bytes(qt)==144;
+        case kGgmlIq4Nl:return iq4_nl_enabled&&raw_block_bytes(qt)==144;
+        case kGgmlQ4_1:return q4_1_enabled&&raw_block_bytes(qt)==160;
         case kGgmlQ4K:case kGgmlQ5K:case kGgmlQ6K:case kGgmlIq3Xxs:case kGgmlIq3S:
             return raw_block_bytes(qt)!=0;
         default:return false;
@@ -132,6 +139,10 @@ public:
     // max_batch sets the maximum single-call batch size (e.g., 64 for chunked prefill).
     bool init(int device_index, uint32_t num_layers, int32_t H, int32_t I_nv,
               int32_t max_batch = 64, bool use_fp16_d2h = false, std::string* err = nullptr);
+    // Preserve the original standalone entry ABI; only the explicit mixed
+    // relay overload merges complete 64-row groups while retaining the tail.
+    bool init(int device_index,uint32_t num_layers,int32_t H,int32_t I_nv,
+              int32_t max_batch,bool use_fp16_d2h,std::string* err,bool preserve_legacy_tail);
 
     // Upload raw GGML slices for one layer and repack on RTX 3060 into Warp32 Tile-8-SOA.
     bool upload_layer(const LayerUploadDesc& desc, std::string* err = nullptr);

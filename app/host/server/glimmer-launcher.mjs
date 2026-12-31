@@ -2,10 +2,10 @@ import { backendEnvironment } from './rx7800xt/os-runtime-profile.mjs';
 import { discoverRx7800XtCard } from './rx7800xt/linux-rocm-telemetry.mjs';
 import { readFile } from 'node:fs/promises';
 import { swiftLaunch } from './swift-desktop.mjs';
-import { assertGgufSetCurrent, inspectGgufSet } from './local-models.mjs';
+import { assertGgufSetCurrent, inspectGgufSetAsync } from './local-models.mjs';
 import { assertNoTargetSwap, createOffloadReceipt, discoverLlamaTarget, llamaBinaryIdentity, planTargetGpu } from './llama-target-plan.mjs';
 import { classifyGguf } from './desktop-model-picker.mjs';
-import { probeNativeProjectionCapabilities, projectionFlagsEnabled } from './native-projection-capabilities.mjs';
+import { probeNativeProjectionCapabilities, anyProjectionFlagEnabled } from './native-projection-capabilities.mjs';
 /**
  * Managed local launcher for `strata-glimmer --serve` (Muse Glimmer 1.5-30B on RX 7800 XT).
  * Exposes start/stop/status/LoRA scale controls for the Strata Desktop App and registers
@@ -504,14 +504,14 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
     if (opts.backend==='auto'&&typeof opts.modelPath==='string'&&/\.gguf$/i.test(opts.modelPath)) {
       // Auto is explicit: use the same complete artifact/geometry classifier
       // as the picker, rather than accidentally launching Glimmer on any GGUF.
-      const model=inspectGgufSet(resolve(opts.modelPath));
-      const {engine,experimentalWires}=classifyGguf(model);
+      const model=await inspectGgufSetAsync(resolve(opts.modelPath),{signal});
+      const {engine,experimentalWires,experimentalFfnWires}=classifyGguf(model);
       if(engine==='glimmer'&&experimentalWires.length){
         const bin=findGlimmerKfdBinary(repoRoot);
         try{
           if(!executable(bin))throw new Error('Native KFD binary not installed.');
           const env=buildGlimmerLinuxLaunchEnv(process.env,{autoOpt:opts.autoOpt!==false});
-          const proof=await probeNativeProjectionCapabilities(bin,kfdKernelDir(bin),experimentalWires,env,signal,{mixed:(opts.gpu2??'auto')!=='off'});
+          const proof=await probeNativeProjectionCapabilities(bin,kfdKernelDir(bin),experimentalWires,env,signal,{mixed:(opts.gpu2??'auto')!=='off',mixedWires:experimentalFfnWires});
           assertGgufSetCurrent(model);
           return launch({...opts,backend:'kfd',modelPath:model.file},signal,{model,proof,bin});
         }catch(err){
@@ -539,7 +539,7 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       // Even direct launch requests (without a picker preview) validate every
       // shard before releasing a currently running model. The warm validated
       // set cache makes this cheap; the external engine still owns admission.
-      const model=prepared?.model??inspectGgufSet(requestedPath);
+      const model=prepared?.model??await inspectGgufSetAsync(requestedPath,{signal});
       assertGgufSetCurrent(model);
       const modelPath=model.file;
       if (!executable(llamaBin)) throw new Error('llama-server missing at ' + llamaBin + '. Set STRATA_LLAMA_SERVER_BIN.');
@@ -686,12 +686,12 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
           prepared.proof.assertCurrent();
         }
       };
-    }else if(/\.gguf$/i.test(modelPath)&&([2,8].some(w=>projectionFlagsEnabled([w],env)))){
-      const model=inspectGgufSet(resolve(modelPath));
-      const {experimentalWires}=classifyGguf(model,{env});
+    }else if(/\.gguf$/i.test(modelPath)&&anyProjectionFlagEnabled(env)){
+      const model=await inspectGgufSetAsync(resolve(modelPath),{signal});
+      const {experimentalWires,experimentalFfnWires}=classifyGguf(model,{env});
       if(experimentalWires.length){
         if(!isKfdBin)throw new Error('Experimental native projections require the KFD binary.');
-        const proof=await probeNativeProjectionCapabilities(binPath,kfdKernelDir(binPath),experimentalWires,env,signal,{mixed:gpu2Mode!=='off'});
+        const proof=await probeNativeProjectionCapabilities(binPath,kfdKernelDir(binPath),experimentalWires,env,signal,{mixed:gpu2Mode!=='off',mixedWires:experimentalFfnWires});
         nativeInputCheck=()=>{assertGgufSetCurrent(model);proof.assertCurrent();};
       }
     }

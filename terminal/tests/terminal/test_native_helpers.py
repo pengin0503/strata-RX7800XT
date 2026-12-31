@@ -77,6 +77,16 @@ class Contract(unittest.TestCase):
         self.assertEqual(gguf_preflight.inspect_metadata(self.model)["architecture"], "from-helper")
         self.assertEqual(self.ran_count(), 1)
 
+    def test_verified_native_answer_can_reuse_process_but_helper_replacement_is_observed(self):
+        want=self.python_answer()
+        self.helper(self.answer({**want,"architecture":"first"}))
+        self.assertEqual(gguf_preflight.inspect_metadata(self.model)["architecture"],"first")
+        self.assertEqual(gguf_preflight.inspect_metadata(self.model)["architecture"],"first")
+        self.assertEqual(self.ran_count(),1)
+        self.helper(self.answer({**want,"architecture":"other"}))
+        self.assertEqual(gguf_preflight.inspect_metadata(self.model)["architecture"],"other")
+        self.assertEqual(self.ran_count(),2)
+
     # ---- every broken contract falls back to the Python reader, whose answer is the answer
     def fallback(self, body: str, timeout: float | None = None):
         self.helper(body)

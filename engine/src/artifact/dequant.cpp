@@ -890,9 +890,9 @@ int main(int argc, char** argv) {
         for (const auto& t : g.tensors()) {
             if (t.type != 42) continue;
             if (checked >= 8) break;
-            const uint8_t* base = g.tensor_data(t);
-            const uint64_t nblocks = avail_blocks(t, 18, 64);
-            if (base == nullptr || nblocks == 0) continue;
+            const uint64_t nblocks=std::min<uint64_t>(avail_blocks(t,18,64),64);
+            if(!nblocks) continue;
+            const uint8_t* base=g.diagnostic_tensor_prefix(t,nblocks*18);
             for (uint64_t b = 0; b < nblocks && b < 64; ++b) {
                 const uint8_t* blk = base + b * 18;
                 float out[64];
@@ -934,9 +934,9 @@ int main(int argc, char** argv) {
             int el = 0, by = 0;
             if (!strata::block_geometry(t.type, el, by) || el <= 0 || by <= 0) continue;
             const size_t nel = static_cast<size_t>(el), bsz = static_cast<size_t>(by);
-            const uint8_t* base = g.tensor_data(t);
-            const uint64_t nb = avail_blocks(t, bsz, nel);
-            if (base == nullptr || nb == 0) continue;
+            const uint64_t nb=std::min<uint64_t>(avail_blocks(t,bsz,nel),64);
+            if(!nb) continue;
+            const uint8_t* base=g.diagnostic_tensor_prefix(t,nb*bsz);
             double sum = 0, sumabs = 0;
             for (uint64_t b = 0; b < nb && b < 64; ++b) {
                 float out[256];

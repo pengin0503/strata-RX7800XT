@@ -7,6 +7,8 @@ runtime promotion follows from the result.
 from __future__ import annotations
 import argparse
 import hashlib
+import math
+from types import SimpleNamespace
 from contextlib import redirect_stdout
 from collections import defaultdict, Counter
 import os
@@ -62,9 +64,55 @@ def file_stamp(path):
     return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
 
 
+def primitive_groups(shapes,layers,dense_ffn,unknown,types,selectors):
+    dense=[]
+    for (wire,name),rows in sorted(shapes.items()):
+        unique=sorted(rows)
+        route=types.get(wire)
+        eligible=bool(route and name in selectors and (route[1]=="stable" or wire in DENSE_TRIALS))
+        covered=[shape for shape in unique if eligible and shape[0] in DENSE_WIDTHS and shape[1]==512
+                 and (shape[0]!=640 or BLOCK_GEOMETRY[name][0]<=64)]
+        dense.append(dict(format=name,wire_id=wire,tensors=sum(rows.values()),route=list(route) if route else None,
+                          selector_available=eligible,shape_counts=[dict(shape=list(x),tensors=n) for x,n in sorted(rows.items())],
+                          exact_fixture_shapes=[list(x) for x in covered],
+                          other_shapes=[list(x) for x in unique if x not in covered]))
+    experts=defaultdict(list)
+    for n,roles in sorted(layers.items()):
+        if roles.keys()!= {"gate","up","down"}:
+            unknown.append(dict(layer=n,reason="incomplete gate/up/down roster"));continue
+        gate,up,down=(roles[x] for x in ("gate","up","down"))
+        if (gate.type_id!=up.type_id or gate.shape!=up.shape or len(gate.shape)!=3
+                or down.shape!=[gate.shape[1],gate.shape[0],gate.shape[2]]):
+            unknown.append(dict(layer=n,reason="mixed gate/up format or incompatible expert shapes"));continue
+        h,f,e=gate.shape
+        # Budget bound for this float-reference fixture, not a runtime capability limit.
+        if h*f>8_388_608 or h>8192 or f>4096:
+            unknown.append(dict(layer=n,reason="shape exceeds bounded model-free reference budget"));continue
+        experts[h,f,gate.type_name,down.type_name].append((n,e))
+    groups=[dict(hidden=h,ff=f,gate_up=gu,down=dn,layers=[n for n,e in rows],
+                 actual_expert_counts=sorted({e for n,e in rows}))
+            for (h,f,gu,dn),rows in sorted(experts.items())]
+    ffn_groups=defaultdict(list);ffn_unknown=[]
+    for (layer,kind),roles in sorted(dense_ffn.items()):
+        if roles.keys()!={"gate","up","down"}:
+            ffn_unknown.append(dict(layer=layer,kind=kind,reason="incomplete dense FFN triplet"))
+            continue
+        g,u,d=(roles[r] for r in ("gate","up","down"))
+        if u.shape!=g.shape or d.shape!=[g.shape[1],g.shape[0]]:
+            ffn_unknown.append(dict(layer=layer,kind=kind,reason="incompatible dense FFN triplet shape"))
+            continue
+        h,f=g.shape
+        ffn_groups[kind,h,f,g.type_id,u.type_id,d.type_id].append(layer)
+
+    return dict(dense=dense,experts=groups,uncovered=unknown,
+                native_ffn_triplets=[dict(kind=kind,hidden=h,ff=f,wire_ids=[g,u,d],layers=where)
+                    for (kind,h,f,g,u,d),where in sorted(ffn_groups.items())],
+                native_ffn_uncovered=ffn_unknown)
+
+
 def inventory(path, types=None, selectors=None, shared_headers=None, shared_keys=()):
     path=Path(path)
-    seen=set(); shapes=defaultdict(list); layers=defaultdict(dict); dense_ffn=defaultdict(dict); unknown=[]; unclassified=defaultdict(int)
+    seen=set(); shapes=defaultdict(Counter); layers=defaultdict(dict); dense_ffn=defaultdict(dict); unknown=[]; unclassified=defaultdict(int)
     paths=shard_paths(path); architecture=None
     stamps={p:file_stamp(p) for p in paths}
     types=registry() if types is None else types
@@ -109,7 +157,7 @@ def inventory(path, types=None, selectors=None, shared_headers=None, shared_keys
             if m:=EXPERT.fullmatch(t.name):
                 layers[int(m[1])][m[2]]=t
             elif DENSE.fullmatch(t.name) and len(t.shape)==2:
-                shapes[(t.type_id,t.type_name)].append(tuple(t.shape))
+                shapes[(t.type_id,t.type_name)][tuple(t.shape)]+=1
                 if m:=DENSE_FFN.fullmatch(t.name):
                     dense_ffn[int(m[1]),"shared" if m[3] else "dense"][m[2]]=t
             else:
@@ -126,49 +174,9 @@ def inventory(path, types=None, selectors=None, shared_headers=None, shared_keys
             raise ValueError("artifact changed during intake")
     if any(file_stamp(p)!=stamp for p,stamp in stamps.items()):
         raise ValueError("artifact changed during intake")
-    dense=[]
-    for (wire,name),rows in sorted(shapes.items()):
-        unique=sorted(set(rows))
-        route=types.get(wire)
-        eligible=bool(route and name in selectors and (route[1]=="stable" or wire in DENSE_TRIALS))
-        covered=[shape for shape in unique if eligible and shape[0] in DENSE_WIDTHS and shape[1]==512
-                 and (shape[0]!=640 or BLOCK_GEOMETRY[name][0]<=64)]
-        dense.append(dict(format=name,wire_id=wire,tensors=len(rows),route=list(route) if route else None,
-                          selector_available=eligible,shape_counts=[dict(shape=list(x),tensors=n) for x,n in sorted(Counter(rows).items())],
-                          exact_fixture_shapes=[list(x) for x in covered],
-                          other_shapes=[list(x) for x in unique if x not in covered]))
-    experts=defaultdict(list)
-    for n,roles in sorted(layers.items()):
-        if roles.keys()!= {"gate","up","down"}:
-            unknown.append(dict(layer=n,reason="incomplete gate/up/down roster"));continue
-        gate,up,down=(roles[x] for x in ("gate","up","down"))
-        if (gate.type_id!=up.type_id or gate.shape!=up.shape or len(gate.shape)!=3
-                or down.shape!=[gate.shape[1],gate.shape[0],gate.shape[2]]):
-            unknown.append(dict(layer=n,reason="mixed gate/up format or incompatible expert shapes"));continue
-        h,f,e=gate.shape
-        # Budget bound for this float-reference fixture, not a runtime capability limit.
-        if h*f>8_388_608 or h>8192 or f>4096:
-            unknown.append(dict(layer=n,reason="shape exceeds bounded model-free reference budget"));continue
-        experts[h,f,gate.type_name,down.type_name].append((n,e))
-    groups=[dict(hidden=h,ff=f,gate_up=gu,down=dn,layers=[n for n,e in rows],
-                 actual_expert_counts=sorted({e for n,e in rows}))
-            for (h,f,gu,dn),rows in sorted(experts.items())]
-    ffn_groups=defaultdict(list);ffn_unknown=[]
-    for (layer,kind),roles in sorted(dense_ffn.items()):
-        if roles.keys()!={"gate","up","down"}:
-            ffn_unknown.append(dict(layer=layer,kind=kind,reason="incomplete dense FFN triplet"))
-            continue
-        g,u,d=(roles[r] for r in ("gate","up","down"))
-        if u.shape!=g.shape or d.shape!=[g.shape[1],g.shape[0]]:
-            ffn_unknown.append(dict(layer=layer,kind=kind,reason="incompatible dense FFN triplet shape"))
-            continue
-        h,f=g.shape
-        ffn_groups[kind,h,f,g.type_id,u.type_id,d.type_id].append(layer)
+    groups=primitive_groups(shapes,layers,dense_ffn,unknown,types,selectors)
     return dict(architecture=architecture,shards=[str(x) for x in paths],
-                dense=dense,experts=groups,uncovered=unknown,
-                native_ffn_triplets=[dict(kind=kind,hidden=h,ff=f,wire_ids=[g,u,d],layers=layers)
-                    for (kind,h,f,g,u,d),layers in sorted(ffn_groups.items())],
-                native_ffn_uncovered=ffn_unknown,
+                **groups,
                 unclassified=[dict(role=r,wire_id=w,format=f,shape=list(s),tensors=n)
                               for (r,w,f,s),n in sorted(unclassified.items())],
                 model_supported=False,release_gate_eligible=False)
@@ -195,6 +203,10 @@ def inventory_many(paths):
     models=[inventory(path,types,selectors,header_cache,shared_keys) for path in retained]
     if any(file_stamp(path)!=stamp for path,stamp in stamps.items()):
         raise ValueError("model artifact set changed during joint intake")
+    return merge_inventories(models,duplicates,sum(counts[k]-1 for k in shared_keys))
+
+
+def merge_inventories(models,duplicates,shared_header_reuses=0):
     dense={};experts={};unknown=[];unclassified=Counter();ffn={};ffn_unknown=[]
     for i,model in enumerate(models):
         for row in model["dense"]:
@@ -221,11 +233,122 @@ def inventory_many(paths):
             unclassified[row["role"],row["wire_id"],row["format"],tuple(row["shape"])]+=row["tensors"]
     return dict(models=models,duplicate_model_inputs=duplicates,
                 dense=[dense[k] for k in sorted(dense)],experts=[experts[k] for k in sorted(experts)],
-                uncovered=unknown,shared_header_reuses=sum(counts[k]-1 for k in shared_keys),
+                uncovered=unknown,shared_header_reuses=shared_header_reuses,
                 native_ffn_triplets=[ffn[k] for k in sorted(ffn)],native_ffn_uncovered=ffn_unknown,
                 unclassified=[dict(role=r,wire_id=w,format=f,shape=list(s),tensors=n)
                               for (r,w,f,s),n in sorted(unclassified.items())],
                 model_supported=False,release_gate_eligible=False)
+
+
+LEDGER_MAX_BYTES=16*1024*1024
+LEDGER_EXACT_ROLE=re.compile(r"(ffn_(?:gate|up|down)(?:_shexp|_exps)?|attn_(?:q|k|v|qkv|gate|output))")
+
+
+def _unique_json(pairs):
+    out={}
+    for key,value in pairs:
+        if key in out:raise ValueError("duplicate key in operator ledger")
+        out[key]=value
+    return out
+
+
+def read_operator_ledger(path):
+    """A bounded immutable JSON report, never access remote payloads."""
+    from tools.artifact_fingerprint import stat_identity
+    with Path(path).open("rb") as f:
+        first=stat_identity(os.fstat(f.fileno()))
+        if first[2]>LEDGER_MAX_BYTES:raise ValueError("operator ledger exceeds bounded size")
+        raw=f.read(LEDGER_MAX_BYTES+1)
+        if (len(raw)>LEDGER_MAX_BYTES or first!=stat_identity(os.fstat(f.fileno()))
+                or first!=file_stamp(Path(path))):raise ValueError("operator ledger changed during reading")
+    return json.loads(raw,object_pairs_hook=_unique_json),hashlib.sha256(raw).hexdigest()
+
+
+def inventory_operator_ledger(doc,digest,path,types=None,selectors=None):
+    if (not isinstance(doc,dict) or type(doc.get("operator_ledger_schema")) is not int
+            or doc["operator_ledger_schema"]!=1 or doc.get("operator_ledger_complete") is not True
+            or type(doc.get("model_groups")) is not int or doc["model_groups"]!=1
+            or doc.get("operator_evidence")!="directory-only-not-runtime-admission"):
+        raise ValueError("complete directory-only operator ledger for one selected model group required")
+    rows=doc.get("operator_shapes")
+    if not isinstance(rows,list) or not 1<=len(rows)<=8192:raise ValueError("invalid operator ledger rows")
+    seen=set();assigned=set();shapes=defaultdict(Counter);layers=defaultdict(dict);dense_ffn=defaultdict(dict)
+    unclassified=Counter();unknown=[];layer_count=0
+    for row in rows:
+        if not isinstance(row,dict):raise ValueError("invalid operator ledger row")
+        role=row.get("role");wire=row.get("type_id");shape=row.get("shape");count=row.get("count")
+        where=row.get("layers");wire_bytes=row.get("wire_bytes");unknown_count=row.get("unknown_tensors")
+        if (not isinstance(role,str) or not role or len(role)>128
+                or type(wire) is not int or not 0<=wire<2**32
+                or not isinstance(shape,list) or not 1<=len(shape)<=4
+                or any(type(d) is not int or not 1<=d<=2**63-1 for d in shape)
+                or type(count) is not int or not 1<=count<=1_000_000
+                or not isinstance(where,list) or not 1<=len(where)<=count
+                or any(type(l) is not int or not -1<=l<=1_000_000 for l in where)
+                or len(set(where))!=len(where)
+                or type(wire_bytes) is not int or not 0<=wire_bytes<2**128
+                or type(unknown_count) is not int or unknown_count not in (0,count)):
+            raise ValueError("invalid operator ledger row fields")
+        layer_count+=len(where)
+        if layer_count>65536:raise ValueError("operator ledger exceeds layer-entry budget")
+        key=(role,wire,tuple(shape))
+        if key in seen:raise ValueError("duplicate operator ledger shape group")
+        seen.add(key)
+        exact_role=LEDGER_EXACT_ROLE.fullmatch(role) is not None
+        if exact_role:
+            if count!=len(where) or -1 in where:raise ValueError("ambiguous exact operator layer roster")
+            for layer in where:
+                k=(layer,role)
+                if k in assigned:raise ValueError("duplicate exact operator role in ledger layer")
+                assigned.add(k)
+        name=GGML_TYPES.get(wire,f"type{wire}")
+        geo=BLOCK_GEOMETRY.get(name)
+        if geo is None or unknown_count:
+            if unknown_count and wire_bytes!=0:raise ValueError("unknown operator geometry has claimed wire bytes")
+            unknown.append(dict(role=role,wire_id=wire,shape=shape,reason="unverified ledger wire geometry"))
+            continue
+        if shape[0]%geo[0] or math.prod(shape)//geo[0]*geo[1]*count!=wire_bytes:
+            raise ValueError("operator ledger wire byte or row-block mismatch")
+        if not exact_role:
+            # Broad role grouping is not a weight/operator identifier.
+            unclassified[role,wire,name,tuple(shape)]+=count
+            continue
+        tensor=SimpleNamespace(shape=shape,type_id=wire,type_name=name)
+        representative=f"blk.0.{role}.weight"
+        if m:=EXPERT.fullmatch(representative):
+            for layer in where:layers[layer][m[2]]=tensor
+        elif DENSE.fullmatch(representative) and len(shape)==2:
+            shapes[wire,name][tuple(shape)]+=count
+            if m:=DENSE_FFN.fullmatch(representative):
+                for layer in where:dense_ffn[layer,"shared" if m[3] else "dense"][m[2]]=tensor
+        else:
+            unclassified[f"blk.*.{role}.weight",wire,name,tuple(shape)]+=count
+    grouped=primitive_groups(shapes,layers,dense_ffn,unknown,registry() if types is None else types,
+                             known_dense_selectors() if selectors is None else selectors)
+    revision=doc.get("resolved_revision")
+    return dict(architecture=None,shards=[],**grouped,
+                unclassified=[dict(role=r,wire_id=w,format=f,shape=list(s),tensors=n)
+                              for (r,w,f,s),n in sorted(unclassified.items())],
+                candidate_source="directory-ledger-advisory",payload_verified=False,
+                operator_ledger_path=str(path),operator_ledger_sha256=digest,
+                resolved_revision=revision if isinstance(revision,str) and len(revision)<=256 else None,
+                model_supported=False,release_gate_eligible=False)
+
+
+def inventory_operator_ledgers(paths):
+    if not 1<=len(paths)<=8:raise ValueError("choose 1..8 complete operator ledgers")
+    seen=set();models=[];duplicates=[]
+    types,selectors=registry(),known_dense_selectors()
+    for path in paths:
+        doc,digest=read_operator_ledger(path)
+        if digest in seen:
+            duplicates.append(str(path))
+            continue
+        seen.add(digest);models.append(inventory_operator_ledger(doc,digest,path,types,selectors))
+    if len(models)==1:
+        return {**models[0],"duplicate_model_inputs":duplicates}
+    return {**merge_inventories(models,duplicates),"candidate_source":"directory-ledger-advisory",
+            "payload_verified":False}
 
 
 def bounded_shape(shape,fmt):
@@ -455,6 +578,8 @@ def dense_case_receipts(fmt,log):
     rows=[tuple(map(int,m)) for m in re.findall(
         r"^"+re.escape(fmt)+r"\s+n_in\s+(\d+)\s+n_out\s+(\d+) .*\bok$",log,re.M)]
     raw=re.findall(r"^\[STRATA FIXTURE\] dense-v2 format=(\w+) k=([1-9]\d*) n=([1-9]\d*) seed=(\d+)$",log,re.M)
+    if len([line for line in log.splitlines() if line.startswith("[STRATA FIXTURE] dense-v2")])!=len(raw):
+        return None
     markers=[]
     for name,k,n,seed in raw:
         k,n,seed=map(int,(k,n,seed))
@@ -645,7 +770,8 @@ def run_backend_plan(plan,build_dir,backend,args,devices):
 
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("model",type=Path)
+    p.add_argument("model",type=Path,nargs="?")
+    p.add_argument("--operator-ledger",type=Path,action="append",default=[],help="complete directory-only JSON report; advisory synthetic fixture intake, no model payload")
     p.add_argument("--related-model",type=Path,action="append",default=[],help="Additional GGUFs; deduplicate identical synthetic primitive trials")
     p.add_argument("--ctest-json",type=Path,help="ctest --show-only=json-v1 output from one configured backend")
     p.add_argument("--build-dir",type=Path,help="existing build root for suggested fixture commands")
@@ -653,46 +779,68 @@ def main(argv=None):
     p.add_argument("--build-selected",action="store_true",help="incrementally build only selected positive fixture targets before execution")
     p.add_argument("--jobs",type=int,default=os.cpu_count() or 4)
     p.add_argument("--reuse-receipts",type=Path,help="opt-in private directory of prior same-boot synthetic evidence; never a current qualification")
-    p.add_argument("--backend",choices=("hip","cuda","both","kfd","native-cuda"))
+    p.add_argument("--backend",choices=("hip","cuda","both","kfd","native-cuda","native-both"))
     p.add_argument("--hip-build-dir",type=Path,help="configured gfx1101 fixture build for --backend both")
     p.add_argument("--cuda-build-dir",type=Path,help="configured sm_86 fixture build for --backend both")
     p.add_argument("--amd-uuid")
     p.add_argument("--nvidia-uuid")
     p.add_argument("--timeout",type=int,default=600)
+    p.add_argument("--kfd-fused-gu",action="store_true",help="also verify opt-in native fused same-codec gate/up numerical parity")
     p.add_argument("--kfd-m1-direct",action="store_true",help="also verify the opt-in native block32 M1 direct primitive; KFD only")
+    p.add_argument("--native-cuda-exact",action="store_true",help="screen actual registered FFN triplets only, not full legacy preset coverage")
+    p.add_argument("--native-cuda-share-x",action="store_true",help="also compare synthetic block32 shared-X OFF/ON numerical parity")
     p.add_argument("--exact-dense-limit",type=int,default=4,help="additional bounded actual shapes per format (0 preserves fixed legacy suite)")
     a=p.parse_args(argv)
+    if a.operator_ledger:
+        if a.model or a.related_model:p.error("choose a local GGUF model set or --operator-ledger, not both")
+    elif not a.model:p.error("provide a local GGUF or --operator-ledger")
     if (a.reuse_receipts or a.build_selected) and not a.execute:
         p.error("--reuse-receipts/--build-selected require --execute")
     if a.jobs<1:p.error("--jobs must be positive")
-    if a.kfd_m1_direct and a.backend!="kfd":p.error("--kfd-m1-direct requires --backend kfd")
+    if (a.kfd_m1_direct or a.kfd_fused_gu) and a.backend not in ("kfd","native-both"):p.error("KFD fixture options require --backend kfd or native-both")
+    if (a.native_cuda_exact or a.native_cuda_share_x) and a.backend not in ("native-cuda","native-both"):
+        p.error("native CUDA fixture options require --backend native-cuda")
     if not 0<=a.exact_dense_limit<=DENSE_SHAPE_MAX_CASES:p.error("--exact-dense-limit must be 0..8")
     try:
-        plan=inventory_many([a.model,*a.related_model]) if a.related_model else inventory(a.model)
+        plan=inventory_operator_ledgers(a.operator_ledger) if a.operator_ledger else (inventory_many([a.model,*a.related_model]) if a.related_model else inventory(a.model))
         plan["exact_dense_limit"]=a.exact_dense_limit
         rc=0
+        if a.backend=="native-both":
+            from tools import native_both_model_fixture
+            if a.ctest_json or a.hip_build_dir or a.cuda_build_dir or a.amd_uuid:
+                p.error("native-both uses one standalone native build, native KFD sysfs and optional NVIDIA UUID")
+            native_both_model_fixture.describe(plan,a.kfd_m1_direct,a.native_cuda_exact,a.native_cuda_share_x,a.kfd_fused_gu)
+            if a.execute:
+                if not a.build_dir or not 1<=a.timeout<=3600:
+                    p.error("native-both --execute requires standalone --build-dir and timeout 1..3600")
+                rc=native_both_model_fixture.run(plan,a.build_dir,a.nvidia_uuid,
+                    build_selected=a.build_selected,jobs=a.jobs,timeout=a.timeout,reuse_dir=a.reuse_receipts,
+                    direct=a.kfd_m1_direct,exact=a.native_cuda_exact,share_x=a.native_cuda_share_x,gu=a.kfd_fused_gu)
+            print(json.dumps(plan,indent=2))
+            return rc
         if a.backend=="native-cuda":
             from tools import native_cuda_model_fixture
             if a.ctest_json or a.hip_build_dir or a.cuda_build_dir or a.amd_uuid:
                 p.error("native CUDA uses its standalone build and NVIDIA UUID, not generic catalogs or AMD UUID")
-            plan["native_cuda_ffn"]=native_cuda_model_fixture.select(plan)
+            plan["native_cuda_ffn"]=native_cuda_model_fixture.select(plan,a.native_cuda_exact,a.native_cuda_share_x)
             if a.execute:
                 if not a.build_dir or not a.nvidia_uuid or not 1<=a.timeout<=3600:
                     p.error("native CUDA --execute requires standalone --build-dir, --nvidia-uuid and timeout 1..3600")
                 rc=native_cuda_model_fixture.run(plan,a.build_dir,a.nvidia_uuid,build_selected=a.build_selected,
-                                                 jobs=a.jobs,timeout=a.timeout,reuse_dir=a.reuse_receipts)
+                                                 jobs=a.jobs,timeout=a.timeout,reuse_dir=a.reuse_receipts,
+                                                 exact=a.native_cuda_exact,share_x=a.native_cuda_share_x)
             print(json.dumps(plan,indent=2))
             return rc
         if a.backend=="kfd":
             from tools import kfd_model_fixture
             if a.ctest_json or a.hip_build_dir or a.cuda_build_dir or a.amd_uuid or a.nvidia_uuid:
                 p.error("native KFD uses its uniquely identified sysfs board and standalone build, not HIP/CUDA catalogs or UUIDs")
-            kfd_model_fixture.describe(plan,a.kfd_m1_direct)
+            kfd_model_fixture.describe(plan,a.kfd_m1_direct,a.kfd_fused_gu)
             if a.execute:
                 if not a.build_dir or not 1<=a.timeout<=3600:
                     p.error("native KFD --execute requires standalone --build-dir and timeout 1..3600")
                 rc=kfd_model_fixture.run(plan,a.build_dir,build_selected=a.build_selected,
-                                         jobs=a.jobs,timeout=a.timeout,reuse_dir=a.reuse_receipts,direct=a.kfd_m1_direct)
+                                         jobs=a.jobs,timeout=a.timeout,reuse_dir=a.reuse_receipts,direct=a.kfd_m1_direct,gu=a.kfd_fused_gu)
             print(json.dumps(plan,indent=2))
             return rc
         if a.execute:

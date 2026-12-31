@@ -128,6 +128,26 @@ void test_overflow_and_strict_parsing() {
   CHECK(parse_u32_strict("72", u32) && u32 == 72U);
   CHECK(!parse_u32_strict("5000000000", u32));
 
+  // Shared packed payload and allocation alignment, including alignment
+  // that is not a power of two and a valid UINT64_MAX payload whose
+  // allocation length would overflow. Preserve the allocation API's
+  // sticky overflow convention.
+  QuantFormatSpec fmt{"future_exact_long_name",256,4375,0,96,true,true,true,140};
+  bool overflow=false;
+  CHECK(packed_weight_payload_bytes(257,fmt,&overflow)==280 && !overflow);
+  CHECK(align_packed_weight_bytes(280,fmt.alignment_bytes,&overflow)==288 && !overflow);
+  CHECK(packed_weight_bytes(257,fmt,&overflow)==288 && !overflow);
+  fmt.exact_block_bytes=0;
+  fmt.block_size=128;
+  fmt.bits_per_weight_x1000=2500;
+  fmt.scale_bytes_per_block=4;
+  CHECK(packed_weight_payload_bytes(129,fmt,&overflow)==88 && !overflow);
+  CHECK(packed_weight_bytes(129,fmt,&overflow)==96 && !overflow);
+  fmt.block_size=1;fmt.exact_block_bytes=1;fmt.alignment_bytes=2;
+  CHECK(packed_weight_payload_bytes(UINT64_MAX,fmt,&overflow)==UINT64_MAX && !overflow);
+  CHECK(packed_weight_bytes(UINT64_MAX,fmt,&overflow)==UINT64_MAX && overflow);
+  CHECK(packed_weight_bytes(0,fmt,&overflow)==0 && overflow);
+
   // Tensor extent overflow checks
   QuantCodecRegistry reg;
   TensorExtent huge_shape{};
@@ -264,6 +284,39 @@ void test_mistral_safetensors_validation_and_io() {
   CHECK(!bad_tok_res.valid);
   CHECK(bad_tok_res.errors.size() >= 2U);
 
+}
+
+void test_checkpoint_json_plain_spans_and_index_transfer() {
+  // Walk every possible quote/backslash/control/ordinary byte over
+  // different word boundaries. The previous parser accepts raw high
+  // bytes unchanged; this optimization does not add UTF-8 policy.
+  for(size_t off=0;off<24;++off) for(unsigned byte=0;byte<256;++byte) {
+    const std::string value=std::string(off,'a')+static_cast<char>(byte)+std::string(25,'z');
+    detail::JsonValue parsed;
+    std::string err;
+    const auto json="\""+value+"\"";
+    const bool expected=byte>=32 && byte!='"' && byte!='\\';
+    CHECK(detail::MiniJsonParser(json).parse(parsed,&err)==expected);
+    if(expected) CHECK(parsed.str_val==value);
+  }
+  for(const std::string prefix : {"", "a", "12345678", "abcdefghijklmnop"}) {
+    detail::JsonValue parsed;
+    const std::string json="\""+prefix+"\\uD83D\\uDE80\\n\\t\\\"\\\\end\"";
+    CHECK(detail::MiniJsonParser(json).parse(parsed));
+    CHECK(parsed.str_val==prefix+"\xF0\x9F\x9A\x80\n\t\"\\end");
+    CHECK(!detail::MiniJsonParser("\""+prefix+"\\uD800\"").parse(parsed));
+    CHECK(!detail::MiniJsonParser("\""+prefix+"\\u0000\"").parse(parsed));
+  }
+  SafetensorsIndexMetadata index;
+  const auto good=R"({"metadata":{"total_size":42},"weight_map":{"model.layers.00001.expert.123.weight":"model-00001-of-00002.safetensors","model.layers.00002.expert.456.weight":"model-00002-of-00002.safetensors"}})";
+  CHECK(parse_safetensors_index_json(good,index));
+  CHECK(index.declared_total_size==42 && index.weight_map.size()==2);
+  CHECK(index.weight_map.at("model.layers.00001.expert.123.weight")=="model-00001-of-00002.safetensors");
+  CHECK(index.weight_map.at("model.layers.00002.expert.456.weight")=="model-00002-of-00002.safetensors");
+  for(const auto invalid : {R"({"weight_map":{"a":"../x"}})",R"({"weight_map":{"a":""}})",R"({"weight_map":{"a":"x","a":"y"}})",R"({"weight_map":{"a":2}})"})
+    CHECK(!parse_safetensors_index_json(invalid,index));
+  CHECK(parse_safetensors_index_json(R"({"weight_map":{"new":"file.safetensors"}})",index));
+  CHECK(index.weight_map.size()==1 && index.weight_map.at("new")=="file.safetensors");
 }
 
 void test_folded_gguf_feed_forward_lengths() {
@@ -465,6 +518,7 @@ int main() {
   test_qscale_e4m3_grid_guard();
   test_overflow_and_strict_parsing();
   test_mistral_safetensors_validation_and_io();
+  test_checkpoint_json_plain_spans_and_index_transfer();
   test_gguf_validation_future_codecs_and_moe_placement();
   test_folded_gguf_feed_forward_lengths();
 

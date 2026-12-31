@@ -1,7 +1,10 @@
 // No GPU/weights: compare actual command geometry against the historical five kernel ABIs.
 #include "strata/common/gfx1101_projection.hpp"
+#include "strata/common/gfx1101_tile16_block32.hpp"
+#include "strata/quant/iq4nl_codebook.h"
 #include "kfd_prefill_receipt.hpp"
 #include "kfd_native_layer_preflight.hpp"
+#include "kfd_model_contract.hpp"
 #include <array>
 #include <map>
 #include <vector>
@@ -265,7 +268,93 @@ static void test_block32_direct_m1_selection() {
         assert(select_block32_direct_m1(*plan,m,true,1,2,0x1000,0x2000,0x3001)==1);
     }
 }
+static void test_extended_block32_native_projection() {
+    using namespace strata::kfd;
+    constexpr uint64_t dims[]{6656,4096};
+    constexpr NativeBlock32Caps iq_only{false,false,true,false},q41_only{false,false,false,true},
+        both{true,true,true,true};
+    constexpr KernelBank<int> full{1,2,3,4,5,6,7,8,9};
+    constexpr KernelBank<int> old{1,2,3,4,5,6,7};
+    constexpr WmmaPrefillBank<int> pf{9,0,0,0};
+    static_assert(Tile16IQ4NL::raw_block_bytes==18&&Tile16IQ4NL::supertile_bytes==2304);
+    static_assert(Tile16Q4_1::raw_block_bytes==20&&Tile16Q4_1::scale_plane_bytes==64&&
+         Tile16Q4_1::supertile_bytes==2560&&Tile16Q4_1::codes_per_row_bytes==16);
+    static_assert(ffn_quant::format(ffn_quant::kGgmlIq4Nl).bytes==144);
+    static_assert(ffn_quant::format(ffn_quant::kGgmlQ4_1).bytes==160);
+    constexpr int8_t iq[]={STRATA_IQ4NL_CODEBOOK_VALUES};
+    static_assert(sizeof(iq)==16&&iq[0]==-127&&iq[7]==-10&&iq[8]==1&&iq[15]==113);
+    // Independent CPU emulation of the RDNA3 three-v_perm byte lookup:
+    // v_perm(a,b,sel) selects byte 0..3 from b and 4..7 from a.
+    const auto perm=[](uint32_t a,uint32_t b,uint32_t sel){
+        uint32_t out=0;
+        for(uint32_t j=0;j<4;++j){
+            auto c=(sel>>(8*j))&255u;
+            assert(c<8);
+            auto word=c<4?b:a;out|=((word>>(8*(c&3u)))&255u)<<(8*j);
+        }
+        return out;
+    };
+    uint32_t words[4]{};
+    for(uint32_t i=0;i<16;++i)words[i/4]|=uint32_t(uint8_t(iq[i]))<<(8*(i%4));
+    for(uint32_t v=0;v<65536u;++v){
+        uint32_t bytes=0;
+        for(uint32_t i=0;i<4;++i)bytes|=((v>>(4*i))&15u)<<(8*i);
+        const uint32_t low=perm(words[1],words[0],bytes&0x07070707u);
+        const uint32_t high=perm(words[3],words[2],bytes&0x07070707u);
+        const auto codes=perm(high,low,0x03020100u|((bytes&0x08080808u)>>1));
+        for(uint32_t i=0;i<4;++i)
+            assert(static_cast<int8_t>(codes>>(8*i))==iq[(v>>(4*i))&15u]);
+    }
+    for(uint32_t wire:{3u,20u}){
+        assert(!repack_for_row(wire,dims,4096,6656));
+        assert(repack_for_row(wire,dims,4096,6656,both));
+        const auto wrong=wire==3u?iq_only:q41_only;
+        assert(!repack_for_row(wire,dims,4096,6656,wrong));
+        assert(!repack_for_row(wire,dims,6656,4096,both));
+        for(uint32_t m:{1u,8u,16u,32u,64u}){
+            auto p=row_projection(wire,WeightLayout::Tile16,4096,6656,m,both);
+            assert(p&&p->family==RowFamily::Block32Wmma&&p->gx==64&&p->threads==128&&
+                p->gy==(m<=16?1u:(m+31)/32));
+            assert(!row_projection(wire,WeightLayout::RawGguf,4096,6656,m,both));
+        }
+        for(uint32_t m:{16u,32u})for(uint32_t sk:{1u,2u,4u}){
+            auto v=verify_projection(wire,WeightLayout::Tile16,InputPrecision::F16,4096,6656,m,sk,full,both);
+            assert(v&&v->kernel==(wire==3u?9:8)&&v->abi==WmmaAbi::Block32F16&&v->gy==1&&v->gz==sk);
+            assert(!verify_projection(wire,WeightLayout::Tile16,InputPrecision::F16,4096,6656,m,sk,old,both));
+            assert(!verify_projection(wire,WeightLayout::Tile16,InputPrecision::I8BlockScale,4096,6656,m,sk,full,both));
+        }
+        for(uint32_t m:{64u,128u,256u,384u,512u}){
+            auto p=prefill_projection(wire,WeightLayout::Tile16,InputPrecision::F16,4096,6656,m,pf,both);
+            assert(p&&p->abi==WmmaAbi::Block32F16&&p->gy==m/32);
+        }
+    }
+}
+static void test_block32_gu_plan() {
+    using namespace strata::kfd;
+    constexpr NativeBlock32Caps caps{true,true,true,true};
+    constexpr Block32GuKernels<int> ks{1,2,3};
+    constexpr PackedEpilogueView x{0x100000,16ull<<20},out{0x2000000,32ull<<20};
+    for(uint32_t qt:{2u,3u,8u,20u})for(uint32_t m:{1u,8u,16u,32u,64u,128u,256u,384u,512u}){
+        auto p=block32_gu_plan(true,caps,qt,qt,m,19968,6656,true,false,ks,x,out,0x1000,0x2000);
+        assert(p&&p->kernel==(m<=16?1:2)&&p->gx==(19968+63)/64&&
+            p->gy==(m<=16?1u:(m+31)/32)&&p->out==out.va);
+        assert(!block32_gu_plan(false,caps,qt,qt,m,19968,6656,true,false,ks,x,out,0x1000,0x2000));
+        assert(!block32_gu_plan(true,caps,qt,qt,m,19968,6656,false,false,ks,x,out,0x1000,0x2000));
+        assert(!block32_gu_plan(true,caps,qt,qt,m,19968,6656,true,false,ks,x,x,0x1000,0x2000));
+    }
+    auto direct=block32_gu_plan(true,caps,2,2,1,19968,6656,true,true,ks,x,out,0x1000,0x2000);
+    assert(direct&&direct->kernel==3&&direct->gy==1);
+    assert(!block32_gu_plan(true,caps,2,2,1,19968,6656,true,true,Block32GuKernels<int>{1,2,0},x,out,0x1000,0x2000));
+    assert(!block32_gu_plan(true,caps,2,8,1,19968,6656,true,false,ks,x,out,0x1000,0x2000));
+    assert(!block32_gu_plan(true,NativeBlock32Caps{},2,2,1,19968,6656,true,false,ks,x,out,0x1000,0x2000));
+    assert(!block32_gu_plan(true,caps,20,20,17,19968,6656,true,false,ks,x,out,0x1000,0x2000));
+    assert(!block32_gu_plan(true,caps,3,3,1,19967,6656,true,false,ks,x,out,0x1000,0x2000));
+    assert(!block32_gu_plan(true,caps,3,3,1,19968,6656,true,false,ks,{x.va,1},out,0x1000,0x2000));
+    assert(!block32_gu_plan(true,caps,3,3,1,19968,6656,true,false,ks,x,{out.va,1},0x1000,0x2000));
+}
 int main() {
+ test_block32_gu_plan();
+ test_extended_block32_native_projection();
  test_block32_direct_m1_selection();
  test_all_layer_projection_preflight();
  test_q4_0_native_projection();

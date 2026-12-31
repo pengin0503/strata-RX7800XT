@@ -1,6 +1,7 @@
 // Model-free fixture reference only: the generated weights/activations are
 // dyadic and fit the FP32 exact-integer range even for a full K=1024 dot.
 #pragma once
+#include "strata/quant/iq4nl_codebook.h"
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -12,26 +13,86 @@
 
 namespace strata::kfd::fixture {
 inline constexpr int q8_n=80, q8_k=1024, q8_max_m=512, q8_quarters=4;
+enum class Block32Format : uint32_t { Q4_0=2,Q4_1=3,Q8_0=8,IQ4_NL=20 };
+inline constexpr int8_t iq4_values[16]={STRATA_IQ4NL_CODEBOOK_VALUES};
+inline constexpr size_t raw_bytes(Block32Format fmt) noexcept {
+    return fmt==Block32Format::Q8_0?34:fmt==Block32Format::Q4_1?20:18;
+}
+inline constexpr size_t scale_bytes(Block32Format fmt) noexcept {
+    return fmt==Block32Format::Q4_1?4:2;
+}
+inline constexpr const char* format_name(Block32Format fmt) noexcept {
+    switch(fmt){
+        case Block32Format::Q8_0:return "Q8_0";
+        case Block32Format::Q4_0:return "Q4_0";
+        case Block32Format::Q4_1:return "Q4_1";
+        case Block32Format::IQ4_NL:return "IQ4_NL";
+    }
+    return "unknown";
+}
+inline constexpr int code(const uint8_t* block,int j,Block32Format fmt) noexcept {
+    const size_t off=scale_bytes(fmt);
+    if(fmt==Block32Format::Q8_0){
+        const int b=block[off+size_t(j)];
+        return b-(b>=128?256:0);
+    }
+    const int nibble=(block[off+size_t(j%16)]>>(j>=16?4:0))&15u;
+    return fmt==Block32Format::IQ4_NL?iq4_values[nibble]:
+           fmt==Block32Format::Q4_0?nibble-8:nibble;
+}
+inline void fill_fixture_inputs(uint8_t* raw,uint16_t* a,Block32Format fmt) {
+    const size_t block_bytes=raw_bytes(fmt), off=scale_bytes(fmt);
+    for(int n=0;n<q8_n;++n)for(int b=0;b<q8_k/32;++b){
+        auto* block=raw+(size_t(n)*(q8_k/32)+b)*block_bytes;
+        const uint16_t scale=(n+b)%31==0?0x7e00:((n+b)%2?0x3400:0xb000);
+        std::memcpy(block,&scale,2);
+        if(fmt==Block32Format::Q4_1){
+            // Exercise independent nonfinite d/min sanitation, including
+            // both nonfinite, and positive/negative affine minima.
+            const uint16_t min=(n+b)%23==0?0x7c00:((n+b)%2?0xb400:0x3000);
+            std::memcpy(block+2,&min,2);
+        }
+        if(fmt==Block32Format::Q8_0)
+            for(int j=0;j<32;++j)block[off+size_t(j)]=uint8_t((n*19+b*31+j*11)&255);
+        else
+            for(int j=0;j<16;++j)block[off+size_t(j)]=uint8_t(
+                ((n*19+b*31+j*11)&15)|(((n*23+b*5+j*7)&15)<<4));
+    }
+    for(int m=0;m<q8_max_m;++m)for(int k=0;k<q8_k;++k)
+        a[size_t(m)*q8_k+k]=std::bit_cast<uint16_t>(static_cast<_Float16>(float((m*11+k*5)%9-4)*.125f));
+}
 class Block32ProjectionReference {
     std::vector<int32_t> partials_;
     explicit Block32ProjectionReference(std::vector<int32_t>&& p):partials_(std::move(p)) {}
 public:
-    static std::optional<Block32ProjectionReference> build(const uint8_t* raw,const uint16_t* activations,bool q4=false) {
+    static std::optional<Block32ProjectionReference> build(const uint8_t* raw,const uint16_t* activations,Block32Format fmt=Block32Format::Q8_0) {
         std::vector<int16_t> w(q8_n*q8_k);
         std::vector<int8_t> a(q8_max_m*q8_k);
-        const size_t block_bytes=q4?18:34;
+        const size_t block_bytes=raw_bytes(fmt);
+        // All finite fixture scale/min values are multiples of 1/8
+        // and any produced weight is exactly representable as FP16.
+        auto unit8=[](uint16_t bits)->std::optional<int>{
+            if(bits==0x3400)return 2;
+            if(bits==0xb000)return -1;
+            if(bits==0x3000)return 1;
+            if(bits==0xb400)return -2;
+            if((bits&0x7c00)==0x7c00)return 0;
+            return std::nullopt;
+        };
         for(int n=0;n<q8_n;++n)for(int b=0;b<q8_k/32;++b){
             const auto* block=raw+(size_t(n)*(q8_k/32)+b)*block_bytes;
             uint16_t bits;std::memcpy(&bits,block,2);
-            int scale8=0;
-            if(bits==0x3400)scale8=2;
-            else if(bits==0xb000)scale8=-1;
-            else if((bits&0x7c00)!=0x7c00)return std::nullopt; // not the fixture's dyadic scale
-            for(int j=0;j<32;++j){
-                const int code=q4?int((block[2+j%16]>>(j>=16?4:0))&15u)-8:
-                    int(block[2+j])- (block[2+j]>=128?256:0);
-                w[size_t(n)*q8_k+b*32+j]=static_cast<int16_t>(scale8*code);
+            const auto scale8=unit8(bits);
+            if(!scale8)return std::nullopt;
+            int min8=0;
+            if(fmt==Block32Format::Q4_1){
+                std::memcpy(&bits,block+2,2);
+                const auto minimum=unit8(bits);
+                if(!minimum)return std::nullopt;
+                min8=*minimum;
             }
+            for(int j=0;j<32;++j)
+                w[size_t(n)*q8_k+b*32+j]=static_cast<int16_t>(*scale8*code(block,j,fmt)+min8);
         }
         for(size_t i=0;i<a.size();++i){
             const float x=static_cast<float>(std::bit_cast<_Float16>(activations[i]))*8.f;

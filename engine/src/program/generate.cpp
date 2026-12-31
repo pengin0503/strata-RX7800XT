@@ -272,6 +272,7 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 #if defined(STRATA_MIXED_SPLIT)
 #include "strata/mixed_split/front_handoff.hpp"
 #include "strata/mixed_split/front_link.hpp"
+#include "strata/mixed_split/position_delta.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/mixed_split/front_placement.hpp"
 #include "strata/mixed_split/front_runner.hpp"
@@ -1318,6 +1319,12 @@ struct MixedSplitHost {
         const char* v = std::getenv("STRATA_MIXED_PF_SERIAL");
         return v != nullptr && std::strcmp(v, "1") == 0;
     }
+    static bool pf_sync_slot_requested() {
+        // Unlike one-slot serial mode, this only applies to read-ahead
+        // misses in the two-slot pipeline (first chunk/checkpoint boundary).
+        const char* v = std::getenv("STRATA_MIXED_PF_SYNC_SLOT");
+        return pf_ahead() && v != nullptr && std::strcmp(v, "1") == 0;
+    }
     bool stage_prompt_ids(const int64_t* tokens, int64_t n, std::string& err) {
         if (tokens == nullptr || n <= 0 || n > pf_cap) { err = "mixed split: an invalid shared prompt chunk"; return false; }
         tok32.resize((size_t) n);
@@ -1352,6 +1359,7 @@ struct MixedSplitHost {
             return pf_rows[0];
         }
         int b = -1;
+        bool ready = false;
         if (pf_buf >= 0) {   // read ahead: the same chunk?
             bool same = pf_pos == pos0 && pf_n == n;
             for (int64_t i = 0; same && i < n; ++i) same = (int64_t) pf_tok[(size_t) i] == tokens[i];
@@ -1365,9 +1373,19 @@ struct MixedSplitHost {
         } else {
             if (!drop_window(err)) return nullptr;
             b = pf_next;
-            if (!pf_start(tokens, n, pos0, b, err)) { err = "mixed split: the front stage: " + err; return nullptr; }
+            if (pf_sync_slot_requested()) {
+                if (!stage_prompt_ids(tokens, n, err)) return nullptr;
+                if (!timed(kTPrefill, [&] { return link->prefill_sync_slot(tok32.data(), n, pos0, b, err); })) {
+                    err = "mixed split: the front stage: " + err;
+                    return nullptr;
+                }
+                ready = true; // the integrated wait completed the exact slot
+            } else if (!pf_start(tokens, n, pos0, b, err)) {
+                err = "mixed split: the front stage: " + err;
+                return nullptr;
+            }
         }
-        if (!timed(kTPrefill, [&] { return link->prefill_wait(b, err); })) { err = "mixed split: the front stage: " + err; return nullptr; }
+        if (!ready && !timed(kTPrefill, [&] { return link->prefill_wait(b, err); })) { err = "mixed split: the front stage: " + err; return nullptr; }
         pf_next = 1 - b;
         if (next_n > 0 && pf_ahead() && !(pf_snapshot_due && pf_snapshot_due(pos0 + n))) {
             // chunk c+1 into the other buffer: the first stage read the chunk before from it, and that chunk has
@@ -18449,20 +18467,34 @@ int main(int argc, char** argv) {
                 f_timing_report("since the last request");
                 if (!settled || !ver.wait_commit(e)) return false;
                 book.on_abandon();
-                // vanilla's upload_mrope: CUDA0's table and every later stage's (each device reads its own)
-                auto upload_mrope = [&]() -> bool {
-                    bool ok = cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess;
+                // Both engines have the full table, but a repeat image can
+                // leave it identical (or change only a few rows). Compare
+                // actual positions, not image keys or token prefixes.
+                const char* delta_env=std::getenv("STRATA_MIXED_MROPE_DELTA");
+                const bool delta_on=delta_env && std::strcmp(delta_env,"1")==0;
+                using PositionDelta = strata::mixed_split::PositionDelta;
+                auto full_table = [&] { return PositionDelta{0,mrope_host.size()}; };
+                auto upload_mrope = [&](PositionDelta range) -> bool {
+                    if (!range.count) return true;
+                    if (cudaDeviceSynchronize() != cudaSuccess ||
+                        cudaMemcpy(d_mrope+range.first,mrope_host.data()+range.first,
+                                   range.count*sizeof(int32_t),cudaMemcpyHostToDevice)!=cudaSuccess) return false;
                     for (auto& st : stages) {
                         const strata::core::OnDevice on(st->dev);
-                        cudaDeviceSynchronize();
-                        ok = ok && cudaMemcpy(st->mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess;
+                        if (cudaDeviceSynchronize()!=cudaSuccess ||
+                            cudaMemcpy(st->mrope+range.first,mrope_host.data()+range.first,
+                                       range.count*sizeof(int32_t),cudaMemcpyHostToDevice)!=cudaSuccess) return false;
                     }
-                    return ok;
+                    return true;
                 };
-                auto identity = [&]() {
-                    const int64_t cells = (int64_t) mrope_host.size() / 3;
-                    for (int64_t c = 0; c < cells; ++c)
-                        mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
+                auto commit_positions = [&](PositionDelta range) {
+                    using Result = strata::mixed_split::PositionUploadResult;
+                    const auto result=strata::mixed_split::upload_position_or_identity(mrope_host,range,upload_mrope);
+                    if (result==Result::committed) return true;
+                    if (result==Result::unrecoverable) exit_gpu_fatal("mixed front: could not restore text positions");
+                    f_mrope_identity=true;
+                    book.set_request_images({});
+                    return false;
                 };
                 sp.embd_rows = nullptr;
                 book.set_request_images(strata::mixed_split::images_below(im.images, im.n));
@@ -18470,9 +18502,11 @@ int main(int argc, char** argv) {
                     f_row_ptr.clear();
                     f_img_rows.clear();
                     if (!f_mrope_identity && d_mrope != nullptr) {
-                        identity();
-                        cudaDeviceSynchronize();
-                        if (!upload_mrope()) { e = "the image position upload failed"; return false; }
+                        const auto range=strata::mixed_split::identity_position_delta(mrope_host);
+                        if (!commit_positions(delta_on?range:full_table())) {
+                            e = "the image position upload failed";
+                            return false;
+                        }
                     }
                     f_mrope_identity = true;
                     return true;
@@ -18501,13 +18535,9 @@ int main(int argc, char** argv) {
                 size_t r = 0;
                 for (const strata::mixed_split::ImageSpan& sp_im : im.images)
                     for (int64_t j = 0; j < sp_im.rows; ++j, ++r) f_row_ptr[(size_t) (sp_im.start + j)] = f_img_rows.data() + r * (size_t) g.n_embd;
+                const auto range=delta_on?strata::mixed_split::position_delta(mrope_host,im.mrope):full_table();
                 mrope_host = std::move(im.mrope);
-                cudaDeviceSynchronize();
-                if (!upload_mrope()) {   // leave the table as the identity, as vanilla does after a failed upload
-                    identity();
-                    upload_mrope();
-                    f_mrope_identity = true;
-                    book.set_request_images({});
+                if (!commit_positions(range)) {
                     e = "the image position upload failed";
                     return false;
                 }

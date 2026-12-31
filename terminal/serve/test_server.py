@@ -5952,6 +5952,17 @@ class AmdTelemetry(unittest.TestCase):
                 got = a.link()             # an unreadable hop: fall back to the card's own negotiated link
                 self.assertEqual((got["pcie_gen"], got["pcie_width"], got["pcie_width_max"], got["pcie_path"]),
                                  (4, 16, 16, "2/3"))
+            # One axis from each hop is not evidence of a complete path.
+            # Fallback reads the negotiated local link and records only
+            # fully observed hops.
+            with mock.patch.object(telemetry._Amd, "_hops", lambda self: hops):
+                (Path(hops[1]) / "max_link_width").unlink()
+                got = a.link()
+                self.assertEqual((got["pcie_path"], got["pcie_width"]), ("2/3", 16))
+                (Path(hops[1]) / "max_link_width").write_text("8\n")
+                (Path(hops[-1]) / "current_link_width").write_text("4\n")
+                got = a.link()
+                self.assertEqual((got["pcie_path"], got["pcie_width"], got["pcie_width_max"]), ("3/3", 4, 16))
             self.assertEqual(telemetry._Amd._gen("32.0 GT/s PCIe"), 5)
             self.assertIsNone(telemetry._Amd._gen("unknown"))
             self.assertTrue(telemetry._Amd._bdf("0000:03:00.0"))

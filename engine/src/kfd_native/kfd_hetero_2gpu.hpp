@@ -367,9 +367,10 @@ public:
 
     bool init(KfdDriver& drv, int cuda_dev, uint32_t num_layers, int32_t H, int32_t I_nv,
               int32_t max_i8_m, int32_t max_pf_m, bool verify_fp16_d2h,
-              std::string* err = nullptr, bool zero_init = true) {
+              std::string* err = nullptr,bool zero_init=true,int32_t cuda_batch=kCudaFfnBatch) {
         destroy();
-        if (!num_layers || num_layers > kMaxHeteroLayers || max_pf_m <= 0 || max_i8_m <= 0) {
+        if (!num_layers || num_layers > kMaxHeteroLayers || max_pf_m <= 0 || max_i8_m <= 0 ||
+            cuda_batch<=0||effective_cuda_relay_batch(cuda_batch,max_pf_m)!=cuda_batch) {
             if (err) *err = "Invalid relay layer or batch capacity";
             return false;
         }
@@ -393,7 +394,7 @@ public:
         sync_    = reinterpret_cast<GttHeteroSyncBlock*>(static_cast<uint8_t*>(gtt_buf_.host_ptr) + layout_.off_sync);
         sync_->reset_round(num_layers);
 
-        if (!cuda_eng_.init(cuda_dev, num_layers, H, I_nv, /*max_batch=*/kCudaFfnBatch, verify_fp16_d2h, err)) {
+        if(!cuda_eng_.init(cuda_dev,num_layers,H,I_nv,cuda_batch,verify_fp16_d2h,err,cuda_batch>kCudaFfnBatch)) {
             drv.free_buffer(gtt_buf_);
             gtt_buf_ = {};
             return false;

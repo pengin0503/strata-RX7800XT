@@ -22,13 +22,17 @@ def check(binary: Path) -> None:
     assert info["scope"] == "compiled_native_projection_adapter"
     assert info["runtime_verified"] is False and info["model_graph_verified"] is False
     by_wire = {row["wire"]: row for row in info["formats"]}
-    assert set(by_wire) == {2, 8}
+    assert set(by_wire) == {2, 3, 8, 20}
     for wire, name, flag, files, cuda in [
         (2, "Q4_0", "STRATA_KFD_Q4_0_PROJECTION",
          ["glimmer_q4_0_projection_gfx1101.gfx1101.hsaco"], "STRATA_CUDA_SM86_Q4_0_FFN"),
         (8, "Q8_0", "STRATA_KFD_Q8_PROJECTION",
          ["glimmer_dflash2_gfx1101.gfx1101.hsaco", "glimmer_q8_projection_gfx1101.gfx1101.hsaco"],
-         "STRATA_CUDA_SM86_Q8_FFN")]:
+         "STRATA_CUDA_SM86_Q8_FFN"),
+        (20, "IQ4_NL", "STRATA_KFD_IQ4_NL_PROJECTION",
+         ["glimmer_iq4_nl_projection_gfx1101.gfx1101.hsaco"], "STRATA_CUDA_SM86_IQ4_NL_FFN"),
+        (3, "Q4_1", "STRATA_KFD_Q4_1_PROJECTION",
+         ["glimmer_q4_1_projection_gfx1101.gfx1101.hsaco"], "STRATA_CUDA_SM86_Q4_1_FFN")]:
         row = by_wire[wire]
         assert row["name"] == name and row["compiled_adapter"] is True
         assert row["enable_env"] == flag and row["enable_value"] == "1"

@@ -243,6 +243,75 @@ static bool test_prepared_row_decoder() {
         ok &= std::memcmp(baseline.data(),result.data()+1,size_t(cols)*sizeof(float))==0;
         ok &= result.front()==-7.0f && result.back()==-7.0f;
     }
+    // K-quant scales are at the END of Q2_K and Q3_K blocks, unlike
+    // the other tested codecs. Include both finite extremes and every
+    // combination of non-finite/negative-zero Q2_K scale/minimum.
+    for (auto type : {sq::Type::Q2_K,sq::Type::Q3_K}) {
+        const auto* info=sq::type_info(type);
+        constexpr size_t nb=110;
+        const int64_t cols=int64_t(info->blck)*nb;
+        auto plan=sq::prepare_f32_row_decoder(type,cols);
+        std::vector<uint8_t> weights(plan.row_bytes());
+        std::vector<float> baseline(size_t(cols),-7.f),result(size_t(cols)+2,-7.f);
+        for(auto& b:weights)b=uint8_t(rng());
+        for(size_t block=0;block<nb;++block) {
+            const auto h=half_scales[block%10];
+            auto* raw=weights.data()+block*info->bytes;
+            const size_t offset=info->bytes-(type==sq::Type::Q2_K?4:2);
+            std::memcpy(raw+offset,&h,2);
+            if(type==sq::Type::Q2_K) {
+                const auto m=half_scales[(block/10)%10];
+                std::memcpy(raw+offset+2,&m,2);
+            }
+        }
+        ok &= plan && sq::dequant_row(type,weights.data(),baseline.data(),cols);
+        ok &= plan.decode(weights.data(),result.data()+1);
+        ok &= std::memcmp(result.data()+1,baseline.data(),size_t(cols)*sizeof(float))==0;
+        ok &= result.front()==-7.f && result.back()==-7.f;
+    }
+    // Prepared IQ sign-plane expansion flips the sign bit of the
+    // already-scaled coefficient. This must not discard negative zero,
+    // reverse negative scale semantics, or canonicalize IQ3 NaN payloads.
+    for(auto type : {sq::Type::IQ2_XXS,sq::Type::IQ2_XS,sq::Type::IQ2_S,sq::Type::IQ3_XXS,sq::Type::IQ3_S}) {
+        const auto* info=sq::type_info(type);
+        constexpr size_t nb=256;
+        const int64_t cols=int64_t(info->blck)*nb;
+        auto plan=sq::prepare_f32_row_decoder(type,cols);
+        std::vector<uint8_t> weights(plan.row_bytes());
+        std::vector<float> baseline(size_t(cols),-7.f),result(size_t(cols)+2,-7.f);
+        for(auto& b:weights)b=uint8_t(rng());
+        for(size_t block=0;block<nb;++block) {
+            const auto h=half_scales[block%10];
+            std::memcpy(weights.data()+block*info->bytes,&h,2);
+        }
+        ok &= sq::dequant_row(type,weights.data(),baseline.data(),cols);
+        ok &= plan.decode(weights.data(),result.data()+1);
+        ok &= std::memcmp(baseline.data(),result.data()+1,size_t(cols)*sizeof(float))==0;
+        ok &= result.front()==-7.f && result.back()==-7.f;
+    }
+    // Raw GGUF rows are byte spans, including when wrapped in other
+    // artifact containers. Every recognized CPU decoder must accept an
+    // arbitrary input offset without a typed unaligned dereference.
+    for(int id=0;id<=42;++id) {
+        const auto type=static_cast<sq::Type>(id);
+        if(!sq::can_dequant(type)) continue;
+        const auto* info=sq::type_info(type);
+        const int64_t cols=int64_t(info->blck)*3;
+        auto plan=sq::prepare_f32_row_decoder(type,cols);
+        std::vector<uint8_t> weights(plan.row_bytes());
+        std::vector<float> baseline(size_t(cols),-7.f),result(size_t(cols)+2,-7.f);
+        for(auto& b:weights)b=uint8_t(rng());
+        ok &= sq::dequant_row(type,weights.data(),baseline.data(),cols);
+        for(size_t off : {1,2,3,7}) {
+            std::vector<uint8_t> raw(off+weights.size());
+            std::memcpy(raw.data()+off,weights.data(),weights.size());
+            ok &= plan.decode(raw.data()+off,result.data()+1);
+            ok &= std::memcmp(baseline.data(),result.data()+1,size_t(cols)*sizeof(float))==0;
+            ok &= sq::dequant_row(type,raw.data()+off,result.data()+1,cols);
+            ok &= std::memcmp(baseline.data(),result.data()+1,size_t(cols)*sizeof(float))==0;
+            ok &= result.front()==-7.f && result.back()==-7.f;
+        }
+    }
     std::printf("prepared CPU row decoder all-half/shape/quant parity: %s\n",ok?"PASS":"FAIL");
     return ok;
 }

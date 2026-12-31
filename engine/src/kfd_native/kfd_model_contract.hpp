@@ -2,6 +2,7 @@
 
 #include "../glimmer/glimmer_config.hpp"
 #include "ffn_quant_contract.hpp"
+#include "strata/common/gfx1101_projection.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -80,6 +81,34 @@ struct PackedEpiloguePlan { uint32_t gx,gy; uint64_t out,scale; };
         packed_views_overlap(second,f32,out,n)||packed_views_overlap(second,f32,scale,sc)))return {};
     return PackedEpiloguePlan{static_cast<uint32_t>((static_cast<uint64_t>(k)+127)/128),
         static_cast<uint32_t>(m),out.va,scale.va};
+}
+
+// Gate/up pair reuses the same Tile16 A tile and writes only the exact
+// FP16 activation consumed by down. No layout, codec or precision inference
+// from a filename; an absent variant retains the two separate projections.
+struct alignas(8) Block32GuArgs {
+    uint64_t gate,up,x,out;
+    int32_t m,n,k;
+    uint32_t pad{};
+};
+static_assert(sizeof(Block32GuArgs)==48);
+template<class T> struct Block32GuKernels { T m16{},m32{},m1{}; };
+template<class T> struct Block32GuPlan { T kernel; uint32_t gx,gy; uint64_t out; };
+template<class T> [[nodiscard]] constexpr std::optional<Block32GuPlan<T>> block32_gu_plan(
+        bool requested, gfx1101::NativeBlock32Caps caps,uint32_t gate,uint32_t up,
+        uint32_t m,int32_t n,int32_t k,bool down_f16,bool prefer_direct,
+        Block32GuKernels<T> kernels,PackedEpilogueView x,PackedEpilogueView out,
+        uint64_t wg,uint64_t wu) noexcept {
+    if(!requested||!down_f16||gate!=up||!caps.allows(gfx1101::quant_op(gate).slot)||
+       !gfx1101::valid_wmma_shape(gate,gfx1101::WeightLayout::Tile16,n,k,m,1,caps)||
+       (m!=1&&m!=8&&m!=16&&m!=32&&m!=64&&m!=128&&m!=256&&m!=384&&m!=512)||
+       !wg||!wu||((wg|wu)&15u))return {};
+    const uint64_t nx=uint64_t(m)*k*2,ny=uint64_t(m)*n*2;
+    if(!valid_packed_view(x,nx,16)||!valid_packed_view(out,ny,2)||
+       packed_views_overlap(x,nx,out,ny))return {};
+    const T h=(m==1&&prefer_direct)?kernels.m1:m<=16?kernels.m16:kernels.m32;
+    if(!h)return {};
+    return Block32GuPlan<T>{h,(uint32_t(n)+63u)/64u,m<=16?1u:(m+31u)/32u,out.va};
 }
 
 // Row and verify IQ3 projections consume packed bytes + block scales.

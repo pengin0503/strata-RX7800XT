@@ -1691,6 +1691,42 @@ void test_phase5_bpe_tokenizer_and_utf8_stream() {
     assert(tok.decode_token_bytes(b) == byte);
   }
 
+  // Accepted rule rank -> direct byte-pair table, including nonstandard
+  // high byte IDs, duplicate merge entries, and replacement dictionaries.
+  {
+    ByteUnicodeTable table;
+    for(bool flat : {false,true}) {
+      GlimmerBpeTokenizer pair_tokenizer;
+      for(unsigned base : {0u,65536u}) {
+        std::vector<std::string> vocab(base,"unused");
+        for(unsigned b=0;b<256;++b) vocab.push_back(table.byte_to_utf8(static_cast<uint8_t>(b)));
+        vocab.push_back("ab");
+        auto reload=vocab;
+        assert(pair_tokenizer.load_from_vocab(std::move(vocab),{"a b","a b","b a"}, {},-1,-1,{},nullptr,flat));
+        for(unsigned a=0;a<256;++a) for(unsigned b=0;b<256;++b) {
+          const char chars[]={static_cast<char>(a),static_cast<char>(b)};
+          assert(pair_tokenizer.encode(std::string_view(chars,2),ids));
+          if(a=='a' && b=='b') assert((ids==std::vector<int32_t>{static_cast<int32_t>(base+256)}));
+          else assert((ids==std::vector<int32_t>{static_cast<int32_t>(base+a),static_cast<int32_t>(base+b)}));
+        }
+        assert(pair_tokenizer.load_from_vocab(std::move(reload),{}, {},-1,-1,{},nullptr,flat));
+        assert(pair_tokenizer.encode("ab",ids) && (ids==std::vector<int32_t>{static_cast<int32_t>(base+'a'),static_cast<int32_t>(base+'b')}));
+      }
+    }
+    // In-place spelling conversion is exact even for malformed UTF-8, a
+    // decoded embedded NUL, or unknown Unicode retained as literal bytes.
+    std::string spelling="ASCII";
+    for(unsigned b=0;b<256;++b) {
+      spelling+=table.byte_to_utf8(static_cast<uint8_t>(b));
+      spelling.push_back(static_cast<char>(b));
+      std::string ref;
+      assert(table.utf8_to_bytes(spelling,ref));
+      auto got=spelling;
+      table.utf8_to_bytes_inplace(got);
+      assert(got==ref);
+    }
+  }
+
   strata::glimmer::openai::ParsedChatReq request;
   assert(strata::glimmer::openai::parse_openai_chat_request(
       R"({"messages":[{"metadata":{"role":"assistant","content":"no"},"role":"user","content":"ok"}]})",

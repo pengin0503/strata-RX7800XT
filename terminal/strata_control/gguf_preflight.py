@@ -7,7 +7,8 @@ does not read tensor payloads or establish provenance.
 from __future__ import annotations
 
 import math
-from collections import OrderedDict
+import hashlib
+from collections import OrderedDict, namedtuple
 from threading import Lock
 import os
 import stat
@@ -203,22 +204,47 @@ _SPLIT_INT_FORMAT = {0:"<B",1:"<b",2:"<H",3:"<h",4:"<I",5:"<i",10:"<Q",11:"<q"}
 _DIRECTORY_LIMIT = 8
 _DIRECTORY_TENSORS = 4096
 _NAME_NOT_CACHED = object()
+_DirectoryEntry=namedtuple("_DirectoryEntry","offset tensors name rows split_fields summary")
 _directory_cache = OrderedDict()
+_native_summary_cache = OrderedDict()
 _directory_lock = Lock()
 
-def _get_directory(stamp):
+def _policy_key():
+    # A changed inspection budget must never inherit a stale admission.
+    return (MAX_HEADER_BYTES,MAX_METADATA_KEYS,MAX_STRING_BYTES,MAX_ARRAY_ITEMS,MAX_TENSORS,
+            GGUF_LIMITS["MAX_TENSOR_DIMS"],GGUF_LIMITS["MAX_ALIGNMENT"])
+
+def _cache_get(cache,key):
     with _directory_lock:
-        value = _directory_cache.get(stamp)
+        value=cache.get(key)
         if value is not None:
-            _directory_cache.move_to_end(stamp)
+            cache.move_to_end(key)
         return value
 
-def _remember_directory(stamp, value):
+def _cache_put(cache,key,value):
     with _directory_lock:
-        _directory_cache[stamp] = value
-        _directory_cache.move_to_end(stamp)
-        while len(_directory_cache) > _DIRECTORY_LIMIT:
-            _directory_cache.popitem(last=False)
+        cache[key]=value
+        cache.move_to_end(key)
+        while len(cache)>_DIRECTORY_LIMIT:
+            cache.popitem(last=False)
+
+def _get_directory(stamp):
+    return _cache_get(_directory_cache,(stamp,_policy_key()))
+
+def _remember_directory(stamp, value):
+    _cache_put(_directory_cache,(stamp,_policy_key()),value)
+
+def _copy_summary(report):
+    return {**report,"tensor_types":dict(report["tensor_types"]),"expert_tensor_types":dict(report["expert_tensor_types"])}
+
+def _cacheable_summary(report):
+    # Unknown wire type IDs may be adversarially numerous, and arbitrary
+    # metadata strings may be large. Don't retain an unbounded result.
+    if any(isinstance(v,str) and len(v)>4096 for v in report.values()):
+        return None
+    if any(len(report[k])>1024 or any(len(n)>256 for n in report[k]) for k in ("tensor_types","expert_tensor_types")):
+        return None
+    return _copy_summary(report)
 
 def _source_current(stream, original, stamp):
     try:
@@ -410,8 +436,8 @@ def general_name(path: Path) -> str | None:
             details = os.fstat(stream.fileno())
             stamp = GGUFFile._stamp(details)
             cached = _get_directory(stamp)
-            if cached is not None and cached[2] is not _NAME_NOT_CACHED:
-                return cached[2] if _source_current(stream,path,stamp) else None
+            if cached is not None and cached.name is not _NAME_NOT_CACHED:
+                return cached.name if _source_current(stream,path,stamp) else None
             reader = _Reader(stream, details.st_size)
             if reader.take(4) != b"GGUF":
                 return None
@@ -439,7 +465,7 @@ def validated_split_fields(path: Path, stamp) -> dict:
     """
     cached=_get_directory(stamp)
     if cached is not None:
-        return dict(cached[4])
+        return dict(cached.split_fields)
     try:
         with open_regular(real_model_file(path)) as stream:
             details=os.fstat(stream.fileno())
@@ -489,7 +515,7 @@ def tensor_types(path: Path, *, shapes: dict[str, tuple[int, ...]] | None = None
             cached = _get_directory(stamp)
             local_split={}
             if cached is not None:
-                directory_start, tensors, _, rows, local_split = cached
+                directory_start,tensors,rows,local_split=cached.offset,cached.tensors,cached.rows,cached.split_fields
                 if rows is not None:
                     out = {name: kind for name, (kind, _) in rows.items()}
                     if not _source_current(stream,original,stamp):
@@ -586,13 +612,28 @@ def _native_inspect(path: Path) -> dict | None:
         return None
     target = real_model_file(Path(path))
     try:
+        helper=native_helpers.program("gguf-preflight")
+        if helper is None:
+            return None
         before=GGUFFile._stamp(target.stat())
-        result=native_helpers.call("gguf-preflight", "inspect", [str(target)], validate=_valid_result)
+        helper_stamp=GGUFFile._stamp(helper.stat())
+        # Do not retain raw environment secrets in a cache key, but don't
+        # reuse a helper report from a different process environment either.
+        env_hash=hashlib.sha256(repr(sorted(os.environ.items())).encode("utf-8","surrogatepass")).digest()
+        key=(before,str(helper),helper_stamp,env_hash,_policy_key())
+        result=_cache_get(_native_summary_cache,key)
+        if result is None:
+            result=native_helpers.call("gguf-preflight", "inspect", [str(target)], validate=_valid_result)
         if GGUFFile._stamp(Path(path).stat())!=before or GGUFFile._stamp(target.stat())!=before:
             raise ProfileError("GGUF changed during native metadata inspection",5)
+        if GGUFFile._stamp(helper.stat())!=helper_stamp:
+            return None
         if result["header_bytes_scanned"]+result["payload_bytes_required"]>before[2]:
             return None
-        return result
+        retained=_cacheable_summary(result)
+        if retained is not None:
+            _cache_put(_native_summary_cache,key,retained)
+        return _copy_summary(result)
     except native_helpers.Rejected as exc:
         raise ProfileError(exc.message, exc.code if exc.code in (5, 6) else 5) from None
     except (native_helpers.Unavailable,OSError):
@@ -611,6 +652,12 @@ def inspect_metadata(path: Path) -> dict:
             details = os.fstat(stream.fileno())
             if not stat.S_ISREG(details.st_mode):
                 raise ProfileError("GGUF shard must be a regular file", 5)
+            stamp=GGUFFile._stamp(details)
+            cached=_get_directory(stamp)
+            if cached is not None and cached.summary is not None:
+                if not _source_current(stream,original,stamp):
+                    raise ProfileError("GGUF changed during metadata inspection",5)
+                return _copy_summary(cached.summary)
             reader = _Reader(stream, details.st_size)
             if reader.take(4) != b"GGUF":
                 raise ProfileError("file does not begin with a GGUF header", 5)
@@ -730,8 +777,7 @@ def inspect_metadata(path: Path) -> dict:
             if (GGUFFile._stamp(os.fstat(stream.fileno()))!=GGUFFile._stamp(details) or
                     GGUFFile._stamp(original.stat())!=GGUFFile._stamp(details)):
                 raise ProfileError("GGUF changed during metadata inspection",5)
-            _remember_directory(GGUFFile._stamp(details), (directory_start,tensors,model_name,rows,split_fields))
-            return {"architecture": found.get("general.architecture"),
+            report={"architecture": found.get("general.architecture"),
                     "projector_type": found.get("clip.projector_type"),
                     "tokenizer_model": found.get("tokenizer.ggml.model"),
                     "tokenizer_tokens_present": found.get("tokenizer.ggml.tokens") is True,
@@ -742,6 +788,8 @@ def inspect_metadata(path: Path) -> dict:
                     "header_bytes_scanned": reader.used,
                     "payload_bytes_required": required_payload_bytes,
                     "payload_extent_valid": True}
+            _remember_directory(stamp,_DirectoryEntry(directory_start,tensors,model_name,rows,split_fields,_cacheable_summary(report)))
+            return report
     except ProfileError:
         raise
     except (OSError,ValueError):

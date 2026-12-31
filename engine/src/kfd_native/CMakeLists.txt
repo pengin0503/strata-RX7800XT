@@ -291,7 +291,10 @@ if(STRATA_BUILD_OFFLINE_HSACO)
     "${_glimmer_dir}/hip/glimmer_native_norm_gfx1101.hip"
     "${_glimmer_dir}/hip/glimmer_q8_projection_gfx1101.hip"
     "${_glimmer_dir}/hip/glimmer_q4_0_projection_gfx1101.hip"
+    "${_glimmer_dir}/hip/glimmer_iq4_nl_projection_gfx1101.hip"
+    "${_glimmer_dir}/hip/glimmer_q4_1_projection_gfx1101.hip"
     "${_glimmer_dir}/hip/glimmer_block32_m1_gfx1101.hip"
+    "${_glimmer_dir}/hip/glimmer_block32_gu_gfx1101.hip"
     "${_glimmer_dir}/hip/glimmer_rotg4_prepared_gfx1101.hip"
     "${_glimmer_dir}/hip/glimmer_rotg4_tree_pair_gfx1101.hip"
   )
@@ -336,6 +339,9 @@ if(STRATA_BUILD_OFFLINE_HSACO)
   add_custom_target(glimmer_rotg4_tree_pair_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_rotg4_tree_pair_gfx1101.gfx1101.hsaco")
   add_custom_target(glimmer_rotg4_prepared_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_rotg4_prepared_gfx1101.gfx1101.hsaco")
   add_custom_target(glimmer_block32_m1_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_block32_m1_gfx1101.gfx1101.hsaco")
+  add_custom_target(glimmer_block32_gu_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_block32_gu_gfx1101.gfx1101.hsaco")
+  add_custom_target(glimmer_iq4_nl_projection_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_iq4_nl_projection_gfx1101.gfx1101.hsaco")
+  add_custom_target(glimmer_q4_1_projection_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_q4_1_projection_gfx1101.gfx1101.hsaco")
   add_custom_target(glimmer_q4_0_projection_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_q4_0_projection_gfx1101.gfx1101.hsaco")
   add_custom_target(glimmer_q8_projection_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_q8_projection_gfx1101.gfx1101.hsaco")
   add_custom_target(glimmer_dflash2_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_dflash2_gfx1101.gfx1101.hsaco")
@@ -345,6 +351,10 @@ if(STRATA_BUILD_OFFLINE_HSACO)
     DEPENDS bench_kfd_q8_projection glimmer_q8_projection_gfx1101_hsaco glimmer_dflash2_gfx1101_hsaco)
   add_custom_target(build_kfd_q4_projection_fixture
     DEPENDS bench_kfd_q8_projection glimmer_q4_0_projection_gfx1101_hsaco)
+  add_custom_target(build_kfd_iq4_nl_projection_fixture
+    DEPENDS bench_kfd_q8_projection glimmer_iq4_nl_projection_gfx1101_hsaco)
+  add_custom_target(build_kfd_q4_1_projection_fixture
+    DEPENDS bench_kfd_q8_projection glimmer_q4_1_projection_gfx1101_hsaco)
   add_custom_target(glimmer_native_norm_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_native_norm_gfx1101.gfx1101.hsaco")
   add_custom_target(glimmer_hsaco_offline ALL DEPENDS ${_hsaco_outputs} "${_meta_hdr}")
 endif()

@@ -70,6 +70,38 @@ function layerAttentionBytes(model,ctx) {
   if(kv.some((h,i)=>h>0&&(!heads[i]||!k[i]||!v[i]))||!bytes.every(Number.isSafeInteger))return null;
   return bytes;
 }
+// Capacity envelope for a new artifact before any model load. This is
+// explicitly advisory: backend allocation, recurrent state, padding and
+// scratch cannot be inferred from GGUF layer bytes.
+function estimateContextEnvelope(model,kvPerToken,budgets,ids,requested){
+ const w=model.layerWireBytes;
+ if(!model.knownWire||!kvPerToken||!Array.isArray(w)||w.length!==kvPerToken.length||
+    !w.every(n=>Number.isSafeInteger(n)&&n>0)||
+    !Number.isSafeInteger(model.otherWireBytes)||model.otherWireBytes<0)return null;
+ const weight=w.reduce((a,b)=>a+b,model.otherWireBytes);
+ const kv=kvPerToken.reduce((a,b)=>a+b,0);
+ if(!Number.isSafeInteger(weight)||!Number.isSafeInteger(kv)||kv<=0)return null;
+ const declared=model.m[model.arch+'.context_length'];
+ const clamp=n=>Number.isSafeInteger(declared)&&declared>0?Math.min(n,declared):n;
+ const fit=(budget,weights,rate)=>budget<weights?0:rate?Math.floor((budget-weights)/rate):Infinity;
+ const amdOnlyMaxContext=clamp(fit(budgets[0],weight,kv));
+ let dualMaxContext=null,bestOrder=null,bestPrefixLayers=null;
+ if(budgets.length===2&&w.length>=2){
+  let pw=0,pk=0;
+  for(let k=1;k<w.length;k++){
+   pw+=w[k-1];pk+=kvPerToken[k-1];
+   for(const order of [[0,1],[1,0]]){
+    const cap=clamp(Math.min(fit(budgets[order[0]],pw,pk),fit(budgets[order[1]],weight-pw,kv-pk)));
+    if(dualMaxContext===null||cap>dualMaxContext){dualMaxContext=cap;bestOrder=order.map(i=>ids[i]);bestPrefixLayers=k;}
+   }
+  }
+ }
+ return {evidence:'wire-and-fp16-attention-budget-only',runtimeFitVerified:false,
+   requestedContext:Number.isSafeInteger(requested)&&requested>0?requested:null,
+   amdOnlyMaxContext,dualMaxContext,bestOrder,bestPrefixLayers,
+   excludes:'backend-allocation-recurrent-state-padding-and-scratch'};
+}
+
 function estimatePartition(model,kv,budgets,bandwidth=null) {
   const wire=model.layerWireBytes;
   if(!model.knownWire||!kv||wire.length!==kv.length||wire.length<2)return null;
@@ -117,7 +149,9 @@ export function planTargetGpu({devices,help,model,mode='auto',replacing=false,ct
   // For long/unknown contexts, let a two-card candidate share the load even
   // when the weights alone would fit the RX. Do not infer KV geometry from
   // the filename or reduce context silently.
-  const kv=layerAttentionBytes(model,ctx);
+  const kvPerToken=layerAttentionBytes(model,1);
+  const scaled=Number.isSafeInteger(ctx)&&ctx>0?kvPerToken?.map(n=>n*ctx):null;
+  const kv=scaled?.every(Number.isSafeInteger)?scaled:null;
   const kvTotal=kv?.reduce((a,b)=>a+b,0);
   const estimated=Number.isSafeInteger(kvTotal)&&Number.isSafeInteger(model.bytes+kvTotal)?model.bytes+kvTotal:null;
   const largeUnknownContext=estimated===null&&ctx>32768;
@@ -147,7 +181,9 @@ export function planTargetGpu({devices,help,model,mode='auto',replacing=false,ct
   if(hasOption(help,'--fit'))args.push('--fit','off');
   if(hasOption(help,'--lazy-mode'))args.push('--lazy-mode','off');
   if(hasOption(help,'--no-mmproj-auto'))args.push('--no-mmproj-auto');
-  return {args,devices:selected.map(d=>d.id),mode:dual?'layer':'none',partition,requestedLayers:validLayers?layers+1:null};
+  const available=nvidia&&hasOption(help,'--tensor-split')?[amd,nvidia]:[amd];
+  const capacityEstimate=estimateContextEnvelope(model,kvPerToken,available.map(d=>budget(d)*MIB),available.map(d=>d.id),ctx);
+  return {args,devices:selected.map(d=>d.id),mode:dual?'layer':'none',partition,capacityEstimate,requestedLayers:validLayers?layers+1:null};
 }
 
 export function llamaBinaryIdentity(bin) {

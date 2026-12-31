@@ -5,6 +5,7 @@
 // REAL weights sliced from Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S.gguf.
 
 #include "cuda_ffn_sm86.hpp"
+#include "strata/quant/iq4nl_codebook.h"
 #include "kfd_hetero_2gpu.hpp"
 #include "glimmer_config.hpp"
 #include "glimmer_weight_loader.hpp"
@@ -110,20 +111,20 @@ static void dequant_row_host(const uint8_t* row_ptr, uint32_t qt, int K, float* 
                 }
             }
         }
-    } else if (qt == kGgmlQ8_0 || qt==kGgmlQ4_0) {
-        // Both block32 GPU paths use FP16 rounded weights and
-        // treat a nonfinite wire scale as zero. The Q4 low/high
-        // nibbles encode physical positions 0..15 and 16..31.
-        const bool q4=qt==kGgmlQ4_0;
-        const int bytes=q4?18:34;
+    } else if(qt==kGgmlQ8_0||qt==kGgmlQ4_0||qt==kGgmlIq4Nl||qt==kGgmlQ4_1) {
+        constexpr int8_t lut[16]={STRATA_IQ4NL_CODEBOOK_VALUES};
+        const bool q8=qt==kGgmlQ8_0,affine=qt==kGgmlQ4_1;
+        const int bytes=q8?34:affine?20:18;
         for(int b=0;b<K/32;++b) {
             const auto* blk=row_ptr+static_cast<size_t>(b)*bytes;
             uint16_t bits;std::memcpy(&bits,blk,2);
             const float d=(bits&0x7c00u)==0x7c00u?0.0f:fp16_to_fp32(bits);
+            float min=0;
+            if(affine){std::memcpy(&bits,blk+2,2);min=(bits&0x7c00u)==0x7c00u?0.f:fp16_to_fp32(bits);}
             for(int k=0;k<32;++k) {
-                const int q=blk[2+(q4?k%16:k)];
-                const int signed_q=q4?((q>>(4*(k/16)))&15)-8:(q<128?q:q-256);
-                out[b*32+k]=fp16_to_fp32(fp32_to_fp16(d*static_cast<float>(signed_q)));
+                const int q=blk[(affine?4:2)+(q8?k:k%16)],nib=(q>>(4*(k/16)))&15;
+                const int signed_q=q8?(q<128?q:q-256):affine?nib:qt==kGgmlIq4Nl?lut[nib]:nib-8;
+                out[b*32+k]=fp16_to_fp32(fp32_to_fp16(affine?std::fma(d,float(signed_q),min):d*float(signed_q)));
             }
         }
     } else if (qt == kGgmlQ6K) {
@@ -196,7 +197,7 @@ static void cpu_ref_ffn(
             double s = 0.0;
             for (int k = 0; k < H; ++k) {
                 const float x=X[m*H+k];
-                s+=static_cast<double>(wrow[k])*((qt_g==kGgmlQ8_0||qt_g==kGgmlQ4_0)?fp16_to_fp32(fp32_to_fp16(x)):x);
+                s+=static_cast<double>(wrow[k])*((qt_g==kGgmlQ8_0||qt_g==kGgmlQ4_0||qt_g==kGgmlIq4Nl||qt_g==kGgmlQ4_1)?fp16_to_fp32(fp32_to_fp16(x)):x);
             }
             g_val[m] = static_cast<float>(s);
         }
@@ -205,7 +206,7 @@ static void cpu_ref_ffn(
             double s = 0.0;
             for (int k = 0; k < H; ++k) {
                 const float x=X[m*H+k];
-                s+=static_cast<double>(wrow[k])*((qt_u==kGgmlQ8_0||qt_u==kGgmlQ4_0)?fp16_to_fp32(fp32_to_fp16(x)):x);
+                s+=static_cast<double>(wrow[k])*((qt_u==kGgmlQ8_0||qt_u==kGgmlQ4_0||qt_u==kGgmlIq4Nl||qt_u==kGgmlQ4_1)?fp16_to_fp32(fp32_to_fp16(x)):x);
             }
             const float u_val = static_cast<float>(s);
             const float g = g_val[m];

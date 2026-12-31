@@ -22,6 +22,7 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import bisect
+from array import array
 import heapq
 from collections import OrderedDict, deque
 from codecs import charmap_build, charmap_decode, charmap_encode
@@ -175,23 +176,40 @@ def _get_pre_compiled(kind: str):
     return pat
 
 
+def _split_at_pattern(pat, text):
+    pos = 0
+    for m in pat.finditer(text):
+        if m.start() > pos:
+            yield text[pos:m.start()]
+        yield m.group()
+        pos = m.end()
+    if pos < len(text):
+        yield text[pos:]
+
+
+def _sequence_stage(pat, pieces):
+    for piece in pieces:
+        yield from _split_at_pattern(pat, piece)
+
+
+def _sequence_iter(patterns, text: str):
+    pieces = (text,)
+    for pat in patterns:
+        pieces = _sequence_stage(pat, pieces)
+    return pieces
+
+
 def _sequence_findall(patterns, text: str) -> list[str]:
-    """llama.cpp's unicode_regex_split: the pieces of `text` after each pattern in turn splits every piece into its
-    matches and the unmatched spans between them."""
     pieces = [text]
     for pat in patterns:
-        nxt = []
-        for piece in pieces:
-            pos = 0
-            for m in pat.finditer(piece):
-                if m.start() > pos:
-                    nxt.append(piece[pos:m.start()])
-                nxt.append(m.group())
-                pos = m.end()
-            if pos < len(piece):
-                nxt.append(piece[pos:])
-        pieces = nxt
+        pieces = [part for piece in pieces for part in _split_at_pattern(pat, piece)]
     return pieces
+
+
+def _sequence_pieces(patterns, text):
+    # Ordinary prompt fragments benefit from eager native regex scans.
+    # Very large pretokenized runs are streamed to bound staging memory.
+    return _sequence_iter(patterns, text) if len(text) >= 262144 else _sequence_findall(patterns, text)
 
 
 class UnknownPreTokenizer(ValueError):
@@ -263,10 +281,12 @@ class Tokenizer:
             self.ranks[(tokens[i0], tokens[i1])] = i
         compiled = _get_pre_compiled(kind)
         if kind == "deepseek3":
-            self._split = lambda text, _seq=compiled: _sequence_findall(_seq, text)
+            self._split = lambda text, _seq=compiled: _sequence_pieces(_seq, text)
+            self._stream_split = None
         else:
             self._re = compiled
             self._split = compiled.findall
+            self._stream_split = compiled.finditer
         # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
         # 4 = USER_DEFINED.  The two classes behave DIFFERENTLY and llama.cpp's own tokenizer settled which:
         #
@@ -460,51 +480,69 @@ class Tokenizer:
 
     HEAP_MIN = 64       # words up to this many symbols keep the scan above, unchanged
 
-    def _bpe_heap(self, word: str) -> list[str]:
-        """_bpe's result in O(n log n): the symbols as a linked list, every adjacent pair with a rank in a heap
-        keyed (rank, position).  Popping the lowest rank and then the lowest position is exactly the order the
-        scan picks (its strict `<` keeps the leftmost of equal ranks), and a symbol's position is where it starts
-        in the word, which only its left neighbour's merge can change - so a popped pair whose two symbols are
-        no longer the ones it was pushed with is stale and skipped."""
-        parts = list(word)
-        n = len(parts)
+    def _bpe_heap(self, word: str, *, count_only=False) -> list[str] | int:
+        """Lowest-rank / leftmost merge, with bounded metadata for large byte pieces.
+
+        Heap entries need only rank and position: recomputing the current
+        pair rank rejects stale entries without retaining their old symbol
+        strings. An equal-ranked current pair is still a valid candidate.
+        """
+        n = len(word)
+        if not n:
+            return 0 if count_only else []
         ranks_get = self.ranks.get
-        heappop = heapq.heappop
-        heappush = heapq.heappush
+        heappop, heappush = heapq.heappop, heapq.heappush
         heap = []
+        left = word[0]
         for i in range(n - 1):
-            r = ranks_get((parts[i], parts[i + 1]))
+            right = word[i + 1]
+            r = ranks_get((left, right))
             if r is not None:
-                heap.append((r, i, parts[i], parts[i + 1]))
+                heap.append((r, i))
+            left = right
+        ids = self.ids
+        def count_parts(parts):
+            total = 0
+            for part in parts:
+                if part is not None:
+                    if part not in ids:
+                        raise KeyError("BPE produced a token outside the vocabulary: %r" % part)
+                    total += 1
+            return total
         if not heap:
-            return parts
-        nxt = list(range(1, n + 1))
+            return count_parts(word) if count_only else list(word)
+        parts = list(word)
+        # Long CJK and minified files no longer need two n-sized lists of
+        # boxed Python integer neighbors. Keep the small-piece path cheap.
+        if n >= 8192 and n < (1 << 31):
+            nxt, prv = array("i", range(1, n + 1)), array("i", range(-1, n - 1))
+        else:
+            nxt, prv = list(range(1, n + 1)), list(range(-1, n - 1))
         nxt[-1] = -1
-        prv = list(range(-1, n - 1))
         heapq.heapify(heap)
         while heap:
-            r, i, left, right = heappop(heap)
+            rank, i = heappop(heap)
             j = nxt[i]
-            if parts[i] != left or j < 0 or parts[j] != right:
-                continue                                # stale: one of its symbols has merged since
+            left = parts[i]
+            if left is None or j < 0 or ranks_get((left, parts[j])) != rank:
+                continue
+            right = parts[j]
             merged = left + right
             parts[i] = merged
-            parts[j] = None                             # j is gone: i takes its place in the list
+            parts[j] = None
             k = nxt[j]
             nxt[i] = k
             if k >= 0:
                 prv[k] = i
-                pk = parts[k]
-                r2 = ranks_get((merged, pk))
-                if r2 is not None:
-                    heappush(heap, (r2, i, merged, pk))
+                r = ranks_get((merged, parts[k]))
+                if r is not None:
+                    heappush(heap, (r, i))
             p = prv[i]
             if p >= 0:
-                pp = parts[p]
-                r2 = ranks_get((pp, merged))
-                if r2 is not None:
-                    heappush(heap, (r2, p, pp, merged))
-        return [s for s in parts if s is not None]
+                r = ranks_get((parts[p], merged))
+                if r is not None:
+                    heappush(heap, (r, p))
+        return count_parts(parts) if count_only else [s for s in parts if s is not None]
 
     PIECE_CACHE_MAX = 200_000    # pre-tokenizer pieces remembered (an agent resends its whole history every turn)
     PIECE_CACHE_MAX_LEN = 256    # skip caching giant base64 / minified blobs
@@ -534,7 +572,8 @@ class Tokenizer:
             ids[piece] = got
             trial[piece] = None
 
-    def _piece_ids_miss(self, piece: str) -> list[int]:
+    @staticmethod
+    def _map_piece(piece: str) -> str:
         if piece.isascii():
             if len(piece) == 1:
                 mapped = _BYTE_ALPHABET[ord(piece)]
@@ -545,6 +584,10 @@ class Tokenizer:
                 mapped = charmap_decode(piece.encode("ascii"), "strict", _BYTE_ALPHABET)[0]
         else:
             mapped = charmap_decode(piece.encode("utf-8"), "strict", _BYTE_ALPHABET)[0]
+        return mapped
+
+    def _piece_ids_miss(self, piece: str) -> list[int]:
+        mapped = self._map_piece(piece)
         direct = self.ids.get(mapped) if self.ignore_merges else None
         if direct is not None:
             got = [direct]
@@ -558,6 +601,22 @@ class Tokenizer:
                 got.append(i)
         self._remember_piece(piece, got)
         return got
+
+    def _pieces_for(self, text, grouped=False):
+        if grouped:
+            return self._swift_group_split(text)
+        if len(text) >= 262144 and self._stream_split is not None:
+            return (m.group() for m in self._stream_split(text))
+        return self._split(text)
+
+    def _large_piece_count(self, piece):
+        mapped = self._map_piece(piece)
+        if self.ignore_merges and mapped in self.ids:
+            return 1
+        if len(mapped) > self.HEAP_MIN:
+            return self._bpe_heap(mapped, count_only=True)
+        # Small pieces still consult the same validation and cache.
+        return len(self._piece_ids_miss(piece))
 
     def _encode_plain(self, text: str, out: list[int] | None = None) -> list[int]:
         # Special-delimited runs append directly; never make a full temporary ID list.
@@ -581,7 +640,7 @@ class Tokenizer:
         miss = self._piece_ids_miss
         grouped = self._swift_grouped(text) if digits is not None else False
         table = self._swift_digit_table
-        for piece in (self._swift_group_split if grouped else self._split)(text):
+        for piece in self._pieces_for(text, grouped):
             if grouped and len(piece) > 1 and piece.isascii() and piece.isdecimal():
                 out_extend(piece.encode("ascii").translate(table) if table is not None and len(piece) >= 8
                            else map(digits.__getitem__, piece))
@@ -607,14 +666,15 @@ class Tokenizer:
         miss = self._piece_ids_miss
         total = 0
         grouped = self._swift_grouped(text) if self._swift_digits is not None else False
-        for piece in (self._swift_group_split if grouped else self._split)(text):
+        for piece in self._pieces_for(text, grouped):
             if grouped and len(piece) > 1 and piece.isascii() and piece.isdecimal():
                 total += len(piece)
                 continue
             got = cache_get(piece)
-            if got is None:
-                got = miss(piece)
-            total += len(got)
+            if got is None and len(piece) > max(self.PIECE_CACHE_MAX_LEN, 4096):
+                total += self._large_piece_count(piece)
+            else:
+                total += len(got if got is not None else miss(piece))
         return total
 
     @staticmethod
@@ -1159,6 +1219,7 @@ class Plamo3Tokenizer:
         # Probe one candidate per distinct length, not every vocabulary entry
         # starting with a common character. Longer pieces win equal DP costs.
         self._lengths = {ch: sorted(sizes) for ch, sizes in lengths.items()}
+        self._max_piece = max((sizes[-1] for sizes in self._lengths.values()), default=1)
         self.control_tokens = list(self._control_map)
         self.special_tokens = {**self._always_map, **self._control_map}
         self.max_special_len = max(map(len, self.special_tokens), default=1)
@@ -1170,7 +1231,82 @@ class Plamo3Tokenizer:
             raise IndexError(f"token id {i} is outside the vocabulary ({self.vocab_size})")
         return self._token_bytes[i]
 
+    def _dp_chunk(self, chunk, count_only=False):
+        n = len(chunk)
+        if not n:
+            return 0 if count_only else []
+        # DP only reads at most max_piece characters ahead. The terminal
+        # cost is zero and every other ring cell is overwritten before use.
+        # Round up to a power of two for inexpensive wraparound.
+        ring = 1 << min(n, self._max_piece).bit_length()
+        mask = ring - 1
+        costs = [0] * ring
+        # Count-only follows the winning edge without retaining a path or
+        # constructing IDs. The full encoder stores only the chosen token
+        # at each position; its vocabulary spelling determines the advance.
+        lengths = [0] * ring if count_only else None
+        from array import array
+        path = None if count_only else array("i" if self.vocab_size < (1 << 31) else "q", [0]) * n
+        lookup = self._pieces.get
+        possible_lengths = self._lengths.get
+        for i in range(n - 1, -1, -1):
+            ch = chunk[i]
+            best_cost = 10**18
+            best_tok = -1
+            best_size = 1
+            for size in possible_lengths(ch, ()):
+                end = i + size
+                if end > n:
+                    break
+                match = lookup(ch if size == 1 else chunk[i:end])
+                if match is not None:
+                    tid, score = match
+                    cand = costs[end & mask] - score
+                    if cand < best_cost or (cand == best_cost and size > best_size):
+                        best_cost, best_tok, best_size = cand, tid, size
+            if best_tok < 0:
+                best_cost = costs[(i + 1) & mask] - self._UNKNOWN_SCORE
+            costs[i & mask] = best_cost
+            if count_only:
+                suffix = lengths[(i + best_size) & mask]
+                # A surrogate in an *unselected* DP edge must not fail a
+                # successful encode. Carry the invalid-path marker instead.
+                if best_tok >= 0:
+                    count = 1
+                else:
+                    point = ord(ch)
+                    count = (1 if point < 0x80 else 2 if point < 0x800 else -1 if
+                             0xD800 <= point <= 0xDFFF else 3 if point < 0x10000 else 4)
+                lengths[i & mask] = -1 if suffix < 0 or count < 0 else count + suffix
+            else:
+                path[i] = best_tok
+
+        if count_only:
+            if lengths[0] < 0:
+                # Recover the exact original failing character and exception.
+                return len(self._dp_chunk(chunk))
+            return lengths[0]
+        out = []
+        i = 0
+        unk = self.special_ids["unk"]
+        byte_id = self._byte_ids.get
+        tokens = self.tokens
+        while i < n:
+            tid = path[i]
+            if tid >= 0:
+                out.append(tid)
+                i += len(tokens[tid])
+            else:
+                out.extend(byte_id(b, unk) for b in chunk[i].encode("utf-8"))
+                i += 1
+        return out
+
     def _encode_chunk_dp(self, chunk: str) -> list[int]:
+        if len(chunk) < 4096:
+            return self._encode_small_chunk(chunk)
+        return self._dp_chunk(chunk)
+
+    def _encode_small_chunk(self, chunk: str) -> list[int]:
         n = len(chunk)
         if n == 0:
             return []
@@ -1268,14 +1404,16 @@ class Plamo3Tokenizer:
         if pos < len(text):
             yield from segments(text[pos:])
 
-    def _encode_plain(self, text: str) -> list[int]:
-        ids: list[int] = []
+    def _encode_plain(self, text: str, ids=None) -> list[int]:
+        if ids is None:
+            ids = []
         for chunk in self._plain_chunks(text):
             ids.extend(self._cached_chunk(chunk))
         return ids
 
     def _count_plain(self, text: str) -> int:
-        return sum(len(self._cached_chunk(chunk)) for chunk in self._plain_chunks(text))
+        return sum(self._dp_chunk(chunk, count_only=True)
+                   if len(chunk) >= 4096 else len(self._cached_chunk(chunk)) for chunk in self._plain_chunks(text))
 
     def encode_count(self, text: str, parse_special: bool = False, plain=()) -> int:
         pat = self._special_re if parse_special else self._always_re
@@ -1320,13 +1458,13 @@ class Plamo3Tokenizer:
             if span and span[0] <= start:
                 continue
             if start > pos:
-                out.extend(self._encode_plain(text[pos:start]))
+                self._encode_plain(text[pos:start], out)
             out.append(self.special_tokens[m.group(0)])
             pos = m.end()
             if marks is not None:
                 marks.append((pos, len(out)))
         if pos < len(text):
-            out.extend(self._encode_plain(text[pos:]))
+            self._encode_plain(text[pos:], out)
         return out
 
     def decode(self, ids: list[int], errors: str = "replace") -> str:

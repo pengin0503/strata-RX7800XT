@@ -1065,10 +1065,27 @@ bool conversation_kv_available(const ConversationKv& image, std::string& error) 
 
 namespace {
 bool restore_kv_parts(const ConversationKv& image, const QsaState& st, const ModelGeometry& g, int64_t upto,
-                      const std::array<size_t, 5>& sizes, const VramKvSlot* slot, std::string& error) {
+                      const std::array<size_t, 5>& sizes, const VramKvSlot* slot, std::string& error, bool defer) {
     const std::array<const ConversationBuffer*, 5> src = {
         &image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
+    auto finish = [&](bool queued) {
+        if (!defer) {
+            if (queued && !sync_queued(error)) return false;
+            return refresh_residency(st, g, upto, error);
+        }
+        // The stage owns the completion fence and error guard. Always order
+        // residency on its private stream, including empty authoritative pools.
+        cudaStream_t stream = nullptr;
+        if (st.kv_mode != 0) {
+            const auto status = conversation_detail::private_stream(stream);
+            if (status != cudaSuccess) {
+                error = std::string("conversation restore stream: ") + cudaGetErrorString(status);
+                return false;
+            }
+        }
+        return refresh_residency(st, g, upto, error, stream);
+    };
     std::array<size_t, 5> off{};
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) {
         slot = nullptr;
@@ -1079,18 +1096,17 @@ bool restore_kv_parts(const ConversationKv& image, const QsaState& st, const Mod
         for (size_t i = 0; i < src.size(); ++i) {
             if (!sizes[i]) continue;
             if (!dst[i]) {
-                if (queued) drain_queued_on_error();
+                if (queued && !defer) drain_queued_on_error();
                 error = "conversation snapshot: missing state buffer";
                 return false;
             }
             if (!transfer_queued(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) {
-                if (queued) drain_queued_on_error();
+                if (queued && !defer) drain_queued_on_error();
                 return false;
             }
             queued = true;
         }
-        if (queued && !sync_queued(error)) return false;
-        return refresh_residency(st, g, upto, error);
+        return finish(queued);
     }
     if (!image.host_payload_ready()) {
         error = "conversation snapshot: background K/V transfer failed";
@@ -1120,20 +1136,25 @@ bool restore_kv_parts(const ConversationKv& image, const QsaState& st, const Mod
                     queued = true;
                     return true;
                 })) {
-                if (queued) drain_queued_on_error();
+                if (queued && !defer) drain_queued_on_error();
                 return false;
             }
         }
-        if (!host_spans.empty()) parallel_host_memcpy(host_spans);
+        try {
+            if (!host_spans.empty()) parallel_host_memcpy(host_spans);
+        } catch (...) {
+            host_spans.clear();
+            if (queued && !defer) drain_queued_on_error();
+            throw;
+        }
         host_spans.clear();
-        if (queued && !sync_queued(error)) return false;
-        return refresh_residency(st, g, upto, error);
+        return finish(queued);
     }
     bool queued = false;
     for (size_t i = 0; i < src.size(); ++i) {
         if (!sizes[i]) continue;
         if (!dst[i]) {
-            if (queued) drain_queued_on_error();
+            if (queued && !defer) drain_queued_on_error();
             error = "conversation snapshot: missing state buffer";
             return false;
         }
@@ -1143,27 +1164,26 @@ bool restore_kv_parts(const ConversationKv& image, const QsaState& st, const Mod
                 queued = true;
                 return true;
             })) {
-            if (queued) drain_queued_on_error();
+            if (queued && !defer) drain_queued_on_error();
             return false;
         }
     }
-    if (queued && !sync_queued(error)) return false;
-    return refresh_residency(st, g, upto, error);
+    return finish(queued);
 }
 } // namespace
 
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
-                             int64_t upto, bool index, std::string& error) {
+                             int64_t upto, bool index, std::string& error, bool defer) {
     const VramKvSlot* slot = vram_kv_find(image.dev_tag);
     if (slot == nullptr) conversation_park_join();
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     const std::array<size_t, 5> sizes = {
         image.k.size(), image.v.size(), image.k_scale.size(), image.v_scale.size(), image.pooled.size()};
-    return restore_kv_parts(image, st, g, upto, sizes, slot, error);
+    return restore_kv_parts(image, st, g, upto, sizes, slot, error, defer);
 }
 
 bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
-                                    int64_t captured, int64_t upto, bool index, std::string& error) {
+                                    int64_t captured, int64_t upto, bool index, std::string& error, bool defer) {
     const VramKvSlot* slot = vram_kv_find(image.dev_tag);
     if (slot == nullptr) conversation_park_join();
     if (upto < 0 || upto > captured) {
@@ -1178,7 +1198,112 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         &image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     for (size_t i = 0; i < src.size(); ++i)
         if (sizes[i] > src[i]->size()) { error = "conversation snapshot: prefix beyond the K/V payload"; return false; }
-    return restore_kv_parts(image, st, g, upto, sizes, slot, error);
+    return restore_kv_parts(image, st, g, upto, sizes, slot, error, defer);
+}
+
+bool conversation_kv_restore_host_batch(const SavedConversation& image, const SessionState& ss,
+                                        const ModelGeometry& g, const QsaState* draft, int64_t captured,
+                                        int64_t upto, bool& handled, std::string& error) {
+    handled = false;
+    if (!park_host_memcpy_on() || captured < 0 || upto < 0 || upto > captured || ss.qsa_alloc < 0 || ss.qsa_ord0 < 0 ||
+        ss.qsa_ord0 > g.n_qsa_layers() || ss.qsa_alloc > g.n_qsa_layers() - ss.qsa_ord0 ||
+        (ss.qsa_alloc && !ss.qsa_states)) return true;
+    const size_t layers = size_t(ss.qsa_alloc);
+    const size_t count = layers + (draft ? 1 : 0);
+    if (count < 2 || image.kv.size() != count) return true;
+    struct Range { uintptr_t begin, end; };
+    std::vector<HostCopySpan> host, index;
+    std::vector<Range> targets, aliases, index_targets;
+    auto state = [&](size_t i) -> const QsaState& {
+        return i < layers ? ss.qsa_states[size_t(ss.qsa_ord0) + i] : *draft;
+    };
+    auto range = [](const void* p, size_t n, Range& r) {
+        const auto at = reinterpret_cast<uintptr_t>(p);
+        if (!at || n > UINTPTR_MAX - at) return false;
+        r = {at, at + n};
+        return true;
+    };
+    try {
+        // Entire plan before the first write. Only verified host-backed
+        // planes are admitted, with no device snapshot slot or pending DMA.
+        // This also makes all CPU destination spans independent; neither a
+        // shared allocation/view nor an overlapping alias enters the batch.
+        for (size_t i = 0; i < count; ++i) {
+            const auto& st = state(i);
+            const auto& k = image.kv[i];
+            if (st.kv_mode == 0 || k.dev_tag || !k.host_payload_ready()) return true;
+            Layout l{};
+            std::string why;
+            if (!layout(st, g, upto, i < layers, l, why) || !valid(st, l, upto, why) ||
+                !conversation_kv_validate(k, st, g, captured, i < layers, why)) return true;
+            const std::array<size_t,5> sizes={l.data,l.value_data,l.scales,l.value_scales,l.pooled};
+            const auto dst = pools(st);
+            const std::array<const ConversationBuffer*,5> src={&k.k,&k.v,&k.k_scale,&k.v_scale,&k.pooled};
+            std::array<uint8_t*,4> hdst{};
+            if (!host_parts(st,dst,sizes,hdst)) return true;
+            for (size_t j=0;j<sizes.size();++j) {
+                if (!sizes[j]) continue;
+                if (sizes[j]>src[j]->size() || !dst[j]) return true;
+                Range t{};
+                if (!range(dst[j],sizes[j],t)) return true;
+                if (j<4) {
+                    aliases.push_back(t);
+                    if (!range(hdst[j],sizes[j],t)) return true;
+                    targets.push_back(t);
+                } else index_targets.push_back(t);
+                auto* dest = j<4?hdst[j]:static_cast<uint8_t*>(dst[j]);
+                auto& spans = j<4?host:index;
+                if (!src[j]->visit(0,sizes[j],[&](const uint8_t* p,size_t n,size_t at) {
+                        if (n && dest+at!=p) spans.push_back({dest+at,p,n});
+                        return true;
+                    })) return true;
+            }
+        }
+        if (host.empty()) return true;
+        auto disjoint = [](std::vector<Range>& ranges) {
+            std::sort(ranges.begin(),ranges.end(),[](const Range& a,const Range& b){return a.begin<b.begin;});
+            for (size_t i=1;i<ranges.size();++i) if (ranges[i-1].end>ranges[i].begin) return false;
+            return true;
+        };
+        auto intersects = [](const std::vector<Range>& ranges, Range src) {
+            const auto it=std::lower_bound(ranges.begin(),ranges.end(),src.begin,
+                                            [](const Range& a,uintptr_t b){return a.end<=b;});
+            return it!=ranges.end() && it->begin<src.end;
+        };
+        if (!disjoint(targets) || !disjoint(aliases) || !disjoint(index_targets)) return true;
+        for (const auto& t:index_targets) if (intersects(targets,t) || intersects(aliases,t)) return true;
+        for (const auto& span:host) {
+            Range src{};
+            if (!range(span.src,span.n,src) || intersects(targets,src) || intersects(index_targets,src)) return true;
+        }
+    } catch (const std::bad_alloc&) {
+        return true; // no writes, the existing bounded per-layer path works
+    } catch (const std::length_error&) {
+        return true;
+    }
+    handled = true;
+    // The pooled device-index transfers overlap the complete CPU K/V copy.
+    // Exactly one host worker dispatch instead of one per layer; the map
+    // reset/ring fill is queued only AFTER all authoritative CPU bytes land.
+    for (const auto& span:index) if (!transfer_queued(span.dst,span.src,span.n,error)) return false;
+    try {
+        parallel_host_memcpy(host);
+    } catch (const std::bad_alloc&) {
+        // Scratch/pool setup can fail before any worker starts. The input
+        // plan itself is complete; copy it serially without more allocations.
+        for (const auto& span:host) {
+            std::memcpy(span.dst,span.src,span.n);
+            core::progress_beat();
+        }
+    }
+    cudaStream_t stream=nullptr;
+    const auto status=conversation_detail::private_stream(stream);
+    if (status!=cudaSuccess) {
+        error=std::string("conversation restore stream: ")+cudaGetErrorString(status);
+        return false;
+    }
+    for(size_t i=0;i<count;++i) if(!refresh_residency(state(i),g,upto,error,stream)) return false;
+    return true;
 }
 
 bool conversation_kv_part_sizes(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index,

@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync,writeFileSync,rmSync,renameSync } from 'node:fs';
+import { mkdtempSync,writeFileSync,readFileSync,rmSync,renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { nativeGgufFixture } from './helpers/local-gguf.mjs';
 import { inspectGgufSet } from '../server/local-models.mjs';
 import { classifyGguf } from '../server/desktop-model-picker.mjs';
+import { nativeProjectionRegistry } from '../server/native-projection-registry.mjs';
 import { validateProjectionCapabilities,probeNativeProjectionCapabilities } from '../server/native-projection-capabilities.mjs';
 
 const q4={wire:2,name:'Q4_0',compiled_adapter:true,requires_repack:true,
@@ -20,7 +21,7 @@ const q8={wire:8,name:'Q8_0',compiled_adapter:true,requires_repack:true,
  required_symbols:['29repack_q8_0_tile16_soa_kernel','df2_gemm_wmma_q8_0_tile16_kernel','glimmer_q8_tile16_m32_kernel'],
  required_hsaco:['glimmer_dflash2_gfx1101.gfx1101.hsaco','glimmer_q8_projection_gfx1101.gfx1101.hsaco']};
 const receipt={schema:1,scope:'compiled_native_projection_adapter',runtime_verified:false,model_graph_verified:false,formats:[q4,q8]};
-const env={...process.env,...Object.fromEntries([q4,q8].flatMap(f=>[[f.enable_env,'1'],[f.cuda_enable_env,'1']]))};
+const env={...process.env,...Object.fromEntries(nativeProjectionRegistry.flatMap(f=>[[f.enable_env,'1'],[f.cuda_enable_env,'1']]))};
 function tmp(t){const d=mkdtempSync(join(tmpdir(),'projection-'));t.after(()=>rmSync(d,{recursive:true,force:true}));return d;}
 
 test('Q4/Q8 Glimmer remains an external candidate unless both needed native flags are explicit',t=>{
@@ -35,6 +36,16 @@ test('Q4/Q8 Glimmer remains an external candidate unless both needed native flag
  assert.match(chosen.engineWarning,/Experimental/);
 });
 
+test('generated native registry admits new codec roles without a second picker table',t=>{
+ const path=join(tmp(t),'newest.gguf');
+ nativeGgufFixture(path,'glimmer',([name,type,shape])=>[name,name==='blk.0.ffn_gate.weight'?3:name==='blk.1.attn_q.weight'?20:type,shape]);
+ const model=inspectGgufSet(path),chosen=classifyGguf(model,{env});
+ assert.equal(chosen.engine,'glimmer');
+ assert.deepEqual(chosen.experimentalWires,[3,20]);
+ assert.deepEqual(chosen.experimentalFfnWires,[3]);
+ assert.equal(classifyGguf(model,{env:{}}).engine,'llama');
+});
+
 test('compiled receipt validates exact flag, module set and mixed CUDA capability independently',()=>{
  assert.equal(validateProjectionCapabilities(receipt,[2,8],env,{mixed:true}).length,3);
  const modified=(f,field,value)=>({...receipt,formats:[{...f,[field]:value},q8]});
@@ -44,6 +55,30 @@ test('compiled receipt validates exact flag, module set and mixed CUDA capabilit
  assert.throws(()=>validateProjectionCapabilities({...receipt,runtime_verified:true},[2],env));
  assert.throws(()=>validateProjectionCapabilities(receipt,[2],{...env,[q4.cuda_enable_env]:'0'},{mixed:true}));
  assert.deepEqual(validateProjectionCapabilities(modified(q4,'cuda_ffn_compiled',false),[2],env),q4.required_hsaco);
+});
+
+test('only actual FFN roles require a CUDA adapter when other experimental projections stay on AMD',t=>{
+ const dir=tmp(t),path=join(dir,'attn.gguf');
+ nativeGgufFixture(path,'glimmer',([name,type,shape])=>[name,name==='blk.0.attn_q.weight'?2:name==='blk.1.ffn_gate.weight'?8:type,shape]);
+ const model=inspectGgufSet(path);
+ const chosen=classifyGguf(model,{env});
+ assert.deepEqual(chosen.experimentalWires,[2,8]);
+ assert.deepEqual(chosen.experimentalFfnWires,[8]);
+ const restricted={...receipt,formats:[{...q4,cuda_ffn_compiled:false},q8]};
+ assert.equal(validateProjectionCapabilities(restricted,[2,8],{...env,[q4.cuda_enable_env]:'0'},{mixed:true,mixedWires:[8]}).length,3);
+ assert.throws(()=>validateProjectionCapabilities(restricted,[2,8],env,{mixed:true}));
+ assert.throws(()=>validateProjectionCapabilities({...receipt,formats:[{...q4,required_symbols:['forged_repack','forged_m16','forged_m32']},q8]},[2],env));
+});
+
+test('capability receipt is reused for the same executable/environment, not across binary replacement',async t=>{
+ const dir=tmp(t),bin=join(dir,'strata-glimmer-kfd'),count=join(dir,'count');
+ const code='#!/usr/bin/env node\nrequire("node:fs").appendFileSync('+JSON.stringify(count)+',"x");console.log('+JSON.stringify(JSON.stringify(receipt))+');\n';
+ writeFileSync(bin,code,{mode:0o755});
+ for(const m of q4.required_hsaco)writeFileSync(join(dir,m),'mock');
+ const doProbe=()=>probeNativeProjectionCapabilities(bin,dir,[2],env,new AbortController().signal);
+ await doProbe();await doProbe();assert.equal(readFileSync(count,'utf8'),'x');
+ writeFileSync(bin,code+'// replaced\n',{mode:0o755});
+ await doProbe();assert.equal(readFileSync(count,'utf8'),'xx');
 });
 
 test('installed capability probe binds binary and all module identities across preparation',async t=>{
@@ -59,7 +94,9 @@ test('installed capability probe binds binary and all module identities across p
 
 test('real compiled capability receipt, when explicitly provided', {skip:!process.env.STRATA_TEST_KFD_NATIVE_PROJECTION_CAPS},()=>{
  const parsed=JSON.parse(execFileSync(process.env.STRATA_TEST_KFD_NATIVE_PROJECTION_CAPS,['--native-projection-capabilities'],{encoding:'utf8'}));
- assert.equal(validateProjectionCapabilities(parsed,[2,8],env).length,3);
+ const all= nativeProjectionRegistry.map(r=>r.wire);
+ const modules=new Set(nativeProjectionRegistry.flatMap(r=>r.required_hsaco));
+ assert.deepEqual(new Set(validateProjectionCapabilities(parsed,all,env)),modules);
 });
 
 test('Auto selects the checked experimental KFD binary and refusal preserves a running model',async t=>{

@@ -90,7 +90,7 @@ class _Nvml:
         lib = self.lib
         if lib is None:
             return None
-        if self._fns_lib is not lib:
+        if getattr(self, "_fns_lib", None) is not lib:
             self._fns = {}
             self._fns_lib = lib
         func = self._fns.get(name)
@@ -343,7 +343,11 @@ class _Amd:
         exactly where it matters.  When the walk is incomplete the reading falls back to the card's own negotiated
         link and pcie_path says so."""
         hops = self._hops()
-        hop_paths = self._cached_hop_paths
+        # A refreshed topology provider can give a different hop list.
+        # Never pair one generation's path identity with another's files.
+        hop_paths = self._cached_hop_paths if hops is self._cached_hops else None
+        if hop_paths is None:
+            hop_paths = tuple((os.path.join(d, "max_link_speed"), os.path.join(d, "max_link_width")) for d in hops)
         gens, widths, read = [], [], 0
         for speed_p, width_p in hop_paths:
             try:
@@ -352,11 +356,9 @@ class _Amd:
             except (OSError, TypeError):
                 g = None
             w = self._int(width_p)
-            if g is not None or w is not None:
+            if g is not None and w is not None and w > 0:
                 read += 1
-            if g:
                 gens.append(g)
-            if w:
                 widths.append(w)
         _, _, _, cur_speed_p, cur_width_p, max_width_p, _ = self._sysfs_paths()
         try:
@@ -366,7 +368,13 @@ class _Amd:
             own_gen = None
         whole = bool(hops) and read == len(hops)
         gen = min(gens) if (whole and gens) else own_gen
-        width = min(widths) if (whole and widths) else self._int(cur_width_p)
+        own_width = self._int(cur_width_p)
+        own_width = own_width if own_width is not None and own_width > 0 else None
+        # The upstream path may be x16-capable but the actual OCuLink slot
+        # can train at x4. A bandwidth estimate must respect both limits.
+        width = min(widths) if whole and widths else own_width
+        if own_width is not None and width is not None:
+            width = min(width, own_width)
         # `pcie_width_max` is the card's own cap (its own hop, kept last by `_hops()`), where `pcie_width` above is
         # the narrowest hop of the whole path: a card that runs at x8 behind a x8 bridge, or in a slot the board
         # trained down, reads as the gap instead of looking like an x8 card by choice.  Same split as `pcie_own_gen`.

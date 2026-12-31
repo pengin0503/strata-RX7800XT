@@ -10,6 +10,10 @@
 // meanwhile.  No GPU, engine or transport dependency.
 
 #include <condition_variable>
+#include <cstddef>
+#include <new>
+#include <type_traits>
+#include <utility>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -40,11 +44,12 @@ public:
     /// Settle any job before, then run `job` on the runner's thread and return once it has called launched() (true) or
     /// has ended first (its result; false with `err` when it failed before its launch).  A failure after the launch is
     /// kept for the next settle().
-    bool start(Job job, std::string& err) {
+    template<class Fn>
+    bool start(Fn&& job, std::string& err) {
         if (!settle(err)) return false;
         if (!th_.joinable()) th_ = std::thread([this] { loop(); });
         std::unique_lock<std::mutex> lk(mu_);
-        job_ = std::move(job);
+        job_.emplace(std::forward<Fn>(job));
         has_job_ = true;
         busy_ = true;
         launched_ = false;
@@ -75,22 +80,56 @@ public:
     }
 
 private:
+    // Exactly one job lives here while busy_. Common decode/prefill lambdas
+    // capture several pointers/indices and exceed std::function's small
+    // buffer. Keep them inline until the worker has actually finished;
+    // larger or over-aligned captures retain an owning heap fallback.
+    class JobSlot {
+    public:
+        JobSlot() = default;
+        ~JobSlot() { reset(); }
+        JobSlot(const JobSlot&) = delete;
+        JobSlot& operator=(const JobSlot&) = delete;
+        template<class Fn> void emplace(Fn&& fn) {
+            using T=std::decay_t<Fn>;
+            reset();
+            if constexpr (sizeof(T)<=sizeof(storage_) && alignof(T)<=alignof(std::max_align_t)) {
+                object_=::new (storage_) T(std::forward<Fn>(fn));
+                destroy_=[](void* p) noexcept { static_cast<T*>(p)->~T(); };
+            } else {
+                object_=new T(std::forward<Fn>(fn));
+                destroy_=[](void* p) noexcept { delete static_cast<T*>(p); };
+            }
+            invoke_=[](void* p,const std::function<void()>& launched,std::string& err) -> bool {
+                return (*static_cast<T*>(p))(launched,err);
+            };
+        }
+        bool operator()(const std::function<void()>& launched,std::string& err) {
+            return invoke_(object_,launched,err);
+        }
+        void reset() noexcept {
+            if(object_)destroy_(object_);
+            object_=nullptr;
+        }
+    private:
+        alignas(std::max_align_t) unsigned char storage_[128];
+        void* object_=nullptr;
+        void (*destroy_)(void*) noexcept =nullptr;
+        bool (*invoke_)(void*,const std::function<void()>&,std::string&) =nullptr;
+    };
     std::mutex mu_;
     std::condition_variable cv_;
     std::thread th_;
-    Job job_;
+    JobSlot job_;
     bool has_job_ = false, busy_ = false, launched_ = false, quit_ = false, has_result_ = false, ok_ = true;
     std::string err_;
 
     void loop() {
         for (;;) {
-            Job job;
             {
                 std::unique_lock<std::mutex> lk(mu_);
                 cv_.wait(lk, [this] { return has_job_ || quit_; });
                 if (quit_ && !has_job_) return;
-                job = std::move(job_);
-                job_ = nullptr;
                 has_job_ = false;
             }
             std::string e;
@@ -101,7 +140,10 @@ private:
                     cv_.notify_all();
                 }
             };
-            const bool ok = job(launched, e);
+            const bool ok = job_(launched, e);
+            // Destroy captures before clearing busy_. The link thread may
+            // immediately submit a new job after its completion receipt.
+            job_.reset();
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 ok_ = ok;

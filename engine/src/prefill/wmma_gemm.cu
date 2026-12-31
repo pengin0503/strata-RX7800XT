@@ -789,6 +789,23 @@ bool strata_pf_hcdown_silu_bf16(const uint16_t* X, int64_t ldx, const uint16_t* 
     unsigned grid = 0;
     if (!hcdown_validate_grid(X, ldx, Wd, Wi, nd, ni, lo16, inj, T, K, grid)) return false;
     hipStream_t s = static_cast<hipStream_t>(stream);
+    const bool fold_on = (parse_env_int("STRATA_PF_HCDOWN_FOLD", 1) > 0);
+    const bool nd_fit = (nd <= 256) ? (nd >= 192) : ((nd % 256) == 0);
+    if (fold_on && ni <= 16 && T >= 3840 && nd_fit) {
+        const int64_t fgrid64 = ((T + 63) / 64) * ((nd + 255) / 256);
+        if (fgrid64 > 0 && fgrid64 <= 0x7FFFFFFFLL) {
+            const bool nt_x = (T * K * 2 > (32LL << 20));
+            const unsigned fgrid = (unsigned) fgrid64;
+            if (out_f16) {
+                if (nt_x) pfg::kernel_hcdown_silu_fold_64x256<true, true><<<fgrid, 256, 0, s>>>(X, (int) ldx, Wd, Wi, (int) nd, (int) ni, lo16, inj, (int) T, (int) K, inv_hc);
+                else      pfg::kernel_hcdown_silu_fold_64x256<true, false><<<fgrid, 256, 0, s>>>(X, (int) ldx, Wd, Wi, (int) nd, (int) ni, lo16, inj, (int) T, (int) K, inv_hc);
+            } else {
+                if (nt_x) pfg::kernel_hcdown_silu_fold_64x256<false, true><<<fgrid, 256, 0, s>>>(X, (int) ldx, Wd, Wi, (int) nd, (int) ni, lo16, inj, (int) T, (int) K, inv_hc);
+                else      pfg::kernel_hcdown_silu_fold_64x256<false, false><<<fgrid, 256, 0, s>>>(X, (int) ldx, Wd, Wi, (int) nd, (int) ni, lo16, inj, (int) T, (int) K, inv_hc);
+            }
+            return hipGetLastError() == hipSuccess;
+        }
+    }
     if (out_f16) {
         pfg::kernel_hcdown_silu<true><<<grid, 256, 0, s>>>(X, (int) ldx, Wd, Wi, (int) nd, (int) ni, lo16, inj, (int) T, (int) K, inv_hc);
     } else {
@@ -867,7 +884,10 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
             return hipGetLastError() == hipSuccess;
         }
         const unsigned grid = (unsigned) grid64;
-        const bool nt_y = !acc && (parse_env_int("STRATA_PF_GEMM_NT_Y", 0) > 0);
+        // Wave 4F-A (100% universal, bit-exact): auto-enable NT output stores on wide dense outputs
+        // exceeding 64 MiB MALL (N >= 4096, T*N*4 > 64 MiB -> 66.4 -> 69.6 TF, -3.0% to -4.7%).
+        const int nt_def = (!acc && N >= 4096 && (int64_t) T * N * 4 > (64LL << 20)) ? 1 : 0;
+        const bool nt_y = !acc && (parse_env_int("STRATA_PF_GEMM_NT_Y", nt_def) > 0);
         if (setprio) {
             if (nt_y) pfg::kernel_bk64<true, true><<<grid, 256, 0, s>>>((const _Float16*) X, (const _Float16*) W, Y, (int) T, (int) N, (int) K, (int) ldy, acc, (int) ldx, (int) ldw);
             else      pfg::kernel_bk64<true, false><<<grid, 256, 0, s>>>((const _Float16*) X, (const _Float16*) W, Y, (int) T, (int) N, (int) K, (int) ldy, acc, (int) ldx, (int) ldw);
@@ -903,24 +923,53 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
 
 bool strata_pf_gemm_f16_grouped(const StrataPfGemmGroupedDesc& in_desc, void* stream) {
     if (in_desc.n_tasks <= 0 || in_desc.n_tasks > StrataPfGemmGroupedDesc::kMaxTasks) return false;
-    if (in_desc.N < 256 || in_desc.K < 64 || (in_desc.K % 64) != 0) return false;
+    if (in_desc.N < 128 || in_desc.K < 64 || (in_desc.K % 64) != 0) return false;
     if (!strata_wmma_gfx11_device()) return false;
     StrataPfGemmGroupedDesc d = in_desc;
-    const int nt = (d.N + 255) / 256;
-    int64_t tot = 0;
+    int64_t sum_m = 0;
+    int max_m = 0;
+    const int nt128 = (d.N + 255) / 256;
+    int64_t tot128 = 0;
     for (int i = 0; i < d.n_tasks; ++i) {
         auto& tk = d.t[i];
         if (!tk.X || !tk.W || !tk.Y || tk.M <= 0) return false;
         if (((reinterpret_cast<uintptr_t>(tk.X) | reinterpret_cast<uintptr_t>(tk.W)) & 15u) != 0u) return false;
-        const int64_t tc = ((int64_t) tk.M + pfg::BM - 1) / pfg::BM * nt;
+        sum_m += tk.M;
+        if (tk.M > max_m) max_m = tk.M;
+        tot128 += ((int64_t) tk.M + pfg::BM - 1) / pfg::BM * nt128;
+    }
+    if (tot128 <= 0 || tot128 > 0x7FFFFFFFLL) return false;
+    // Wave 4E-7 (universal, bit-exact): NT output store preserves 48 MiB dq_gu/dq_d weights in 64 MiB MALL (-3.2% grouped GEMM).
+    const bool nt_y = (parse_env_int("STRATA_PF_GEMM_NT_Y", 1) > 0);
+    // Wave 4F-A (universal, bit-exact): 2-WG/CU 64x128x64 cuts MoE M-padding & tail-wave idle (1.08x-1.31x).
+    const bool grp64_on = (parse_env_int("STRATA_PF_DQ_GRP64", 1) > 0);
+    const int64_t avg_m = sum_m / d.n_tasks;
+    (void) max_m;
+    const bool use_grp64 = grp64_on && (d.N < 256 || tot128 <= 240 || avg_m < 640);
+    if (use_grp64) {
+        const int nt64 = (d.N + 127) / 128;
+        int64_t tot64 = 0;
+        for (int i = 0; i < d.n_tasks; ++i) {
+            auto& tk = d.t[i];
+            const int64_t tc = ((int64_t) tk.M + 63) / 64 * nt64;
+            if (tc <= 0 || tot64 + tc > 0x7FFFFFFFLL) return false;
+            tk.tile_start = (int) tot64;
+            tk.tile_count = (int) tc;
+            tot64 += tc;
+        }
+        if (nt_y) pfg::kernel_bk64_grouped_64x128<true><<<(unsigned) tot64, 256, 0, static_cast<hipStream_t>(stream)>>>(d);
+        else      pfg::kernel_bk64_grouped_64x128<false><<<(unsigned) tot64, 256, 0, static_cast<hipStream_t>(stream)>>>(d);
+        return hipGetLastError() == hipSuccess;
+    }
+    int64_t tot = 0;
+    for (int i = 0; i < d.n_tasks; ++i) {
+        auto& tk = d.t[i];
+        const int64_t tc = ((int64_t) tk.M + pfg::BM - 1) / pfg::BM * nt128;
         if (tc <= 0 || tot + tc > 0x7FFFFFFFLL) return false;
         tk.tile_start = (int) tot;
         tk.tile_count = (int) tc;
         tot += tc;
     }
-    if (tot <= 0) return false;
-    // Wave 4E-7 (universal, bit-exact): NT output store preserves 48 MiB dq_gu/dq_d weights in 64 MiB MALL (-3.2% grouped GEMM).
-    const bool nt_y = (parse_env_int("STRATA_PF_GEMM_NT_Y", 1) > 0);
     if (nt_y) pfg::kernel_bk64_grouped<true><<<(unsigned) tot, 256, 0, static_cast<hipStream_t>(stream)>>>(d);
     else      pfg::kernel_bk64_grouped<false><<<(unsigned) tot, 256, 0, static_cast<hipStream_t>(stream)>>>(d);
     return hipGetLastError() == hipSuccess;

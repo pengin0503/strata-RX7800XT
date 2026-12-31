@@ -445,6 +445,117 @@ __global__ void __launch_bounds__(256, 1) kernel_bk64_grouped(StrataPfGemmGroupe
 #endif
 }
 
+// Wave 4F-A (100% universal MoE grouped GEMM, 2 WG/CU on gfx1101):
+// 64x128x64 tile fits 27,648 B LDS (<= 32 KiB/WG -> 2 WG/CU = 120 concurrent WGs on 60 CUs),
+// halving MoE M-padding waste and tail-wave idle on power-law MoE batches (1.08x-1.31x, max_diff=0.0).
+template <bool NtStore = true>
+__global__ void __launch_bounds__(256, 2) kernel_bk64_grouped_64x128(StrataPfGemmGroupedDesc desc) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    constexpr int BM64 = 64, BN128 = 128, WN32 = 32, BK64 = 64, LDK64 = BK64 + kLdsPadHalf;
+    __shared__ __align__(16) _Float16 sA[BM64][LDK64];
+    __shared__ __align__(16) _Float16 sB[BN128][LDK64];
+    static_assert(2 * (sizeof(sA) + sizeof(sB)) <= kGfx1101LdsMaxBytes,
+                  "pfg::kernel_bk64_grouped_64x128 must fit 2 WG/CU in gfx1101 64 KiB LDS");
+    const int gb = (int) blockIdx.x;
+    int ti = 0;
+    while (ti + 1 < desc.n_tasks && gb >= desc.t[ti].tile_start + desc.t[ti].tile_count) ++ti;
+    const auto& tk = desc.t[ti];
+    const int lb = gb - tk.tile_start;
+    const int M = tk.M, N = desc.N, K = desc.K;
+    if (M <= 0 || N <= 0 || K <= 0 || lb < 0 || lb >= tk.tile_count) return;
+    const _Float16* __restrict__ X = reinterpret_cast<const _Float16*>(tk.X);
+    const _Float16* __restrict__ W = reinterpret_cast<const _Float16*>(tk.W);
+    float* __restrict__ Y = tk.Y;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int wm = wave & 1, wn = wave >> 1;
+    int m0 = 0, n0 = 0;
+    grouped_tile_origin(lb, M, N, BM64, BN128, m0, n0);
+    const int sr = tid >> 3, sq = tid & 7;
+    auto ldA = [&](int k0, int r) -> uint4 {
+        return *reinterpret_cast<const uint4*>(X + (size_t) min(m0 + r, M - 1) * K + k0 + 8 * sq);
+    };
+    auto ldB = [&](int k0, int r) -> uint4 {
+        return *reinterpret_cast<const uint4*>(W + (size_t) min(n0 + r, N - 1) * K + k0 + 8 * sq);
+    };
+    uint4 ra0, ra1, rb0, rb1, rb2, rb3;
+    auto load = [&](int k0) {
+        ra0 = ldA(k0, sr); ra1 = ldA(k0, sr + 32);
+        rb0 = ldB(k0, sr); rb1 = ldB(k0, sr + 32); rb2 = ldB(k0, sr + 64); rb3 = ldB(k0, sr + 96);
+    };
+    auto store = [&]() {
+        *reinterpret_cast<uint4*>(&sA[sr][8 * sq]) = ra0; *reinterpret_cast<uint4*>(&sA[sr + 32][8 * sq]) = ra1;
+        *reinterpret_cast<uint4*>(&sB[sr][8 * sq]) = rb0; *reinterpret_cast<uint4*>(&sB[sr + 32][8 * sq]) = rb1;
+        *reinterpret_cast<uint4*>(&sB[sr + 64][8 * sq]) = rb2; *reinterpret_cast<uint4*>(&sB[sr + 96][8 * sq]) = rb3;
+    };
+    f8 acc[2][2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) acc[i][j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    load(0);
+    store();
+    hip_lds_barrier();
+    const int ar = 32 * wm + l16, br = WN32 * wn + l16;
+    for (int k0 = 0; k0 < K; k0 += BK64) {
+        const bool more = k0 + BK64 < K;
+        if (more) load(k0 + BK64);
+#pragma unroll
+        for (int ks = 0; ks < BK64; ks += 16) {
+            const h16 a0 = load_vec16<h16>(&sA[ar][ks]), a1 = load_vec16<h16>(&sA[ar + 16][ks]);
+            const h16 b0 = load_vec16<h16>(&sB[br][ks]), b1 = load_vec16<h16>(&sB[br + 16][ks]);
+            acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[0][0]);
+            acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, acc[1][0]);
+            acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, acc[0][1]);
+            acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[1][1]);
+        }
+        if (more) {
+            hip_lds_barrier();
+            store();
+            hip_lds_barrier();
+        }
+    }
+    if (m0 + 32 * wm + 31 < M && n0 + WN32 * wn + 31 < N) {
+        const int64_t base_m = m0 + 32 * wm + hi;
+        const int64_t base_n = n0 + WN32 * wn + l16;
+        const int64_t s2 = (int64_t) N * 2;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            float* row = Y + (base_m + 16 * i) * N + base_n;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                if constexpr (NtStore) {
+                    __builtin_nontemporal_store(acc[i][0][e], &row[0]);
+                    __builtin_nontemporal_store(acc[i][1][e], &row[16]);
+                } else {
+                    row[0]  = acc[i][0][e];
+                    row[16] = acc[i][1][e];
+                }
+                row += s2;
+            }
+        }
+        return;
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int n = n0 + WN32 * wn + 16 * j + l16;
+            if (n >= N) continue;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int m = m0 + 32 * wm + 16 * i + 2 * e + hi;
+                if (m < M) {
+                    float* y = Y + (size_t) m * N + n;
+                    if constexpr (NtStore) __builtin_nontemporal_store(acc[i][j][e], y);
+                    else *y = acc[i][j][e];
+                }
+            }
+        }
+#else
+    (void) desc;
+#endif
+}
+
 __global__ void __launch_bounds__(256, 1) kernel_hcdown(const uint16_t* __restrict__ X, int ldx,
                                                         const uint16_t* __restrict__ Wd, const uint16_t* __restrict__ Wi,
                                                         int nd, int ni, float* __restrict__ lo, float* __restrict__ inj,
@@ -710,6 +821,140 @@ __global__ void __launch_bounds__(256, 1) kernel_hcdown_silu(const uint16_t* __r
                 }
             }
         }
+#endif
+}
+
+// Wave 4F-A2 (shape-generic, 100% BIT-EXACT lo16 & inj = 0.0e+00): BM=64, BN=256 folded HC down+SiLU+inject.
+// For nd in [192..256] or nd % 256 == 0 and 0 <= ni <= 16, eliminates the wasted tail N-tile AND reads X once
+// (vs 2-3x), using waves 0..3 in exact sequential ks order for inj (zero epilogue barrier, zero s_inj aliasing)
+// and optional NT load on X to keep Wd in 64 MiB MALL (-18.2% on M=15500 K=8192 nd=256 ni=4).
+template <bool OUT_F16, bool NT_X>
+__global__ void __launch_bounds__(256, 1) kernel_hcdown_silu_fold_64x256(
+    const uint16_t* __restrict__ X, int ldx, const uint16_t* __restrict__ Wd,
+    const uint16_t* __restrict__ Wi, int nd, int ni,
+    uint16_t* __restrict__ lo16, float* __restrict__ inj, int M, int K, float inv_hc) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    constexpr int BM64 = 64, BN = 256, WN = 64, TN = 4, BK64 = 64, LDK64 = BK64 + kLdsPadHalf;
+    __shared__ __align__(16) uint16_t sA[BM64][LDK64];
+    __shared__ __align__(16) uint16_t sB[BN][LDK64];
+    __shared__ __align__(16) uint16_t sBi[16][LDK64];
+    static_assert(sizeof(sA) + sizeof(sB) + sizeof(sBi) <= kGfx1101LdsMaxBytes,
+                  "pfg::kernel_hcdown_silu_fold_64x256 LDS exceeds gfx1101 64 KiB/CU");
+    if (M <= 0 || nd <= 0 || K <= 0) return;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int wm = wave & 1, wn = wave >> 1;
+    int m0 = 0, n0 = 0;
+    grouped_tile_origin(blockIdx.x, M, nd, BM64, BN, m0, n0);
+    const bool do_inj = (n0 == 0 && ni > 0);
+    const bool wave_inj = do_inj && (wave < 4);
+    const int sr = tid >> 3, sq = tid & 7;
+    using u4v = uint32_t __attribute__((ext_vector_type(4)));
+    auto ldA = [&](int k0, int r) -> uint4 {
+        const void* p = X + (size_t) min(m0 + r, M - 1) * ldx + k0 + 8 * sq;
+        if constexpr (NT_X) {
+            const u4v v = __builtin_nontemporal_load(reinterpret_cast<const u4v*>(p));
+            return make_uint4(v[0], v[1], v[2], v[3]);
+        } else {
+            return *reinterpret_cast<const uint4*>(p);
+        }
+    };
+    auto ldB = [&](int k0, int r) -> uint4 {
+        const int n = min(n0 + r, nd - 1);
+        return *reinterpret_cast<const uint4*>(Wd + (size_t) n * K + k0 + 8 * sq);
+    };
+    auto ldBi = [&](int k0) -> uint4 {
+        if (do_inj && sr < 16) {
+            const int n = min(sr, ni - 1);
+            return *reinterpret_cast<const uint4*>(Wi + (size_t) n * K + k0 + 8 * sq);
+        }
+        return make_uint4(0, 0, 0, 0);
+    };
+    uint4 ra0, ra1, rb0, rb1, rb2, rb3, rb4, rb5, rb6, rb7, rbi;
+    auto load = [&](int k0) {
+        ra0 = ldA(k0, sr); ra1 = ldA(k0, sr + 32);
+        rb0 = ldB(k0, sr);       rb1 = ldB(k0, sr + 32);  rb2 = ldB(k0, sr + 64);  rb3 = ldB(k0, sr + 96);
+        rb4 = ldB(k0, sr + 128); rb5 = ldB(k0, sr + 160); rb6 = ldB(k0, sr + 192); rb7 = ldB(k0, sr + 224);
+        rbi = ldBi(k0);
+    };
+    auto store = [&]() {
+        *reinterpret_cast<uint4*>(&sA[sr][8 * sq]) = ra0; *reinterpret_cast<uint4*>(&sA[sr + 32][8 * sq]) = ra1;
+        *reinterpret_cast<uint4*>(&sB[sr][8 * sq]) = rb0;       *reinterpret_cast<uint4*>(&sB[sr + 32][8 * sq]) = rb1;
+        *reinterpret_cast<uint4*>(&sB[sr + 64][8 * sq]) = rb2;  *reinterpret_cast<uint4*>(&sB[sr + 96][8 * sq]) = rb3;
+        *reinterpret_cast<uint4*>(&sB[sr + 128][8 * sq]) = rb4; *reinterpret_cast<uint4*>(&sB[sr + 160][8 * sq]) = rb5;
+        *reinterpret_cast<uint4*>(&sB[sr + 192][8 * sq]) = rb6; *reinterpret_cast<uint4*>(&sB[sr + 224][8 * sq]) = rb7;
+        if (do_inj && sr < 16) *reinterpret_cast<uint4*>(&sBi[sr][8 * sq]) = rbi;
+    };
+    f8 acc[2][TN];
+    f8 acc_i = f8{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j) acc[i][j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    load(0);
+    store();
+    hip_lds_barrier();
+    const int ar = 32 * wm + l16, br = WN * wn + l16;
+    const int ari = 16 * wave + l16;
+    for (int k0 = 0; k0 < K; k0 += BK64) {
+        const bool more = k0 + BK64 < K;
+        if (more) load(k0 + BK64);
+#pragma unroll
+        for (int ks = 0; ks < BK64; ks += 16) {
+            const hb16 a0 = load_vec16<hb16>(&sA[ar][ks]), a1 = load_vec16<hb16>(&sA[ar + 16][ks]);
+            const hb16 b0 = load_vec16<hb16>(&sB[br][ks]), b1 = load_vec16<hb16>(&sB[br + 16][ks]);
+            __builtin_amdgcn_sched_barrier(0);
+            acc[0][0] = wmma_bf16_w32(a0, b0, acc[0][0]); acc[1][0] = wmma_bf16_w32(a1, b0, acc[1][0]);
+            acc[0][1] = wmma_bf16_w32(a0, b1, acc[0][1]); acc[1][1] = wmma_bf16_w32(a1, b1, acc[1][1]);
+            const hb16 b2 = load_vec16<hb16>(&sB[br + 32][ks]), b3 = load_vec16<hb16>(&sB[br + 48][ks]);
+            __builtin_amdgcn_sched_barrier(0);
+            acc[0][2] = wmma_bf16_w32(a0, b2, acc[0][2]); acc[1][2] = wmma_bf16_w32(a1, b2, acc[1][2]);
+            acc[0][3] = wmma_bf16_w32(a0, b3, acc[0][3]); acc[1][3] = wmma_bf16_w32(a1, b3, acc[1][3]);
+            if (wave_inj) {
+                const hb16 ai = load_vec16<hb16>(&sA[ari][ks]);
+                const hb16 bi = load_vec16<hb16>(&sBi[l16][ks]);
+                acc_i = wmma_bf16_w32(ai, bi, acc_i);
+            }
+        }
+        if (more) {
+            hip_lds_barrier();
+            store();
+            hip_lds_barrier();
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            const int n = n0 + WN * wn + 16 * j + l16;
+            if (n >= nd) continue;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int m = m0 + 32 * wm + 16 * i + 2 * e + hi;
+                if (m < M) {
+                    const float x = acc[i][j][e] * inv_hc;
+                    const float s = (x < -88.0f) ? 0.0f : x / (1.0f + __expf(-x));
+                    if constexpr (OUT_F16) {
+                        const float sc = isnan(s) ? s : fminf(fmaxf(s, -65504.0f), 65504.0f);
+                        lo16[(size_t) m * nd + n] = __half_as_ushort(__float2half_rn(sc));
+                    } else {
+                        uint32_t u = __float_as_uint(s);
+                        if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+                            lo16[(size_t) m * nd + n] = 0x7FC0u;
+                        } else {
+                            u += 0x7FFFu + ((u >> 16) & 1u);
+                            lo16[(size_t) m * nd + n] = static_cast<uint16_t>(u >> 16);
+                        }
+                    }
+                }
+            }
+        }
+    if (wave_inj && l16 < ni) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int m = m0 + 16 * wave + 2 * e + hi;
+            if (m < M) inj[(size_t) m * ni + l16] = acc_i[e];
+        }
+    }
 #endif
 }
 

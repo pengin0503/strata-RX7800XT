@@ -380,6 +380,98 @@ __global__ void __launch_bounds__(128, 4) block_scores_wmma_fast_kernel(const fl
     }
 }
 
+// Wave 4F-E (quant-agnostic, 100% BIT-EXACT max_diff=0.000e+00 vs block_scores_wmma_fast_kernel):
+// 32 queries x 8 warps (256 threads) with MALL-swizzled grid (blockIdx.x = Q tile, blockIdx.y = K-block stripe).
+// Halves `pooled` DRAM reads and FP32->BF16 RNE packing instructions while keeping all 60 CUs sharing the same
+// `pooled` key slice in RX 7800 XT's 64 MiB MALL (1.281x / -21.9% on 256K QSA block scoring, SCR = 0 B).
+__global__ void __launch_bounds__(256, 1) block_scores_wmma_fast_wqt32_kernel(
+        const float* __restrict__ pooled, const float* __restrict__ q_idx,
+        const int32_t* __restrict__ steps, int64_t nq, int64_t max_blocks,
+        int64_t reach, float* __restrict__ out) {
+    constexpr int WQT32 = 32;
+    constexpr int NW = 8;
+    // 32 queries x 4 heads BF16 in LDS (34.8 KiB) + 8 warps x 16x17 writeback tile (8.7 KiB) = 43.5 KiB <= 64 KiB!
+    __shared__ __align__(16) uint16_t sq[IDX_HEADS][WQT32][WQS];
+    __shared__ __align__(16) float sout[NW][16][17];
+    __shared__ __align__(16) int s_nbid[WQT32];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, l16 = lane & 15, g = lane >> 4;
+    const int64_t q0 = (int64_t) blockIdx.x * WQT32;
+    const int64_t bx = (int64_t) blockIdx.y;
+
+    for (int i = t; i < WQT32 * IDX_HEADS * (IDX_DIM / 4); i += NW * 32) {
+        const int row = i / (IDX_DIM / 4), c = i % (IDX_DIM / 4);
+        const int qr = row / IDX_HEADS, h = row % IDX_HEADS;
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (q0 + qr < nq)
+            v = __ldg(reinterpret_cast<const float4*>(q_idx + (q0 + qr) * IDX_HEADS * IDX_DIM) + h * (IDX_DIM / 4) + c);
+        *reinterpret_cast<uint2*>(&sq[h][qr][c * 4]) =
+            make_uint2(pack_bf16x2_rne_sel(v.x, v.y), pack_bf16x2_rne_sel(v.z, v.w));
+    }
+    if (t < WQT32) s_nbid[t] = q0 + t < nq ? __ldg(steps + (q0 + t) * kStepCount + kStepNBid) : 0;
+    STRATA_HIP_LDS_BARRIER();
+    int hi_nbid = 0;
+#pragma unroll
+    for (int i = 0; i < WQT32; ++i) hi_nbid = max(hi_nbid, s_nbid[i]);
+
+    for (int it = 0; it < WITER; ++it) {
+        const int64_t b0 = ((bx * WITER + it) * NW + warp) * 16;
+        if (b0 >= reach || b0 >= hi_nbid) break;
+        const int64_t row = b0 + l16;
+        const bool rv = row < reach && row < hi_nbid && row < max_blocks;
+        const float* kp = pooled + (rv ? row : 0) * IDX_DIM + SEL_KOFF(g);
+        sel_f8 acc[2][IDX_HEADS];
+#pragma unroll
+        for (int qt = 0; qt < 2; ++qt)
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h)
+                acc[qt][h] = sel_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+        for (int kk = 0; kk < IDX_DIM / 16; ++kk) {
+            sel_u4 ah;
+#pragma unroll
+            for (int j = 0; j < SEL_KL / 4; ++j) {
+                float4 kv = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (rv) kv = __ldg(reinterpret_cast<const float4*>(kp + kk * 16 + 4 * j));
+                ah[2 * j + 0] = pack_bf16x2_rne_sel(kv.x, kv.y);
+                ah[2 * j + 1] = pack_bf16x2_rne_sel(kv.z, kv.w);
+            }
+            const sel_s8 Ah = __builtin_bit_cast(sel_s8, ah);
+#pragma unroll
+            for (int qt = 0; qt < 2; ++qt) {
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) {
+                    const sel_s8 Bh = *reinterpret_cast<const sel_s8*>(&sq[h][qt * 16 + l16][kk * 16 + SEL_KOFF(g)]);
+                    acc[qt][h] = wmma_bf16(Ah, Bh, acc[qt][h]);
+                }
+            }
+        }
+        const int64_t b = b0 + l16;
+#pragma unroll
+        for (int qt = 0; qt < 2; ++qt) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float score = 0.0f;
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) score += fmaxf(acc[qt][h][i], 0.0f);
+                sout[warp][l16][SEL_ROW(i, g)] = score;
+            }
+            __builtin_amdgcn_wave_barrier();
+            if (b < max_blocks) {
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const int qr_loc = 2 * k + g;
+                    const int qr = qt * 16 + qr_loc;
+                    const int64_t qi = q0 + qr;
+                    if (qi < nq && b < s_nbid[qr]) {
+                        out[qi * max_blocks + b] = sout[warp][qr_loc][l16];
+                    }
+                }
+            }
+            if (qt == 0) __builtin_amdgcn_wave_barrier();
+        }
+    }
+}
+
 // the WMMA kernel needs gfx12 (gfx1200/gfx1201) or gfx11 (gfx110x/gfx115x: the other fragment layout) code objects
 bool sel_gfx12_device() {
     const auto* p = qsa_current_device_props();

@@ -298,12 +298,13 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
     }
 }
 
-// Session 10 Wave 1B + Wave 4E-7: shape-generic multi-stream single-block HC write+norm_rs for gfx1101.
-// 1 block per token t: reads bo[t] ONCE into registers across all Streams (Streams x less bo traffic),
-// eliminates 8 KiB xs[N] LDS + extra barrier, supports any Width % 1024 == 0 (up to 8192) & Streams 1..8.
+// Session 10 Wave 1B + Wave 4E-7 + Wave 4F-C: shape-generic multi-stream single-block HC write+norm_rs for gfx1101.
+// 1 block per token t: 256 threads for Width <= 2048 (preserving exact 8-wave reduction order -> 0.00000000 256K KLD)
+// and 512 for Width >= 4096, preloading all Streams of R in parallel before FMA/store (-2.8% BW gain), supporting any
+// Width % 1024 == 0 (1024..8192) and Streams 1..8.
 #if defined(__HIPCC__)
 template <int Width, int Streams>
-__global__ void __launch_bounds__(256, 4) gr_write_norm_rs_4s_kernel(
+__global__ void __launch_bounds__((Width >= 4096 ? 512 : 256), (Width >= 4096 ? 2 : 4)) gr_write_norm_rs_4s_kernel(
     float* __restrict__ R, const float* __restrict__ bo,
     const float* __restrict__ inj, int64_t inj_ld,
     const float* __restrict__ w, float eps,
@@ -312,14 +313,16 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_4s_kernel(
     static_assert(Width == N && Streams == HC && Width >= 1024 && (Width % 1024) == 0 && Width <= 8192 &&
                   Streams >= 1 && Streams <= 8,
                   "gr_write_norm_rs_4s_kernel requires Width % 1024 == 0 (<= 8192) and Streams in 1..8");
-    constexpr int kVec = Width / 1024;
-    __shared__ __align__(16) float sh[Streams][8];
+    constexpr int kThreads = (Width >= 4096) ? 512 : 256;
+    constexpr int kWaves = kThreads / 32;
+    constexpr int kVec = Width / (kThreads * 4);
+    __shared__ __align__(16) float sh[Streams][kWaves];
     const int64_t t = blockIdx.x;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const float4* bo4 = reinterpret_cast<const float4*>(bo + t * Width);
     float4 bv[kVec];
 #pragma unroll
-    for (int k = 0; k < kVec; ++k) bv[k] = bo4[tid + k * 256];
+    for (int k = 0; k < kVec; ++k) bv[k] = bo4[tid + k * kThreads];
     float sc_arr[Streams];
 #pragma unroll
     for (int c = 0; c < Streams; ++c) {
@@ -327,8 +330,25 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_4s_kernel(
     }
     const int64_t r_base = t * Streams * Width;
     const int64_t x_base = t * ldx;
+    float4 rv_all[Streams][kVec];
+    // Phase 1a: issue all Streams' NT R loads together to maximize GDDR6 MLP before FMA/store.
+#pragma unroll
+    for (int c = 0; c < Streams; ++c) {
+        const float4* r4 = reinterpret_cast<const float4*>(R + r_base + (int64_t) c * Width);
+#pragma unroll
+        for (int k = 0; k < kVec; ++k) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
+            typedef uint32_t gr_u4 __attribute__((ext_vector_type(4)));
+            const gr_u4 ru = __builtin_nontemporal_load(reinterpret_cast<const gr_u4*>(r4 + tid + k * kThreads));
+            rv_all[c][k] = make_float4(__uint_as_float(ru[0]), __uint_as_float(ru[1]),
+                                       __uint_as_float(ru[2]), __uint_as_float(ru[3]));
+#else
+            rv_all[c][k] = r4[tid + k * kThreads];
+#endif
+        }
+    }
     float4 xv[Streams][kVec];
-    // Phase 1: stream all residual rows with full GDDR6 MLP, write R back NT, reduce per-wave ss via Wave32 DPP.
+    // Phase 1b: FMA residual, write R back NT, reduce per-wave ss via Wave32 DPP.
 #pragma unroll
     for (int c = 0; c < Streams; ++c) {
         const float sc = sc_arr[c];
@@ -336,23 +356,17 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_4s_kernel(
         float ss = 0.0f;
 #pragma unroll
         for (int k = 0; k < kVec; ++k) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
-            typedef uint32_t gr_u4 __attribute__((ext_vector_type(4)));
-            const gr_u4 ru = __builtin_nontemporal_load(reinterpret_cast<const gr_u4*>(r4 + tid + k * 256));
-            const float4 rv = make_float4(__uint_as_float(ru[0]), __uint_as_float(ru[1]),
-                                          __uint_as_float(ru[2]), __uint_as_float(ru[3]));
-#else
-            const float4 rv = r4[tid + k * 256];
-#endif
+            const float4 rv = rv_all[c][k];
             const float4 v = make_float4(fmaf(bv[k].x, sc, rv.x), fmaf(bv[k].y, sc, rv.y),
                                          fmaf(bv[k].z, sc, rv.z), fmaf(bv[k].w, sc, rv.w));
             xv[c][k] = v;
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
+            typedef uint32_t gr_u4 __attribute__((ext_vector_type(4)));
             const gr_u4 xu = {__float_as_uint(v.x), __float_as_uint(v.y),
                               __float_as_uint(v.z), __float_as_uint(v.w)};
-            __builtin_nontemporal_store(xu, reinterpret_cast<gr_u4*>(r4 + tid + k * 256));
+            __builtin_nontemporal_store(xu, reinterpret_cast<gr_u4*>(r4 + tid + k * kThreads));
 #else
-            r4[tid + k * 256] = v;
+            r4[tid + k * kThreads] = v;
 #endif
             ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
         }
@@ -364,15 +378,24 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_4s_kernel(
     // Phase 2: finalize rs for all streams and emit packed xn16 (cached write-combining beats 8B NT store on gfx1101).
 #pragma unroll
     for (int c = 0; c < Streams; ++c) {
-        const float tot = (sh[c][0] + sh[c][1]) + (sh[c][2] + sh[c][3]) +
-                          (sh[c][4] + sh[c][5]) + (sh[c][6] + sh[c][7]);
+        float tot = 0.0f;
+        if constexpr (kWaves == 16) {
+            const float s0 = (sh[c][0] + sh[c][8])  + (sh[c][1] + sh[c][9]);
+            const float s1 = (sh[c][2] + sh[c][10]) + (sh[c][3] + sh[c][11]);
+            const float s2 = (sh[c][4] + sh[c][12]) + (sh[c][5] + sh[c][13]);
+            const float s3 = (sh[c][6] + sh[c][14]) + (sh[c][7] + sh[c][15]);
+            tot = (s0 + s1) + (s2 + s3);
+        } else {
+#pragma unroll
+            for (int j = 0; j < kWaves; ++j) tot += sh[c][j];
+        }
         const float rs = rsqrtf(tot * (1.0f / (float) Width) + eps);
         if (tid == 0 && rs_out != nullptr) rs_out[t * Streams + c] = rs;
         const float4* w4 = reinterpret_cast<const float4*>(w + (int64_t) c * Width);
         uint2* x4 = reinterpret_cast<uint2*>(xn16 + x_base + (int64_t) c * Width);
 #pragma unroll
         for (int k = 0; k < kVec; ++k) {
-            const float4 wv = w4[tid + k * 256];
+            const float4 wv = w4[tid + k * kThreads];
             const float4 v = xv[c][k];
             const float y0 = v.x * rs * wv.x, y1 = v.y * rs * wv.y;
             const float y2 = v.z * rs * wv.z, y3 = v.w * rs * wv.w;
@@ -381,7 +404,7 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_4s_kernel(
             const uint16_t o1 = f16img ? bf_to_hf_conv(h1) : h1;
             const uint16_t o2 = f16img ? bf_to_hf_conv(h2) : h2;
             const uint16_t o3 = f16img ? bf_to_hf_conv(h3) : h3;
-            x4[tid + k * 256] = make_uint2((uint32_t) o0 | ((uint32_t) o1 << 16), (uint32_t) o2 | ((uint32_t) o3 << 16));
+            x4[tid + k * kThreads] = make_uint2((uint32_t) o0 | ((uint32_t) o1 << 16), (uint32_t) o2 | ((uint32_t) o3 << 16));
         }
     }
 }

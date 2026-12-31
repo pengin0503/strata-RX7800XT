@@ -463,7 +463,8 @@ static bool try_gr_write_norm_rs_4s(float* R, const float* bo, const float* inj,
             (((uintptr_t) R | (uintptr_t) bo | (uintptr_t) w_norm_next) & 15u) == 0u &&
             (((uintptr_t) xn16) & 7u) == 0u && (eff_ldx & 3) == 0 &&
             pf_env_gr_write_4s()) {
-            gr_write_norm_rs_4s_kernel<Width, Streams><<<(unsigned) T, 256, 0, (GpuStream) stream>>>(
+            constexpr unsigned kThreads = (Width >= 4096) ? 512u : 256u;
+            gr_write_norm_rs_4s_kernel<Width, Streams><<<(unsigned) T, kThreads, 0, (GpuStream) stream>>>(
                 R, bo, inj, inj_ld, w_norm_next, eps, rs, xn16, eff_ldx, f16img ? 1 : 0);
             check("gr_write_norm_rs_4s");
             return true;

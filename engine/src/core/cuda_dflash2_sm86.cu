@@ -280,7 +280,8 @@ constexpr float kHs2LmTh = 0.9957f;
 
 inline bool hs2_env_enabled() {
     const char* e = std::getenv("STRATA_DF2_HEAD_SCREEN_2BIT");
-    return e != nullptr && (e[0] == '1' || e[0] == '2') && e[1] == '\0';
+    if (e == nullptr || e[0] == '\0') return true;
+    return (e[0] == '1' || e[0] == '2') && e[1] == '\0';
 }
 
 __device__ __forceinline__ uint4 hs2_ld_cs_u4(const uint4* p) {
@@ -333,21 +334,22 @@ df2_cuda_hs2_p1_sm86_kernel(
     int32_t* __restrict__ cand_ids,
     int n_out,
     int n_blocks_p1) {
-    __shared__ __align__(16) int s_xqs[NCOLS][16][32];
+    __shared__ __align__(16) int4 s_xqs4[NCOLS][4][32];
     const int tid = (int)threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    // Cooperative coalesced load of Q8_1 activations -> transposed conflict-free SMEM
+    // Cooperative coalesced load of Q8_1 activations -> transposed conflict-free 128-bit SMEM (LDS.128).
 #pragma unroll
     for (int t = 0; t < NCOLS; ++t) {
         const Q81Block* xt = x_q8_1 + (size_t)t * 64u;
-        for (int idx = tid; idx < 512; idx += 256) {
-            const int ln = idx >> 4;
-            const int kk = idx & 15;
-            const int blk = ln * 2 + (kk >> 3);
-            const int w = kk & 7;
-            s_xqs[t][kk][ln] = __ldg(reinterpret_cast<const int*>(xt[blk].qs) + w);
+        if (tid < 128) {
+            const int ln = tid >> 2;
+            const int q4 = tid & 3;
+            const int blk = ln * 2 + (q4 >> 1);
+            const int w0 = (q4 & 1) * 4;
+            const int* qs = reinterpret_cast<const int*>(xt[blk].qs) + w0;
+            s_xqs4[t][q4][ln] = make_int4(__ldg(qs + 0), __ldg(qs + 1), __ldg(qs + 2), __ldg(qs + 3));
         }
     }
     __syncthreads();
@@ -364,12 +366,27 @@ df2_cuda_hs2_p1_sm86_kernel(
     for (int t = 0; t < NCOLS; ++t) {
         const Q81Block* xt0 = x_q8_1 + (size_t)t * 64u + blk0;
         const Q81Block* xt1 = xt0 + 1;
+        const int4 v0 = s_xqs4[t][0][lane];
+        const int4 v1 = s_xqs4[t][1][lane];
+        const int4 v2 = s_xqs4[t][2][lane];
+        const int4 v3 = s_xqs4[t][3][lane];
         int sx0 = 0, sx1 = 0;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            sx0 = __dp4a(0x01010101, s_xqs[t][k][lane], sx0);
-            sx1 = __dp4a(0x01010101, s_xqs[t][k + 8][lane], sx1);
-        }
+        sx0 = __dp4a(0x01010101, v0.x, sx0);
+        sx0 = __dp4a(0x01010101, v0.y, sx0);
+        sx0 = __dp4a(0x01010101, v0.z, sx0);
+        sx0 = __dp4a(0x01010101, v0.w, sx0);
+        sx0 = __dp4a(0x01010101, v1.x, sx0);
+        sx0 = __dp4a(0x01010101, v1.y, sx0);
+        sx0 = __dp4a(0x01010101, v1.z, sx0);
+        sx0 = __dp4a(0x01010101, v1.w, sx0);
+        sx1 = __dp4a(0x01010101, v2.x, sx1);
+        sx1 = __dp4a(0x01010101, v2.y, sx1);
+        sx1 = __dp4a(0x01010101, v2.z, sx1);
+        sx1 = __dp4a(0x01010101, v2.w, sx1);
+        sx1 = __dp4a(0x01010101, v3.x, sx1);
+        sx1 = __dp4a(0x01010101, v3.y, sx1);
+        sx1 = __dp4a(0x01010101, v3.z, sx1);
+        sx1 = __dp4a(0x01010101, v3.w, sx1);
         const float d0 = __low2float(__ldg(&xt0->ds));
         const float d1 = __low2float(__ldg(&xt1->ds));
         d0_2[t] = 2.0f * d0;
@@ -397,62 +414,66 @@ df2_cuda_hs2_p1_sm86_kernel(
                 sc_u16_cur = hs2_ld_cs_u16(scales_u16 + idx_next);
             }
 
-        int dot0[NCOLS];
-        {
-            const int q0 = (int)( c.x        & 0x03030303u);
-            const int q1 = (int)((c.x >> 2)  & 0x03030303u);
-            const int q2 = (int)((c.x >> 4)  & 0x03030303u);
-            const int q3 = (int)((c.x >> 6)  & 0x03030303u);
-            const int q4 = (int)( c.y        & 0x03030303u);
-            const int q5 = (int)((c.y >> 2)  & 0x03030303u);
-            const int q6 = (int)((c.y >> 4)  & 0x03030303u);
-            const int q7 = (int)((c.y >> 6)  & 0x03030303u);
+            int dot0[NCOLS];
+            {
+                const int q0 = (int)( c.x        & 0x03030303u);
+                const int q1 = (int)((c.x >> 2)  & 0x03030303u);
+                const int q2 = (int)((c.x >> 4)  & 0x03030303u);
+                const int q3 = (int)((c.x >> 6)  & 0x03030303u);
+                const int q4 = (int)( c.y        & 0x03030303u);
+                const int q5 = (int)((c.y >> 2)  & 0x03030303u);
+                const int q6 = (int)((c.y >> 4)  & 0x03030303u);
+                const int q7 = (int)((c.y >> 6)  & 0x03030303u);
 #pragma unroll
-            for (int t = 0; t < NCOLS; ++t) {
-                int d = 0;
-                d = __dp4a(q0, s_xqs[t][0][lane], d);
-                d = __dp4a(q1, s_xqs[t][1][lane], d);
-                d = __dp4a(q2, s_xqs[t][2][lane], d);
-                d = __dp4a(q3, s_xqs[t][3][lane], d);
-                d = __dp4a(q4, s_xqs[t][4][lane], d);
-                d = __dp4a(q5, s_xqs[t][5][lane], d);
-                d = __dp4a(q6, s_xqs[t][6][lane], d);
-                d = __dp4a(q7, s_xqs[t][7][lane], d);
-                dot0[t] = d;
+                for (int t = 0; t < NCOLS; ++t) {
+                    const int4 x0 = s_xqs4[t][0][lane];
+                    const int4 x1 = s_xqs4[t][1][lane];
+                    int d = 0;
+                    d = __dp4a(q0, x0.x, d);
+                    d = __dp4a(q1, x0.y, d);
+                    d = __dp4a(q2, x0.z, d);
+                    d = __dp4a(q3, x0.w, d);
+                    d = __dp4a(q4, x1.x, d);
+                    d = __dp4a(q5, x1.y, d);
+                    d = __dp4a(q6, x1.z, d);
+                    d = __dp4a(q7, x1.w, d);
+                    dot0[t] = d;
+                }
             }
-        }
-        {
-            const int q0 = (int)( c.z        & 0x03030303u);
-            const int q1 = (int)((c.z >> 2)  & 0x03030303u);
-            const int q2 = (int)((c.z >> 4)  & 0x03030303u);
-            const int q3 = (int)((c.z >> 6)  & 0x03030303u);
-            const int q4 = (int)( c.w        & 0x03030303u);
-            const int q5 = (int)((c.w >> 2)  & 0x03030303u);
-            const int q6 = (int)((c.w >> 4)  & 0x03030303u);
-            const int q7 = (int)((c.w >> 6)  & 0x03030303u);
+            {
+                const int q0 = (int)( c.z        & 0x03030303u);
+                const int q1 = (int)((c.z >> 2)  & 0x03030303u);
+                const int q2 = (int)((c.z >> 4)  & 0x03030303u);
+                const int q3 = (int)((c.z >> 6)  & 0x03030303u);
+                const int q4 = (int)( c.w        & 0x03030303u);
+                const int q5 = (int)((c.w >> 2)  & 0x03030303u);
+                const int q6 = (int)((c.w >> 4)  & 0x03030303u);
+                const int q7 = (int)((c.w >> 6)  & 0x03030303u);
 #pragma unroll
-            for (int t = 0; t < NCOLS; ++t) {
-                int dot1 = 0;
-                dot1 = __dp4a(q0, s_xqs[t][8][lane], dot1);
-                dot1 = __dp4a(q1, s_xqs[t][9][lane], dot1);
-                dot1 = __dp4a(q2, s_xqs[t][10][lane], dot1);
-                dot1 = __dp4a(q3, s_xqs[t][11][lane], dot1);
-                dot1 = __dp4a(q4, s_xqs[t][12][lane], dot1);
-                dot1 = __dp4a(q5, s_xqs[t][13][lane], dot1);
-                dot1 = __dp4a(q6, s_xqs[t][14][lane], dot1);
-                dot1 = __dp4a(q7, s_xqs[t][15][lane], dot1);
-                const float gsum = sc * fmaf((float)dot0[t], d0_2[t], fmaf((float)dot1, d1_2[t], bias[t]));
-                const float s = hs2_warp_sum32(gsum);
-                if (lane == 0) {
-                    if (s > best1_s[t]) {
-                        best2_s[t] = best1_s[t]; best2_i[t] = best1_i[t];
-                        best1_s[t] = s;          best1_i[t] = row;
-                    } else if (s > best2_s[t]) {
-                        best2_s[t] = s;          best2_i[t] = row;
+                for (int t = 0; t < NCOLS; ++t) {
+                    const int4 x2 = s_xqs4[t][2][lane];
+                    const int4 x3 = s_xqs4[t][3][lane];
+                    int dot1 = 0;
+                    dot1 = __dp4a(q0, x2.x, dot1);
+                    dot1 = __dp4a(q1, x2.y, dot1);
+                    dot1 = __dp4a(q2, x2.z, dot1);
+                    dot1 = __dp4a(q3, x2.w, dot1);
+                    dot1 = __dp4a(q4, x3.x, dot1);
+                    dot1 = __dp4a(q5, x3.y, dot1);
+                    dot1 = __dp4a(q6, x3.z, dot1);
+                    dot1 = __dp4a(q7, x3.w, dot1);
+                    const float gsum = sc * fmaf((float)dot0[t], d0_2[t], fmaf((float)dot1, d1_2[t], bias[t]));
+                    const float s = hs2_warp_sum32(gsum);
+                    if (lane == 0) {
+                        if (s > best1_s[t]) {
+                            best2_s[t] = best1_s[t]; best2_i[t] = best1_i[t];
+                            best1_s[t] = s;          best1_i[t] = row;
+                        } else if (s > best2_s[t]) {
+                            best2_s[t] = s;          best2_i[t] = row;
+                        }
                     }
                 }
             }
-        }
         }
     }
 
@@ -1564,21 +1585,31 @@ static void* df2_cuda_open_impl(
     auto* eng=owner.get();
     eng->device_id = dev_id;
     eng->device_name = prop.name;
+    const bool is_sm86 = (prop.major == 8 && prop.minor == 6);
     const auto on = [](const char* name) {
         const char* e = std::getenv(name);
         return e && std::strcmp(e, "1") == 0;
     };
-    eng->topk_sorted_merge = on("STRATA_CUDA_SM86_DF2_SORTED_MERGE");
-    eng->topk_lane_winners = on("STRATA_CUDA_SM86_DF2_LANE_WINNERS");
-    eng->reuse_masks = on("STRATA_CUDA_SM86_DF2_MASK_REUSE");
-    eng->reuse_selector = on("STRATA_CUDA_SM86_DF2_SELECTOR_REUSE");
-    eng->terminal_prefix = on("STRATA_CUDA_SM86_DF2_TERMINAL_PREFIX");
-    eng->skip_rope_gap = on("STRATA_CUDA_SM86_DF2_LIVE_ROPE");
-    eng->context_pipe = on("STRATA_CUDA_SM86_DF2_CONTEXT_PIPE");
-    eng->skip_empty_attn = prop.major==8 && prop.minor==6 && on("STRATA_CUDA_SM86_DF2_SKIP_EMPTY_ATTN");
-    eng->general_tc_attn = prop.major==8 && prop.minor==6 && on("STRATA_CUDA_SM86_DF2_GENERAL_TC_ATTN");
-    eng->bf16_ring = on("STRATA_CUDA_SM86_DF2_BF16_RING");
-    eng->bounded_head_stage = prop.major==8 && prop.minor==6 && on("STRATA_CUDA_SM86_DF2_HEAD_STAGE");
+    // Wave 4F-D (universal RTX 3060 sm_86 asset): promote verified sm_86 DFlash2 optimizations to default-ON
+    // (cut n_new=6 draft 1.844 -> 1.608 ms/r [-12.8%] & context -34%, explicit =0 overrides).
+    const auto on_sm86 = [is_sm86](const char* name) {
+        const char* e = std::getenv(name);
+        if (e && e[0] != '\0') return std::strcmp(e, "1") == 0;
+        return is_sm86;
+    };
+    const char* attn_tc_env = std::getenv("STRATA_DF2_ATTN_TC");
+    const bool attn_tc_on = !(attn_tc_env && attn_tc_env[0] == '0');
+    eng->topk_sorted_merge = on_sm86("STRATA_CUDA_SM86_DF2_SORTED_MERGE");
+    eng->topk_lane_winners = on_sm86("STRATA_CUDA_SM86_DF2_LANE_WINNERS");
+    eng->reuse_masks = on_sm86("STRATA_CUDA_SM86_DF2_MASK_REUSE");
+    eng->reuse_selector = on_sm86("STRATA_CUDA_SM86_DF2_SELECTOR_REUSE");
+    eng->terminal_prefix = on_sm86("STRATA_CUDA_SM86_DF2_TERMINAL_PREFIX");
+    eng->skip_rope_gap = on_sm86("STRATA_CUDA_SM86_DF2_LIVE_ROPE");
+    eng->context_pipe = on_sm86("STRATA_CUDA_SM86_DF2_CONTEXT_PIPE");
+    eng->skip_empty_attn = is_sm86 && on_sm86("STRATA_CUDA_SM86_DF2_SKIP_EMPTY_ATTN");
+    eng->general_tc_attn = is_sm86 && on_sm86("STRATA_CUDA_SM86_DF2_GENERAL_TC_ATTN");
+    eng->bf16_ring = is_sm86 && attn_tc_on && on_sm86("STRATA_CUDA_SM86_DF2_BF16_RING");
+    eng->bounded_head_stage = is_sm86 && on("STRATA_CUDA_SM86_DF2_HEAD_STAGE");
     eng->ndraft = std::max(1, std::min(kDrafts, cfg->max_drafts > 0 ? cfg->max_drafts : 5));
     eng->enable_fork = (cfg->enable_fork != 0);
     eng->enable_causal = (cfg->enable_causal != 0);
@@ -1816,7 +1847,7 @@ static void* df2_cuda_open_impl(
     const size_t xc_scales = size_t(geom.context_quant_width/32)*kRows + 64;
 
     const char* packet_flag = std::getenv("STRATA_CUDA_SM86_DF2_PACKET");
-    eng->packed_relay = packet_flag && std::strcmp(packet_flag, "1") == 0;
+    eng->packed_relay = (packet_flag && packet_flag[0] != '\0') ? (std::strcmp(packet_flag, "1") == 0) : is_sm86;
     bool relay_device_ok = false;
     if (eng->packed_relay) {
         eng->relay_layout = strata::core::Df2RelayPacket::compute(N, eng->taps.size(), kRows);

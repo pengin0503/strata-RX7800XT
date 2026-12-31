@@ -307,13 +307,22 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     {
         const char* fast_e = std::getenv("STRATA_SELECT_WMMA_FAST");
         const bool wmma_fast = !(fast_e != nullptr && fast_e[0] == '0');
+        const char* wqt32_e = std::getenv("STRATA_SELECT_WMMA_WQT32");
+        const bool wqt32_on = wmma_fast && !(wqt32_e != nullptr && wqt32_e[0] == '0');
         const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
-        const int64_t per = (int64_t) 4 * WITER * 16;
-        const dim3 grid((unsigned) ((reach + per - 1) / per), (unsigned) ((nq + WQT - 1) / WQT));
-        if (wmma_fast) {
-            block_scores_wmma_fast_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+        if (wqt32_on && nq >= 32 && reach >= 512) {
+            const int64_t per32 = (int64_t) 8 * WITER * 16;
+            const dim3 grid32((unsigned) ((nq + 31) / 32), (unsigned) ((reach + per32 - 1) / per32));
+            block_scores_wmma_fast_wqt32_kernel<<<grid32, 256, 0, (cudaStream_t) stream>>>(
+                pooled, q_idx, steps, nq, max_blocks, reach, scores);
         } else {
-            block_scores_wmma_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+            const int64_t per = (int64_t) 4 * WITER * 16;
+            const dim3 grid((unsigned) ((reach + per - 1) / per), (unsigned) ((nq + WQT - 1) / WQT));
+            if (wmma_fast) {
+                block_scores_wmma_fast_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+            } else {
+                block_scores_wmma_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+            }
         }
         block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
         const cudaError_t e = cudaGetLastError();

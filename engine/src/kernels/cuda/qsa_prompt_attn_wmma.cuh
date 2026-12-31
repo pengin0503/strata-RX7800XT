@@ -1069,21 +1069,22 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_wmma_pair_q4_kernel(
         float* __restrict__ attn, int cap, const float* __restrict__ qf,
         uint16_t* __restrict__ o16, int64_t ld16, int n_q) {
 #if STRATA_PA_RDNA3_DEVICE
-    static_assert(Group == G && Group == 8, "prompt_attn_wmma_pair_q4_kernel requires G == 8");
+    static_assert(Group >= 1 && Group <= 16, "prompt_attn_wmma_pair_q4_kernel requires 1 <= Group <= 16");
     static_assert(KV_MODE == 2 || KV_MODE == 3 || KV_MODE == 4, "KV_MODE must be 2 (Q4_0), 3 (K8V4), or 4 (K8+TQ4)");
+    constexpr bool kPair = (Group <= 8);
     __shared__ __align__(16) SmemPairQ4 S;
     static_assert(sizeof(S) <= 65536u, "prompt_attn_wmma_pair_q4_kernel LDS exceeds 64 KiB/CU");
     constexpr int kQ4RowBytes = (HD / QK4_0) * sizeof(block_q4_0);
     static_assert(kQ4RowBytes == 144, "Q4_0 head_dim=256 row must be 144 bytes");
 
-    const int qi0 = 2 * (int) blockIdx.x;
+    const int qi0 = kPair ? (2 * (int) blockIdx.x) : (int) blockIdx.x;
     if (qi0 >= n_q) return;
     const int qi1 = qi0 + 1;
-    const bool has1 = (qi1 < n_q);
+    const bool has1 = kPair && (qi1 < n_q);
     const int kvh = (int) blockIdx.y;
-    const int n_head = n_kv_heads * G;
-    const float* q0 = q + (size_t) qi0 * n_head * HD + (size_t) kvh * G * HD;
-    const float* q1 = has1 ? (q + (size_t) qi1 * n_head * HD + (size_t) kvh * G * HD) : q0;
+    const int n_head = n_kv_heads * Group;
+    const float* q0 = q + (size_t) qi0 * n_head * HD + (size_t) kvh * Group * HD;
+    const float* q1 = has1 ? (q + (size_t) qi1 * n_head * HD + (size_t) kvh * Group * HD) : q0;
     const int32_t* ids0 = ids + (size_t) qi0 * cap;
     const int32_t* ids1 = has1 ? (ids + (size_t) qi1 * cap) : ids0;
     const int n0 = __ldg(steps + (size_t) qi0 * kStepCount + kStepWidth);
@@ -1097,7 +1098,7 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_wmma_pair_q4_kernel(
     const int dim0 = warp * 64;
 
     float qm0 = 0.0f, qm1 = 0.0f;
-    for (int i = t; i < G * HD; i += THREADS) {
+    for (int i = t; i < Group * HD; i += THREADS) {
         qm0 = fmaxf(qm0, fabsf(q0[i]));
         if (has1) qm1 = fmaxf(qm1, fabsf(q1[i]));
     }
@@ -1115,11 +1116,11 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_wmma_pair_q4_kernel(
     const float qup0 = ldexpf(1.0f, 14 - qe0), qdown0 = ldexpf(scale_log2, qe0 - 14);
     const float qup1 = ldexpf(1.0f, 14 - qe1), qdown1 = ldexpf(scale_log2, qe1 - 14);
 
-    const bool is_q1 = (col >= G);
-    const int qrow = col & 7;
+    const bool is_q1 = kPair && (col >= 8);
+    const int qrow = kPair ? (col & 7) : col;
     const float my_qup = is_q1 ? qup1 : qup0;
     const float* my_q = is_q1 ? q1 : q0;
-    const bool active_row = !is_q1 || has1;
+    const bool active_row = (qrow < Group) && (!is_q1 || has1);
     wh8 qh[4];
 #pragma unroll
     for (int kk = 0; kk < 4; ++kk) {
@@ -1304,8 +1305,9 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_wmma_pair_q4_kernel(
         hip_lds_barrier();
         {
             const int r = t >> 3, sub = t & 7;
-            const uint32_t vmask = S.valid_mask & ((r < 8) ? m0 : m1);
-            const float qd = (r < 8) ? qdown0 : qdown1;
+            const bool r_is_q1 = kPair && (r >= 8);
+            const uint32_t vmask = S.valid_mask & (r_is_q1 ? m1 : m0);
+            const float qd = r_is_q1 ? qdown1 : qdown0;
             float x[4], mx = -INFINITY;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -1544,10 +1546,11 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_wmma_pair_q4_kernel(
 #pragma unroll
         for (int r_it = 0; r_it < 4; ++r_it) {
             const int row = r_it * 4 + warp;
-            const bool r_q1 = (row >= G);
-            if (r_q1 && !has1) continue;
+            const bool r_q1 = kPair && (row >= 8);
+            const int h_local = kPair ? (row & 7) : row;
+            if (h_local >= Group || (r_q1 && !has1)) continue;
             const int qi = r_q1 ? qi1 : qi0;
-            const int h = kvh * G + (row & 7);
+            const int h = kvh * Group + h_local;
             float reg[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i) reg[i] = S.epi_o[row][i * 32 + lane] * 0.0625f;
@@ -1584,12 +1587,12 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_wmma_pair_q4_kernel(
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int row = PA_ROW(i, half);
-                const bool r_q1 = (row >= G);
-                if (r_q1 && !has1) continue;
+                const bool r_q1 = kPair && (row >= 8);
+                const int h_local = kPair ? (row & 7) : row;
+                if (h_local >= Group || (r_q1 && !has1)) continue;
                 const int qi = r_q1 ? qi1 : qi0;
-                const int h_local = row & 7;
                 const int d = dim0 + j * 16 + col;
-                attn[(size_t) qi * n_head * HD + (size_t) (kvh * G + h_local) * HD + d] = acc[j][i] * inv[i];
+                attn[(size_t) qi * n_head * HD + (size_t) (kvh * Group + h_local) * HD + d] = acc[j][i] * inv[i];
             }
     }
 #endif
@@ -1893,16 +1896,18 @@ bool launch_wmma_q4(int kv_mode, const float* q, const QsaAttnPools& pools, cons
                     int64_t policy_rows = 0) {
 #if defined(__linux__) && !defined(STRATA_HIP_GFX906)
     (void) policy_rows;
-    if constexpr (Group != 8) {
+    if constexpr (Group < 1 || Group > 16) {
         return false;  // Caller retains the non-paired attention path.
     } else {
+        constexpr bool kPair = (Group <= 8);
         const bool gated = (gate_qf != nullptr);
         if (n_q <= 0 || (!gated && attn == nullptr) || (gated && (gate_o16 == nullptr || gate_ld < s.n_head * HD))) return false;
         const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
         const uint64_t cell_bytes = (kv_mode == 2) ? 288ULL : 408ULL;
-        for (int64_t q0 = 0; q0 < n_q; q0 += 65534) {
-            const int64_t nb = n_q - q0 < 65534 ? n_q - q0 : 65534;
-            const dim3 grid((unsigned) ((nb + 1) / 2), (unsigned) s.n_head_kv);
+        const int64_t max_nb = kPair ? 65534 : 65535;
+        for (int64_t q0 = 0; q0 < n_q; q0 += max_nb) {
+            const int64_t nb = n_q - q0 < max_nb ? n_q - q0 : max_nb;
+            const dim3 grid((unsigned) (kPair ? ((nb + 1) / 2) : nb), (unsigned) s.n_head_kv);
             const float* qq = q + q0 * s.n_head * HD;
             const int32_t* idq = ids + q0 * cap;
             const int32_t* stq = steps + q0 * kStepCount;

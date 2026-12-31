@@ -249,6 +249,16 @@ public:
     // (Batched multi-slot speculative verify is the one hook above, supports_batched_dspark / dspark_spec_step_batched_greedy; the HIP R9700 and Strix backends implement that one.)
     // 1. On-GPU lossless multi-branch stochastic speculative step (temperature > 0, zero full-vocab D2H).
     virtual bool supports_sampled_spec() const noexcept { return false; }
+    // Real sampled verify capacity, independent of model naming. A future
+    // full-vocab device sampler can advertise its actual larger capacity.
+    virtual int sampled_spec_candidate_limit() const noexcept {
+        return supports_sampled_spec()?kInkCandidates:0;
+    }
+    int sampled_spec_k(int vocab,int requested) const noexcept {
+        if(vocab<=0 || requested<0)return 0;
+        const int k=requested==0 || requested>vocab?vocab:requested;
+        return k<=sampled_spec_candidate_limit()?k:0;
+    }
     virtual int dspark_spec_step_sampled(
         int slot,
         int32_t anchor_tok,

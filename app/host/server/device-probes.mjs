@@ -7,10 +7,8 @@ const number = value => value != null && String(value).trim() !== '' && Number.i
 /** A percentage reading; "[N/A]" and out-of-range values are no reading. */
 const percentOf = v => { const n = number(v); return n !== null && n >= 0 && n <= 100 ? n : null; };
 const integerRange = (v,min,max) => { const n=number(v); return Number.isInteger(n)&&n>=min&&n<=max?n:null; };
-export function normalizePciBus(value) {
-  const m=typeof value==='string'&&/^(?:0000)?([0-9a-f]{4}):([0-9a-f]{2}):([0-1][0-9a-f])\.([0-7])$/i.exec(value.trim());
-  return m?m.slice(1,3).join(':').toLowerCase()+':'+m[3].toLowerCase()+'.'+m[4]:null;
-}
+import {normalizePciBus} from '../src/lib/gpu-identity.mjs';
+export {normalizePciBus};
 const positive = v => { const n = number(v); return n !== null && n >= 0 ? n : null; };
 const safeVramGb = gpu => (typeof gpu?.vramGb === 'number' && Number.isFinite(gpu.vramGb) && gpu.vramGb > 0 ? gpu.vramGb : 0);
 
@@ -276,27 +274,36 @@ export async function readGpuTelemetry(gpus, { transfer: wantTransfer = true, wi
     }
   };
   const hasNvidia = safeGpus.some(g => g?.vendor === 'nvidia');
-  let raw = hasNvidia
-    ? await safeRun('nvidia-smi', ['--query-gpu=uuid,temperature.gpu,utilization.gpu,memory.used,power.draw,power.limit,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,fan.speed,clocks.current.graphics,pcie.link.width.max,index,memory.free,memory.total', '--format=csv,noheader,nounits'], 2000)
-    : '';
-  if(hasNvidia&&!raw)raw=await safeRun('nvidia-smi', ['--query-gpu=uuid,temperature.gpu,utilization.gpu,memory.used,power.draw,power.limit,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,fan.speed,clocks.current.graphics', '--format=csv,noheader,nounits'],2000);
-  // Older drivers can reject a field; retain their basic sensors in that case.
-  if (hasNvidia && !raw) {
-    raw = await safeRun('nvidia-smi', ['--query-gpu=uuid,temperature.gpu,utilization.gpu,memory.used', '--format=csv,noheader,nounits'], 2000);
-  }
-  const nvidia = new Map(parseNvidiaReadings(raw).map(r => [r.id, r]));
-  const transfer = hasNvidia && wantTransfer
-    ? parsePcieDirections(await safeRun('nvidia-smi', ['dmon', '-s', 't', '-c', '1'], 1500))
-    : new Map();
+  const nvidiaPromise=(async()=>{
+    if(!hasNvidia)return new Map();
+    let raw=await safeRun('nvidia-smi',['--query-gpu=uuid,temperature.gpu,utilization.gpu,memory.used,power.draw,power.limit,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,fan.speed,clocks.current.graphics,pcie.link.width.max,index,memory.free,memory.total','--format=csv,noheader,nounits'],2000);
+    if(!raw)raw=await safeRun('nvidia-smi',['--query-gpu=uuid,temperature.gpu,utilization.gpu,memory.used,power.draw,power.limit,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,fan.speed,clocks.current.graphics','--format=csv,noheader,nounits'],2000);
+    if(!raw)raw=await safeRun('nvidia-smi',['--query-gpu=uuid,temperature.gpu,utilization.gpu,memory.used','--format=csv,noheader,nounits'],2000);
+    const rows=new Map(),duplicates=new Set();
+    for(const row of parseNvidiaReadings(raw)){
+      if(duplicates.has(row.id))continue;
+      if(rows.has(row.id)){rows.delete(row.id);duplicates.add(row.id);continue;}
+      rows.set(row.id,row);
+    }
+    return rows;
+  })();
+  const transferPromise=hasNvidia&&wantTransfer
+    ?safeRun('nvidia-smi',['dmon','-s','t','-c','1'],1500).then(parsePcieDirections)
+    :Promise.resolve(new Map());
 
   return Promise.all(safeGpus.map(async gpu => {
+    const nvidia=gpu.vendor==='nvidia'?await nvidiaPromise:new Map();
     let reading = nvidia.get(gpu.id) ?? {
       id: gpu.id ?? `${gpu.vendor}:${gpu.index}`,
       temperatureC: null, utilizationPct: null, memoryUsedGb: null,
       powerW: null, powerLimitW: null, pcieGen: null, pcieGenMax: null, pcieWidth: null, pcieRxMbs: null,
     };
     if (gpu.vendor === 'nvidia') {
-      const row=nvidia.has(gpu.id)?transfer.get(reading.sensorIndex ?? gpu.sensorIndex ?? gpu.index):null;
+      const transfer=await transferPromise;
+      // Host sort index is never an NVML ordinal. If neither driver probe
+      // supplies it, the transfer reading is unavailable.
+      const ordinal=reading.sensorIndex??gpu.sensorIndex;
+      const row=nvidia.has(gpu.id)&&Number.isInteger(ordinal)?transfer.get(ordinal):null;
       reading = { ...reading, pcieRxMbs: row?.rx ?? null, pcieTxMbs: row?.tx ?? null };
     }
     if (gpu.luid && !nvidia.has(gpu.id) && windowsPoll) {
@@ -316,23 +323,25 @@ export async function readGpuTelemetry(gpus, { transfer: wantTransfer = true, wi
       let temperature = null, power = null, powerLimit = null, fanPwm = null, clockHz = null;
       for (const hwmon of await list(`${gpu.sensorPath}/hwmon`)) {
         const folder = `${gpu.sensorPath}/hwmon/${hwmon}`;
-        const inputs = (await list(folder)).filter(n => /^temp\d+_input$/.test(n));
-        power ??= number(await read(`${folder}/power1_average`)) ?? number(await read(`${folder}/power1_input`));
-        powerLimit ??= number(await read(`${folder}/power1_cap`));
-        fanPwm ??= number(await read(`${folder}/pwm1`));          // 0-255, the fan's duty as the amdgpu driver reports it
-        clockHz ??= number(await read(`${folder}/freq1_input`));  // the graphics clock in Hz
-        const sensors = [];
-        for (const input of inputs) {
-          sensors.push({
-            label: await read(`${folder}/${input.replace('_input', '_label')}`),
-            milli: number(await read(`${folder}/${input}`)),
-          });
-        }
-        temperature = pickGpuTemperature(sensors);
-        if (temperature !== null) break;
+        const inputs=(await list(folder)).filter(n=>/^temp\d+_input$/.test(n));
+        const [pAverage,pInput,pLimit,pFan,pClock,sensors]=await Promise.all([
+          power===null?read(folder+'/power1_average'):null,
+          power===null?read(folder+'/power1_input'):null,
+          powerLimit===null?read(folder+'/power1_cap'):null,
+          fanPwm===null?read(folder+'/pwm1'):null,
+          clockHz===null?read(folder+'/freq1_input'):null,
+          Promise.all(inputs.map(async input=>{
+            const [label,milli]=await Promise.all([read(folder+'/'+input.replace('_input','_label')),read(folder+'/'+input)]);
+            return {label,milli:number(milli)};
+          })),
+        ]);
+        power??=number(pAverage)??number(pInput);powerLimit??=number(pLimit);
+        fanPwm??=number(pFan);clockHz??=number(pClock);
+        temperature??=pickGpuTemperature(sensors);
+        if(temperature!==null&&power!==null&&powerLimit!==null&&fanPwm!==null&&clockHz!==null)break;
       }
-      const utilization = number(await read(`${gpu.sensorPath}/gpu_busy_percent`));
-      const bytes = number(await read(`${gpu.sensorPath}/mem_info_vram_used`));
+      const [utilRaw,bytesRaw]=await Promise.all([read(gpu.sensorPath+'/gpu_busy_percent'),read(gpu.sensorPath+'/mem_info_vram_used')]);
+      const utilization=number(utilRaw),bytes=number(bytesRaw);
       const gen = path => read(path).then(v => PCIE_SPEED_TO_GEN[Number.parseFloat(v)] ?? null);
       const [pcieGen, pcieGenMax, width,maxWidth,totalBytes] = await Promise.all([
         gen(`${gpu.sensorPath}/current_link_speed`),

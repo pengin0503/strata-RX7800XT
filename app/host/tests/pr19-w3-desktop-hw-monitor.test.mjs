@@ -33,7 +33,7 @@ test('RX 7800 XT (gfx1101) safe HIP cap constants and device detection', () => {
 });
 
 test('safeHipCapHeadroom reports accurate 14848 MiB headroom, overCap, and null-safe unavailable state', () => {
-  const under = safeHipCapHeadroom(10);
+  const under = safeHipCapHeadroom(10,{capMib:14848});
   assert.deepEqual(under, {
     capMib: 14848,
     capGb: 14.5,
@@ -44,18 +44,18 @@ test('safeHipCapHeadroom reports accurate 14848 MiB headroom, overCap, and null-
     overCap: false,
   });
 
-  const exact = safeHipCapHeadroom(14.5);
+  const exact = safeHipCapHeadroom(14.5,{capMib:14848});
   assert.equal(exact.usedMib, 14848);
   assert.equal(exact.headroomMib, 0);
   assert.equal(exact.overCap, false);
 
-  const over = safeHipCapHeadroom(15);
+  const over = safeHipCapHeadroom(15,{capMib:14848});
   assert.equal(over.usedMib, 15360);
   assert.equal(over.headroomMib, -512);
   assert.equal(over.headroomGb, -0.5);
   assert.equal(over.overCap, true);
 
-  const missing = safeHipCapHeadroom(null);
+  const missing = safeHipCapHeadroom(null,{capMib:14848});
   assert.deepEqual(missing, {
     capMib: 14848,
     capGb: 14.5,
@@ -194,7 +194,7 @@ test('run-config-check emits non-blocking Windows 11 RX 7800 XT warnings for GPU
 });
 
 test('GPU headroom and config warnings follow the same display, headless and WDDM profile', () => {
-  const hardware = { gpus: [{ name: 'AMD Radeon RX 7800 XT' }] };
+  const hardware = { gpus: [{ name: 'AMD Radeon RX 7800 XT',vramGb:16 }] };
   for (const [platform, display, cap] of [['linux', '1', 15360], ['linux', '0', 15872], ['win32', '1', 14848]]) {
     const opts = { hardware, platform, env: { STRATA_DGPU_DISPLAY: display } };
     const report = rx7800XtHeadroom(hardware.gpus, 12, opts);

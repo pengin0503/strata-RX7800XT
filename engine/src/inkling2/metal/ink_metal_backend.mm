@@ -740,8 +740,10 @@ public:
         int* out_drafted,
         std::string& err) override {
         // The shared hook of the integration tip passes the sampling knobs one by one and a (seed, offset) pair; M5SampleOpts / step_seed rebuild what the sampler below uses.
+        const int k=sampled_spec_k(mod_.man.c.vocab_unpadded,top_k);
+        if(k==0)return 0;
         M5SampleOpts sopts;
-        sopts.temperature = temperature; sopts.top_k = top_k; sopts.top_p = top_p; sopts.min_p = min_p;
+        sopts.temperature = temperature; sopts.top_k = k; sopts.top_p = top_p; sopts.min_p = min_p;
         uint64_t step_seed = rng_seed ^ (rng_offset * 0x9e3779b97f4a7c15ull);
         if (!supports_sampled_spec() || slot < 0 || slot >= runner_.max_slots ||
             max_emit < 2 || anchor_pos <= 0 || anchor_pos + 12 >= runner_.max_ctx) {

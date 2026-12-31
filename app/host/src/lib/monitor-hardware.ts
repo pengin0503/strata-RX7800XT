@@ -1,38 +1,30 @@
 import type { GpuInfo, GpuReading } from './types';
+import {gpuIdentity,resolveInventoryGpu,shortGpuName as shortName} from './gpu-identity.mjs';
 export const hasReading=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v);
-export const gpuId=(gpu:GpuInfo)=>(typeof gpu.id==='string'&&gpu.id.trim())||`${gpu.vendor}:${gpu.index}`;
-
-const busKey=(raw:unknown)=>typeof raw==='string'&&/^(?:0000)?[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]$/i.test(raw.trim())?raw.trim().toLowerCase().slice(-12):null;
-type ControlGpu={index:number;bus?:string;pci_bus_id?:string;uuid?:string;name?:string;vendor?:string};
-/** Control's backend ordinals can differ from the host's sorted inventory.
- * A supplied PCI/UUID is authoritative; an ambiguous/stale mapping is unknown. */
-export function nativeGpuIndex(index:number,control:ControlGpu[]|undefined,inventory:GpuInfo[]|undefined):GpuInfo|undefined {
+export const gpuId=(gpu:GpuInfo)=>gpuIdentity(gpu);
+type ControlGpu={index:number;bus?:string;pci_bus_id?:string;uuid?:string;name?:string;vendor?:string;backend?:string};
+/** Resolve an engine ordinal with explicit vendor/name/PCI hints. Do not
+ * merge equal ordinals from two backends before resolving their identities. */
+export function nativeGpuIndex(index:number,control:ControlGpu[]|undefined,inventory:GpuInfo[]|undefined,hint?:ControlGpu):GpuInfo|undefined {
  const devices=inventory??[];
- const rows=control?.filter(c=>c.index===index)??[];
- if(rows.length>1)return undefined;
- const row=rows[0];
- if(row){
-   const bus=busKey(row.bus??row.pci_bus_id);
-   const uuid=row.uuid;
-   if(bus||uuid){
-     const matches = bus
-       ? devices.filter(g=>busKey(g.busId??g.pciBusId)===bus && (!uuid||!g.id?.startsWith('GPU-')||g.id.toLowerCase()===uuid.toLowerCase()))
-       : devices.filter(g=>g.id?.toLowerCase()===uuid!.toLowerCase());
-     return matches.length===1?matches[0]:undefined;
-   }
-   if(row.name){
-     const matches=devices.filter(g=>shortGpuName(g.name).toLowerCase()===shortGpuName(row.name!).toLowerCase()&&(!row.vendor||row.vendor===g.vendor));
-     return matches.length===1?matches[0]:undefined;
-   }
+ if(hint&&(hint.bus||hint.pci_bus_id||hint.uuid||hint.name||hint.vendor||hint.backend)){
+  const matched=resolveInventoryGpu(hint,devices);
+  if(matched)return matched;
+  if(hint.bus||hint.pci_bus_id||hint.uuid)return undefined;
  }
- return devices.find(g=>g.index===index);
+ let rows=control?.filter(c=>c.index===index)??[];
+ if(hint?.vendor)rows=rows.filter(c=>!c.vendor||c.vendor===hint.vendor);
+ if(hint?.name)rows=rows.filter(c=>!c.name||shortName(c.name).toLowerCase()===shortName(hint.name!).toLowerCase());
+ if(rows.length!==0)return rows.length===1?resolveInventoryGpu(rows[0],devices):undefined;
+ return hint?.name||hint?.vendor?undefined:devices.length===1?devices[0]:undefined;
 }
 
 /** A total, mean, or maximum must cover every selected device. Partial totals are misleading. */
 export function gpuMetric(devices:GpuInfo[],readings:GpuReading[]|undefined,key:keyof GpuReading,mode:'sum'|'mean'|'max'='sum'):number|null {
-  const values=devices.map(device=>readings?.find(reading=>reading.id===gpuId(device))?.[key]);
+  const byId=new Map(readings?.map(r=>[r.id,r])??[]);
+  const values=devices.map(device=>byId.get(gpuId(device))?.[key]);
   if(!values.length||!values.every(hasReading))return null;
-  if(key==='memoryUsedGb'&&mode==='sum') {
+  if((key==='memoryUsedGb'||key==='memoryTotalGb')&&mode==='sum') {
     const shared=values.filter((_,i)=>devices[i].unified),dedicated=values.filter((_,i)=>!devices[i].unified);
     return dedicated.reduce((n,v)=>n+v,0)+(shared.length?Math.max(...shared):0);
   }
@@ -48,7 +40,8 @@ export function gpuMetric(devices:GpuInfo[],readings:GpuReading[]|undefined,key:
 let lastTotals='';
 export function gpuTotalShown(devices:GpuInfo[],readings:GpuReading[]|undefined,used:number|null):number {
   const host=gpuCapacity(devices);
-  const engineValues=devices.map(device=>readings?.find(reading=>reading.id===gpuId(device))?.memoryTotalGb);
+  const byId=new Map(readings?.map(r=>[r.id,r])??[]);
+  const engineValues=devices.map(device=>byId.get(gpuId(device))?.memoryTotalGb);
   const validEngine=(v:unknown):v is number=>hasReading(v)&&v>=0;
   let engine=NaN;
   if(engineValues.length&&engineValues.every(validEngine)) {
@@ -68,21 +61,22 @@ export function gpuTotalShown(devices:GpuInfo[],readings:GpuReading[]|undefined,
 }
 
 /** The card's name without its maker: "NVIDIA GeForce RTX 5070" -> "RTX 5070". */
-export const shortGpuName=(name:string)=>String(name??'').replace(/^(NVIDIA|AMD|Intel)(\(R\)|\(TM\))?\s+/i,'').replace(/^(GeForce|Radeon|Arc)(\(TM\))?\s+/i,'').trim()||String(name??'');
+export const shortGpuName=(name:string)=>shortName(name);
 
 /**
  * The reading over the cards that DO report this value. A card that cannot report it (an integrated one without a temperature sensor) is left
  * out instead of blanking the figure; `partial` says some were left out, and `devices` names the cards the figure is from.
  */
 export function gpuReported(devices:GpuInfo[],readings:GpuReading[]|undefined,key:keyof GpuReading,mode:'sum'|'mean'|'max'='sum'):{value:number|null;devices:GpuInfo[];partial:boolean} {
-  const reporting=devices.filter(device=>hasReading(readings?.find(reading=>reading.id===gpuId(device))?.[key]));
+  const byId=new Map(readings?.map(r=>[r.id,r])??[]);
+  const reporting=devices.filter(device=>hasReading(byId.get(gpuId(device))?.[key]));
   return {value:reporting.length?gpuMetric(reporting,readings,key,mode):null,devices:reporting,partial:reporting.length>0&&reporting.length<devices.length};
 }
 
 export function gpuCapacity(devices:GpuInfo[]) {
-  const valid=(g:GpuInfo)=>hasReading(g.vramGb)&&g.vramGb>=0;
-  const shared=devices.filter(g=>g.unified&&valid(g)).map(g=>g.vramGb);
-  return devices.filter(g=>!g.unified&&valid(g)).reduce((n,g)=>n+g.vramGb,0)+(shared.length?Math.max(...shared):0);
+  const size=(g:GpuInfo)=>hasReading(g.vramTotalGb)&&g.vramTotalGb>=0?g.vramTotalGb:hasReading(g.vramGb)&&g.vramGb>=0?g.vramGb:0;
+  const shared=devices.filter(g=>g.unified).map(size);
+  return devices.filter(g=>!g.unified).reduce((n,g)=>n+size(g),0)+(shared.length?Math.max(...shared):0);
 }
 
 /**
@@ -92,7 +86,7 @@ export function gpuCapacity(devices:GpuInfo[]) {
  */
 export function defaultGpuSet(devices:GpuInfo[]):GpuInfo[] {
   const real=(g:GpuInfo)=>(hasReading(g.vramGb)&&g.vramGb>=4)||g.vendor==='nvidia'||g.backend==='cuda';
-  const small=(g:GpuInfo)=>(g.backend==='vulkan'||g.backend==='rocm')&&(g.vendor==='amd'||g.vendor==='intel')&&hasReading(g.vramGb)&&g.vramGb>=0&&g.vramGb<2&&!g.unified;
+  const small=(g:GpuInfo)=>g.usable===false||(hasReading(g.vramGb)&&g.vramGb>=0&&g.vramGb<2&&(g.unified||((g.vendor==='amd'||g.vendor==='intel')&&/^(?:AMD\s+)?Radeon(?:\(TM\))? Graphics$/i.test(g.name))));
   if(!devices.some(real))return devices;
   const kept=devices.filter(g=>!small(g));
   return kept.length?kept:devices;

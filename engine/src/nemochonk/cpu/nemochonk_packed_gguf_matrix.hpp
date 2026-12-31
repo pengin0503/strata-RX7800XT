@@ -8,6 +8,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cfenv>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -103,25 +104,63 @@ class PackedGgufCpuMatrixView {
     if(batch>std::numeric_limits<size_t>::max()/rows_||outputs.size()!=batch*rows_)return false;
     if(batch==1)return gemv(activations,outputs,row_scratch);
     if(overlap(activations,outputs)||overlap(activations,row_scratch)||overlap(outputs,row_scratch))return false;
-    if(row_scratch.size()<cols_)row_scratch.resize(cols_);
+    // Directed rounding makes signed-zero behavior at exceptional weights
+    // observable. The single-row contract is authoritative in that mode.
+    if(std::fegetround()!=FE_TONEAREST) {
+      for(size_t t=0;t<batch;++t)
+        if(!gemv(activations.subspan(t*cols_,cols_),outputs.subspan(t*rows_,rows_),row_scratch))return false;
+      return true;
+    }
+    // Four independent ordered accumulators reuse each resident weight load.
+    // Tail tokens take the same path, and exceptional activations are guarded
+    // without contaminating the normal finite path.
     const bool finite=std::all_of(activations.begin(),activations.end(),
                                  [](float x){return std::isfinite(x);});
-    for(uint32_t r=0;r<rows_;++r) {
-      if(!decode_row(r,std::span<float>(row_scratch).first(cols_)))return false;
-      for(uint32_t c=0;c<cols_;++c)if(!std::isfinite(row_scratch[c]))row_scratch[c]=0.0f;
-      for(size_t t=0;t<batch;++t) {
-        const float* a=activations.data()+t*cols_;
-        double acc=0.0;
-        if(finite) {
-          for(uint32_t c=0;c<cols_;++c)acc+=double(row_scratch[c])*double(a[c]);
-        } else {
-          for(uint32_t c=0;c<cols_;++c)acc+=double(row_scratch[c])*double(std::isfinite(a[c])?a[c]:0.0f);
+    const bool raw=wire_type_==static_cast<uint32_t>(strata::quant::Type::F32);
+    if(!raw&&row_scratch.size()<cols_)row_scratch.resize(cols_);
+    auto run=[&]<bool Raw,bool Finite>() {
+      for(uint32_t r=0;r<rows_;++r) {
+        const uint8_t* row=data_+size_t(r)*row_bytes();
+        if constexpr(!Raw) {
+          if(!decode_row(r,std::span<float>(row_scratch).first(cols_)))return false;
+          for(uint32_t c=0;c<cols_;++c)if(!std::isfinite(row_scratch[c]))row_scratch[c]=0.0f;
         }
-        const float v=std::isfinite(acc)?static_cast<float>(acc):0.0f;
-        outputs[t*rows_+r]=std::isfinite(v)?v:0.0f;
+        auto weight=[&](uint32_t c) {
+          if constexpr(Raw) {
+            float w;
+            std::memcpy(&w,row+size_t(c)*sizeof(float),sizeof(float));
+            return std::isfinite(w)?w:0.0f;
+          }else return row_scratch[c];
+        };
+        auto load=[](float x) {if constexpr(Finite)return x;else return std::isfinite(x)?x:0.0f;};
+        auto finish=[](double x) {
+          const float v=std::isfinite(x)?static_cast<float>(x):0.0f;
+          return std::isfinite(v)?v:0.0f;
+        };
+        size_t t=0;
+        for(;batch-t>=4;t+=4) {
+          const float* a=activations.data()+t*cols_;
+          const float* b=a+cols_,*c=b+cols_,*d=c+cols_;
+          double x=0,y=0,z=0,w=0;
+          for(uint32_t j=0;j<cols_;++j) {
+            const double v=weight(j);
+            x+=v*double(load(a[j]));y+=v*double(load(b[j]));
+            z+=v*double(load(c[j]));w+=v*double(load(d[j]));
+          }
+          outputs[t*rows_+r]=finish(x);outputs[(t+1)*rows_+r]=finish(y);
+          outputs[(t+2)*rows_+r]=finish(z);outputs[(t+3)*rows_+r]=finish(w);
+        }
+        for(;t<batch;++t) {
+          const float* a=activations.data()+t*cols_;
+          double acc=0;
+          for(uint32_t c=0;c<cols_;++c)acc+=double(weight(c))*double(load(a[c]));
+          outputs[t*rows_+r]=finish(acc);
+        }
       }
-    }
-    return true;
+      return true;
+    };
+    if(raw)return finite?run.template operator()<true,true>():run.template operator()<true,false>();
+    return finite?run.template operator()<false,true>():run.template operator()<false,false>();
   }
 
   // Real packed embedding lookup: no one-hot GEMV or entire vocabulary
@@ -206,6 +245,18 @@ class PackedGgufCpuMatrix {
     const auto* t=reader.find_tensor(name);
     return t?load_safetensors_impl(reader,*t,name,ram_budget,err,strict_ratio)
             :fail(err,"Safetensors matrix not found.");
+  }
+
+  // Read physical contiguous rows from an unscaled Safetensors matrix,
+  // including rank-3 expert subsets. Scaled-grid tensors must validate the
+  // whole tensor's ratio, so their bank retains one shared complete owner.
+  bool load_safetensors_rows(const ConsolidatedSafetensorsReader& reader,std::string_view name,
+                            uint64_t first_matrix,uint64_t matrices,uint64_t first_row,uint64_t rows,
+                            uint64_t ram_budget,std::string* err=nullptr) {
+    if(!matrices||!rows)return fail(err,"Empty Safetensors row interval.");
+    const auto resolved=reader.resolve(name,err);
+    return resolved&&load_safetensors_impl(reader,resolved->tensor,name,ram_budget,err,true,
+                                           first_matrix,matrices,first_row,rows);
   }
 
   void reset() noexcept { data_.reset();grid_lut_.reset(); }
@@ -299,10 +350,13 @@ class PackedGgufCpuMatrix {
 
   template<class Reader>
   bool load_safetensors_impl(const Reader& reader,const SafetensorsTensorDescriptor& t,
-                            std::string_view name,uint64_t budget,std::string* err,bool strict_ratio) {
+                            std::string_view name,uint64_t budget,std::string* err,bool strict_ratio,
+                            uint64_t first_matrix=0,uint64_t selected_matrices=0,
+                            uint64_t first_row=0,uint64_t selected_rows=0) {
     if(std::endian::native!=std::endian::little||(t.shape.size()!=2&&t.shape.size()!=3))
       return fail(err,"Expected little-endian rank-2/3 Safetensors matrix.");
-    const uint64_t cols=t.shape.back(),rows=t.shape[t.shape.size()-2],count=t.shape.size()==3?t.shape[0]:1;
+    const uint64_t cols=t.shape.back();
+    uint64_t rows=t.shape[t.shape.size()-2],count=t.shape.size()==3?t.shape[0]:1;
     if(!cols||cols>UINT32_MAX||!rows||rows>UINT32_MAX||!count)
       return fail(err,"Safetensors matrix geometry is not representable.");
     uint32_t type=UINT32_MAX;
@@ -324,6 +378,17 @@ class PackedGgufCpuMatrix {
     const auto qname=paired_qscale_tensor_name(name);
     const bool grid=reader.has_tensor(qname);
     if(grid&&type!=30)return fail(err,"Paired qscale requires the BF16 E4M3-grid contract.");
+    uint64_t relative=0;
+    if(selected_matrices||selected_rows) {
+      if(grid||!selected_matrices||!selected_rows||first_matrix>=count||
+         selected_matrices>count-first_matrix||first_row>=rows||selected_rows>rows-first_row||
+         (selected_matrices>1&&(first_row||selected_rows!=rows)))
+        return fail(err,"Invalid raw Safetensors contiguous matrix range.");
+      relative=first_matrix*matrix_bytes+first_row*decoder.row_bytes(); // bounded by full payload
+      rows=selected_rows;count=selected_matrices;
+      matrix_bytes=rows*decoder.row_bytes();
+      total=matrix_bytes*count; // subset of validated physical extent
+    }
     const uint64_t bytes=grid?elements:total;
     const uint64_t extra=grid?sizeof(std::array<float,256>):0;
     if(bytes>std::numeric_limits<size_t>::max()||bytes>budget||extra>budget-bytes||
@@ -379,7 +444,7 @@ class PackedGgufCpuMatrix {
           return fail(err,"Safetensors BF16/qscale E4M3 grid ratio mismatch.");
         matrix_bytes=rows*cols;
       }else {
-        if(!reader.read_tensor_range(name,0,std::span<uint8_t>(stage.get(),static_cast<size_t>(bytes)),err))return false;
+        if(!reader.read_tensor_range(name,relative,std::span<uint8_t>(stage.get(),static_cast<size_t>(bytes)),err))return false;
         if(type==39) {
           // Validate only the published layout and scale bytes. Keep the
           // source representation intact and decode adjacent-nibble rows

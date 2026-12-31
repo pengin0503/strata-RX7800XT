@@ -170,15 +170,14 @@ function hardwareSnapshot() {
   if (memory.used === null && discreteDevices.length > 0 && discreteDevices.length < devices.length) {
     memory = gpuMemoryTotals(discreteDevices, discreteReadings);
   }
-  // Multi-GPU coexistence: preserve partial discrete VRAM if one card's sensor is momentarily unavailable.
-  if (memory.used === null && discreteDevices.length > 1) {
-    const partialUsed = aggregate(discreteReadings, 'memoryUsedGb', 'sum');
-    if (partialUsed !== null) memory = { used: round(partialUsed, 2), total: memory.total };
-  }
+  // A partial per-card reading is not the total used across all cards.
+  // Expose the known subset separately; the UI can display a scoped value.
+  const partialUsed=memory.used===null&&discreteDevices.length>1?aggregate(discreteReadings,'memoryUsedGb','sum'):null;
   return {
     gpus: readings, cpus: systemReading?.cpus ?? [], cpuLoad: systemReading?.cpuLoad ?? null,
     gpuLoad: aggregate(primaryReadings, 'utilizationPct', 'mean') ?? aggregate(readings, 'utilizationPct', 'mean'),
     vramUsedGb: memory.used,
+    vramPartialUsedGb: partialUsed,
     vramTotalGb: memory.total,
     ramUsedGb: systemReading?.ramUsedGb ?? null, ramTotalGb: systemReading?.ramTotalGb ?? hw.ramTotalGb,
     gpuTempC: aggregate(primaryReadings, 'temperatureC', 'max') ?? aggregate(readings, 'temperatureC', 'max'), tempLimitC: hw.tempLimitC,
@@ -230,14 +229,14 @@ function tick() {
     const myPoll = ++sensorPollSeq;
     const hardware = cachedHardware() ?? hwCache;
     let settled = false;
-    const guardTimer = setTimeout(() => { if (!settled && myPoll === sensorPollSeq) { settled = true; sensorsPending = false; } }, 15000);
+    const guardTimer = setTimeout(() => { if (!settled && myPoll === sensorPollSeq) { settled = true; sensorsPending = false; ++sensorPollSeq; } }, 15000);
     guardTimer.unref?.();
     const gpuPromise = Promise.resolve().then(() => readGpuTelemetry(hardware?.gpus ?? EMPTY_DEVICES, { transfer: pace.transfer, windowsPoll: allowWindowsPoll })).catch(() => []);
     const sysPromise = Promise.resolve().then(() => sampleSystem(hardware?.processors ?? EMPTY_DEVICES, { windowsPoll: allowWindowsPoll })).catch(() => null);
     const tempPromise = (process.env.STRATA_REAL_ENGINE==='1'&&Date.now()<drivesUntil&&Date.now()-hostStartedAt>DRIVES_AFTER_MS?readTemperatures():Promise.resolve(temperatures)).catch(() => ({ ...DEFAULT_TEMPS }));
     void Promise.all([gpuPromise, sysPromise, tempPromise])
       .then(([readings, system, temps]) => {
-        if (myPoll !== sensorPollSeq) return;
+        if (myPoll !== sensorPollSeq||settled) return;
         state.hardware.gpus = Array.isArray(readings) ? readings : [];
         systemReading = system && typeof system === 'object' ? system : null;
         temperatures = temps && typeof temps === 'object' ? temps : { ...DEFAULT_TEMPS };
@@ -258,7 +257,7 @@ function tick() {
     state.telemetry.memory = 'estimated';
     if (state.phase === 'generating' && finite(engineMetrics.outputTps) && engineMetrics.outputTps > 0) state.target.outputTps = engineMetrics.outputTps;
     if (finite(engineMetrics.promptTps) && engineMetrics.promptTps > 0) state.target.promptTps = engineMetrics.promptTps;
-    if (finite(engineMetrics.kvUsage) && engineMetrics.kvUsage > 0) {
+    if (finite(engineMetrics.kvUsage) && engineMetrics.kvUsage >= 0) {
       state.context.usedTokens = Math.round(clamp(engineMetrics.kvUsage, 0, 1) * state.context.maxTokens);
     }
     const v = engine.modelId ? catalogVariant(engine.modelId) : null;
@@ -268,24 +267,23 @@ function tick() {
       const estimate = (finite(weightsGb) ? weightsGb : 0) + kvUsed;
       if (finite(estimate)) hw.vramUsedGb = clamp(estimate, 0.2, Math.max(0.2, hw.vramTotalGb));
     }
-    state.queue.running = engineMetrics.requestsProcessing || (busy ? 1 : 0);
-    state.queue.waiting = engineMetrics.requestsDeferred || 0;
+    state.queue.running = engineMetrics.requestsProcessing ?? (busy ? 1 : 0);
+    state.queue.waiting = engineMetrics.requestsDeferred ?? 0;
   } else {
     state.telemetry.throughput = demo ? 'demo' : 'none';
   }
 
   state.target.gpuLoad = busy ? (state.phase === 'reading' ? 88 : 82) : state.phase === 'loading' ? 64 : 3;
-  hw.gpuLoad = clamp(approach(hw.gpuLoad, state.target.gpuLoad) + (Math.random() - 0.5) * 3, 1, 100);
-
   if (demo) {
+    hw.gpuLoad = clamp(approach(hw.gpuLoad, state.target.gpuLoad) + (Math.random() - 0.5) * 3, 1, 100);
     const targetVram = busy ? Math.min(hw.vramTotalGb, hw.vramTotalGb * 0.86) : state.phase === 'loading' ? hw.vramTotalGb * 0.55 : 2.4;
     hw.vramUsedGb = clamp(approach(hw.vramUsedGb, targetVram, 0.14), 0.4, Math.max(0.4, hw.vramTotalGb));
     const ramTarget = busy ? hw.ramTotalGb * 0.66 : hw.ramTotalGb * 0.44;
     hw.ramUsedGb = clamp(approach(hw.ramUsedGb, ramTarget, 0.08), 1, Math.max(1, hw.ramTotalGb));
   }
 
-  const tempTarget = busy ? hw.tempLimitC - 18 : 44;
-  hw.gpuTempC = clamp(approach(hw.gpuTempC, tempTarget, 0.05) + (Math.random() - 0.5), 32, Math.max(32, hw.tempLimitC));
+  if(demo){const tempTarget=busy?hw.tempLimitC-18:44;
+  hw.gpuTempC=clamp(approach(hw.gpuTempC,tempTarget,0.05)+(Math.random()-0.5),32,Math.max(32,hw.tempLimitC));}
 
   const outNow = state.phase === 'generating' ? state.target.outputTps : 0;
   const promptNow = state.phase === 'reading' ? state.target.promptTps : 0;
@@ -293,7 +291,7 @@ function tick() {
   try {
     const measuredHardware = hardwareSnapshot();
     tickHardwareCache = measuredHardware;
-    addEnergy(meteredPowerW(reportedPowerW(hardwareSnapshot().gpus)), now); /* #3727 */
+    addEnergy(meteredPowerW(measuredHardware.gpus),now); /* #3727 */
     measuredHardware.energyWh = round(energyWh(), 3);
     state.telemetry.thermals = demo ? 'demo' : measuredHardware.gpuTempC !== null ? 'sensor' : 'none';
     state.telemetry.memory = demo ? 'demo' : measuredHardware.vramUsedGb !== null ? 'sensor' : state.variantId ? 'estimated' : 'none';

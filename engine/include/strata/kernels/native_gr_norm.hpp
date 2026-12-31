@@ -1,6 +1,8 @@
 #pragma once
 
 namespace strata::kernels {
+// STRATA_NATIVE_GR_NORM_CACHE8=1 retains 4097..8192-wide rows in registers
+// with the original accumulation and reduction order. Default OFF.
 
 // Pinned llama.cpp 3cf03257f219afbe7334045ff7c6a06ac68c627d CUDA weighted F32
 // RMSNorm for contiguous [n_cols, n_rows] data and equally shaped F32 gamma.

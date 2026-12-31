@@ -37,10 +37,10 @@ test('only ready instances are listed, in input order', () => {
     ready({ id: 'd', apiModelId: 'm-d', status: 'unloading' }),
     ready({ id: 'e', apiModelId: 'm-e', context: 131072 }),
   ]);
-  // #6180: the shared alias 'qwen-q2_0' differs from both canonical ids, so each ready instance also gets an alias row naming its owner.
-  assert.deepEqual(result.map(e => e.id), ['m-a', 'qwen-q2_0', 'm-e', 'qwen-q2_0']);
-  assert.deepEqual(result.map(e => e.alias_of), [undefined, 'm-a', undefined, 'm-e']);
-  assert.equal(result[2].meta.n_ctx, 131072);
+  // A shared alias cannot route to exactly one instance; publish both canonical IDs only.
+  assert.deepEqual(result.map(e=>e.id),['m-a','m-e']);
+  assert.deepEqual(result.map(e=>e.alias_of),[undefined,undefined]);
+  assert.equal(result[1].meta.n_ctx,131072);
 });
 
 test('empty input', () => {

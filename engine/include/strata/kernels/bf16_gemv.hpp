@@ -21,6 +21,8 @@ namespace strata::kernels {
 /// `y[o] = sum_i f32(x[i]) * f32(w[o*n_in + i])`, with both sides bf16-valued so every product is exact in
 /// f32 and only the summation order differs.
 ///
+/// STRATA_BF16_GEMV_CTA_X_CACHE=1 optionally stages the common activation in per-CTA LDS
+/// for the two warp routes (single/pair), with original alignment-dependent dot order. Default OFF.
 /// THE WEIGHT LAYOUT IS THE MANIFEST'S: shape [n_in, n_out] with ne0 = n_in CONTIGUOUS, so row `o` is a
 /// contiguous run of `n_in` bf16 values.  That is the same convention `s_gemv` uses, and it is what
 /// `strata::core::WeightRef::ne0/ne1` already report.

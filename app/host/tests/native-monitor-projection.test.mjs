@@ -20,11 +20,12 @@ test('model scope filters requests and does not add system RAM once per model',(
 });
 
 test('GPU histories retain their device scope and never spread one card reading across multiple GPUs',()=>{
- const two={...inventory,gpus:[...inventory.gpus,{id:'gpu1',index:1,vramGb:24,unified:false}]};
- const data=nativeMonitorData({instances:[instance],hardware:{gpus:[{index:0},{index:1}]}},two);
+ const two={...inventory,gpus:[{...inventory.gpus[0],busId:'0000:01:00.0'},{id:'gpu1',index:1,busId:'0000:02:00.0',vramGb:24,unified:false}]};
+ const control={gpus:[{index:0,bus:'0000:01:00.0'},{index:1,bus:'0000:02:00.0'}]};
+ const data=nativeMonitorData({instances:[instance],hardware:control},two);
  assert.deepEqual(data.history[0].gpuIds,['gpu0']);assert.equal(data.history[0].gpus.length,1);assert.equal(data.hardware.gpus[1].utilizationPct,null);
  const split={...instance,gpus:[0,1],metrics:{...instance.metrics,hardware:{...instance.metrics.hardware,gpus:[{index:0,util:40},{index:1,util:80}]}}};
- const across=nativeMonitorData({instances:[split],hardware:{gpus:[{index:0},{index:1}]}},two);
+ const across=nativeMonitorData({instances:[split],hardware:control},two);
  assert.deepEqual(across.history[0].gpuIds,['gpu0','gpu1']);assert.equal(across.history[0].gpus,undefined);assert.deepEqual(across.hardware.gpus.map(gpu=>gpu.utilizationPct),[40,80]);
 });
 
@@ -48,4 +49,15 @@ test('Control GPU index is matched to physical bus, not sorted host array positi
  assert.deepEqual(data.history[0].gpuIds,['nv']);
  control.gpus[0].bus='0000:09:00.0';
  assert.equal(nativeMonitorData({instances:[row],hardware:control},actual).hardware.gpus[0].utilizationPct,null);
+});
+
+test('mixed backends may each report ordinal zero without merging distinct GPUs',()=>{
+ const two={...inventory,gpus:[{id:'nv',index:1,name:'RTX 3060',vendor:'nvidia',busId:'0000:0b:00.0',vramGb:12},{id:'amd',index:0,name:'RX 7800 XT',vendor:'amd',busId:'0000:23:00.0',vramGb:16}]};
+ const control={gpus:[{index:0,bus:'0000:23:00.0'},{index:0,bus:'0000:0b:00.0'}]};
+ const rows=[{index:0,bus:'0000:23:00.0',util:70,power:120},{index:0,bus:'0000:0b:00.0',util:50,power:40}];
+ const split={...instance,metrics:{...instance.metrics,hardware:{...instance.metrics.hardware,gpus:rows}}};
+ const result=nativeMonitorData({instances:[split],hardware:control},two);
+ assert.deepEqual(result.hardware.gpus.map(g=>[g.id,g.utilizationPct,g.powerW]),[['nv',50,40],['amd',70,120]]);
+ const unknown={...split,metrics:{...split.metrics,hardware:{gpus:[{index:0,util:99}]}}};
+ assert.deepEqual(nativeMonitorData({instances:[unknown],hardware:control},two).hardware.gpus.map(g=>g.utilizationPct),[null,null]);
 });

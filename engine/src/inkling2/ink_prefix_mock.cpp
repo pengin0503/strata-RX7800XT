@@ -11,6 +11,7 @@ namespace {
 void require(bool ok) { if (!ok) std::abort(); }
 class MockBackend final : public ink2::InkBackend {
     struct Checkpoint { std::vector<int32_t> prefix; uint64_t recurrent = 0; };
+    const int V=std::getenv("INK_TEST_WIDE_VOCAB")?257:64;
     std::vector<int32_t> global[2];
     uint64_t recurrent[2] = {};
     int position[2] = {};
@@ -77,13 +78,21 @@ public:
     bool forward_batch_cand(const ink2::StepBatch& b, ink2::CandRows& out, std::string& err) override {
         const std::string mode = std::getenv("INK_TEST_CANDIDATE");
         if (mode=="safe") { out.retry_safe=true; return false; }
-        std::vector<float> logits(static_cast<size_t>(std::max(1,b.count_logits()))*64);
+        if(mode=="must_not_run")std::abort();
+        std::vector<float> logits(static_cast<size_t>(std::max(1,b.count_logits()))*V);
         require(forward_batch(b,logits.data(),nullptr,err));
         err="candidate step already modified KV";
         return false;
     }
-    bool dspark_ready() const override { return std::getenv("INK_TEST_HOLD"); }
-    int dspark_draft(int,int32_t,int,int,int32_t*,std::string&) override { std::abort(); }
+    bool dspark_ready() const override { return std::getenv("INK_TEST_HOLD") || std::getenv("INK_TEST_WIDE_VOCAB"); }
+    bool supports_sampled_spec() const noexcept override { return std::getenv("INK_TEST_WIDE_VOCAB"); }
+    int dspark_spec_step_sampled(int,int32_t,int,int,float,int,float,float,uint64_t,uint64_t,int32_t*,int*,std::string&) override {
+        std::abort(); // wide-K must never be silently narrowed by a fused path
+    }
+    int dspark_draft(int,int32_t,int,int,int32_t*,std::string&) override {
+        if(std::getenv("INK_TEST_WIDE_VOCAB"))return 0;
+        std::abort();
+    }
     bool forward_batch(const ink2::StepBatch& b, float* logits, ink2::TapCapture*, std::string&) override {
         int row = 0;
         for (int i = 0; i < b.n_tokens; ++i) {
@@ -96,8 +105,9 @@ public:
             recurrent[s] = recurrent[s] * 131 + val;
             ++position[s];
             if (b.want_logits[i]) {
-                std::fill(logits + row * 64, logits + (row + 1) * 64, -10.0f);
-                logits[row * 64 + 1 + recurrent[s] % 62] = 10.0f;
+                std::fill(logits + row*V,logits+(row+1)*V,V==64?-10.0f:0.0f);
+                if(V==64)logits[row*V+1+recurrent[s]%(V-2)]=10.0f;
+                else logits[row*V+V-1]=-1000.f;
                 ++row;
             }
         }
@@ -107,14 +117,14 @@ public:
 }
 int main() {
     ink2::InkModelFile model;
-    model.m.c.vocab_unpadded = 64;
-    model.m.c.eos_token_id = 63;
-    model.m.c.eot_token_id = 63;
+    model.m.c.vocab_unpadded=std::getenv("INK_TEST_WIDE_VOCAB")?257:64;
+    model.m.c.eos_token_id=model.m.c.vocab_unpadded-1;
+    model.m.c.eot_token_id=model.m.c.eos_token_id;
     ink2::ServeConfig cfg;
     cfg.bopts.parallel = 2;
     cfg.bopts.chunk = 64;
     cfg.bopts.max_ctx = 32768;
-    cfg.draft_mode = std::getenv("INK_TEST_HOLD") ? "auto" : "off";
+    cfg.draft_mode=(std::getenv("INK_TEST_HOLD")||std::getenv("INK_TEST_WIDE_VOCAB"))?"auto":"off";
     if (const char* v = std::getenv("INK_TEST_VISION")) {
         cfg.vision_path = v;
         cfg.bopts.vision_reader = "gpu";

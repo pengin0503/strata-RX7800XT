@@ -58,6 +58,8 @@ void swilu_quantize_q8_K(const float* gate, const float* up, float* gate_out, in
 // kernel per image - three reads and three launches.  This produces whichever images the caller asks for in
 // one pass; a null pointer skips that image.  The bytes of each image are what its standalone kernel wrote
 // (the per-block math is shared with those kernels).  n must cover complete blocks of the requested quantization; BF16-only accepts any positive element count.
+// STRATA_QA_PARTIAL_IMAGES=1 fuses one requested Q8 format and BF16, retaining
+// each original byte contract and reading each activation once; default OFF.
 void quantize_act_images(const float* x, int64_t n, uint8_t* q8_0_blocks, uint8_t* q8_K_blocks,
                          uint16_t* bf16, void* stream);
 

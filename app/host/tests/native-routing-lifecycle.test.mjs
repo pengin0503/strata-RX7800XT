@@ -160,3 +160,13 @@ test('legacy Flash-Next and Swift 1.5 names cannot supply other families', async
   await legacy.done;
   assert.deepEqual(legacy.record.calls, ['swift-iq3_s']);
 });
+
+test('metrics history retains different requests in the same second and resets only on a full window or counter reset',async()=>{
+ const {mergeMetricRequests}=await import('../server/native-control-health.mjs');
+ const older=[{id:'a',time:100},{id:'b',time:100}];
+ const latest=[{id:'c',time:100},{id:'b',time:100}];
+ assert.deepEqual(mergeMetricRequests(older,latest).map(r=>r.id),['c','b','a']);
+ assert.deepEqual(mergeMetricRequests(older,[]),older);
+ assert.deepEqual(mergeMetricRequests(older,[],{previousCount:2,currentCount:0}),[]);
+ assert.deepEqual(mergeMetricRequests(older,latest,{full:true}),latest);
+});

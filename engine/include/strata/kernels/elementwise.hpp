@@ -79,6 +79,8 @@ void silu_inplace(float* x, int64_t n, void* stream);
 /// There is NO `(1 + w)` folding: `ref/qsa.py::rms_norm` is `y * w`, and `build_norm` in the source is
 /// `ggml_rms_norm` followed by a plain multiply. Some norms in this artifact DO fold (the GDN path records
 /// which); this one does not, and the same `sqrt(cols)`-sized argument applies to getting it wrong.
+// STRATA_RMS_LONG_REG_CACHE=1 extends scalar / vector register reuse over
+// longer rows without changing their respective reduction order (default OFF).
 void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, float eps, void* stream);
 
 /// *seq = v in MAPPED PINNED memory - THE DOORBELL.  A KERNEL and not cudaEventRecord, because round 199

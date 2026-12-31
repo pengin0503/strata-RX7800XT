@@ -469,7 +469,8 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
 }
 
 void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
-    if (experts == nullptr || n <= 0 || layer < 0 || layer >= n_layers_) return;
+    if (experts == nullptr || n <= 0 || layer < 0 || layer >= n_layers_ ||
+        (size_t)layer>=layer_blob_bytes_.size() || !layer_blob_bytes_[(size_t)layer]) return;
 #if defined(_WIN32)
     // PR #11 Wave 4 (opt-in, default OFF): STRATA_WIN32_PVM_BLOB=1 enables coalesced PrefetchVirtualMemory
     // for packed experts.bin on Windows 11 (where Linux io_pf_ threads are disabled).
@@ -507,15 +508,30 @@ void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
     const size_t est_spans = (size_t) n <= std::numeric_limits<size_t>::max() / per_exp ? (size_t) n * per_exp : 0u;
     thread_local std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
     ranges.clear();
-    if (ranges.capacity() < est_spans) ranges.reserve(est_spans);
+
 #else
     const uintptr_t pg = (uintptr_t) os_page_size();
     const size_t per_exp = role_ptr_.empty() ? 1u : 3u;
     const size_t est_spans = (size_t) n <= std::numeric_limits<size_t>::max() / per_exp ? (size_t) n * per_exp : 0u;
     thread_local std::vector<std::pair<uintptr_t, uintptr_t>> spans;
     spans.clear();
-    if (spans.capacity() < est_spans) spans.reserve(est_spans);
+
 #endif
+    bool hints_reserved=false,hints_ok=true;
+    auto ensure_hints=[&] {
+        if(hints_reserved)return hints_ok;
+        hints_reserved=true;
+        if(!est_spans){hints_ok=false;return false;}
+        try{
+#if defined(_WIN32)
+            if(ranges.capacity()<est_spans)ranges.reserve(est_spans);
+#else
+            if(spans.capacity()<est_spans)spans.reserve(est_spans);
+#endif
+        }catch(const std::bad_alloc&){hints_ok=false;}
+         catch(const std::length_error&){hints_ok=false;}
+        return hints_ok;
+    };
     const uint64_t layer_per = (allow_win32_blob || allow_linux_blob) ? layer_blob_bytes_[(size_t) layer] : 0;
 #if defined(_WIN32)
     const uint64_t layer_off = allow_win32_blob ? layer_offsets_[(size_t) layer] : 0;
@@ -529,6 +545,7 @@ void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
         const size_t index = layer_base_idx + (size_t) e;
         if (complement_ready_ && resident_blob(index) != nullptr)
             continue;                                                    // in the RAM copy
+        if(!override_.empty() && override_[index])continue; // RAM override already owns the bytes
         if (warm_stamp_) warm_stamp_[index].store(stamp, std::memory_order_relaxed);
         ++warmed;
         if (io_pf_ && direct_.empty() && gate_open()) {   // read it ahead with pread on the I/O threads (instead of an madvise hint)
@@ -536,7 +553,7 @@ void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
             continue;
         }
 #if defined(_WIN32)
-        if (allow_win32_blob) {
+        if (allow_win32_blob && ensure_hints()) {
             if (layer_per > 0 && layer_per <= (std::numeric_limits<SIZE_T>::max)()) {
                 const uint8_t* p = mapped_blob(layer, e);
                 if (p != nullptr) ranges.push_back({(PVOID) p, (SIZE_T) layer_per});
@@ -544,12 +561,13 @@ void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
             continue;
         }
 #else
-        if (allow_linux_blob) {
+        if (allow_linux_blob && ensure_hints()) {
             if (layer_per > 0) append_page_span(spans, mapped_blob(layer, e), layer_per, pg);
             continue;
         }
 #endif
-        if (role_ptr_.empty() || unmapped_ || role_base + 2 >= role_bytes_.size() || role_base + 2 >= role_ptr_.size()) continue;
+        if (role_ptr_.empty() || unmapped_ || role_base + 2 >= role_bytes_.size() || role_base + 2 >= role_ptr_.size() ||
+            !ensure_hints()) continue;
         for (int r = 0; r < 3; ++r) {
             const size_t i = role_base + (size_t) r;
             const uint64_t rb = role_bytes_[i];

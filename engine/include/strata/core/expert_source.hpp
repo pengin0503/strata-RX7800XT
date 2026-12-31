@@ -353,7 +353,10 @@ public:
     /// A deeper one predicts layer + j from layer's input, which is less exact the further it looks.
     void set_depth(int d) {
         std::lock_guard<std::mutex> lk(mu_);
-        depth_ = d < 1 ? 1 : d > 4 ? 4 : d;
+        // The operator controls prediction depth; only actual available
+        // layer count bounds it, not an unrelated four-layer constant.
+        const size_t limit=routers_.empty()?size_t(INT32_MAX):routers_.size();
+        depth_=(int)std::min<size_t>(d<1?size_t(1):(size_t)d,limit);
     }
     int depth() const {
         std::lock_guard<std::mutex> lk(mu_);
@@ -362,7 +365,7 @@ public:
     /// STRATA_LOOKAHEAD_STATS=1 (measurement only): remember each prediction (top k, k+4 and k+10 per token) and let the
     /// dispatch score it against the experts the next layer really routes outside the GPU cache.
     void enable_stats(int64_t n_layers);
-    bool stats_on() const { return stats_on_; }
+    bool stats_on() const { return stats_on_.load(std::memory_order_acquire); }
     void stats_window_start() { gen_.fetch_add(1, std::memory_order_relaxed); }
     void stats_score(int64_t layer, const int32_t* ids, int64_t n, const int32_t* host_res, int pcie_num = 0);
     int64_t predicted() const { return predicted_.load(std::memory_order_relaxed); }
@@ -383,7 +386,9 @@ private:
     int64_t layer_ = -1, n_tok_ = 0;
     std::vector<int32_t> res_;       ///< pending residency rows (overwritten by submit() without dropping!)
     std::vector<int32_t> work_res_;  ///< worker's active copy while busy_ == true
-    bool has_res_ = false;
+    bool has_res_ = false, all_resident_job_=false;
+    bool all_rows_=false, dedup_rows_=false;
+    int pending_depth_=1;
     uint64_t sub_gen_ = 0;
     ForesightSwap* fs_ = nullptr;    ///< (under mu_)
     std::vector<float> x_;           ///< pending activation buffer (overwritten by submit() without dropping!)
@@ -391,7 +396,7 @@ private:
     std::atomic<int64_t> predicted_{0}, skipped_{0};
     std::atomic<uint64_t> busy_us_{0};
     // STRATA_LOOKAHEAD_STATS
-    bool stats_on_ = false;
+    std::atomic<bool> stats_on_{false};
     int64_t words_ = 0;
     int64_t stats_layers_ = 0;
     std::unique_ptr<std::atomic<uint64_t>[]> pmask_;   // [layer][3 sizes][words]
@@ -1323,6 +1328,7 @@ private:
     int64_t n_expert_ = 0;
     uint64_t mapped_bytes_ = 0;
     std::vector<uint64_t> layer_offsets_, layer_blob_bytes_;
+    uint64_t total_expert_bytes_=0; ///< validated physical descriptor sum at open
     void* complement_arena_ = nullptr;
     const uint8_t* complement_host_ = nullptr;
     const uint8_t* complement_device_ = nullptr;

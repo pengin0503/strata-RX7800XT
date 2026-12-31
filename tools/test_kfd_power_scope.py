@@ -84,6 +84,9 @@ class EnergyTest(unittest.TestCase):
             (p/"draft.gguf").write_bytes(b"fixture draft")
             (p/"runner").write_bytes(b"fixture runner")
             (p/"hsaco").mkdir()
+            # Actual benchmark requires an artifact manifest; fake execution
+            # still supplies its explicit synthetic module identity.
+            (p/"hsaco"/"synthetic.hsaco").write_bytes(b"hardware-free fixture")
             (p/"depth.json").write_text(json.dumps({"depth":[{"prompt":f"fixed {i}"} for i in range(16)],
                 "chat":[{"run":f"chat-tree-{i}","prompt":f"chat {i}"} for i in range(6)],"quality":[]}))
             def answer(prompt):

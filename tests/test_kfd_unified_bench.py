@@ -3,6 +3,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 import json
+import hashlib
 import importlib.util
 import pathlib
 import sys
@@ -258,6 +259,21 @@ class TelemetryTest(unittest.TestCase):
                 expect_substr_by_id={},
             )
 
+    def test_large_generated_text_digest_exact_and_bounded(self):
+        import tracemalloc
+        text="日本語\r\n🙂"*400000
+        expected=hashlib.sha256(text.encode("utf-8")).hexdigest()
+        tracemalloc.start();result=bench.hash_output_text(text);peak=tracemalloc.get_traced_memory()[1];tracemalloc.stop()
+        self.assertEqual(result,expected)
+        self.assertLess(peak,2*1024*1024)
+
+    def test_wrap_accepts_only_exact_final_answer_not_thought(self):
+        import tracemalloc
+        text="思考"*1000000+"</think>\n"+bench.WRAP_ANSWER
+        tracemalloc.start();ok=bench.check_wrap(bench.SWA_WINDOW+1,text);peak=tracemalloc.get_traced_memory()[1];tracemalloc.stop()
+        self.assertTrue(ok);self.assertLess(peak,500000)
+        self.assertFalse(bench.check_wrap(bench.SWA_WINDOW+1,bench.WRAP_ANSWER+"</think>wrong"))
+
     def test_batch_preserves_unicode_separators_inside_generated_text(self):
         reply = "一行目\u2028二行目\u2029段落\u0085末尾"
         record = json.dumps({"id": "r0", "output_text": reply}, ensure_ascii=False)
@@ -329,6 +345,42 @@ class ServeStreamTest(unittest.TestCase):
     def test_stream_with_no_space_after_data(self):
         report = self.run_stream(b'data:{"choices":[{"delta":{"content":"ok"}}]}\n\ndata:[DONE]\n\n')
         self.assertEqual(report["turns"][0]["reply_chars"], 2)
+
+    def test_prefix_reuse_needs_valid_observed_counts_and_chunk_metric(self):
+        conn=Mock()
+        def stream(usage,timings):
+            body=("data: "+json.dumps({"choices":[{"delta":{"content":"one"}}]})+"\n"+
+                  "data: "+json.dumps({"choices":[{"delta":{"content":"two"}}],"usage":usage,"timings":timings})+"\n"+"data: [DONE]\n").encode()
+            obj=BytesIO(body);obj.status=200;return obj
+        status=BytesIO(b"{}");status.status=200
+        conn.getresponse.side_effect=[stream({"prompt_tokens":8,"completion_tokens":2},{"cached_tokens":0}),
+                                      stream({"prompt_tokens":4,"completion_tokens":2},{"cached_tokens":9}),status]
+        with patch.object(bench.http.client,"HTTPConnection",return_value=conn):
+            report=bench.run_serve_prefix_bench("http://127.0.0.1:8000",turns=["a","b"])
+        self.assertFalse(report["prefix_reuse_verified"])
+        self.assertIsNone(report["turns"][1]["cached_tokens"])
+        self.assertEqual(report["itl_scope"],"sse_content_chunk_interarrival_not_token_latency")
+        second=conn.request.call_args_list[1].kwargs["body"]
+        self.assertEqual(json.loads(second)["messages"],[{"role":"user","content":"a"},{"role":"assistant","content":"onetwo"},{"role":"user","content":"b"}])
+
+    def test_invalid_utf8_is_not_a_successful_generated_reply(self):
+        with self.assertRaises((UnicodeDecodeError,ValueError,RuntimeError)):
+            self.run_stream(b'data:{"choices":[{"delta":{"content":"\xff"}}]}\n\ndata:[DONE]\n')
+
+    def test_quality_chat_index_scans_input_once_and_rejects_ambiguous(self):
+        class CountingList(list):
+            scans=0
+            def __iter__(self):
+                self.scans+=1;return super().__iter__()
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d);runner=root/"runner";runner.touch();runner.chmod(0o755);(root/"stub.hsaco").touch()
+            chat=CountingList([{"run":f"chat-tree-{i}","prompt":f"prompt_{i}"} for i in range(1000)])
+            data={"chat":chat,"quality":[{"case":str(i),"forced":[1]*16} for i in range(100)]}
+            cases=bench.prepare_kl_cases(root,root/"unused",data=data,vocab_size=4)
+            self.assertEqual(len(cases),100);self.assertEqual(chat.scans,1)
+            chat.append({"run":"chat-tree-0","prompt":"duplicate"})
+            with self.assertRaisesRegex(ValueError,"duplicate KL case"):
+                bench.prepare_kl_cases(root,root/"unused",data=data,vocab_size=4)
 
 
 class BenchmarkCommandTest(unittest.TestCase):

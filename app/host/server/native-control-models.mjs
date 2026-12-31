@@ -1,6 +1,6 @@
 /** Model catalog disk pinning, run-config management, preferences, pictures fetching, and models-folder moves for native-control. */
 import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, writeFileSync, mkdirSync, realpathSync, copyFileSync, renameSync, rmSync, chmodSync, statSync, accessSync, constants } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync, mkdirSync, realpathSync, copyFileSync, renameSync, rmSync, chmodSync, statSync, accessSync, constants, openSync, closeSync, fstatSync } from 'node:fs';
 import { chooseParallel, applyParallel } from './native-parallel.mjs';
 import { join, resolve, dirname, basename, sep, relative, isAbsolute } from 'node:path';
 import { isHy4, hy4VisionShard, withoutHy4Vision } from './hy4.mjs';
@@ -26,7 +26,7 @@ const MODELS_FOLDER_CHOICES = new Set(['move', 'keep', 'empty']);
 const MODELS_SUBDIRS = ['models', 'packs', 'mtp'];
 const GPU_ROLE_CLEAR_KEYS = ['gpu', 'gpu_order', 'gpu_none', 'gpu_roles', 'gpu_cards', 'hip_ordinal'];
 const GPU_LIST_CLEAR_KEYS = ['gpu_roles', 'gpu_cards', 'gpu_none', 'hip_ordinal'];
-const SAFE_ID_RE = /^[a-z0-9](?:[a-z0-9_-]|\.(?!\.)){0,79}$/i;
+const SAFE_ID_RE = /^[a-z0-9](?:[a-z0-9_-]|\.(?!\.))*$/i;
 const RETIRED_DEEPSEEK_ARCH_RE = /^deepseek/i;
 const RETIRED_DEEPSEEK_EXE_RE = /strata-dsv41/i;
 const STRATA_NAME_RE = /strata/i;
@@ -38,6 +38,44 @@ const CONTROL_CHAR_RE = /[\x00-\x1f]/;
 const STANDALONE_FLAG_RE = /^--[A-Za-z0-9][A-Za-z0-9-]*$/;
 const JOINED_FLAG_RE = /^--[A-Za-z0-9][A-Za-z0-9-]*(?:\s+|=)(\S.*)$/;
 
+const configIdentity=st=>[st.dev,st.ino,st.size,st.mtimeNs,st.ctimeNs].join(':');
+function currentConfigStamp(path){
+ try{return configIdentity(statSync(path,{bigint:true}));}catch(err){if(err.code==='ENOENT')return null;throw err;}
+}
+export function readOwnedConfig(path,{missing=false}={}){
+ let fd;
+ try{
+  try{fd=openSync(path,constants.O_RDONLY|constants.O_NONBLOCK);}catch(err){
+   if(missing&&err.code==='ENOENT')return {value:null,raw:null,stamp:null};throw err;
+  }
+  const before=fstatSync(fd,{bigint:true}),stamp=configIdentity(before);
+  if(!before.isFile())throw new Error('Settings must be a regular file.');
+  const raw=readFileSync(fd,'utf8');
+  const value=JSON.parse(raw.charCodeAt(0)===0xFEFF?raw.slice(1):raw);
+  if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Settings must be a JSON object.');
+  if(configIdentity(fstatSync(fd,{bigint:true}))!==stamp||currentConfigStamp(path)!==stamp)throw new Error('Settings changed during reading. Reload and retry.');
+  return {value,raw,stamp};
+ }catch(err){throw new Error('Cannot read model settings: '+err.message);}finally{if(fd!==undefined)closeSync(fd);}
+}
+export function replaceOwnedConfig(path,next,source,{backup=false,newline=true}={}){
+ if(source.value!==null&&deepEqualJson(source.value,next))return false;
+ const assertCurrent=()=>{if(currentConfigStamp(path)!==source.stamp)throw new Error('Settings changed externally. Reload and retry.');};
+ assertCurrent();
+ const temp=path+'.ui-'+randomUUID()+'.tmp',backupTemp=backup&&source.raw!==null?path+'.bak-'+randomUUID()+'.tmp':null;
+ try{
+  writeFileSync(temp,JSON.stringify(next,null,2)+(newline?'\n':''),{mode:0o600,flag:'wx'});
+  if(backupTemp)writeFileSync(backupTemp,source.raw,{mode:0o600,flag:'wx'});
+  assertCurrent();
+  // Replace a backup symlink rather than writing through it.
+  if(backupTemp)renameSync(backupTemp,path+'.bak');
+  assertCurrent();
+  renameSync(temp,path);
+  return true;
+ }finally{
+  try{rmSync(temp,{force:true});}catch{}
+  if(backupTemp)try{rmSync(backupTemp,{force:true});}catch{}
+ }
+}
 function hasRunningJob(jobs) {
   for (const j of jobs.values()) {
     if (j.state === 'running') return true;
@@ -45,21 +83,7 @@ function hasRunningJob(jobs) {
   return false;
 }
 
-function clonePlainJson(value, depth = 0) {
-  if (value === null || typeof value !== 'object' || depth > 16) return value;
-  if (Array.isArray(value)) {
-    const out = new Array(value.length);
-    for (let i = 0; i < value.length; i++) out[i] = clonePlainJson(value[i], depth + 1);
-    return out;
-  }
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) return structuredClone(value);
-  const out = {};
-  for (const k in value) {
-    if (Object.prototype.hasOwnProperty.call(value, k)) out[k] = clonePlainJson(value[k], depth + 1);
-  }
-  return out;
-}
+function clonePlainJson(value){return structuredClone(value);}
 
 function deepEqualJson(a, b, depth = 0) {
   if (a === b) return true;
@@ -152,47 +176,46 @@ export function markLocalFilesOnDisk(catalog, folder) {
   const inkFamily = catalog.families.find(f => f.family === INKLING_FAMILY);
   if (!inkFamily?.sizes?.some(s => !s.installed && s.files_on_disk === undefined && INKLING_DISK_PINS[s.model])) return catalog;
   const dirs = [join(folder, INKLING_FAMILY), join(folder, 'models', INKLING_FAMILY), join(folder, 'Models', INKLING_FAMILY)];
-  let inkDir = null;
-  let dirEntries = null;
-  for (let i = 0; i < dirs.length; i++) {
-    try {
-      dirEntries = new Set(readdirSync(dirs[i]));
-      inkDir = dirs[i];
-      break;
-    } catch {}
+  const candidates=[],seen=new Set();
+  for(const dir of dirs){
+    try{
+      const real=realpathSync(dir);if(seen.has(real))continue;
+      seen.add(real);candidates.push({dir,entries:new Set(readdirSync(dir)),sizes:new Map()});
+    }catch{}
   }
-  if (!inkDir || !dirEntries) return catalog;
-  const sizeCache = new Map();
-  const hasExact = (name, size) => {
-    if (!dirEntries.has(name) || dirEntries.has(name + '.part')) return false;
-    let fileSize = sizeCache.get(name);
-    if (fileSize === undefined) {
-      try {
-        const st = statSync(join(inkDir, name));
-        fileSize = st.isFile() ? st.size : -1;
-      } catch {
-        fileSize = -1;
-      }
-      sizeCache.set(name, fileSize);
+  if(!candidates.length)return catalog;
+  const hasExact=(candidate,name,size)=>{
+    if(!candidate.entries.has(name)||candidate.entries.has(name+'.part'))return false;
+    if(!candidate.sizes.has(name)){
+      try{const st=statSync(join(candidate.dir,name));candidate.sizes.set(name,st.isFile()?st.size:-1);}
+      catch{candidate.sizes.set(name,-1);}
     }
-    return fileSize === size;
+    return candidate.sizes.get(name)===size;
   };
-  const hasVision = INKLING_VISION_PINS.some(([n, sz]) => hasExact(n, sz));
-  const hasDflash2 = INKLING_DFLASH2_PINS.some(sz => hasExact('dflash2.safetensors', sz));
-  const remGb = Math.round((((hasVision ? 0 : 636551168) + (hasDflash2 ? 0 : 551600700)) / 1e9) * 10) / 10;
-  return {
-    ...catalog,
-    families: catalog.families.map(f => f.family !== INKLING_FAMILY ? f : {
-      ...f,
-      sizes: (f.sizes ?? []).map(s => {
-        if (s.installed || s.files_on_disk !== undefined) return s;
-        const pins = INKLING_DISK_PINS[s.model];
-        const hit = pins?.find(([n, sz]) => hasExact(n, sz));
-        if (!hit) return s;
-        return { ...s, files_on_disk: true, local_files_path: join(inkDir, hit[0]), remaining_download_gb: remGb };
-      }),
-    }),
+  const remaining=c=>{
+    const vision=INKLING_VISION_PINS.some(([n,sz])=>hasExact(c,n,sz));
+    const draft=INKLING_DFLASH2_PINS.some(sz=>hasExact(c,'dflash2.safetensors',sz));
+    return Math.round(((!vision?636551168:0)+(!draft?551600700:0))/1e8)/10;
   };
+  let changed=false;
+  const families=catalog.families.map(f=>{
+    if(f.family!==INKLING_FAMILY)return f;
+    let familyChanged=false;
+    const sizes=(f.sizes??[]).map(s=>{
+      if(s.installed||s.files_on_disk!==undefined)return s;
+      let best=null;
+      for(const c of candidates){
+        const hit=INKLING_DISK_PINS[s.model]?.find(([n,sz])=>hasExact(c,n,sz));
+        if(!hit)continue;
+        const needed=remaining(c);
+        if(!best||needed<best.remaining_download_gb)best={...s,files_on_disk:true,local_files_path:join(c.dir,hit[0]),remaining_download_gb:needed};
+      }
+      if(best){changed=true;familyChanged=true;return best;}
+      return s;
+    });
+    return familyChanged?{...f,sizes}:f;
+  });
+  return changed?{...catalog,families}:catalog;
 }
 
 export function normalizeLoadArgs(args, port) {
@@ -339,16 +362,15 @@ export function applyGpuSelection(cfg, args, config, snapshot, nativeEp) {
 }
 
 export function createPreferencesStore({ settingsPath, packaged, instances, getPreferences, setPreferences, disconnect }) {
-  function writeAtomic(next, suffix) {
-    const temp = settingsPath + suffix;
-    try {
-      writeFileSync(temp, JSON.stringify(next, null, 2), { mode: 0o600 });
-      renameSync(temp, settingsPath);
-    } catch (err) {
-      try { rmSync(temp, { force: true }); } catch {}
-      throw err;
+  function writeAtomic(next,_suffix){
+    const base=getPreferences(),source=readOwnedConfig(settingsPath,{missing:true});
+    const merged={...(source.value??base)};
+    for(const key of new Set([...Object.keys(base),...Object.keys(next)])){
+      if(deepEqualJson(base[key],next[key])&&Object.hasOwn(base,key)===Object.hasOwn(next,key))continue;
+      if(Object.hasOwn(next,key))merged[key]=next[key];else delete merged[key];
     }
-    setPreferences(next);
+    const changed=replaceOwnedConfig(settingsPath,merged,source,{newline:false});
+    setPreferences(merged);return changed;
   }
   function ramReserve() {
     const value = getPreferences().ramReserveGiB;
@@ -371,8 +393,9 @@ export function createPreferencesStore({ settingsPath, packaged, instances, getP
   }
   function saveModelPort(port) {
     if (port !== null && !validModelPort(port)) throw new Error('Choose a port between 1024 and 65535, or leave it empty for automatic.');
-    writeAtomic({ ...getPreferences(), modelPort: port }, '.model-port-tmp');
-    disconnect();
+    const prior=getPreferences().modelPort;
+    writeAtomic({...getPreferences(),modelPort:port},'.model-port-tmp');
+    if(prior!==getPreferences().modelPort)disconnect();
     return modelPort();
   }
   function promptCacheSpread() {
@@ -518,14 +541,13 @@ export function createModelConfigManager({
 
   function record(model) {
     const { entry, path } = recordFile(model);
-    const raw = safeReadJson(path, null);
-    const config = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-    return { entry, path, config };
+    const source=readOwnedConfig(path);
+    return {entry,path,config:source.value,source};
   }
 
   function settingsFile(model) {
     const { path } = recordFile(model);
-    return { model, path, name: basename(path), ...checkRunConfig(readFileSync(path, 'utf8'), { hardware: getSnapshot().hardware }), note: 'Changes you make in the file apply the next time the model starts.' };
+    return { model, path, name: basename(path), ...checkRunConfig(readOwnedConfig(path).raw,{hardware:getSnapshot().hardware}), note: 'Changes you make in the file apply the next time the model starts.' };
   }
 
   async function openSettingsFile(model, options = {}) {
@@ -579,7 +601,7 @@ export function createModelConfigManager({
 
   function save(model, { values, mcp, base }) {
     if (hasRunningJob(jobs)) throw new Error('Finish the current operation before saving native settings.');
-    const { path, config } = record(model);
+    const { path, config, source } = record(model);
     if (hasBusyRequestForModel(requests(), instances, model)) throw new Error('Finish this model’s requests before saving its settings.');
     const patch = validateNativeSettings(values ?? {}), next = { ...config };
     let baseValues = null;
@@ -611,16 +633,8 @@ export function createModelConfigManager({
       next.mcp_servers = validateMcpServers(mcp, config.mcp_servers ?? config.mcpServers ?? {});
       delete next.mcpServers;
     }
-    if (existsSync(path)) { copyFileSync(path, path + '.bak'); chmodSync(path + '.bak', 0o600); }
-    const temp = path + '.ui-tmp';
-    try {
-      writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
-      renameSync(temp, path);
-    } catch (err) {
-      try { rmSync(temp, { force: true }); } catch {}
-      throw err;
-    }
-    return settings(model);
+    const changed=replaceOwnedConfig(path,next,source,{backup:true});
+    return changed?settings(model):{...settings(model),restartNeeded:false};
   }
 
   function previousEngine() {
@@ -634,34 +648,20 @@ export function createModelConfigManager({
     } catch { return false; }
   }
 
-  function writeModelConfig(path, next) {
-    const mine = mergeUserArgs(captureUserArgs(safeReadJson(path)), next[USER_KEY] ?? []);
-    next = stampedUserArgs(next, mine);
-    if (existsSync(path)) { copyFileSync(path, path + '.bak'); chmodSync(path + '.bak', 0o600); }
-    const temp = path + '.ui-tmp';
-    try {
-      writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
-      renameSync(temp, path);
-    } catch (err) {
-      try { rmSync(temp, { force: true }); } catch {}
-      throw err;
-    }
+  function writeModelConfig(path,next){
+    const source=readOwnedConfig(path,{missing:true});
+    const mine=mergeUserArgs(captureUserArgs(source.value??{}),next[USER_KEY]??[]);
+    next=stampedUserArgs(next,mine);
+    replaceOwnedConfig(path,next,source,{backup:true});
   }
-
-  function rememberSetting(configFile, key, value) {
-    const temp = configFile + '.ui-tmp';
-    try {
-      const current = safeReadJson(configFile, null);
-      if (!current || typeof current !== 'object' || Array.isArray(current)) return;
-      if (value === null ? !(key in current) : current[key] === value) return;
-      const next = { ...current };
-      if (value === null) delete next[key]; else next[key] = value;
-      writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
-      renameSync(temp, configFile);
-    } catch {
-      try { rmSync(temp, { force: true }); } catch {}
-      /* load goes on */
-    }
+  function rememberSetting(configFile,key,value){
+    try{
+      const source=readOwnedConfig(configFile),current=source.value;
+      if(value===null?!(key in current):deepEqualJson(current[key],value))return;
+      const next={...current};
+      if(value===null)delete next[key];else next[key]=value;
+      replaceOwnedConfig(configFile,next,source);
+    }catch{/* load goes on; an externally changed config is never overwritten */}
   }
 
   function repairAllControlPaths() {

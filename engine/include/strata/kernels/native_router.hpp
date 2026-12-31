@@ -17,7 +17,11 @@ void native_router_top10(const float* logits, int32_t* ids, float* weights, void
 /// n_tok rows at once (logits [n,512], ids/weights [n,10]); each row exactly as the single call.
 void native_router_top10_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream);
 /// The same contract for a model family's (experts, top-k): 512 / 10 (Flash-Next: the two calls above, unchanged) and
-/// 256 / 8 (Qwen3.6-35B-A3B).  logits [n_tok, n_expert], ids / weights [n_tok, k].  CUDA / HIP.
+/// 256 / 8. STRATA_NATIVE_ROUTER_GENERIC=1 adds any positive n_expert, 1<=k<=n_expert.
+/// STRATA_NATIVE_ROUTER_GENERIC_CACHE=1 optionally retains probabilities per token in actual device LDS.
+/// Otherwise recomputation requires no additional memory. STRATA_NATIVE_ROUTER_SINGLE_WAVE=1
+/// selects one Wave32 for the old single-token 512/10 route. All candidates default OFF.
+/// logits [n_tok,n_expert], ids / weights [n_tok,k]. CUDA / HIP.
 bool native_router_topk_supported(int n_expert, int k);
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream);
 #if defined(STRATA_USE_HIP)

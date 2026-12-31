@@ -1,7 +1,7 @@
 #include <array>
 #include "nemochonk_test_util.hpp"
 #include "nemochonk_safetensors_reader.hpp"
-#include "cpu/nemochonk_packed_gguf_matrix.hpp"
+#include "cpu/nemochonk_packed_weight_bank.hpp"
 #include <cfenv>
 
 #include <cmath>
@@ -408,6 +408,32 @@ void test_multi_shard_valid_loading_and_qscale_guard() {
   CHECK(mx.size()==expert_f32.size()&&std::memcmp(mx.data(),expert_f32.data(),mx.size()*sizeof(float))==0);
 
 
+  // Real cross-shard packed bank. Both scaled-grid aliases share a
+  // complete validated physical tensor; adjacent MXFP4 rows coalesce,
+  // while an unused raw BF16 half is never loaded.
+  cpu::PackedCpuWeightBank bank;
+  const std::vector<cpu::PackedCpuBindingRequest> req{
+    {"grid","layers.0.attention.wq.weight",0,0,2,4},
+    {"grid_alias","layers.0.attention.wq.weight",0,1,1,4},
+    {"cross","layers.1.attention.wk.weight",0,0,1,2},
+    {"mx0",name,0,0,1,32},{"mx1",name,0,1,1,32},
+    {"mx1",name,0,1,1,32},{"raw","output.weight",0,1,1,2}};
+  CHECK(bank.load_safetensors(reader,req,4096,&err));
+  CHECK(bank.physical_regions()==4&&bank.logical_bindings()==6);
+  CHECK(bank.storage_bytes()==(1024+8)+(1024+4)+34+4);
+  std::vector<float> got(32),same(32),g1(4),g2(4),raw(2);
+  CHECK(bank.view("mx0").decode_row(0,got)&&packed.matrix().decode_row(0,same)&&got==same);
+  CHECK(bank.view("mx1").decode_row(0,got)&&packed.matrix().decode_row(1,same)&&got==same);
+  CHECK(bank.view("grid").decode_row(1,g1)&&bank.view("grid_alias").decode_row(0,g2)&&g1==g2);
+  CHECK(bank.view("raw").decode_row(0,raw)&&raw[0]==0.5f&&raw[1]==-1.0f);
+  const auto before=bank.storage_bytes();
+  CHECK(!bank.load_safetensors(reader,req,before,&err)&&bank.storage_bytes()==before);
+  auto bad=req;bad.push_back({"raw","output.weight",0,0,1,2});
+  CHECK(!bank.load_safetensors(reader,bad,8192,&err)&&bank.storage_bytes()==before);
+  CHECK(bank.view("raw").decode_row(0,raw)&&raw[0]==0.5f);
+  bank.clear();CHECK(bank.load_safetensors(reader,req,before,&err));
+  CHECK(bank.storage_bytes()==before);
+
   // 7. Zero-element tensor edge case
   std::vector<uint8_t> empty_bytes;
   CHECK(reader.read_tensor_bytes("empty.placeholder", empty_bytes, &err));
@@ -742,10 +768,45 @@ void test_packed_grid_all_finite_bf16() {
   std::puts("[PASS] 2,097,152 exact packed-grid BF16 conversions (4 scales, 4 rounding modes, 2 budgets)");
 }
 
+void test_packed_rank3_raw_bank() {
+  ScopedTempDir tmp("nemo_raw_rank3");
+  const auto path=tmp.path()/"raw.safetensors";
+  const std::string hdr=R"({"experts":{"dtype":"F32","shape":[4,3,2],"data_offsets":[0,96]}})";
+  std::vector<uint8_t> raw;
+  for(uint32_t i=0;i<24;++i)append_le_f32(raw,float(i));
+  write_safetensors_file(path,hdr,raw);
+  write_file_text(tmp.path()/"consolidated.safetensors.index.json",
+                  R"({"weight_map":{"experts":"raw.safetensors"}})");
+  ConsolidatedSafetensorsReader reader;std::string err;
+  CHECK(reader.open_directory(tmp.path().string(),&err));
+  cpu::PackedCpuWeightBank bank;
+  const std::vector<cpu::PackedCpuBindingRequest> req{
+    {"e0","experts",0,1,1,2},{"e1","experts",1,0,3,2},{"e2","experts",2,0,3,2},
+    {"e3","experts",3,2,1,2},{"alias","experts",2,1,2,2}};
+  CHECK(bank.load_safetensors(reader,req,64,&err));
+  CHECK(bank.physical_regions()==3&&bank.logical_bindings()==5&&bank.storage_bytes()==64);
+  std::array<float,2> out{};
+  CHECK(bank.view("e0").decode_row(0,out)&&out[0]==2.f&&out[1]==3.f);
+  CHECK(bank.view("e2").decode_row(2,out)&&out[0]==16.f&&out[1]==17.f);
+  CHECK(bank.view("e3").decode_row(0,out)&&out[0]==22.f&&out[1]==23.f);
+  CHECK(bank.view("alias").decode_row(0,out)&&out[0]==14.f&&out[1]==15.f);
+  cpu::PackedGgufCpuMatrix partial;
+  CHECK(!partial.load_safetensors_rows(reader,"experts",0,0,0,0,96,&err));
+  CHECK(!partial.load_safetensors_rows(reader,"experts",0,2,1,1,96,&err));
+  CHECK(partial.load_safetensors_rows(reader,"experts",2,1,1,1,8,&err));
+  CHECK(partial.matrix().decode_row(0,out)&&out[0]==14.f);
+  std::error_code ec;std::filesystem::resize_file(path,8U+hdr.size()+95U,ec);
+  if(!ec) {
+    CHECK(!bank.load_safetensors(reader,req,128,&err));
+    CHECK(bank.storage_bytes()==64&&bank.view("e3").decode_row(0,out)&&out[1]==23.f);
+  }
+}
+
 } // namespace
 
 int main() {
   test_bf16_in_place_widen_all_values();
+  test_packed_rank3_raw_bank();
   test_packed_grid_all_finite_bf16();
   test_bulk_bf16_grid_scalar_parity();
   test_mxfp4_in_place_blocks_and_tails();

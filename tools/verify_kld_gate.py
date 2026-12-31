@@ -48,6 +48,11 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
+try:
+    from .artifact_fingerprint import open_regular, stat_identity
+except ImportError:
+    from artifact_fingerprint import open_regular, stat_identity
+
 # ---------------------------------------------------------------------------
 # Policy & Grading Constants
 # ---------------------------------------------------------------------------
@@ -146,7 +151,8 @@ def load_logit_dump(
     # particular, the magic word interpreted as FP32 can dominate *both*
     # softmaxes and turn completely different predictions into GOLD. Refuse
     # this unsupported format even with --format raw, before loading the file.
-    with path.open("rb") as stream:
+    with open_regular(path) as stream:
+        revision=stat_identity(os.fstat(stream.fileno()))
         if stream.read(4) in (b"LOGS", b"SLOG"):
             raise ValueError(f"{path}: speculative LOGS needs the Swift A/B committed-row verifier")
         stream.seek(0)
@@ -156,6 +162,8 @@ def load_logit_dump(
             raw = memoryview(mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ))
         else:
             raw = stream.read()
+        if revision!=stat_identity(os.fstat(stream.fileno())) or revision!=stat_identity(path.stat()):
+            raise ValueError(f"{path}: logit dump changed while reading")
     nbytes = len(raw)
     if nbytes == 0:
         raise ValueError(f"Logit dump is empty: {path}")
@@ -517,6 +525,14 @@ def compare_dumps(
         end = start + vocab
         base_row = base_mv[start:end]
         cand_row = cand_mv[start:end]
+        # Most exact optimization candidates differ at only a few rows. Do
+        # not normalize/search both vocabularies for the unchanged rows.
+        # Equality shortcut still validates all finite logits; infinities
+        # and NaNs can never be treated as an exact passing result.
+        if _identical_finite_rows(base_row,cand_row):
+            kls.append(0.0);tvs.append(0.0)
+            top1_hits+=1;top5_sum+=1.0
+            continue
         normalizer, top = prepared.prepare(r, base_row)
         kl, top1_ok, row_max_abs, tv = _row_divergence(
             base_row, cand_row, base_normalizer=normalizer, with_tv=True)

@@ -26,6 +26,7 @@ import math
 import os
 import pathlib
 import re
+import signal
 import socket
 import statistics
 import subprocess
@@ -112,16 +113,17 @@ def resolve_expected_sha256(path: pathlib.Path, requested: str, default_iq3_sha:
 
 def read_pswp() -> dict[str, int]:
     out: dict[str, int] = {}
+    seen = set()
     try:
         for line in pathlib.Path("/proc/vmstat").read_text().splitlines():
             parts = line.split()
-            if len(parts) == 2 and parts[0] in SWAP_COUNTERS:
-                try:
-                    value = int(parts[1])
-                except ValueError:
-                    continue
-                if value >= 0:
-                    out[parts[0]] = value
+            if parts and parts[0] in SWAP_COUNTERS:
+                key=parts[0]
+                if key in seen:
+                    out.pop(key,None);continue
+                seen.add(key)
+                if len(parts)==2 and parts[1].isascii() and parts[1].isdecimal():
+                    out[key]=int(parts[1])
     except OSError:
         pass
     return out
@@ -256,29 +258,26 @@ def integrate_power_window(
     """Trapezoidal GPU-only energy estimate; no extrapolation or missing readings."""
     if not (math.isfinite(start) and math.isfinite(end) and end > start and positive_finite(max_gap_s)):
         return None
-    if not samples or any(not math.isfinite(t) for t, _ in samples):
-        return None
-    if any(b[0] <= a[0] for a, b in zip(samples, samples[1:])):
-        return None
-    left = next((i for i in range(len(samples) - 1, -1, -1) if samples[i][0] <= start), None)
-    right = next((i for i, (t, _) in enumerate(samples) if t >= end), None)
-    if left is None or right is None or right <= left:
-        return None
-    window = samples[left:right + 1]
-    if any(not positive_finite(w) for _, w in window):
-        return None
-    terms = []
-    for (ta, wa), (tb, wb) in zip(window, window[1:]):
-        if tb - ta > max_gap_s:
-            return None
-        lo, hi = max(ta, start), min(tb, end)
-        if hi <= lo:
-            continue
-        # Piecewise-linear interpolation clips both endpoints to exactly the window.
-        w0 = float(wa) + (float(wb) - float(wa)) * ((lo - ta) / (tb - ta))
-        w1 = float(wa) + (float(wb) - float(wa)) * ((hi - ta) / (tb - ta))
-        terms.append((w0 + w1) * 0.5 * (hi - lo))
-    energy = math.fsum(terms)
+    left=right=None
+    previous=None
+    for i,(t,_) in enumerate(samples):
+        if not math.isfinite(t) or (previous is not None and t<=previous):return None
+        previous=t
+        if t<=start:left=i
+        if right is None and t>=end:right=i
+    if left is None or right is None or right<=left:return None
+    def terms():
+        for i in range(left,right):
+            ta,wa=samples[i];tb,wb=samples[i+1]
+            if tb-ta>max_gap_s or not positive_finite(wa) or not positive_finite(wb):
+                raise ValueError("incomplete board power window")
+            lo,hi=max(ta,start),min(tb,end)
+            if hi<=lo:continue
+            w0=float(wa)+(float(wb)-float(wa))*((lo-ta)/(tb-ta))
+            w1=float(wa)+(float(wb)-float(wa))*((hi-ta)/(tb-ta))
+            yield (w0+w1)*0.5*(hi-lo)
+    try:energy=math.fsum(terms())
+    except ValueError:return None
     return energy if positive_finite(energy) else None
 
 
@@ -381,9 +380,18 @@ def run_with_telemetry(
         ready.wait(timeout=1.0)
 
     process_start = time.monotonic()
+    proc = None
+    t = None
+    def kill_owned_group(sig=signal.SIGKILL):
+        if proc is not None:
+            try: os.killpg(proc.pid,sig)
+            except ProcessLookupError: pass
     try:
         # Text mode would normalize generated CR and CRLF before the isolated output hash.
-        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # A benchmark owns its process group: failed/aborted evidence must not
+        # leave subprocesses doing further GPU work while the next arm starts.
+        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True)
 
         def sampler() -> None:
             while not stop.is_set():
@@ -405,10 +413,10 @@ def run_with_telemetry(
                             guard.check()
                     except (OSError, ValueError, TypeError, KeyError) as exc:
                         abort_reason.append(str(exc))
-                        if proc.poll() is None:
-                            proc.terminate()
-                            if not stop.wait(2) and proc.poll() is None:
-                                proc.kill()
+                        # The parent can exit first while a descendant still
+                        # holds a pipe or compute context. Kill the group even
+                        # when the leader has already exited.
+                        kill_owned_group()
                         return
                 stop.wait(poll_s)
 
@@ -416,11 +424,18 @@ def run_with_telemetry(
         t.start()
         stdout, stderr_bytes = proc.communicate()
         process_end = time.monotonic()
+    except BaseException:
+        kill_owned_group()
+        if proc is not None:
+            proc.wait()
+        raise
     finally:
         stop.set()
+        if t is not None:t.join(timeout=1.0)
         for worker, _ in power_threads:
             worker.join(timeout=1.0)
-    t.join(timeout=1.0)
+    if t is not None and t.is_alive() and (guard is not None or max_vram_mib is not None):
+        raise RuntimeError("Early stop: memory/receipt sampler did not finish")
     pswp_after = read_pswp()
 
 
@@ -430,13 +445,17 @@ def run_with_telemetry(
     if proc.returncode != 0:
         raise RuntimeError(f"Command failed ({proc.returncode}): {' '.join(cmd)}\n{stderr[-2000:]}")
 
-    if max_vram_mib is not None and (
-            pswp_after != pswp_before or not placement.zero_swap_used()
-            or read_drm_bytes(card, "mem_info_vram_total") <= 0
-            or read_drm_bytes(card, "mem_info_vram_used") < 0
-            or read_drm_bytes(card, "mem_info_gtt_used") < 0
-            or not 0 < peak["vram_bytes"] <= max_vram_mib * 1024**2):
-        raise RuntimeError("Early stop: failed final VRAM/swap receipt")
+    if max_vram_mib is not None:
+        final_total=read_drm_bytes(card,"mem_info_vram_total")
+        final_used=read_drm_bytes(card,"mem_info_vram_used")
+        final_gtt=read_drm_bytes(card,"mem_info_gtt_used")
+        if (pswp_after != pswp_before or not placement.zero_swap_used()
+                or final_total<=0 or not 0<=final_used<=final_total or final_gtt<0
+                or not 0<peak["vram_bytes"]<=max_vram_mib*1024**2
+                or final_used>max_vram_mib*1024**2):
+            raise RuntimeError("Early stop: failed final VRAM/swap receipt")
+        peak["vram_bytes"]=max(peak["vram_bytes"],final_used)
+        peak["gtt_bytes"]=max(peak["gtt_bytes"],final_gtt)
     if guard is not None:
         guard.check(final=True)
     for counter in SWAP_COUNTERS:
@@ -476,9 +495,18 @@ def complete_timings(row: dict[str, Any]) -> bool:
                  and type(rate) in (int, float) and rate == 0))
 
 
+def hash_output_text(text: str) -> str:
+    """Exact UTF-8 output digest without context-sized encoded temporary."""
+    if len(text)<=65536:return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    digest=hashlib.sha256()
+    for i in range(0,len(text),65536):digest.update(text[i:i+65536].encode("utf-8"))
+    return digest.hexdigest()
+
+
 def check_wrap(prefill_tok: int, text: str) -> bool:
-    # Do not credit the passphrase in a reasoning block with a wrong final answer.
-    return prefill_tok > SWA_WINDOW and text.rsplit("</think>", 1)[-1].strip() == WRAP_ANSWER
+    # Compare only the final answer; never duplicate the entire thought prefix.
+    boundary=text.rfind("</think>")
+    return prefill_tok>SWA_WINDOW and text[boundary+8 if boundary>=0 else 0:].strip()==WRAP_ANSWER
 
 
 def parse_load_repack_ib_s(log: str) -> float | None:
@@ -580,7 +608,7 @@ def parse_stats(stdout: str) -> dict[str, Any]:
                 hetero_nv_vram_mib=float(m.group(2)),
             )
     body = stdout[marker.end() :].removesuffix("\n")
-    out["output_sha256"] = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    out["output_sha256"] = hash_output_text(body)
     out["output_text"] = body
     return out
 
@@ -601,20 +629,52 @@ def summarize_memory(peak: dict[str, Any], max_vram_mib: float) -> dict[str, Any
     }
 
 
-def parse_batch_jsonl_records(
-    jsonl_text: str,
+def _lf_lines(text):
+    # Only LF delimits JSONL, not Unicode line/paragraph separators in text.
+    begin=0
+    while begin<len(text):
+        end=text.find("\n",begin)
+        if end<0:end=len(text)
+        yield text[begin:end]
+        begin=end+1
+
+
+def parse_batch_jsonl_records(jsonl_text: str, **kwargs) -> list[dict[str,Any]]:
+    """Parse existing in-memory JSONL without a second full split copy."""
+    return _parse_batch_lines(_lf_lines(jsonl_text),**kwargs)
+
+
+def parse_batch_jsonl_file(path, *, expected_digest=None, **kwargs):
+    """Read completed, stable JSONL once; bind to early-guard exact bytes."""
+    path=pathlib.Path(path)
+    digest=hashlib.sha256() if expected_digest is not None else None
+    with open_regular(path) as fd:
+        identity=stat_identity(os.fstat(fd.fileno()))
+        def lines():
+            for raw in fd:
+                if digest is not None:digest.update(raw)
+                yield raw.decode("utf-8")
+        records=_parse_batch_lines(lines(),**kwargs)
+        if identity!=stat_identity(os.fstat(fd.fileno())) or identity!=stat_identity(path.stat()):
+            raise ValueError("batch result changed while parsing")
+    if digest is not None and digest.hexdigest()!=expected_digest:
+        raise ValueError("batch result digest differs from early receipt")
+    return records
+
+
+def _parse_batch_lines(
+    lines,
     *,
     peak: dict[str, Any],
     max_vram_mib: float,
     expect_substr_by_id: dict[str, str],
 ) -> list[dict[str, Any]]:
-    """Parse JSONL lines emitted by `strata-glimmer-kfd --batch-jsonl --batch-out` into schema v2 runs."""
     memory = summarize_memory(peak, max_vram_mib)
     gtt_mib = round(float(peak.get("gtt_bytes", 0)) / (1024 * 1024), 2)
     rss_mib = round(float(peak.get("rss_bytes", 0)) / (1024 * 1024), 2)
     records: list[dict[str, Any]] = []
     # JSON strings can contain Unicode line separators. Only LF delimits records.
-    for raw in jsonl_text.split("\n"):
+    for raw in lines:
         line = raw.strip()
         if not line:
             continue
@@ -637,7 +697,7 @@ def parse_batch_jsonl_records(
             "round_ms": float(row.get("round_ms", 0.0)),
             "hetero_amd_vram_mib": float(row.get("hetero_amd_vram_mib", 0.0)),
             "hetero_nv_vram_mib": float(row.get("hetero_nv_vram_mib", 0.0)),
-            "output_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            "output_sha256": hash_output_text(text),
             **memory,
             "peak_nv_vram_mib": round(float(peak.get("nv_vram_mib", 0.0)), 2),
             "peak_gtt_mib": gtt_mib,
@@ -662,56 +722,89 @@ class BatchEarlyGuard:
     This is a negative gate, not a success receipt. The final normal parser and
     report gates still run over the complete output and telemetry.
     """
-    max_record_bytes = 16 * 1024 * 1024
-
-    def __init__(self, output, cases, needle_answers, baseline_hashes):
-        self.output = output
+    def __init__(self, output, cases, needle_answers, baseline_hashes, *, max_record_bytes=None):
+        if max_record_bytes is not None and (type(max_record_bytes) is not int or max_record_bytes<=0):
+            raise ValueError("record budget must be a positive integer")
+        self.output = pathlib.Path(output)
         self.cases = cases
         self.needle_answers = needle_answers
         self.baseline_hashes = baseline_hashes
+        self.max_record_bytes=max_record_bytes
         self.offset = 0
-        self.pending = b""
+        self.pending = bytearray()
         self.seen = 0
+        self.file_id=None
+        self.digest=hashlib.sha256()
+        self.final_digest=None
+
+    def _check_size(self, n):
+        if self.max_record_bytes is not None and n>self.max_record_bytes:
+            raise ValueError("oversized batch record under explicit operator budget")
 
     def check(self, final=False):
         try:
-            with self.output.open("rb") as fd:
+            with open_regular(self.output) as fd:
+                st=os.fstat(fd.fileno())
+                identity=(st.st_dev,st.st_ino)
+                if self.file_id is not None and self.file_id!=identity:
+                    raise ValueError("batch result replaced during run")
+                if st.st_size<self.offset:
+                    raise ValueError("batch result truncated during run")
+                self.file_id=identity
                 fd.seek(self.offset)
                 while chunk := fd.read(64 * 1024):
                     self.offset += len(chunk)
-                    lines = (self.pending + chunk).split(b"\n")
-                    self.pending = lines.pop()
-                    if len(self.pending) > self.max_record_bytes:
-                        raise ValueError("oversized partial batch record")
-                    for line in lines:
-                        if len(line) > self.max_record_bytes:
-                            raise ValueError("oversized batch record")
-                        if not line.strip():
-                            continue
-                        self._record(line)
+                    self.digest.update(chunk)
+                    begin=0
+                    # Append only unseen fragments and do not concatenate the
+                    # entire growing record at each poll (quadratic on long replies).
+                    while begin<len(chunk):
+                        end=chunk.find(b"\n",begin)
+                        if end<0:
+                            self._check_size(len(self.pending)+len(chunk)-begin)
+                            self.pending.extend(memoryview(chunk)[begin:]);break
+                        self._check_size(len(self.pending)+end-begin)
+                        if self.pending:
+                            self.pending.extend(memoryview(chunk)[begin:end])
+                            line=self.pending
+                            self.pending=bytearray()
+                        else:
+                            line=chunk[begin:end]
+                        if line and not line.isspace():self._record(line)
+                        begin=end+1
+                current=self.output.stat()
+                if (current.st_dev,current.st_ino)!=identity:
+                    raise ValueError("batch result replaced during run")
+                if current.st_size<self.offset:
+                    raise ValueError("batch result truncated during run")
+                if final and current.st_size!=self.offset:
+                    raise ValueError("batch result still changing after process")
         except FileNotFoundError:
-            if final:
+            if final or self.file_id is not None:
                 raise ValueError("batch result is missing")
             return
-        if final and (self.pending or self.seen != len(self.cases)):
-            raise ValueError("incomplete batch result")
+        if final:
+            if self.pending or self.seen!=len(self.cases):raise ValueError("incomplete batch result")
+            self.final_digest=self.digest.hexdigest()
 
     def _record(self, line):
         if self.seen >= len(self.cases):
             raise ValueError("extra batch receipt")
         case = self.cases[self.seen]
-        record = parse_batch_jsonl_records(
-            line.decode("utf-8"), peak={}, max_vram_mib=math.inf,
-            expect_substr_by_id=self.needle_answers)[0]
-        cid = record["id"]
-        if cid != case["id"]:
-            raise ValueError(f"batch receipt out of order: {cid!r}")
-        if not record["timings_ok"] or record["decode_tok"] + 1 > case["max_tokens"]:
+        # Negative gate only: no duplicate report/VRAM/power calculations while
+        # the GPU is working. Final file parse independently checks the output.
+        row=json.loads(line.decode("utf-8"))
+        cid=str(row["id"])
+        if cid!=case["id"]:raise ValueError(f"batch receipt out of order: {cid!r}")
+        if not complete_timings(row) or row["decode_tok"]+1>case["max_tokens"]:
             raise ValueError(f"invalid timing or token count: {cid}")
-        if record.get("needle_ok") is False or record.get("wrap_ok") is False:
+        text=row.get("output_text")
+        if not isinstance(text,str):raise ValueError(f"Batch case {cid!r} is missing output_text")
+        if ((cid==WRAP_ID and not check_wrap(row["prefill_tok"],text)) or
+            (cid in self.needle_answers and self.needle_answers[cid] not in text)):
             raise ValueError(f"failed Needle/wrap: {cid}")
-        if (self.baseline_hashes is not None and
-                compare_digests(self.baseline_hashes.get(cid), record["output_sha256"]) is not True):
+        if self.baseline_hashes is not None and compare_digests(
+                self.baseline_hashes.get(cid),hash_output_text(text)) is not True:
             raise ValueError(f"output hash mismatch: {cid}")
         self.seen += 1
 
@@ -737,12 +830,33 @@ def aggregate_rates(records: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _percentile_sorted(values: list[float], pct: float) -> float:
+    if not values:return 0.0
+    idx=min(len(values)-1,max(0,int(round((pct/100.0)*(len(values)-1)))))
+    return round(values[idx],3)
+
+
 def _percentile(values: list[float], pct: float) -> float:
-    if not values:
-        return 0.0
-    s = sorted(values)
-    idx = min(len(s) - 1, max(0, int(round((pct / 100.0) * (len(s) - 1)))))
-    return round(s[idx], 3)
+    return _percentile_sorted(sorted(values),pct)
+
+
+def _observed_count(value):
+    return value if type(value) is int and value>=0 else None
+
+
+def _serve_token_counts(usage, timings):
+    """Cache-hit telemetry is evidence only when native counts agree and fit."""
+    details=usage.get("prompt_tokens_details")
+    details=details if isinstance(details,dict) else {}
+    prompt_values=[source["prompt_tokens"] for source in (usage,timings) if "prompt_tokens" in source]
+    cache_values=[source["cached_tokens"] for source in (details,timings) if "cached_tokens" in source]
+    def agree(values):
+        if not values or any(_observed_count(v) is None for v in values) or len(set(values))!=1:
+            return None
+        return values[0]
+    prompt=agree(prompt_values);cached=agree(cache_values)
+    if prompt is None or cached is None or cached>prompt:cached=None
+    return prompt,_observed_count(usage.get("completion_tokens")),cached
 
 
 def run_serve_prefix_bench(
@@ -767,19 +881,18 @@ def run_serve_prefix_bench(
         "Finally state why prefix KV reuse helps multi-turn latency in one sentence.",
     ]
 
-    messages: list[dict[str, str]] = []
+    # Each immutable history message is escaped/UTF-8 encoded once. HTTP
+    # still receives the full unchanged conversation; no silent truncation.
+    messages: list[bytes] = []
+    def append_message(role,content):
+        if messages:messages.append(b", ")
+        messages.append(json.dumps({"role":role,"content":content}).encode("utf-8"))
+    prefix=b'{"model": '+json.dumps(model).encode("utf-8")+b', "messages": ['
+    suffix=b'], '+json.dumps({"max_tokens":max_tokens,"stream":True,"stream_options":{"include_usage":True}}).encode("utf-8")[1:]
     turn_results: list[dict[str, Any]] = []
     for idx, user_msg in enumerate(user_turns):
-        messages.append({"role": "user", "content": user_msg})
-        payload = json.dumps(
-            {
-                "model": model,
-                "messages": messages,
-                "max_tokens": max_tokens,
-                "stream": True,
-                "stream_options": {"include_usage": True},
-            }
-        ).encode("utf-8")
+        append_message("user",user_msg)
+        payload = b"".join((prefix,*messages,suffix))
 
         with closing(connection(host, port, timeout=timeout_s)) as conn:
             t_start = time.perf_counter()
@@ -790,7 +903,8 @@ def run_serve_prefix_bench(
                 raise RuntimeError(f"POST /v1/chat/completions failed ({resp.status}): {body_err[:400]}")
 
             ttft_ms = 0.0
-            chunk_times: list[float] = []
+            last_chunk_time=None
+            itls_ms=[]
             reply_parts: list[str] = []
             usage: dict[str, Any] = {}
             timings: dict[str, Any] = {}
@@ -799,7 +913,7 @@ def run_serve_prefix_bench(
                 raw_line = resp.readline()
                 if not raw_line:
                     raise RuntimeError(f"Turn {idx + 1} ended before [DONE]")
-                line = raw_line.decode("utf-8", errors="replace").strip()
+                line = raw_line.decode("utf-8").strip()
                 if not line.startswith("data:"):
                     continue
                 data_str = line[5:].strip()
@@ -814,9 +928,12 @@ def run_serve_prefix_bench(
                     piece = delta.get("content")
                     if piece:
                         now = time.perf_counter()
-                        if not chunk_times:
+                        if not isinstance(piece,str):raise ValueError("non-string SSE content")
+                        if last_chunk_time is None:
                             ttft_ms = (now - t_start) * 1000.0
-                        chunk_times.append(now)
+                        else:
+                            itls_ms.append((now-last_chunk_time)*1000.0)
+                        last_chunk_time=now
                         reply_parts.append(piece)
                 if isinstance(obj.get("usage"), dict):
                     usage = obj["usage"]
@@ -824,25 +941,23 @@ def run_serve_prefix_bench(
                     timings = obj["timings"]
 
             total_ms = (time.perf_counter() - t_start) * 1000.0
-        if not chunk_times:
+        if last_chunk_time is None:
             raise RuntimeError(f"Turn {idx + 1} returned no content for TTFT")
-        itls_ms = [(chunk_times[i] - chunk_times[i - 1]) * 1000.0 for i in range(1, len(chunk_times))]
+        itls_ms.sort()
         reply = "".join(reply_parts)
-        messages.append({"role": "assistant", "content": reply})
+        append_message("assistant",reply)
 
-        cached_tokens = int(
-            timings.get("cached_tokens", usage.get("prompt_tokens_details", {}).get("cached_tokens", 0))
-        )
+        prompt_tokens,completion_tokens,cached_tokens=_serve_token_counts(usage,timings)
         turn_results.append(
             {
                 "turn": idx + 1,
-                "prompt_tokens": int(usage.get("prompt_tokens", 0)),
-                "completion_tokens": int(usage.get("completion_tokens", 0)),
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
                 "cached_tokens": cached_tokens,
                 "ttft_ms": round(ttft_ms, 3),
                 "total_ms": round(total_ms, 3),
-                "itl_p50_ms": _percentile(itls_ms, 50.0),
-                "itl_p95_ms": _percentile(itls_ms, 95.0),
+                "itl_p50_ms": _percentile_sorted(itls_ms, 50.0),
+                "itl_p95_ms": _percentile_sorted(itls_ms, 95.0),
                 "tok_per_s": float(timings.get("tok_per_s", 0.0)),
                 "df2_avg_accept": float(timings.get("df2_avg_accept", 0.0)),
                 "reply_chars": len(reply),
@@ -863,14 +978,16 @@ def run_serve_prefix_bench(
     cold_ttft = turn_results[0]["ttft_ms"] if turn_results else 0.0
     warm_ttfts = [t["ttft_ms"] for t in turn_results[1:] if t["ttft_ms"] > 0.0]
     warm_mean = (sum(warm_ttfts) / len(warm_ttfts)) if warm_ttfts else 0.0
-    warm_reused = sum(t["cached_tokens"] for t in turn_results[1:])
+    warm_counts=[t["cached_tokens"] for t in turn_results[1:]]
+    warm_reused=sum(warm_counts) if all(v is not None for v in warm_counts) else None
     return {
+        "itl_scope":"sse_content_chunk_interarrival_not_token_latency",
         "turns": turn_results,
         "cold_turn1_ttft_ms": round(cold_ttft, 3),
         "warm_mean_ttft_ms": round(warm_mean, 3),
         "ttft_speedup_x": round(cold_ttft / warm_mean, 3) if (cold_ttft > 0.0 and warm_mean > 0.0) else 0.0,
         "warm_cached_tokens_total": warm_reused,
-        "prefix_reuse_verified": warm_reused > 0,
+        "prefix_reuse_verified": warm_reused is not None and warm_reused > 0,
         "status": status_snap,
     }
 
@@ -904,7 +1021,7 @@ def compare_case_hashes(base: dict[str, Any], cand: dict[str, Any]) -> tuple[int
     cand_cases, cand_duplicates = index_cases(cand)
     matches = 0
     mismatches = []
-    for cid in sorted(base_cases.keys() | cand_cases.keys()):
+    for cid in base_cases.keys() | cand_cases.keys():
         base_suite, base_hash = base_cases.get(cid, (None, None))
         cand_suite, cand_hash = cand_cases.get(cid, (None, None))
         if (
@@ -914,7 +1031,7 @@ def compare_case_hashes(base: dict[str, Any], cand: dict[str, Any]) -> tuple[int
             matches += 1
         else:
             mismatches.append(cid)
-    return matches, mismatches
+    return matches, sorted(mismatches)
 
 
 def median_load_repack_ib_s(report: dict[str, Any]) -> float | None:
@@ -1143,14 +1260,24 @@ def same_screen_artifacts(baseline, hashes):
             and all(compare_digests(h,hashes["hsaco"][n]) is True for n,h in mods.items()))
 
 
+def _chat_prompt_index(chat, wanted):
+    prompts={};duplicates=set()
+    for row in chat:
+        name=row["run"]
+        if name not in wanted:continue
+        if name in prompts:duplicates.add(name)
+        else:prompts[name]=row["prompt"]
+    return prompts,duplicates
+
+
 def load_prompt_suites(depth_json: pathlib.Path, *, data=None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if data is None:data=load_stable_json(depth_json)
     fixed = [{"id": f"r{i}", "prompt": data["depth"][4 * i]["prompt"]} for i in range(4)]
-    chat = [
-        {"id": f"c{i}", "prompt": next(x["prompt"] for x in data["chat"] if x["run"] == f"chat-tree-{i}")}
-        for i in range(6)
-    ]
-    return fixed, chat
+    names=[f"chat-tree-{i}" for i in range(6)]
+    prompts,_=_chat_prompt_index(data["chat"],set(names))
+    missing=set(names)-prompts.keys()
+    if missing:raise ValueError(f"missing chat workload rows: {sorted(missing)}")
+    return fixed,[{"id":f"c{i}","prompt":prompts[name]} for i,name in enumerate(names)]
 
 
 def prepare_kl_cases(probe_dir: pathlib.Path, depth_json: pathlib.Path, *, data=None, vocab_size=None) -> list[tuple[str, str, list[int]]]:
@@ -1165,16 +1292,17 @@ def prepare_kl_cases(probe_dir: pathlib.Path, depth_json: pathlib.Path, *, data=
     cases = []
     vocab_size=VOCAB_SIZE if vocab_size is None else vocab_size
     seen = set()
-    for case in data["quality"]:
-        if "forced" not in case:
-            continue
+    selected=[case for case in data["quality"] if "forced" in case]
+    prompts,duplicates=_chat_prompt_index(data["chat"],{f"chat-tree-{case['case']}" for case in selected})
+    for case in selected:
         name, ids = str(case["case"]), case["forced"]
-        prompts = [x["prompt"] for x in data["chat"] if x["run"] == f"chat-tree-{name}"]
-        if (name in seen or len(prompts) != 1 or not isinstance(prompts[0], str) or not prompts[0]
+        key=f"chat-tree-{name}"
+        prompt=prompts.get(key)
+        if (name in seen or key in duplicates or not isinstance(prompt,str) or not prompt
                 or not isinstance(ids, list) or len(ids) != 16
                 or any(type(i) is not int or not 0 <= i < vocab_size for i in ids)):
             raise ValueError(f"Invalid or duplicate KL case {name!r}: expected one prompt and 16 vocabulary IDs")
-        cases.append((name, prompts[0], ids))
+        cases.append((name, prompt, ids))
         seen.add(name)
     if not cases:
         raise ValueError("--probe-dir requested, but no forced KL cases were provided")
@@ -1896,7 +2024,9 @@ def main() -> int:
         with tempfile.TemporaryDirectory(prefix="kfd_batch_") as bdir:
             in_jsonl = pathlib.Path(bdir) / "prompts.jsonl"
             out_jsonl = pathlib.Path(bdir) / "results.jsonl"
-            in_jsonl.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in batch_items) + "\n", encoding="utf-8")
+            with in_jsonl.open("w",encoding="utf-8",newline="\n") as output:
+                for item in batch_items:
+                    output.write(json.dumps(item,ensure_ascii=False)+"\n")
             cmd = [
                 str(args.binary),
                 "--model", str(args.model),
@@ -1917,8 +2047,8 @@ def main() -> int:
             load_repack_ib_s["batch"] = parse_load_repack_ib_s(stdout)
             if sample_nv:
                 gpu2_plans["batch"] = parse_gpu2_plan(stdout)
-            all_parsed = parse_batch_jsonl_records(
-                out_jsonl.read_text(encoding="utf-8"),
+            all_parsed = parse_batch_jsonl_file(
+                out_jsonl,expected_digest=early["guard"].final_digest if early else None,
                 peak=peak,
                 max_vram_mib=args.max_vram_mib,
                 expect_substr_by_id=expect_by_id,

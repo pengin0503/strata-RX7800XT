@@ -17,6 +17,7 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -109,6 +110,32 @@ int main(int argc, char** argv) {
         strata::kernels::bf16_gemv_split(d_x, d_w, d_y, s.n_in, s.n_out, 256, nullptr);
         check(cudaMemcpy(split.data(), d_y, split.size() * 4, cudaMemcpyDeviceToHost), "cy3");
 
+        auto set_cache=[](const char* value) {
+#if defined(_WIN32)
+            _putenv_s("STRATA_BF16_GEMV_CTA_X_CACHE",value);
+#else
+            setenv("STRATA_BF16_GEMV_CTA_X_CACHE",value,1);
+#endif
+        };
+        set_cache("1");
+        strata::kernels::bf16_gemv_split(d_x,d_w,d_y,s.n_in,s.n_out,32,nullptr);
+        std::vector<float> cached(warp.size());
+        check(cudaMemcpy(cached.data(),d_y,cached.size()*4,cudaMemcpyDeviceToHost),"cached warp result");
+        if(std::memcmp(cached.data(),warp.data(),warp.size()*4)) ++bad;
+        // Pair uses different output widths; retain the paired launch's own
+        // original reduction order rather than comparing to the small naive GEMV.
+        float* d_y2=nullptr; check(cudaMalloc(&d_y2,warp.size()*4),"pair second");
+        set_cache("0");
+        strata::kernels::bf16_gemv_pair(d_x,d_w,d_y,s.n_out,d_w,d_y2,s.n_out/2,s.n_in,nullptr);
+        check(cudaMemcpy(cached.data(),d_y,cached.size()*4,cudaMemcpyDeviceToHost),"pair baseline");
+        std::vector<float> b2(size_t(s.n_out/2)),c2(b2.size()),c1(cached.size());
+        check(cudaMemcpy(b2.data(),d_y2,b2.size()*4,cudaMemcpyDeviceToHost),"pair baseline second");
+        set_cache("1");
+        strata::kernels::bf16_gemv_pair(d_x,d_w,d_y,s.n_out,d_w,d_y2,s.n_out/2,s.n_in,nullptr);
+        check(cudaMemcpy(c1.data(),d_y,c1.size()*4,cudaMemcpyDeviceToHost),"pair cached");
+        check(cudaMemcpy(c2.data(),d_y2,c2.size()*4,cudaMemcpyDeviceToHost),"pair cached second");
+        if(std::memcmp(c1.data(),cached.data(),c1.size()*4)||std::memcmp(c2.data(),b2.data(),c2.size()*4)) ++bad;
+        set_cache("0"); cudaFree(d_y2);
         const double rn = rel_l1(want, naive), rw = rel_l1(want, warp), rs = rel_l1(want, split);
         std::printf("  %-34s naive %.2e  warp %.2e  split256 %.2e\n", s.what, rn, rw, rs);
         // The products are EXACT - both sides are bf16-valued, so f32 represents each product exactly - and

@@ -6573,6 +6573,9 @@ public:
         float temperature, int top_k, float top_p, float min_p,
         uint64_t rng_seed, uint64_t rng_offset,
         int32_t* out_emitted, int* out_drafted, std::string& err) override {
+        const int k=sampled_spec_k(c_.vocab_unpadded,top_k);
+        if(k==0)return 0; // untouched: caller uses the full-row verifier
+        top_k=k;
         if (r9700_) {
             return dspark_spec_step_sampled_r9700(slot, anchor_tok, anchor_pos, max_emit, temperature, top_k, top_p, min_p,
                                                   rng_seed, rng_offset, out_emitted, out_drafted, err);

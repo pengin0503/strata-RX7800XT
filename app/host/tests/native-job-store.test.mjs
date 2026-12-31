@@ -130,3 +130,17 @@ test('dismissed history persists without erasing the error or touching other job
   try { const [a,b]=second.state().jobs; assert.equal(a.error,'missing pack'); assert.equal(a.dismissed,true); assert.equal(b.dismissed,undefined); }
   finally { await second.close(); }
 });
+
+test('running progress coalesces writes and final state flushes immediately',()=>{
+ let writes=0;
+ const f=fixture({writeFileSync(...args){writes++;return fs.writeFileSync(...args);}});
+ const job={id:'fast',state:'running',progress:0};
+ f.store.save([job]);
+ for(let progress=1;progress<=40;progress++)f.store.save([{...job,progress}]);
+ assert.equal(writes,1);assert.equal(f.queue.size,1);
+ assert.equal(f.retry(),150);assert.equal(writes,2);
+ assert.equal(JSON.parse(fs.readFileSync(f.path))[0].progress,40);
+ f.store.save([{...job,progress:41}]);f.store.save([{...job,state:'done',progress:42}]);
+ assert.equal(writes,3);assert.equal(f.queue.size,0);
+ assert.equal(JSON.parse(fs.readFileSync(f.path))[0].state,'done');f.store.close();
+});

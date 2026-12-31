@@ -1,3 +1,5 @@
+#include "kfd_df2_wave_bc.hpp"
+#include "../../glimmer/hip/glimmer_df2_topk.hpp"
 #include "kfd_global_kv_2bit.hpp"
 #include "kfd_pf64_prefill.hpp"
 #include <iostream>
@@ -542,7 +544,75 @@ static void test_generic_kv_and_head_bounds() {
  assert(!init_global_kv_rotg4_layout(0x1001,8192).slab_bytes);
  assert(init_global_kv_2bit_layout(0x1000,8192).slab_bytes==GlobalKvPool2BitLayout::bytes_for(8192));
 }
+#include "../../glimmer/hip/glimmer_df2_topk.hpp"
+static void test_df2_dynamic_topk_geometry() {
+ using namespace strata::kfd;
+ for(uint32_t width:{16u,1024u,49152u,202048u,262080u,262144u,262160u,524288u,2097152u}) {
+   const auto p=draft_dynamic_topk_plan(width,false);
+   assert(p&&p->dynamic==(width>262144||width<64||width==262080));
+   auto q=draft_dynamic_topk_plan(width,true);
+   assert(q&&q->dynamic&&q->parts>0&&q->chunk<=4096&&q->chunk%16==0);
+   uint64_t covered=0;
+   for(uint32_t part=0;part<q->parts;++part){
+     auto [beg,end]=draft_dynamic_topk_range(width,*q,part);
+     assert(beg==covered&&end>beg&&end-beg<=4096);
+     covered=end;
+   }
+   assert(covered==width);
+   assert(q->merge_lds_bytes==q->parts*sizeof(uint32_t));
+   // Sorted per-part top16 then merge heads vs a complete vocabulary oracle.
+   // High-ID winner, ties, NaNs, +/- infinity, and entirely empty tails.
+   using strata::glimmer::draft_topk::Candidate;
+   using strata::glimmer::draft_topk::better;
+   std::vector<Candidate> all;
+   all.reserve(width);
+   std::vector<std::vector<Candidate>> runs(q->parts);
+   for(uint32_t part=0;part<q->parts;++part) {
+     auto [beg,end]=draft_dynamic_topk_range(width,*q,part);
+     auto& run=runs[part];
+     for(uint32_t i=beg;i<end;++i) {
+       float v=i==width-1?INFINITY:(i%97==0?NAN:i%103==0?-INFINITY:float(i%31));
+       if(std::isnan(v)||v==-INFINITY)continue;
+       const Candidate c{v,static_cast<int32_t>(i)};
+       all.push_back(c);run.push_back(c);
+     }
+     std::partial_sort(run.begin(),run.begin()+std::min<size_t>(16,run.size()),run.end(),better);
+     run.resize(std::min<size_t>(16,run.size()));
+   }
+   std::partial_sort(all.begin(),all.begin()+std::min<size_t>(16,all.size()),all.end(),better);
+   std::vector<size_t> cursors(q->parts);
+   for(size_t k=0;k<std::min<size_t>(16,all.size());++k) {
+     Candidate best{-INFINITY,-1};size_t owner=0;
+     for(size_t p=0;p<runs.size();++p)
+       if(cursors[p]<runs[p].size()&&better(runs[p][cursors[p]],best)) {
+          best=runs[p][cursors[p]];owner=p;
+       }
+     assert(best.index==all[k].index&&best.value==all[k].value);
+     ++cursors[owner];
+   }
+
+ }
+ assert(!draft_dynamic_topk_plan(0,false));
+ assert(!draft_dynamic_topk_plan(31,false));
+ for(bool c:{false,true})for(bool o:{false,true})for(bool d:{false,true}) {
+   Df2TransientPlan p(16,6656,19968,c,o,d);
+   assert(p.proj_bytes>=p.dyn_part&&p.proj_bytes>=p.proj);
+   assert(p.phase_bytes>=p.attention_phase&&p.phase_bytes>=p.ffn);
+   assert(p.phase_bytes+p.proj_bytes < 4ull*16*1664*4+4ull*16*6656*4+p.attention_phase+p.ffn);
+ }
+ assert(!Df2DraftWorkspace::after_verify(UINT64_MAX-1,2*Df2DraftWorkspace::verify_bytes).base);
+ assert((!Df2DraftWorkspace{0,65536,0}.take(4096)));
+ assert((!Df2DraftWorkspace{4096,0,1}.take(4096)));
+ for(auto qt:{0u,1u,8u,12u}) {
+   const auto wire=df2_bf16_wire(qt);
+   assert(wire&&wire->expanded(wire->input_bytes*100)==wire->output_bytes()*100);
+   if(wire->input_bytes>1)assert(!wire->expanded(wire->input_bytes-1));
+ }
+ assert(!df2_bf16_wire(14));
+
+}
 int main() {
+ test_df2_dynamic_topk_geometry();
  test_generic_kv_and_head_bounds();
  test_live_verify_resources();
  test_runtime_upload_ranges();

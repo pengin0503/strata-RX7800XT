@@ -4,25 +4,25 @@ import { randomUUID } from 'node:crypto';
 
 export function createJobStore(path, {
   io = fs, warn = message => console.warn(message), now = Date.now,
-  setTimer = setTimeout, clearTimer = clearTimeout,
+  setTimer = setTimeout, clearTimer = clearTimeout, progressDelayMs=150,
 } = {}) {
-  let saved = null, pending = null, timer = null, retries = 0;
+  let saved = null,pending = null,timer = null,retries = 0,timerKind=null,savedLifecycle=null,pendingLifecycle=null;
   let retryAfter = 0, warningAt = -Infinity, failed = false, closed = false;
   const delays = [250, 1000, 3000];
   const report = message => { try { warn(message); } catch { /* logging cannot stop the host */ } };
 
   function attempt() {
-    timer = null;
+    timer = null;timerKind=null;
     if (pending === null) return;
     const text = pending, temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
     let renamed = false;
     try {
       // Write beside the destination, then replace it: preserve the last good JSON on failure.
-      io.writeFileSync(temporary, text, { mode: 0o600 });
+      io.writeFileSync(temporary,text,{mode:0o600,flag:'wx'});
       io.renameSync(temporary, path);
       renamed = true;
-      saved = text;
-      pending = null;
+      saved=text;savedLifecycle=pendingLifecycle;
+      pending=null;
       retries = 0;
       retryAfter = 0;
       if (failed) report('[strata host] Job history persistence recovered.');
@@ -35,7 +35,7 @@ export function createJobStore(path, {
       }
       failed = true;
       if (!closed && code !== 'EROFS' && retries < delays.length) {
-        timer = setTimer(attempt, delays[retries++]);
+        timerKind='retry';timer=setTimer(attempt,delays[retries++]);
         timer?.unref?.();
       } else {
         retries = 0;
@@ -66,11 +66,19 @@ export function createJobStore(path, {
       if (text === saved) {
         pending = null;
         if (timer !== null) clearTimer(timer);
-        timer = null;
+        timer = null;timerKind=null;
         return;
       }
-      pending = text; // Retries always write the newest state, never an older snapshot.
-      if (timer === null && now() >= retryAfter) attempt();
+      const lifecycle=Array.isArray(jobs)?JSON.stringify(jobs.map(j=>[j.id,j.state,j.dismissed,j.finishedAt,j.appUpdateFrom])):null;
+      const progress=Array.isArray(jobs)&&jobs.some(j=>j.state==='running')&&lifecycle===savedLifecycle;
+      pending=text;pendingLifecycle=lifecycle;
+      // Repeated upstream log/progress lines need not fsync a new JSON file
+      // for every line. Start/finish/dismiss/cancel transitions flush now.
+      if(timerKind==='progress'&&!progress){clearTimer(timer);timer=null;timerKind=null;}
+      if(timer===null&&now()>=retryAfter){
+        if(progress&&progressDelayMs>0&&!failed){timerKind='progress';timer=setTimer(attempt,progressDelayMs);timer?.unref?.();}
+        else attempt();
+      }
     },
     close() {
       if (closed) return;

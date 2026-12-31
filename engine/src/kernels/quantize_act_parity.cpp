@@ -287,6 +287,26 @@ int candidate_parity() {
     if (quantize_pair_images_try(x,N,qb,kb,bf,nullptr)) {
         if(!same(qa,qb,B80)||!same(ka,kb,BK)) ++bad;
     }
+    flag("STRATA_QA_PARTIAL_IMAGES","1");
+    // Read quantized and BF16 outputs against the independent original
+    // producers; cover a non-256-multiple Q8_0 block count.
+    for(int n:{32,160,N}) {
+        quantize_q8_0(x,qa,n,nullptr);
+        quantize_act_images(x,n,qb,nullptr,bf,nullptr);
+        if(!same(qa,qb,n/32*34)) ++bad;
+        std::vector<uint16_t> got(n);
+        check(cudaMemcpy(got.data(),bf,n*2,cudaMemcpyDeviceToHost),"partial Q80 BF16");
+        for(int j=0;j<n;++j) if(got[j]!=bf16_from_f32(h[j])) ++bad;
+    }
+    quantize_q8_K(x,ka,N,nullptr);
+    quantize_act_images(x,N,nullptr,kb,bf,nullptr);
+    if(!same(ka,kb,BK)) ++bad;
+    {
+        std::vector<uint16_t> got(N);
+        check(cudaMemcpy(got.data(),bf,N*2,cudaMemcpyDeviceToHost),"partial Q8K BF16");
+        for(int j=0;j<N;++j) if(got[j]!=bf16_from_f32(h[j])) ++bad;
+    }
+    flag("STRATA_QA_PARTIAL_IMAGES","0");
     dequant_q8_0(qa,da,N,nullptr); flag("STRATA_QA_DEQUANT_WAVE","1");
     dequant_q8_0(qa,db,N,nullptr); if(!same(da,db,N*4)) ++bad;
     flag("STRATA_QA_DEQUANT_WAVE","0");

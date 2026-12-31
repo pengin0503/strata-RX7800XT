@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { addEnergy, energyWh, enginePowerW, ENGINE_POWER_MAX_AGE_MS, meteredPowerW, metricsPowerW, noteEnginePower } from '../server/energy-meter.mjs';
+import { addEnergy, energyWh, enginePowerW, ENGINE_POWER_MAX_AGE_MS, meteredPowerW, metricsPowerW, noteEngineMetricsPower, noteEnginePower } from '../server/energy-meter.mjs';
 
 test('the watts of an engine answer: the per-card readings added up, else the top-level one, else nothing', () => {
   assert.equal(metricsPowerW({ hardware: { gpus: [{ power: 100 }, { power: 40.5 }, { power: null }] } }), 140.5);
@@ -39,8 +39,18 @@ test('0 Wh no more: 250 W from the engine for ten seconds is about 0.69 Wh', () 
 
 test('the host feeds the meter with the engines\' watts: the monitor tick and the native poll are wired', () => {
   const monitor = readFileSync(new URL('../server/monitor.mjs', import.meta.url), 'utf8');
-  assert.match(monitor, /addEnergy\(meteredPowerW\(reportedPowerW\(hardwareSnapshot\(\)\.gpus\)\),/);
+  assert.match(monitor, /addEnergy\(meteredPowerW\(measuredHardware\.gpus\),/);
   const native = readFileSync(new URL('../server/native-control.mjs', import.meta.url), 'utf8');
-  assert.match(native, /noteEnginePower\(instance\.id,metricsPowerW\(instance\.metrics\)\)/);
+  assert.match(native, /noteEngineMetricsPower\(instance,snapshot\.hardware\?\.gpus\)/);
   assert.match(native, /noteEnginePower\(instance\.id,null\)/);
+});
+
+test('physical GPU energy counts a shared engine device once and adds independent cards',()=>{
+ const at=200000,inventory=[{index:0,bus:'0000:23:00.0',vendor:'amd',name:'RX 7800 XT'},{index:0,bus:'0000:0b:00.0',vendor:'nvidia',name:'RTX 3060'}];
+ const instance=(id,power)=>({id,metrics:{hardware:{gpus:[{index:0,bus:'0000:23:00.0',power}]}}});
+ noteEngineMetricsPower(instance('mixed1',100),inventory,at);
+ noteEngineMetricsPower(instance('mixed2',110),inventory,at+100);
+ assert.equal(enginePowerW(at+100),110);
+ assert.equal(meteredPowerW([{busId:'0000:0b:00.0',powerW:40,sampledAt:new Date(at+100).toISOString()}],at+100),150);
+ noteEnginePower('mixed1',null);noteEnginePower('mixed2',null);
 });

@@ -1,11 +1,14 @@
 import { reportingOsRuntimeProfile } from './rx7800xt/os-runtime-profile.mjs';
+import {resolveInventoryGpu,gpuIdentity} from '../src/lib/gpu-identity.mjs';
+import {gpuMemoryTotals} from './device-probes.mjs';
 import { isRx7800Xt, safeHipCapHeadroom } from './windows-gpu.mjs';
 
 const GIB = 1024 ** 3;
-const MEASURE_SET = new Set(['temperatureC', 'utilizationPct', 'memoryUsedGb', 'powerW', 'powerLimitW', 'pcieGen', 'pcieGenMax', 'pcieWidth', 'pcieRxMbs']);
+const MEASURE_SET = new Set(['temperatureC','utilizationPct','memoryUsedGb','memoryTotalGb','memoryFreeGb','powerW','powerLimitW','pcieGen','pcieGenMax','pcieWidth','pcieWidthMax','pcieRxMbs','pcieTxMbs','fanPct','clockMhz']);
+const validReading=(key,v)=>isFiniteNum(v)&&v>=0&&(!['temperatureC','utilizationPct','fanPct'].includes(key)||v<=(key==='temperatureC'?150:100))&&(!['pcieGen','pcieGenMax','pcieWidth','pcieWidthMax'].includes(key)||(Number.isInteger(v)&&v>=1&&v<=(key.includes('Gen')?7:32)));
 
 const isFiniteNum = n => typeof n === 'number' && Number.isFinite(n);
-const toGb = n => (isFiniteNum(n) ? n / GIB : null);
+const toGb = n => (isFiniteNum(n)&&n>=0 ? n / GIB : null);
 const maxPct = (used, total) => (isFiniteNum(used) && isFiniteNum(total) && total > 0 ? Math.max(0, Math.min(100, (used / total) * 100)) : 0);
 const toIsoFromEpochSec = (sec, fallbackIso) => {
   if (!isFiniteNum(sec)) return fallbackIso;
@@ -21,26 +24,29 @@ export function mergeOwnReading(engine, own) {
   for (const k in engine) {
     const v = engine[k];
     if (v !== null && v !== undefined) {
-      if (MEASURE_SET.has(k) && typeof v === 'number') {
-        if (!Number.isFinite(v)) continue;
+      if (MEASURE_SET.has(k)) {
+        if (!validReading(k,v)) continue;
         engineGave = true;
       }
       merged[k] = v;
     }
   }
   merged.source = engineGave ? 'engine' : own.source;
+  if(!engineGave)merged.sampledAt=own.sampledAt;
   return merged;
 }
 
 /** Report the active profile’s HIP headroom when an RX 7800 XT (gfx1101) is present, otherwise null. */
+const targetRx=g=>isRx7800Xt(g)&&Number.isFinite(g?.vramGb)&&g.vramGb>=15.9&&g.vramGb<=16.1;
 export function rx7800XtHeadroom(devices, vramUsedGb, options) {
-  if (!Array.isArray(devices) || !devices.some(isRx7800Xt)) return null;
+  if (!Array.isArray(devices) || devices.filter(targetRx).length!==1) return null;
   const profile = reportingOsRuntimeProfile(options);
   return profile ? safeHipCapHeadroom(vramUsedGb, { capMib: profile.vramCapMiB }) : null;
 }
 
 /** Translate the original Strata /metrics dashboard without inventing missing sensors. */
 export function originalDashboard(raw, hardware, fallback) {
+  if(!raw||typeof raw!=='object'||!raw.live||!raw.engine)return fallback;
   const live = raw.live, engine = raw.engine, hw = raw.hardware ?? {}, history = raw.history ?? {}, cache = raw.conversation_cache, totals = raw.totals;
   const devices = hardware?.gpus ?? [];
   const nowMs = Date.now();
@@ -50,23 +56,37 @@ export function originalDashboard(raw, hardware, fallback) {
   // an AMD card on Windows has no engine reader at all, and the engine never gives the fan or the clock (#3727).
   const own = new Map();
   for (const r of fallback?.hardware?.gpus ?? []) own.set(r.id, r);
-  const devicesByIndex = new Map();
-  for (const d of devices) devicesByIndex.set(d.index, d);
-
-  const rawGpus = hw.gpus ?? (devices.length === 1
-    ? [{ index: devices[0].index, util: hw.gpu_util, mem_used: hw.gpu_mem_used, temp: hw.gpu_temp, power: hw.gpu_power, power_limit: hw.gpu_power_limit, pcie_gen: hw.gpu_pcie_gen, pcie_gen_max: hw.gpu_pcie_gen_max, pcie_width: hw.gpu_pcie_width, pcie_rx_mb: hw.gpu_pcie_rx_mb }]
-    : []);
-
-  const readings = rawGpus.map(g => {
-    const device = devicesByIndex.get(g.index);
-    const id = device?.id ?? `${device?.vendor ?? 'unknown'}:${g.index}`;
-    return mergeOwnReading({
-      id, source: 'engine', sampledAt: nowIso,
-      temperatureC: g.temp ?? null, utilizationPct: g.util ?? null, memoryUsedGb: toGb(g.mem_used),
-      powerW: g.power ?? null, powerLimitW: g.power_limit ?? null,
-      pcieGen: g.pcie_gen ?? null, pcieGenMax: g.pcie_gen_max ?? null, pcieWidth: g.pcie_width ?? null, pcieRxMbs: g.pcie_rx_mb ?? null,
-    }, own.get(id));
+  const rawGpus=Array.isArray(hw.gpus)?hw.gpus:devices.length===1
+    ? [{index:devices[0].index,util:hw.gpu_util,mem_used:hw.gpu_mem_used,mem_total:hw.gpu_mem_total,temp:hw.gpu_temp,power:hw.gpu_power,power_limit:hw.gpu_power_limit,pcie_gen:hw.gpu_pcie_gen,pcie_gen_max:hw.gpu_pcie_gen_max,pcie_width:hw.gpu_pcie_width,pcie_width_max:hw.gpu_pcie_width_max,pcie_rx_mb:hw.gpu_pcie_rx_mb,pcie_tx_mb:hw.gpu_pcie_tx_mb}]
+    : [];
+  const engineById=new Map(),ambiguous=new Set();let unmapped=0;
+  for(const g of rawGpus){
+    const device=resolveInventoryGpu(g,devices);
+    if(!device){unmapped++;continue;}
+    const id=gpuIdentity(device);
+    if(ambiguous.has(id))continue;
+    if(engineById.has(id)){engineById.delete(id);ambiguous.add(id);unmapped++;continue;}
+    const row={id,source:'engine',sampledAt:nowIso};
+    for(const [key,value] of Object.entries({
+      temperatureC:g.temp,utilizationPct:g.util,memoryUsedGb:toGb(g.mem_used),memoryTotalGb:toGb(g.mem_total),
+      powerW:g.power,powerLimitW:g.power_limit,pcieGen:g.pcie_gen,pcieGenMax:g.pcie_gen_max,
+      pcieWidth:g.pcie_width,pcieWidthMax:g.pcie_width_max,pcieRxMbs:g.pcie_rx_mb,pcieTxMbs:g.pcie_tx_mb,
+    }))row[key]=validReading(key,value)?value:null;
+    engineById.set(id,row);
+  }
+  const readings=devices.flatMap(d=>{
+    const id=gpuIdentity(d),row=engineById.get(id),host=own.get(id);
+    return row?[mergeOwnReading(row,host)]:host?[host]:[];
   });
+  // Host inventory may be empty on a platform without a detector. Preserve
+  // the engine's aggregate then, but do not attribute it to an invented GPU.
+  const memory=gpuMemoryTotals(devices,readings);
+  const metric=(key,mode)=>{
+    const vals=readings.map(r=>r[key]).filter(v=>validReading(key,v));
+    if(!vals.length)return null;
+    if(mode==='max')return Math.max(...vals);
+    return vals.reduce((n,v)=>n+v,0)/(mode==='mean'?vals.length:1);
+  };
 
   const last = raw.requests?.[0];
   const used = live.state !== 'idle' && live.state !== 'unloaded'
@@ -81,18 +101,19 @@ export function originalDashboard(raw, hardware, fallback) {
   }
   const samples = new Array(sampleCount);
   for (let i = 0; i < sampleCount; i++) {
-    const diskReadMb = history.disk_read_mb?.[i];
+    const at=k=>Array.isArray(history[k])?history[k][i-(sampleCount-history[k].length)]:null;
+    const diskReadMb=at('disk_read_mb');
     samples[i] = {
       t: nowMs - (sampleCount - 1 - i) * 1000,
-      outputTps: history.tok_s?.[i] ?? null,
-      promptTps: history.prefill_tok_s_mean?.[i] ?? null,
-      gpuLoad: history.gpu_util?.[i] ?? null,
-      vramUsedGb: toGb(history.gpu_mem_used?.[i]),
-      gpuTempC: history.gpu_temp?.[i] ?? null,
-      powerW: history.gpu_power?.[i] ?? null,
-      pcieRxMbs: history.gpu_pcie_rx_mb?.[i] ?? null,
-      cpuLoad: history.cpu?.[i] ?? null,
-      ramUsedGb: toGb(history.ram_used?.[i]),
+      outputTps: at('tok_s') ?? null,
+      promptTps: at('prefill_tok_s_mean') ?? null,
+      gpuLoad: at('gpu_util') ?? null,
+      vramUsedGb: toGb(at('gpu_mem_used')),
+      gpuTempC: at('gpu_temp') ?? null,
+      powerW: at('gpu_power') ?? null,
+      pcieRxMbs: at('gpu_pcie_rx_mb') ?? null,
+      cpuLoad: at('cpu') ?? null,
+      ramUsedGb: toGb(at('ram_used')),
       diskReadGbs: isFiniteNum(diskReadMb) ? diskReadMb / 1024 : null,
     };
   }
@@ -116,9 +137,9 @@ export function originalDashboard(raw, hardware, fallback) {
     model: engine.model,
   }));
 
-  const vramUsedGb = toGb(hw.gpu_mem_used) ?? fallback.hardware?.vramUsedGb ?? null;
-  const rxDevice = devices.find(isRx7800Xt) ?? null;
-  const rxReading = rxDevice ? (readings.find(r => r.id === rxDevice.id) ?? own.get(rxDevice.id)) : null;
+  const vramUsedGb=devices.length>1?memory.used:toGb(hw.gpu_mem_used)??memory.used??fallback.hardware?.vramUsedGb??null;
+  const rxDevice=devices.filter(targetRx).length===1?devices.find(targetRx):null;
+  const rxReading = rxDevice ? (readings.find(r=>r.id===gpuIdentity(rxDevice))??own.get(gpuIdentity(rxDevice))) : null;
   const rxVramUsedGb = devices.length > 1
     ? (rxReading?.memoryUsedGb ?? null)
     : (rxReading?.memoryUsedGb ?? vramUsedGb);
@@ -137,14 +158,15 @@ export function originalDashboard(raw, hardware, fallback) {
     expertCache: { used: engine.expert_slots ?? 0, total: engine.experts ?? 0, memoryGb: isFiniteNum(engine.expert_cache_mib) ? engine.expert_cache_mib / 1024 : null, source: isFiniteNum(engine.expert_slots) ? 'engine' : 'none' },
     hardware: {
       ...fallback.hardware,
-      gpus: readings.length ? readings : fallback.hardware?.gpus,
-      gpuLoad: hw.gpu_util ?? fallback.hardware?.gpuLoad ?? null,
+      gpus:devices.length?readings:fallback.hardware?.gpus,
+      unmappedGpuReadings:unmapped,
+      gpuLoad:devices.length>1?metric('utilizationPct','mean'):hw.gpu_util??fallback.hardware?.gpuLoad??null,
       vramUsedGb,
-      vramTotalGb: toGb(hw.gpu_mem_total) ?? fallback.hardware?.vramTotalGb,
-      gpuTempC: hw.gpu_temp ?? fallback.hardware?.gpuTempC ?? null,
-      powerW: hw.gpu_power ?? fallback.hardware?.powerW ?? null,
-      powerLimitW: hw.gpu_power_limit ?? fallback.hardware?.powerLimitW ?? null,
-      pcieRxMbs: hw.gpu_pcie_rx_mb ?? fallback.hardware?.pcieRxMbs ?? null,
+      vramTotalGb:devices.length>1?memory.total:toGb(hw.gpu_mem_total)??fallback.hardware?.vramTotalGb,
+      gpuTempC:devices.length>1?metric('temperatureC','max'):hw.gpu_temp??fallback.hardware?.gpuTempC??null,
+      powerW:devices.length>1?metric('powerW','sum'):hw.gpu_power??fallback.hardware?.powerW??null,
+      powerLimitW:devices.length>1?metric('powerLimitW','sum'):hw.gpu_power_limit??fallback.hardware?.powerLimitW??null,
+      pcieRxMbs:devices.length>1?metric('pcieRxMbs','sum'):hw.gpu_pcie_rx_mb??fallback.hardware?.pcieRxMbs??null,
       cpuLoad: hw.cpu ?? fallback.hardware?.cpuLoad,
       ramUsedGb: toGb(hw.ram_used) ?? fallback.hardware?.ramUsedGb,
       ramTotalGb: toGb(hw.ram_total) ?? fallback.hardware?.ramTotalGb,

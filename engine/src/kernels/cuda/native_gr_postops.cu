@@ -24,6 +24,7 @@
 
 #include "strata/kernels/native_gr_postops.hpp"
 #include "strata/common/rdna3_wave32_primitives.hpp"
+#include "strata/kernels/element_launch_geometry.hpp"
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstddef>
@@ -214,15 +215,67 @@ __global__ void STRATA_GR_POSTOPS_LAUNCH_BOUNDS(THREADS, 4) post_multi_f4(const 
     }
 }
 
+// One column per thread, all HC streams: reload neither block_out nor
+// channel quotient. With GainOnce, a cooperative CTA computes exactly HC
+// sigmoid gains instead of width*HC. Original FMA and scale-zero rounding.
+template<bool FastAct,bool Vec,bool GainOnce>
+__global__ void STRATA_GR_POSTOPS_LAUNCH_BOUNDS(THREADS,4)
+post_fold(const float* residual,const float* block_out,const float* inject,float* output,
+          int n_embd,int hc,float scale,long long r_stride,long long b_stride,long long i_stride) {
+    const size_t d=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    const long long tok=blockIdx.y;
+    residual+=tok*r_stride; output+=tok*r_stride; block_out+=tok*b_stride; inject+=tok*i_stride;
+    extern __shared__ __align__(16) float gains[];
+    if constexpr(GainOnce) {
+        for(int64_t c=threadIdx.x;c<hc;c+=blockDim.x)
+            gains[c]=scale_zero_bias(sigmoid_op<FastAct>(scale_zero_bias(__ldg(inject+c),scale)),2.0f);
+        __syncthreads();
+    }
+    if(d>=size_t(Vec?n_embd/4:n_embd)) return;
+    if constexpr(Vec) {
+        const float4 b=reinterpret_cast<const float4*>(block_out)[d];
+        for(int c=0;c<hc;++c) {
+            const float g=GainOnce?gains[c]:scale_zero_bias(sigmoid_op<FastAct>(scale_zero_bias(__ldg(inject+c),scale)),2.0f);
+            const size_t i=size_t(c)*(n_embd/4)+d;
+            const float4 r=reinterpret_cast<const float4*>(residual)[i];
+            reinterpret_cast<float4*>(output)[i]=make_float4(__fmaf_rn(b.x,g,r.x),__fmaf_rn(b.y,g,r.y),
+                                                             __fmaf_rn(b.z,g,r.z),__fmaf_rn(b.w,g,r.w));
+        }
+    } else {
+        const float b=block_out[d];
+        for(int c=0;c<hc;++c) {
+            const float g=GainOnce?gains[c]:scale_zero_bias(sigmoid_op<FastAct>(scale_zero_bias(__ldg(inject+c),scale)),2.0f);
+            const size_t i=size_t(c)*n_embd+d;
+            output[i]=__fmaf_rn(b,g,residual[i]);
+        }
+    }
+}
+
+bool post_gain_once(int hc) {
+    if (!strata::common::env_flag_enabled("STRATA_NATIVE_GR_POST_GAIN_ONCE")) return false;
+    int dev=0,cap=0;
+    return cudaGetDevice(&dev)==cudaSuccess &&
+        cudaDeviceGetAttribute(&cap,cudaDevAttrMaxSharedMemoryPerBlock,dev)==cudaSuccess &&
+        cap>0 && uint64_t(hc)*sizeof(float)<=uint64_t(cap);
+}
 void check_pointer(const void* p) {
     if (!p || reinterpret_cast<std::uintptr_t>(p) % alignof(float))
         throw std::invalid_argument("native GR postops require non-null four-byte aligned pointers");
 }
 void check_shape(int n, int hc) {
-    if (n <= 0 || hc <= 0 || std::uint64_t(n) * hc > std::uint64_t(std::numeric_limits<int>::max()))
+    if (!contiguous_span_bytes(hc,n,sizeof(float)))
         throw std::invalid_argument("native GR postops require positive bounded dimensions");
 }
-unsigned blocks(std::size_t n) { return unsigned((n + THREADS - 1) / THREADS); }
+void check_strided(const void* p,int64_t rows,int64_t width,int64_t stride) {
+    const size_t bytes=element_span_bytes(rows,width,stride,sizeof(float));
+    if (!bytes || bytes>UINTPTR_MAX-reinterpret_cast<uintptr_t>(p))
+        throw std::invalid_argument("native GR postops span overflow");
+}
+unsigned blocks(std::size_t n) {
+    const auto grid=n<=INT64_MAX?element_grid(int64_t(n),THREADS):0u;
+    if(!grid) throw std::invalid_argument("native GR postops grid exceeds actual launch range");
+    return grid;
+}
 void check_launch() {
     const auto error = cudaGetLastError();
     if (error != cudaSuccess)
@@ -257,8 +310,14 @@ void launch_pre_gated(bool vec4, const float* xn, float* gate, float* mixed,
 template<bool FastAct>
 void launch_post_multi(bool vec4, const float* residual, const float* block_out, const float* inject,
                        float* output, int n_embd, int hc, unsigned chunk, float scale,
-                       long long r_stride, long long b_stride, long long i_stride, cudaStream_t st) {
-    if (vec4) {
+                       long long r_stride, long long b_stride, long long i_stride, cudaStream_t st, bool gain_once, bool fold_scalar) {
+    if (gain_once) {
+        const size_t smem=size_t(hc)*sizeof(float);
+        if(vec4) post_fold<FastAct,true,true><<<dim3(blocks(n_embd/4),chunk),THREADS,smem,st>>>(residual,block_out,inject,output,n_embd,hc,scale,r_stride,b_stride,i_stride);
+        else post_fold<FastAct,false,true><<<dim3(blocks(n_embd),chunk),THREADS,smem,st>>>(residual,block_out,inject,output,n_embd,hc,scale,r_stride,b_stride,i_stride);
+    } else if (!vec4 && fold_scalar) {
+        post_fold<FastAct,false,false><<<dim3(blocks(n_embd),chunk),THREADS,0,st>>>(residual,block_out,inject,output,n_embd,hc,scale,r_stride,b_stride,i_stride);
+    } else if (vec4) {
         const int n_embd4 = n_embd >> 2;
         post_multi_f4<FastAct><<<dim3(blocks(n_embd4), chunk), THREADS, 0, st>>>(
             reinterpret_cast<const float4*>(residual), reinterpret_cast<const float4*>(block_out),
@@ -272,8 +331,8 @@ void launch_post_multi(bool vec4, const float* residual, const float* block_out,
 } // namespace
 
 void native_gr_down_silu(float* lo, int hc_lr, int hc, void* stream) {
-    check_shape(hc_lr, hc);
-    check_pointer(lo);
+    if(hc_lr<=0 || hc<=0) throw std::invalid_argument("native GR down requires positive dimensions");
+    check_pointer(lo); check_strided(lo,1,hc_lr,hc_lr);
     auto st = static_cast<cudaStream_t>(stream);
     if (universal_fused_act_enabled()) launch_down_silu<true>(lo, hc_lr, 1.0f / float(hc), st);
     else launch_down_silu<false>(lo, hc_lr, 1.0f / float(hc), st);
@@ -288,6 +347,9 @@ void native_gr_pre_gated_multi(const float* xn, float* gate, float* mixed,
         throw std::invalid_argument("native GR postops require positive n_tok");
     check_shape(n_embd, hc);
     check_pointer(xn); check_pointer(gate); check_pointer(mixed);
+    const int64_t full=int64_t(n_embd)*hc;
+    check_strided(xn,n_tok,full,full); check_strided(gate,n_tok,full,full);
+    check_strided(mixed,n_tok,n_embd,n_embd);
     const bool fast_act = universal_fused_act_enabled();
     auto st = static_cast<cudaStream_t>(stream);
     constexpr int kMaxGridY = 65535;
@@ -332,7 +394,14 @@ void native_gr_post_multi(const float* residual, const float* block_out, const f
         if (r_stride > max_stride || b_stride > max_stride || i_stride > max_stride)
             throw std::invalid_argument("native GR postops stride offset overflows");
     }
+    const int64_t full=int64_t(n_embd)*hc;
+    if(n_tok>1 && r_stride<full)
+        throw std::invalid_argument("native GR postops output rows overlap");
+    check_strided(residual,n_tok,full,r_stride); check_strided(output,n_tok,full,r_stride);
+    check_strided(block_out,n_tok,n_embd,b_stride); check_strided(inject,n_tok,hc,i_stride);
     const bool fast_act = universal_fused_act_enabled();
+    const bool gain_once=post_gain_once(hc);
+    const bool fold_scalar=strata::common::env_flag_enabled("STRATA_NATIVE_GR_POST_SCALAR_FOLD");
     auto st = static_cast<cudaStream_t>(stream);
     constexpr int kMaxGridY = 65535;
     const float scale = 1.0f / float(hc);
@@ -345,10 +414,10 @@ void native_gr_post_multi(const float* residual, const float* block_out, const f
         const long long i_off = static_cast<long long>(t0) * i_stride;
         if (fast_act)
             launch_post_multi<true>(vec4, residual + r_off, block_out + b_off, inject + i_off, output + r_off,
-                                    n_embd, hc, chunk, scale, r_stride, b_stride, i_stride, st);
+                                    n_embd, hc, chunk, scale, r_stride, b_stride, i_stride, st,gain_once,fold_scalar);
         else
             launch_post_multi<false>(vec4, residual + r_off, block_out + b_off, inject + i_off, output + r_off,
-                                     n_embd, hc, chunk, scale, r_stride, b_stride, i_stride, st);
+                                     n_embd, hc, chunk, scale, r_stride, b_stride, i_stride, st,gain_once,fold_scalar);
         check_launch();
     }
 }

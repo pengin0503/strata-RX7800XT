@@ -35,6 +35,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
+#include "strata/kernels/element_launch_geometry.hpp"
+#include "strata/common/rdna3_wave32_primitives.hpp"
 
 #if defined(__HIP_PLATFORM_AMD__)
 #include "../hip/swift_w7_moe_router_callsite_bridge_gfx1101.hpp"
@@ -243,6 +245,65 @@ __global__ void route_decode_k(const float* __restrict__ logits, int32_t* __rest
     route_warp_impl<NE, K, Decoupled>(logits + tk * NE, ids + tk * K, weights + tk * K, k1, k2);
 }
 
+// Geometry-generic fallback: same lane-local softmax sum and tie rules as
+// route_warp_impl. A sorted (probability,id) cursor excludes prior winners
+// without a K-sized per-thread array or a global scratch allocation.
+template<bool Cache>
+STRATA_ROUTER_LAUNCH_BOUNDS(32, 8)
+__global__ void route_generic(const float* logits,int32_t* ids,float* weights,int ne,int k,int k1,int k2) {
+    const size_t row=blockIdx.x;
+    logits+=row*size_t(ne); ids+=row*size_t(k); weights+=row*size_t(k);
+    const int lane=threadIdx.x;
+    extern __shared__ __align__(16) float probs[];
+    float maximum=-INFINITY;
+    for(int64_t e=lane;e<ne;e+=32) {
+        const float v=logits[e]; if(isfinite(v)) maximum=fmaxf(maximum,v);
+    }
+    maximum=warp_max(maximum);
+    const bool finite_max=isfinite(maximum);
+    float sum=0.0f;
+    auto exp_value=[&](float v) { return (isfinite(v) && finite_max)?exp2f((v-maximum)*1.4426950408889634f):0.0f; };
+    for(int64_t e=lane;e<ne;e+=32) {
+        const float v=exp_value(logits[e]); sum+=v;
+        if constexpr(Cache) probs[e]=v;
+    }
+    const float total=warp_sum(sum);
+    const float reciprocal=(total>0.0f && isfinite(total))?1.0f/total:0.0f;
+    if constexpr(Cache) {
+        for(int64_t e=lane;e<ne;e+=32) {
+            const float p=probs[e]*reciprocal; probs[e]=isfinite(p)?p:-FLT_MAX;
+        }
+    }
+    float prev=INFINITY, ref_sum=0.0f;
+    int prior=-1;
+    const int scan=k2>k?k2:k;
+    for(int rank=0;rank<scan;++rank) {
+        float best=-INFINITY;
+        int expert=INT32_MAX;
+        for(int64_t e=lane;e<ne;e+=32) {
+            float p;
+            if constexpr(Cache) p=probs[e];
+            else {
+                p=exp_value(logits[e])*reciprocal;
+                if(!isfinite(p)) p=-FLT_MAX;
+            }
+            const int id=int(e);
+            if ((p<prev || (p==prev && id>prior)) &&
+                (p>best || (p==best && id<expert))) { best=p; expert=id; }
+        }
+        warp_argmax_xor(best,expert);
+        if ((expert&31)==lane && rank<k2) ref_sum+=best;
+        if(rank<k && (rank&31)==lane) {
+            ids[rank]=expert; weights[rank]=rank<k1?best:0.0f;
+        }
+        prev=best; prior=expert;
+    }
+    const float inv_ref=1.0f/fmaxf(warp_sum(ref_sum),kNormMinSum);
+    for(int64_t r=lane;r<k;r+=32) {
+        const float w=weights[r]*inv_ref;
+        weights[r]=isfinite(w)?w:0.0f;
+    }
+}
 inline void decoupled_env_params(int n_expert, int k, bool& active, int& k1, int& k2) {
     auto parse_env_i32 = [](const char* s) -> int {
         if (s == nullptr || s[0] == '\0') return 0;
@@ -425,7 +486,10 @@ void native_router_top10(const float* logits, int32_t* ids, float* weights, void
     int k1 = 10, k2 = 10;
     decoupled_env_params(512, 10, dec_active, k1, k2);
     const auto st = static_cast<cudaStream_t>(stream);
-    if (dec_active)
+    if (strata::common::env_flag_enabled("STRATA_NATIVE_ROUTER_SINGLE_WAVE")) {
+        if(dec_active) route_decode_k<512,10,true><<<1,32,0,st>>>(logits,ids,weights,k1,k2);
+        else route_decode_k<512,10,false><<<1,32,0,st>>>(logits,ids,weights,k1,k2);
+    } else if (dec_active)
         route_multi_k<512, 10, true><<<1, dim3(32, 8), 0, st>>>(logits, ids, weights, 1, k1, k2);
     else
         route<<<1, dim3(32, 8), 0, st>>>(logits, ids, weights);
@@ -433,16 +497,19 @@ void native_router_top10(const float* logits, int32_t* ids, float* weights, void
 }
 
 void native_router_top10_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream) {
-    const std::size_t l_bytes = std::size_t(n_tok) * 512 * 4;
-    const std::size_t iw_bytes = std::size_t(n_tok) * 10 * 4;
-    if (!stream || n_tok < 1 || !valid(logits, l_bytes) || !valid(ids, iw_bytes) ||
+    const std::size_t l_bytes = contiguous_span_bytes(n_tok,512,sizeof(float));
+    const std::size_t iw_bytes = contiguous_span_bytes(n_tok,10,sizeof(float));
+    if (!stream || !l_bytes || !iw_bytes || !valid(logits, l_bytes) || !valid(ids, iw_bytes) ||
         !valid(weights, iw_bytes) || overlap(logits, l_bytes, ids, iw_bytes) ||
         overlap(logits, l_bytes, weights, iw_bytes) || overlap(ids, iw_bytes, weights, iw_bytes))
         throw std::invalid_argument("native router (multi) requires a stream and aligned disjoint [n,512]/[n,10] buffers");
     launch_route_multi<512, 10>(logits, ids, weights, n_tok, stream);
 }
 
-bool native_router_topk_supported(int n_expert, int k) { return (n_expert == 512 && k == 10) || (n_expert == 256 && k == 8); }
+bool native_router_topk_supported(int n_expert,int k) {
+    return (n_expert==512 && k==10) || (n_expert==256 && k==8) ||
+        (n_expert>0 && k>0 && k<=n_expert && strata::common::env_flag_enabled("STRATA_NATIVE_ROUTER_GENERIC"));
+}
 
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream) {
     if (n_expert == 512 && k == 10) {   // Flash-Next: the pinned kernels above, unchanged
@@ -450,14 +517,31 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
         else native_router_top10_multi(logits, ids, weights, n_tok, stream);
         return;
     }
-    const std::size_t l_bytes = std::size_t(n_tok) * std::size_t(n_expert) * 4;
-    const std::size_t iw_bytes = std::size_t(n_tok) * std::size_t(k) * 4;
-    if (!stream || n_tok < 1 || !native_router_topk_supported(n_expert, k) ||
+    const std::size_t l_bytes = contiguous_span_bytes(n_tok,n_expert,sizeof(float));
+    const std::size_t iw_bytes = contiguous_span_bytes(n_tok,k,sizeof(float));
+    if (!stream || !l_bytes || !iw_bytes || !native_router_topk_supported(n_expert, k) ||
         !valid(logits, l_bytes) || !valid(ids, iw_bytes) || !valid(weights, iw_bytes) ||
         overlap(logits, l_bytes, ids, iw_bytes) || overlap(logits, l_bytes, weights, iw_bytes) ||
         overlap(ids, iw_bytes, weights, iw_bytes))
         throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k) and aligned disjoint buffers");
-    launch_route_multi<256, 8>(logits, ids, weights, n_tok, stream);
+    if(n_expert==256 && k==8) {
+        launch_route_multi<256,8>(logits,ids,weights,n_tok,stream);
+        return;
+    }
+    bool dec=false; int k1=k,k2=k;
+    decoupled_env_params(n_expert,k,dec,k1,k2);
+    const auto st=static_cast<cudaStream_t>(stream);
+    // Use only the device's standard per-block shared allowance; huge expert
+    // tables take allocation-free recomputation instead of refusing a model.
+    int dev=0,max_shared=0;
+    const size_t bytes=size_t(n_expert)*sizeof(float);
+    const bool cache = strata::common::env_flag_enabled("STRATA_NATIVE_ROUTER_GENERIC_CACHE") &&
+        cudaGetDevice(&dev)==cudaSuccess &&
+        cudaDeviceGetAttribute(&max_shared,cudaDevAttrMaxSharedMemoryPerBlock,dev)==cudaSuccess &&
+        max_shared>0 && bytes<=size_t(max_shared);
+    if(cache) route_generic<true><<<unsigned(n_tok),32,bytes,st>>>(logits,ids,weights,n_expert,k,k1,k2);
+    else route_generic<false><<<unsigned(n_tok),32,0,st>>>(logits,ids,weights,n_expert,k,k1,k2);
+    check_cuda_launch();
 }
 
 #if defined(STRATA_USE_HIP)

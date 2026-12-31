@@ -695,6 +695,7 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
         n_expert_ = n_expert;
         layer_offsets_ = std::move(layer_offsets);
         layer_blob_bytes_ = std::move(layer_blob_bytes);
+        total_expert_bytes_=want;
         if (!open_gguf(err)) { close(); return false; }
         record_inputs(path, gguf_, layout, true);
         return true;
@@ -785,6 +786,7 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
     mapped_bytes_ = want;
     layer_offsets_ = std::move(layer_offsets);
     layer_blob_bytes_ = std::move(layer_blob_bytes);
+    total_expert_bytes_=want;
     record_inputs(path, gguf_, layout, false);
     return true;
 }
@@ -912,6 +914,7 @@ void FileExpertSource::close() {
     mapped_bytes_ = 0;
     layer_offsets_.clear();
     layer_blob_bytes_.clear();
+    total_expert_bytes_=0;
     reads_ = 0;
 }
 

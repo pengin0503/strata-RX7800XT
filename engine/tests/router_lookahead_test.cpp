@@ -8,7 +8,7 @@
 #include <cstdlib>
 
 namespace {
-std::atomic<int> projections{0};
+std::atomic<int> projections{0},projected_rows{0};
 constexpr int experts = 16, width = 8, layers = 5;
 }
 namespace strata::platform { void name_this_thread(const char*) {} }
@@ -17,8 +17,8 @@ namespace strata::kernels::cpu {
 bool cpu_avx2_ok() { return true; }
 bool cpu_avx1_ok() { return false; }
 void bf16_rows_dot_multi(const uint16_t* weight, int n, int d, const float* x, int nt, float* out) {
-    ++projections;
-    assert(n == experts && d == width && nt >= 1 && nt <= 8);
+    ++projections;projected_rows+=nt;
+    assert(n==experts && d>=width && nt>=1 && nt<=32);
     for (int t = 0; t < nt; ++t) {
         const int first = (int(x[t * d]) + weight[0]) % n;
         for (int e = 0; e < n; ++e) out[t * n + e] = float(n - (n + e - first) % n);
@@ -39,7 +39,7 @@ struct Probe final : strata::core::ExpertSource {
     std::mutex mu;
     std::condition_variable cv;
     std::vector<Row> observed;
-    bool hold = false, scored;
+    bool hold = false, scored,throw_after_record=false;
     explicit Probe(bool s) : scored(s) {}
     const uint8_t* blob(int64_t, int64_t) override { std::abort(); }
     bool warms() const override { return true; }
@@ -62,6 +62,7 @@ struct Probe final : strata::core::ExpertSource {
         observed.push_back(std::move(row));
         cv.notify_one();
         assert(cv.wait_for(lk, std::chrono::seconds(5), [&] { return !hold; }));
+        if(throw_after_record)throw std::runtime_error("injected predictor exception");
     }
     void wait(size_t n) {
         std::unique_lock<std::mutex> lk(mu);
@@ -123,5 +124,51 @@ int main() {
             for (int j = 0; j <= n; ++j) assert(ids[j] == (i + j + 4) % experts);
         }
     }
+    auto flag=[](const char* name,bool on){
+#if defined(_WIN32)
+        _putenv_s(name,on?"1":"0");
+#else
+        setenv(name,on?"1":"0",1);
+#endif
+    };
+    flag("STRATA_LOOKAHEAD_ALL_ROWS",true);
+    std::vector<int64_t> expected_ids;
+    std::vector<float> expected_conf;
+    for(bool dedup:{false,true}){
+        flag("STRATA_LOOKAHEAD_DUP_ROWS",dedup);
+        Probe p(true);strata::core::RouterLookahead look;std::string err;
+        const int odd=9;
+        std::vector<std::vector<uint16_t>> routers(7);
+        for(int l:{1,3,5})routers[l].assign(odd*experts,(uint16_t)l);
+        assert(look.start(std::move(routers),odd,experts,2,&p,err));
+        look.set_depth(6);look.enable_stats(7);
+        std::vector<float> x(16*odd,0.0f);
+        for(int i=0;i<16;++i)x[i*odd]=float(i%4);
+        projections=projected_rows=0;
+        look.submit(INT64_MAX,x.data(),16,nullptr);
+        look.submit(-2,x.data(),16,nullptr);
+        look.submit(0,x.data(),16,nullptr);p.wait(3);look.set_foresight(nullptr);
+        assert(projections==3 && projected_rows==(dedup?12:48));
+        assert(p.observed[0].layer==1 && p.observed[1].layer==3 && p.observed[2].layer==5);
+        assert(p.observed[2].ahead==5 && p.observed[2].confidence[0]==1.f/16.f);
+        if(!dedup){expected_ids=p.observed[0].ids;expected_conf=p.observed[0].confidence;}
+        else assert(p.observed[0].ids==expected_ids && p.observed[0].confidence==expected_conf);
+        // Exact all-resident path still publishes empty predictions without
+        // projecting or borrowing caller activation bytes.
+        std::vector<int32_t> resident(7*experts,0);
+        look.submit(0,x.data(),16,resident.data());p.wait(6);
+        assert(projected_rows==(dedup?12:48) && p.observed[5].ids.empty());
+    }
+    {
+        Probe p(false);strata::core::RouterLookahead look;std::string err;
+        std::vector<std::vector<uint16_t>> routers(2,std::vector<uint16_t>(width*experts));
+        assert(look.start(std::move(routers),width,experts,2,&p,err));
+        p.throw_after_record=true;float x[width]{};
+        look.submit(0,x,1,nullptr);p.wait(1);look.set_foresight(nullptr);
+        // If the worker throws after setting busy, detach must not hang.
+        look.submit(0,x,1,nullptr);
+    }
+    flag("STRATA_LOOKAHEAD_ALL_ROWS",false);flag("STRATA_LOOKAHEAD_DUP_ROWS",false);
+    std::puts("router duplicate projections 48 -> 12 rows, odd-width and sparse-depth predictions exact");
     std::puts("router_lookahead_test: PASS");
 }

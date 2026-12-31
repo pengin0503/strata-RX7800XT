@@ -105,11 +105,11 @@ def clean_shared_defaults(d, hy4: bool = False) -> dict:
             if not number or not 0 < value <= 1:
                 raise ValueError("top_p: 0 < top_p <= 1")
         elif key == "top_k":
-            if not _is_finite_int(value) or not 1 <= value <= 64:
-                raise ValueError("top_k: an integer 1..64")
+            if not _is_finite_int(value) or not 0<=value<=2147483647:
+                raise ValueError("top_k: a nonnegative int32 (0: no filter when supported)")
             value = int(value)
         elif key in ("seed", "max_tokens"):
-            if not _is_finite_int(value) or value <= 0 or value > (1 << 63) - 1:
+            if not _is_finite_int(value) or value<=0 or value>(1<<(64 if key=="seed" else 63))-1:
                 raise ValueError(f"{key}: a positive integer")
             value = int(value)
         elif key == "reasoning_budget_tokens":                 # #123: 0 means no budget, so 0 is allowed here
@@ -281,8 +281,8 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[strata] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
             out[key] = float(value)
         elif key == "top_k":
-            if not _is_finite_int(value) or not 1 <= value <= 64:
-                raise SystemExit(f"[strata] config sampling.top_k={value!r}: the sampled path takes an integer 1..64")
+            if not _is_finite_int(value) or not 0<=value<=2147483647:
+                raise SystemExit(f"[strata] config sampling.top_k={value!r}: expected a nonnegative int32")
             out[key] = int(value)
         elif key in ("presence_penalty", "frequency_penalty"):
             if not number or value < 0 or float(value) > _FLOAT32_MAX:
@@ -293,12 +293,12 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[strata] config sampling.repetition_penalty={value!r}: expected a number > 0 (1 = off)")
             out[key] = float(value)
         elif key == "penalty_last_n":
-            if not _is_finite_int(value) or value < 0 or value > _INT64_MAX:
-                raise SystemExit(f"[strata] config sampling.penalty_last_n={value!r}: expected a non-negative integer")
+            if not _is_finite_int(value) or value < -1 or value > _INT64_MAX:
+                raise SystemExit(f"[strata] config sampling.penalty_last_n={value!r}: expected -1 (full) or a non-negative integer")
             out[key] = int(value)
         elif key == "seed":
-            if not _is_finite_int(value) or value <= 0 or value > _INT64_MAX:
-                raise SystemExit(f"[strata] config sampling.seed={value!r}: expected a positive integer")
+            if not _is_finite_int(value) or value <= 0 or value > (1<<64)-1:
+                raise SystemExit(f"[strata] config sampling.seed={value!r}: expected a positive uint64")
             out[key] = int(value)
         elif key == "strata_tune":           # a saved tuning's per-request settings (strata_control/presets.py)
             if not isinstance(value, dict):
@@ -335,8 +335,8 @@ def check_request_sampling(req) -> None:
     that names the field, as the same value is through POST /settings or the run config.  Unchecked, the value
     replaced the configured default in run()'s merge and sampling_keys dropped it, so the reply was greedy.  Only
     types are checked: a number (int or float, never bool) for temperature, top_p, min_p and the three penalties; an
-    integer (never bool or float) for top_k, penalty_last_n and seed.  Ranges behave as before (a temperature <= 0 is
-    greedy, top_k 0 or above 64 is clamped, a seed <= 0 is unset), and an absent or null field is not checked."""
+    integer (never bool or float) for top_k, penalty_last_n and seed.  Ranges are negotiated at the native engine (temperature <= 0 is greedy,
+    top_k 0 means unfiltered when advertised, a seed <= 0 is unset), and an absent or null field is not checked."""
     if not isinstance(req, dict):
         return
     req_get = req.get

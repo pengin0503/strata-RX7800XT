@@ -11514,19 +11514,29 @@ int main(int argc, char** argv) {
     if (srcp != nullptr && ((srcp == &src && src.warms()) || fs_ahead || la_stats) &&
         (la_env == nullptr || env_cfg::parse_int(la_env, 0) != 0)) {
         std::vector<std::vector<uint16_t>> routers((size_t) g.n_layers);
-        bool ok = true;
-        for (int64_t l = 0; l < g.n_layers && ok; ++l) {
-            const strata::core::WeightTable* owner = &wt;   // the card that runs the layer holds its router
-            int owner_dev = 0;
-            for (const auto& st : stages)
-                if (l >= st->lb && l < st->le) { owner = &st->wt; owner_dev = st->dev; }
+        bool ok=false;
+        // A hybrid model may have dense layers or a router representation
+        // this optional CPU predictor doesn't consume. Keep all compatible
+        // physical routers instead of disabling the whole optimization.
+        for(int64_t l=0;l<g.n_layers;++l){
+            const strata::core::WeightTable* owner=&wt;
+            int owner_dev=strata::core::primary_device();
+            for(const auto& st:stages)if(l>=st->lb && l<st->le){owner=&st->wt;owner_dev=st->dev;break;}
+            const auto* w=owner->find("blk."+std::to_string(l)+".ffn_gate_inp.weight");
+            if(!w || w->kind!=strata::core::WeightKind::Bf16InF32 || !w->data ||
+               g.n_expert<=0 || g.n_embd<=0 ||
+               (uint64_t)g.n_expert>SIZE_MAX/2/(uint64_t)g.n_embd ||
+               w->bytes!=(uint64_t)g.n_expert*(uint64_t)g.n_embd*2)continue;
             const strata::core::OnDevice on_owner(owner_dev);
-            const strata::core::WeightRef* w = owner->find("blk." + std::to_string(l) + ".ffn_gate_inp.weight");
-            ok = w != nullptr && w->kind == strata::core::WeightKind::Bf16InF32 &&
-                 w->bytes == (uint64_t) (g.n_expert * g.n_embd) * 2;
-            if (!ok) break;
-            routers[(size_t) l].resize((size_t) (g.n_expert * g.n_embd));
-            ok = cudaMemcpy(routers[(size_t) l].data(), w->data, (size_t) w->bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+            if(!on_owner.ok())continue;
+            auto& r=routers[(size_t)l];
+            try{r.resize((size_t)(w->bytes/2));}
+            catch(const std::bad_alloc&){continue;}
+            catch(const std::length_error&){continue;}
+            if(cudaMemcpy(r.data(),w->data,(size_t)w->bytes,cudaMemcpyDeviceToHost)!=cudaSuccess){
+                (void)cudaGetLastError();r.clear();continue;
+            }
+            ok=true;
         }
         const char* kv = std::getenv("STRATA_LOOKAHEAD_K");
         if (ok && lookahead.start(std::move(routers), g.n_embd, g.n_expert, kv ? env_cfg::parse_int(kv, 0) : 10, srcp, err, fs_ahead || la_stats)) {

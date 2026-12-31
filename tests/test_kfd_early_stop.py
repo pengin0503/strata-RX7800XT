@@ -40,6 +40,50 @@ class EarlyStop(unittest.TestCase):
                     kfd.run_with_telemetry([sys.executable,"-c",child],{}, "card1",guard=guard,max_vram_mib=200.)
             self.assertFalse(marker.exists())
 
+    def test_large_record_and_incremental_digest_exact(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"records"
+            text="x"*(17*1024*1024)
+            row={"id":"a","prefill_tok":1,"prefill_ms":10,"prefill_tok_s":100,
+                 "decode_tok":1,"decode_ms":10,"decode_tok_s":100,"output_text":text}
+            data=json.dumps(row).encode()+b"\n"
+            p.write_bytes(data[:-7]);g=kfd.BatchEarlyGuard(p,[{"id":"a","max_tokens":2}],{},None)
+            g.check();self.assertEqual(g.seen,0)
+            with p.open("ab") as f:f.write(data[-7:])
+            g.check(final=True);self.assertEqual(g.seen,1)
+            self.assertEqual(g.final_digest,hashlib.sha256(data).hexdigest())
+            file_rows=kfd.parse_batch_jsonl_file(p,peak={},max_vram_mib=1,expect_substr_by_id={},expected_digest=g.final_digest)
+            self.assertEqual(file_rows[0]["output_sha256"],hashlib.sha256(text.encode()).hexdigest())
+            with p.open("r+b") as f:f.seek(data.index(b"xxxx"));f.write(b"yyyy")
+            with self.assertRaisesRegex(ValueError,"digest"):
+                kfd.parse_batch_jsonl_file(p,peak={},max_vram_mib=1,expect_substr_by_id={},expected_digest=g.final_digest)
+
+    def test_guard_detects_replaced_or_truncated_file_and_operator_budget(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"records";p.write_bytes(b'{"id":"a"')
+            g=kfd.BatchEarlyGuard(p,[{"id":"a","max_tokens":2}],{},None);g.check()
+            other=p.with_suffix(".new");other.write_bytes(b'{"id":"b"');other.replace(p)
+            with self.assertRaisesRegex(ValueError,"replaced"):
+                g.check()
+            g=kfd.BatchEarlyGuard(p,[{"id":"a","max_tokens":2}],{},None);g.check();p.write_bytes(b"{")
+            with self.assertRaisesRegex(ValueError,"truncated"):
+                g.check()
+            p.write_bytes(b"x"*4097);g=kfd.BatchEarlyGuard(p,[],{},None,max_record_bytes=4096)
+            with self.assertRaisesRegex(ValueError,"oversized"):
+                g.check()
+
+    def test_owned_process_group_stops_descendant_before_next_case(self):
+        import time
+        with tempfile.TemporaryDirectory() as d:
+            d=Path(d);p=d/"out";marker=d/"marker"
+            child=f"from pathlib import Path; import time; time.sleep(1.5); Path({str(marker)!r}).touch()"
+            code=f"import subprocess,sys,time; from pathlib import Path; subprocess.Popen([sys.executable,'-c',{child!r}]); Path({str(p)!r}).write_text('{{\"id\":\"wrong\"}}\\n'); time.sleep(3)"
+            g=kfd.BatchEarlyGuard(p,[{"id":"a","max_tokens":2}],{},None)
+            with patch.object(kfd,"read_drm_bytes",return_value=100*1024**2),patch.object(kfd,"read_pswp",return_value={"pswpin":0,"pswpout":0}),patch.object(kfd.placement,"zero_swap_used",return_value=True),patch.object(kfd,"read_amd_power_w",return_value=100.):
+                with self.assertRaises(RuntimeError):kfd.run_with_telemetry([sys.executable,"-c",code],{},"card1",guard=g,max_vram_mib=200.)
+            time.sleep(1.6)
+            self.assertFalse(marker.exists())
     def test_existing_swap_is_rejected_before_spawn(self):
         with patch.object(kfd.placement,"zero_swap_used",return_value=False), patch.object(kfd.subprocess,"Popen") as spawn:
             with self.assertRaisesRegex(RuntimeError,"swap"):

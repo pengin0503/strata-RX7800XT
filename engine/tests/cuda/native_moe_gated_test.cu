@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -77,6 +78,17 @@ int main() {
     if (diff) {
         std::printf("FAIL: %zu of %zu outputs differ from the scale-rows-then-add path (first at %zu: %.9g vs %.9g)\n", diff, out.size(), first, out[first], ref[first]);
         return 1;
+    }
+#if defined(_WIN32)
+    _putenv_s("STRATA_NATIVE_MOE_GATE_ONCE","1");
+#else
+    setenv("STRATA_NATIVE_MOE_GATE_ONCE","1",1);
+#endif
+    strata::kernels::native_moe_combine_multi_hits_gated(d_hits,d_w,d_sh,d_g,d_out,N,K,T,s);
+    if(!ck(cudaStreamSynchronize(s),"shared gate sync")) return 1;
+    cudaMemcpy(out.data(),d_out,out.size()*4,cudaMemcpyDeviceToHost);
+    if(std::memcmp(out.data(),ref.data(),out.size()*4)) {
+        std::printf("FAIL: CTA-shared gate differs from reference\n"); return 1;
     }
     std::printf("native_moe_gated_test: ok (%zu outputs bitwise equal)\n", out.size());
     return 0;

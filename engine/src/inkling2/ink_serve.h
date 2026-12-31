@@ -94,107 +94,168 @@ struct SampleOpts {
     int pen_from = 0;
 
     bool greedy() const noexcept { return temperature <= 0.0f; }
-    bool penalties() const noexcept { return rep != 1.0f || freq != 0.0f || pres != 0.0f; }
+    bool penalties() const noexcept { return last_n!=0 && (rep!=1.0f || freq!=0.0f || pres!=0.0f); }
 };
 
-// The K best token ids of lg[0..V-1], best first: larger logit first, the smaller id first on equal logits.  Exactly what
-// std::partial_sort over an iota with that order leaves in idx[0..K-1], but one pass over the row (about 0.1 ms for V = 200058
-// instead of a few ms), because every sampled token of every slot pays it on the host (#6779: 16..64 slots, temperature > 0).
-inline void ink_top_k_into(const float* lg, int V, int K, int* idx, float* val) {
-    int n = 0;
-    for (int i = 0; i < V; ++i) {
-        const float v = lg[i];
-        if (n == K && !(v > val[K - 1])) continue;
-        int j = (n < K) ? n++ : K - 1;
-        while (j > 0 && v > val[j - 1]) { val[j] = val[j - 1]; idx[j] = idx[j - 1]; --j; }
-        val[j] = v;
-        idx[j] = i;
-    }
-}
-inline void ink_top_k_ids(const float* lg, int V, int K, std::vector<int>& idx) {
-    K = std::max(0, std::min(K, V));
-    idx.resize(static_cast<size_t>(K));
-    if (K == 0) return;
-    std::array<float,128> small;
-    std::vector<float> large;
-    if (K > 128) large.resize(static_cast<size_t>(K));
-    ink_top_k_into(lg,V,K,idx.data(),K<=128 ? small.data() : large.data());
+// The request can use every physically present vocabulary row. K=0
+// means no top-k filter; the narrow device candidate path is a capability,
+// not a limit on valid sampling requests.
+inline int ink_effective_k(int V,int top_k) noexcept {
+    if (V<=0) return 0;
+    return top_k<=0 ? V : std::min(V,top_k);
 }
 
-// The sampling step once the K best candidates are known: tv[i] is the logit of token ti[i], best first (larger logit first, the
-// smaller id first on equal logits), K = min(top_k, vocab, 128).  Shared by sample_logits (candidates found on the host) and the
-// candidate rows a backend returns (forward_batch_cand), so both give the same token for the same seed.
-inline int32_t ink_sample_top(const float* tv, const int* ti, int K, const SampleOpts& s, std::mt19937_64& rng) {
-    std::array<double,128> p;
-    double mx = tv[0], sum = 0.0;
-    for (int i = 0; i < K; ++i) {
-        p[i] = std::exp((tv[i] - mx) / static_cast<double>(s.temperature));
-        sum += p[i];
-    }
-    for (int i=0;i<K;++i) p[i] /= sum;
-    int keep = K;
-    if (s.min_p > 0.0f) {
-        const double thr = static_cast<double>(s.min_p) * p[0];
-        keep = 1;
-        while (keep < K && p[keep] >= thr) ++keep;
-    }
-    if (s.top_p < 1.0f) {
-        double c = 0.0;
-        int k2 = 0;
-        while (k2 < keep) {
-            c += p[k2++];
-            if (c >= static_cast<double>(s.top_p)) break;
+struct InkSamplerScratch {
+    std::array<int,128> small_ids;
+    std::array<float,128> small_values;
+    std::array<double,128> small_prob;
+    std::vector<int> large_ids, ranking, penalty;
+    std::vector<float> large_values;
+    std::vector<double> large_prob;
+
+    int* ids(int k) { if(k<=128)return small_ids.data();large_ids.resize(k);return large_ids.data(); }
+    float* values(int k) { if(k<=128)return small_values.data();large_values.resize(k);return large_values.data(); }
+    double* probs(int k) { if(k<=128)return small_prob.data();large_prob.resize(k);return large_prob.data(); }
+};
+
+// Small K retains the measured insertion path. Large K selects in O(V)
+// expected work and sorts only the retained candidates with exactly the
+// existing logit-descending/id-ascending tie break.
+inline void ink_top_k_into(const float* lg,int V,int K,int* idx,float* val,
+                          std::vector<int>* rank_scratch=nullptr) {
+    if (K<=0 || V<=0) return;
+    if (K>128) {
+        const auto before=[&](int a,int b) {
+            const float x=lg[a],y=lg[b];
+            // Inputs are finite-checked by the runtime; define a strict
+            // order even for standalone diagnostic calls with NaN.
+            const bool nx=std::isnan(x),ny=std::isnan(y);
+            if(nx!=ny)return !nx;
+            if(nx)return a<b;
+            return x==y?a<b:x>y;
+        };
+        // A bounded heap avoids the V-sized index buffer and whole-row
+        // partition when only a small fraction of the vocabulary is wanted.
+        if(K<=2048 && K<=V/8) {
+            std::iota(idx,idx+K,0);
+            std::make_heap(idx,idx+K,before);
+            for(int i=K;i<V;++i) {
+                if(before(i,idx[0])) {
+                    std::pop_heap(idx,idx+K,before);
+                    idx[K-1]=i;
+                    std::push_heap(idx,idx+K,before);
+                }
+            }
+            std::sort_heap(idx,idx+K,before);
+        } else {
+            std::vector<int> local;
+            auto& ranking=rank_scratch?*rank_scratch:local;
+            ranking.resize(static_cast<size_t>(V));
+            std::iota(ranking.begin(),ranking.end(),0);
+            if(K<V)std::nth_element(ranking.begin(),ranking.begin()+K,ranking.end(),before);
+            std::sort(ranking.begin(),ranking.begin()+K,before);
+            std::copy_n(ranking.begin(),K,idx);
         }
-        keep = std::max(1, k2);
+        for(int i=0;i<K;++i)val[i]=lg[idx[i]];
+        return;
     }
-    double z = 0.0;
-    for (int i = 0; i < keep; ++i) z += p[i];
-    std::uniform_real_distribution<double> u(0.0, z);
-    const double r = u(rng);
-    double c = 0.0;
-    for (int i = 0; i < keep; ++i) {
-        c += p[i];
-        if (r <= c) return ti[i];
+    int n=0;
+    for(int i=0;i<V;++i) {
+        const float v=lg[i];
+        if(n==K && !(v>val[K-1]))continue;
+        int j=(n<K)?n++:K-1;
+        while(j>0 && v>val[j-1]){val[j]=val[j-1];idx[j]=idx[j-1];--j;}
+        val[j]=v;idx[j]=i;
     }
-    return ti[keep - 1];
+}
+inline void ink_top_k_ids(const float* lg,int V,int K,std::vector<int>& idx) {
+    K=std::max(0,std::min(K,V));idx.resize(static_cast<size_t>(K));
+    if(!K)return;
+    InkSamplerScratch ws;
+    ink_top_k_into(lg,V,K,idx.data(),ws.values(K),&ws.ranking);
 }
 
-// Sampling from a candidate row (ink2::CandRows, `cand` = the row's kInkCandidates entries).  Only for a slot without penalties:
-// a penalty changes logits anywhere in the row before the best are picked, so such a slot needs its full row.
-inline int32_t sample_candidates(const float* cv, const int32_t* ci, int V, const SampleOpts& s, std::mt19937_64& rng) {
-    if (s.greedy()) return ci[0];
-    const int K = std::min(std::max(1, s.top_k), std::min(V, 128));
-    return ink_sample_top(cv, ci, K, s, rng);
-}
-
-inline int32_t sample_logits(float* lg, int V, const SampleOpts& s, const std::vector<int32_t>& hist, std::mt19937_64& rng,
-                             const std::vector<int32_t>* extra=nullptr) {
-    if (s.penalties() && s.last_n > 0) {
-        strata::common::PenaltyConfig pcfg;
-        pcfg.repeat = s.rep;
-        pcfg.freq = s.freq;
-        pcfg.present = s.pres;
-        pcfg.last_n = s.last_n;
-        pcfg.from = std::max(0, s.pen_from);
-        std::vector<int> pen_scratch;
-        strata::common::apply_penalty_window(
-            lg, V, pcfg, reinterpret_cast<const int*>(hist.data()), static_cast<int>(hist.size()),
-            extra ? reinterpret_cast<const int*>(extra->data()) : nullptr,
-            extra ? static_cast<int>(extra->size()) : 0, pen_scratch);
+// Shared exact probability preparation, preserving floating operation
+// ordering and tie boundaries in ordinary and speculative sampling.
+inline int ink_prepare_probs(const float* tv,int K,const SampleOpts& s,double* p) {
+    const double mx=tv[0];
+    double sum=0.0;
+    for(int i=0;i<K;++i) {
+        p[i]=std::exp((tv[i]-mx)/static_cast<double>(s.temperature));
+        sum+=p[i];
     }
-    if (s.greedy()) {
-        int32_t best = 0;
-        float mx = lg[0];
-        for (int i = 1; i < V; ++i) {
-            if (lg[i] > mx) { mx = lg[i]; best = i; }
+    for(int i=0;i<K;++i)p[i]/=sum;
+    int keep=K;
+    if(s.min_p>0.0f) {
+        const double thr=static_cast<double>(s.min_p)*p[0];
+        keep=1;
+        while(keep<K && p[keep]>=thr)++keep;
+    }
+    if(s.top_p<1.0f) {
+        double c=0.0;
+        int k2=0;
+        while(k2<keep) {
+            c+=p[k2++];
+            if(c>=static_cast<double>(s.top_p))break;
         }
+        keep=std::max(1,k2);
+    }
+    return keep;
+}
+
+inline int32_t ink_sample_top(const float* tv,const int* ti,int K,const SampleOpts& s,
+                              std::mt19937_64& rng,InkSamplerScratch* scratch=nullptr) {
+    if(K<=0)return -1;
+    if(!scratch) { InkSamplerScratch local;return ink_sample_top(tv,ti,K,s,rng,&local); }
+    double* p=scratch->probs(K);
+    const int keep=ink_prepare_probs(tv,K,s,p);
+    double z=0.0;
+    for(int i=0;i<keep;++i)z+=p[i];
+    std::uniform_real_distribution<double> u(0.0,z);
+    const double r=u(rng);
+    double c=0.0;
+    for(int i=0;i<keep;++i) {
+        c+=p[i];if(r<=c)return ti[i];
+    }
+    return ti[keep-1];
+}
+
+inline bool ink_candidate_sampling(int V,const SampleOpts& s) noexcept {
+    return !s.penalties() && (s.greedy() || ink_effective_k(V,s.top_k)<=InkBackend::kInkCandidates);
+}
+inline int32_t sample_candidates(const float* cv,const int32_t* ci,int V,const SampleOpts& s,
+                                 std::mt19937_64& rng,InkSamplerScratch* scratch=nullptr) {
+    if(V<=0 || !ink_candidate_sampling(V,s))return -1;
+    if(s.greedy())return ci[0];
+    return ink_sample_top(cv,ci,ink_effective_k(V,s.top_k),s,rng,scratch);
+}
+
+inline void ink_apply_penalties(float* lg,int V,const SampleOpts& s,const std::vector<int32_t>& hist,
+                                const std::vector<int32_t>* extra,std::vector<int>& scratch) {
+    if(!s.penalties() || !s.last_n)return;
+    strata::common::PenaltyConfig pcfg;
+    pcfg.repeat=s.rep;pcfg.freq=s.freq;pcfg.present=s.pres;pcfg.last_n=s.last_n;
+    pcfg.from=std::max(0,s.pen_from);
+    strata::common::apply_penalty_window(lg,V,pcfg,reinterpret_cast<const int*>(hist.data()),static_cast<int>(hist.size()),
+        extra?reinterpret_cast<const int*>(extra->data()):nullptr,extra?static_cast<int>(extra->size()):0,scratch);
+}
+
+inline int32_t sample_logits(float* lg,int V,const SampleOpts& s,const std::vector<int32_t>& hist,std::mt19937_64& rng,
+                             const std::vector<int32_t>* extra=nullptr,InkSamplerScratch* scratch=nullptr) {
+    if(V<=0)return -1;
+    if(!scratch) { InkSamplerScratch local;return sample_logits(lg,V,s,hist,rng,extra,&local); }
+    auto& ws=*scratch;
+    ink_apply_penalties(lg,V,s,hist,extra,ws.penalty);
+    if(s.greedy()) {
+        int32_t best=0;
+        float mx=lg[0];
+        for(int i=1;i<V;++i)if(lg[i]>mx){mx=lg[i];best=i;}
         return best;
     }
-    const int K = std::min(std::max(1, s.top_k), std::min(V, 128));
-    std::array<int,128> idx;
-    std::array<float,128> tv;
-    ink_top_k_into(lg,V,K,idx.data(),tv.data());
-    return ink_sample_top(tv.data(), idx.data(), K, s, rng);
+    const int K=ink_effective_k(V,s.top_k);
+    auto* idx=ws.ids(K);auto* tv=ws.values(K);
+    ink_top_k_into(lg,V,K,idx,tv,&ws.ranking);
+    return ink_sample_top(tv,idx,K,s,rng,&ws);
 }
 
 inline bool finite_logits(const float* lg, int V) noexcept {
@@ -210,54 +271,23 @@ inline bool finite_logits(const float* lg, int V) noexcept {
 //     else samples from exact residual p(x) / (1 - p(draft_tok)) over x != draft_tok.
 // Marginal distribution of emitted tokens is 100% mathematically identical to sample_logits()!
 inline int32_t verify_draft_logits(
-    float* lg, int V, const SampleOpts& s, const std::vector<int32_t>& hist,
-    std::mt19937_64& rng, int32_t draft_tok, bool& accepted,
-    const std::vector<int32_t>* extra=nullptr) {
-    accepted = false;
-    if (s.greedy()) {
-        const int32_t tok = sample_logits(lg, V, s, hist, rng, extra);
-        accepted = (tok == draft_tok);
+    float* lg,int V,const SampleOpts& s,const std::vector<int32_t>& hist,
+    std::mt19937_64& rng,int32_t draft_tok,bool& accepted,
+    const std::vector<int32_t>* extra=nullptr,InkSamplerScratch* scratch=nullptr) {
+    accepted=false;
+    if(V<=0)return -1;
+    if(s.greedy()) {
+        const int32_t tok=sample_logits(lg,V,s,hist,rng,extra,scratch);
+        accepted=(tok==draft_tok);
         return tok;
     }
-    if (s.penalties() && s.last_n > 0) {
-        strata::common::PenaltyConfig pcfg;
-        pcfg.repeat = s.rep;
-        pcfg.freq = s.freq;
-        pcfg.present = s.pres;
-        pcfg.last_n = s.last_n;
-        pcfg.from = std::max(0, s.pen_from);
-        std::vector<int> pen_scratch;
-        strata::common::apply_penalty_window(
-            lg, V, pcfg, reinterpret_cast<const int*>(hist.data()), static_cast<int>(hist.size()),
-            extra ? reinterpret_cast<const int*>(extra->data()) : nullptr,
-            extra ? static_cast<int>(extra->size()) : 0, pen_scratch);
-    }
-    const int K = std::min(std::max(1, s.top_k), std::min(V, 128));
-    std::array<int,128> idx;
-    std::array<float,128> tv;
-    ink_top_k_into(lg,V,K,idx.data(),tv.data());
-    std::array<double,128> p;
-    double mx = tv[0], sum = 0.0;
-    for (int i = 0; i < K; ++i) {
-        p[i] = std::exp((tv[i] - mx) / static_cast<double>(s.temperature));
-        sum += p[i];
-    }
-    for (int i=0;i<K;++i) p[i] /= sum;
-    int keep = K;
-    if (s.min_p > 0.0f) {
-        const double thr = static_cast<double>(s.min_p) * p[0];
-        keep = 1;
-        while (keep < K && p[keep] >= thr) ++keep;
-    }
-    if (s.top_p < 1.0f) {
-        double c = 0.0;
-        int k2 = 0;
-        while (k2 < keep) {
-            c += p[k2++];
-            if (c >= static_cast<double>(s.top_p)) break;
-        }
-        keep = std::max(1, k2);
-    }
+    if(!scratch) { InkSamplerScratch local;return verify_draft_logits(lg,V,s,hist,rng,draft_tok,accepted,extra,&local); }
+    auto& ws=*scratch;
+    ink_apply_penalties(lg,V,s,hist,extra,ws.penalty);
+    const int K=ink_effective_k(V,s.top_k);
+    auto* idx=ws.ids(K);auto* tv=ws.values(K);auto* p=ws.probs(K);
+    ink_top_k_into(lg,V,K,idx,tv,&ws.ranking);
+    const int keep=ink_prepare_probs(tv,K,s,p);
     double z = 0.0;
     int draft_pos = -1;
     for (int i = 0; i < keep; ++i) {
@@ -395,7 +425,8 @@ inline bool parse_gen_cmd(const std::string& line, ParsedGen& r, std::string& er
         else if (key=="pin") integer=&r.pin;
         if (integer) {
             if (!parse_integer(val,*integer)) return fail(key);
-            if (key=="top_k") r.s.top_k=std::clamp(r.s.top_k,1,128);
+            if (key=="top_k" && r.s.top_k<0) return fail(key);
+            if (key=="penalty_last_n" && r.s.last_n<-1) return fail(key);
             if (key=="pin" && r.pin<=0) return fail(key);
             continue;
         }
@@ -562,11 +593,22 @@ struct ActiveReq {
 // Only the last 32*10 emitted tokens are examined by the anti-loop
 // detector. Keep the full generation only when sampling penalties need it.
 inline void note_emitted(ActiveReq& rq, bool anti_loop, int32_t tok) {
-    const bool penalties = rq.s.penalties() && rq.s.last_n > 0;
-    if (!anti_loop && !penalties) return;
+    const bool penalties=rq.s.penalties() && rq.s.last_n!=0;
+    if(!anti_loop && !penalties)return;
     rq.gen_ids.push_back(tok);
-    if (!penalties && rq.gen_ids.size()>640)
-        rq.gen_ids.erase(rq.gen_ids.begin(),rq.gen_ids.end()-320);
+    if(penalties && rq.s.last_n<0)return;  // full-history penalty
+    const size_t keep=std::max(anti_loop?size_t{320}:size_t{0},penalties?static_cast<size_t>(rq.s.last_n):size_t{0});
+    // Retain at least last_n tokens and the anti-loop detector's horizon.
+    // Once history is trimmed, the entire penalty window is in gen_ids,
+    // so the missing earlier generation cannot change any token count.
+    if(rq.gen_ids.size()>keep+std::max(keep/2,size_t{64})) {
+        const size_t drop=rq.gen_ids.size()-keep;
+        rq.gen_ids.erase(rq.gen_ids.begin(),rq.gen_ids.begin()+static_cast<std::ptrdiff_t>(drop));
+        if(penalties) {
+            const size_t from=static_cast<size_t>(std::max(0,rq.s.pen_from));
+            rq.s.pen_from=drop>=from?0:static_cast<int>(from-drop);
+        }
+    }
 }
 
 struct ServeConfig {
@@ -685,7 +727,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
           (mf.m.dspark.present || backend.dspark_ready()) ? "dspark" : "none",
           use_dspark ? "dspark" : "off",
           images_ok ? 1 : 0, c.image_token_id, kMaxParallelSlots, images_ok ? (vision_gpu ? "gpu" : "cpu") : "off");
-    proto("READY %d stop hold holdb", eff_max_ctx);
+    proto("READY %d stop hold holdb topk_full1=%d penalty_full1 seed_u641",eff_max_ctx,V);
 
     std::vector<ActiveReq> reqs(P);
     std::unordered_map<std::string, int> req_id_to_slot;
@@ -1035,6 +1077,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     std::vector<float> merged_img_embeds;
     std::vector<int> logit_slots;
     std::vector<float> logits_buf;
+    InkSamplerScratch sampler_scratch;
     CandRows cand;
     std::string line;
     size_t prefill_cursor=0;
@@ -1107,7 +1150,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     proto("ERR fatal GPU error: %s", serr.c_str());
                     return 1;
                 }
-                if (n_emit > max_emit || n_emit > 32 || drafted < 0) {
+                if (n_emit > max_emit || n_emit > 32 || drafted < 0 ||
+                    std::any_of(emitted,emitted+n_emit,[&](int32_t t){return t<0 || t>=V;})) {
                     proto("ERR invalid greedy speculative result"); return 1;
                 }
                 if (n_emit > 0) {
@@ -1145,7 +1189,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 }
             }
             // 2a-sampled. Optional on-GPU lossless stochastic tree speculative step (temperature > 0, no penalties)
-            if (spec_tree && !rq.s.greedy() && !rq.s.penalties() && backend.supports_sampled_spec() && rq.cur_pos + 16 < eff_max_ctx) {
+            const int sampled_k=spec_tree && !rq.s.greedy() && !rq.s.penalties()
+                ? backend.sampled_spec_k(V,rq.s.top_k) : 0;
+            if (sampled_k>0 && rq.cur_pos + 16 < eff_max_ctx) {
                 int32_t emitted[16]{};
                 int drafted = 0;
                 std::string serr;
@@ -1155,13 +1201,14 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 const uint64_t rng_off = static_cast<uint64_t>(rq.cur_pos) * 65537ULL + static_cast<uint64_t>(rq.generated) * 131ULL;
                 const int n_emit = backend.dspark_spec_step_sampled(
                     rq.slot, rq.next_tok, rq.cur_pos, max_emit,
-                    rq.s.temperature, rq.s.top_k, rq.s.top_p, rq.s.min_p,
+                    rq.s.temperature, sampled_k, rq.s.top_p, rq.s.min_p,
                     rng_seed, rng_off, emitted, &drafted, serr);
                 if (n_emit < 0) {
                     proto("ERR fatal GPU error: %s", serr.c_str());
                     return 1;
                 }
-                if (n_emit > max_emit || n_emit > 16 || drafted < 0) {
+                if (n_emit > max_emit || n_emit > 16 || drafted < 0 ||
+                    std::any_of(emitted,emitted+n_emit,[&](int32_t t){return t<0 || t>=V;})) {
                     proto("ERR invalid sampled speculative result"); return 1;
                 }
                 if (n_emit > 0) {
@@ -1239,8 +1286,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     }
                     bool draft_ok = false;
                     int32_t tok = (i < nd)
-                        ? verify_draft_logits(lg, V, rq.s, rq.prompt_ids, rq.rng, draft_ids[i], draft_ok, &rq.gen_ids)
-                        : sample_logits(lg, V, rq.s, rq.prompt_ids, rq.rng, &rq.gen_ids);
+                        ? verify_draft_logits(lg, V, rq.s, rq.prompt_ids, rq.rng, draft_ids[i], draft_ok, &rq.gen_ids,&sampler_scratch)
+                        : sample_logits(lg, V, rq.s, rq.prompt_ids, rq.rng, &rq.gen_ids,&sampler_scratch);
                     note_emitted(rq,cfg.anti_loop,tok);
                     rq.cached_prefix.push_back(i == 0 ? rq.next_tok : draft_ids[i - 1]);
                     ++rq.generated;
@@ -1443,7 +1490,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         // Candidate rows (the 128 best logits of each wanted row, exact) instead of the full 200058-float rows, when the backend can and
         // no wanted slot needs its whole row (a penalty changes logits anywhere in it).  Many slots: 64 rows are 51 MB per step otherwise.
         bool use_cand = cand_ok && n_want > 0 && backend.supports_candidates();
-        for (int wi = 0; use_cand && wi < n_want; ++wi) if (reqs[logit_slots[wi]].s.penalties()) use_cand = false;
+        for (int wi = 0; use_cand && wi < n_want; ++wi) if (!ink_candidate_sampling(V,reqs[logit_slots[wi]].s)) use_cand=false;
         std::string ferr;
         cand.rows=0; cand.k=0; cand.retry_safe=false;
         cand.val.clear();cand.idx.clear();cand.finite.clear();
@@ -1569,8 +1616,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             }
             int32_t tok = use_cand
                 ? sample_candidates(cand.val.data() + static_cast<size_t>(wi) * InkBackend::kInkCandidates,
-                                    cand.idx.data() + static_cast<size_t>(wi) * InkBackend::kInkCandidates, V, rq.s, rq.rng)
-                : sample_logits(lg, V, rq.s, rq.prompt_ids, rq.rng, &rq.gen_ids);
+                                    cand.idx.data() + static_cast<size_t>(wi) * InkBackend::kInkCandidates, V,rq.s,rq.rng,&sampler_scratch)
+                : sample_logits(lg, V, rq.s, rq.prompt_ids, rq.rng, &rq.gen_ids,&sampler_scratch);
             note_emitted(rq,cfg.anti_loop,tok);
             rq.next_tok = tok;
             ++rq.generated;

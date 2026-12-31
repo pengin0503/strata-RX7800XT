@@ -129,10 +129,47 @@ int main(int argc, char**) {
         cudaFree(d_l); cudaFree(d_i); cudaFree(d_w);
     }
 
+    auto env=[](const char* key,const char* val) {
+#if defined(_WIN32)
+        _putenv_s(key,val);
+#else
+        setenv(key,val,1);
+#endif
+    };
+    // Arbitrary expert count and K>32: independent sorted oracle plus exact
+    // cache/no-cache byte equality. No model name or compiled expert-count assumption.
+    env("STRATA_NATIVE_ROUTER_GENERIC","1");
+    for(const auto& shape: {std::pair<int,int>{3,1},{33,33},{257,17},{513,64}}) {
+        const int ne=shape.first,k=shape.second,n=3;
+        std::vector<float> logits(size_t(ne)*n);
+        for(size_t i=0;i<logits.size();++i) logits[i]=float(int(rng()%16)-8)/4.0f;
+        auto* dl=up(logits);
+        auto* di=up(std::vector<int32_t>(size_t(n)*k));
+        auto* dw=up(std::vector<float>(size_t(n)*k));
+        env("STRATA_NATIVE_ROUTER_GENERIC_CACHE","0"); native_router_topk(dl,di,dw,ne,k,n,st);
+        check(cudaStreamSynchronize(st),"generic route");
+        const auto ids=down(di,size_t(n)*k); const auto weights=down(dw,size_t(n)*k);
+        env("STRATA_NATIVE_ROUTER_GENERIC_CACHE","1"); native_router_topk(dl,di,dw,ne,k,n,st);
+        check(cudaStreamSynchronize(st),"generic cached route");
+        if(ids!=down(di,size_t(n)*k) || weights!=down(dw,size_t(n)*k)) ++bad;
+        for(int t=0;t<n;++t) {
+            std::vector<int> ord(ne); for(int i=0;i<ne;++i) ord[i]=i;
+            auto row=logits.data()+size_t(t)*ne;
+            std::sort(ord.begin(),ord.end(),[&](int a,int b){return row[a]!=row[b]?row[a]>row[b]:a<b;});
+            double sum=0; for(int j=0;j<k;++j) sum+=std::exp(double(row[ord[j]]-row[ord[0]]));
+            for(int j=0;j<k;++j) {
+                const double ref=std::exp(double(row[ord[j]]-row[ord[0]]))/sum;
+                if(ids[size_t(t)*k+j]!=ord[j] || std::fabs(weights[size_t(t)*k+j]-ref)>2e-5) ++bad;
+            }
+        }
+        cudaFree(dl);cudaFree(di);cudaFree(dw);
+    }
+    env("STRATA_NATIVE_ROUTER_GENERIC_CACHE","0"); env("STRATA_NATIVE_ROUTER_GENERIC","0");
     // ---- the combine
     struct Cfg { const char* name; int k; bool shared; int out_off; };
     const Cfg cfgs[] = {{"k=10 + shared (float4 kernel)", 10, true, 0}, {"k=10 + shared, output misaligned", 10, true, 1},
-                        {"k=10 without shared", 10, false, 0}, {"k=9 + shared", 9, true, 0}};
+                        {"k=10 without shared", 10, false, 0}, {"k=9 + shared", 9, true, 0},
+                        {"k=16 + shared",16,true,0},{"k=33 without shared",33,false,0}};
     const int N = 2048;
     for (const Cfg& c : cfgs) {
         int cfg_bad = 0, cases = 0;
@@ -151,6 +188,7 @@ int main(int argc, char**) {
                 // a misaligned output cannot take a multi launch of rows with the 4-float stride contract either way:
                 // the rows are still n*N floats from `out`
             }
+            env("STRATA_NATIVE_MOE_GENERIC_VEC4","0");
             native_moe_combine_multi(d_p, d_w, c.shared ? d_s : nullptr, out, N, c.k, n, st);
             check(cudaDeviceSynchronize(), "sync");
             const auto got = down(out, (size_t) n * N);
@@ -168,6 +206,12 @@ int main(int argc, char**) {
                 std::printf("    *** native_moe_combine_multi n=%d (%s) differs from the contract's host replay ***\n", n, c.name);
                 ++cfg_bad;
             }
+            env("STRATA_NATIVE_MOE_GENERIC_VEC4","1");
+            native_moe_combine_multi(d_p,d_w,c.shared?d_s:nullptr,out,N,c.k,n,st);
+            check(cudaStreamSynchronize(st),"generic vector combine");
+            const auto candidate=down(out,size_t(n)*N);
+            if(std::memcmp(candidate.data(),got.data(),candidate.size()*4)!=0) ++cfg_bad;
+            env("STRATA_NATIVE_MOE_GENERIC_VEC4","0");
             // the single-token call is the same arithmetic
             if (n == 1) {
                 check(cudaMemset(d_o, 0, (size_t) N * 4 + 64), "z");

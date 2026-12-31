@@ -657,6 +657,49 @@ quantize_pair_images_wave_kernel(const float* __restrict__ x, uint8_t* __restric
     q8_K_wave_values<REFERENCE_K>(v, lane, q8k + b * Q8K_BYTES);
 }
 
+// Partial activation image paths. Read each activation exactly once even
+// when only one quantized representation plus BF16 is requested.
+__global__ void STRATA_QA_LAUNCH_BOUNDS(128,4)
+quantize_q80_bf16_kernel(const float* x,uint8_t* q80,uint16_t* bf,int64_t nb) {
+    const int64_t b=(int64_t(blockIdx.x)*blockDim.x+threadIdx.x)>>5;
+    const int lane=threadIdx.x&31;
+    if(b>=nb) return;
+    const float v=x[b*QK8_0+lane];
+    bf[b*QK8_0+lane]=bf16_from_f32(v);
+    const float amax=wave32_max(fmaxf(0.0f,fabsf(v)));
+    uint8_t* out=q80+b*Q8_0_BLOCK_BYTES;
+    const float d=amax/127.0f;
+    if(!lane) { const uint16_t h=f16_from_f32(d); out[0]=uint8_t(h); out[1]=uint8_t(h>>8); }
+#if STRATA_QA_WARP_Q8_0
+    const float inv=d>0.0f && isfinite(d)?1.0f/d:0.0f;
+    float q=amax==0.0f?0.0f:rintf(v*inv);
+    q=q>127?127:(q<-128?-128:q);
+    if(!isfinite(q)) q=0.0f;
+#else
+    double q=amax==0.0f?0.0:rint(double(v)/double(d));
+    if(isnan(q)) q=0.0;
+    q=q>127?127:(q<-128?-128:q);
+#endif
+    out[2+lane]=uint8_t(int8_t(q));
+}
+template<bool Reference>
+__global__ void STRATA_QA_LAUNCH_BOUNDS(128,4)
+quantize_q8k_bf16_kernel(const float* x,uint8_t* qb,uint16_t* bf,int64_t nb) {
+    const int64_t b=(int64_t(blockIdx.x)*blockDim.x+threadIdx.x)>>5;
+    const int lane=threadIdx.x&31;
+    if(b>=nb) return;
+    const int64_t at=b*QK_K+lane*8;
+    const float4 a=reinterpret_cast<const float4*>(x+at)[0],c=reinterpret_cast<const float4*>(x+at)[1];
+    const float v[8]={a.x,a.y,a.z,a.w,c.x,c.y,c.z,c.w};
+    if((uintptr_t(bf)&15u)==0u) {
+        const auto pair=[&](int j) {return uint32_t(bf16_from_f32(v[j]))|(uint32_t(bf16_from_f32(v[j+1]))<<16);};
+        reinterpret_cast<uint4*>(bf+at)[0]=make_uint4(pair(0),pair(2),pair(4),pair(6));
+    } else {
+#pragma unroll
+        for(int j=0;j<8;++j) bf[at+j]=bf16_from_f32(v[j]);
+    }
+    q8_K_wave_values<Reference>(v,lane,qb+b*Q8K_BYTES);
+}
 unsigned quant_grid(int64_t blocks, int per_cta, const char* what) {
     const unsigned grid = element_grid(blocks, per_cta);
     if (!grid) {
@@ -928,6 +971,30 @@ void quantize_act_images(const float* x, int64_t n, uint8_t* q8_0_blocks, uint8_
         std::fprintf(stderr, "quantize_act_images: n %lld must be a multiple of %d (and %d for Q8_K)\n",
                      (long long) n, Q8_0_BLOCK, QK_K);
         std::exit(1);
+    }
+    // The standalone producer is the same byte contract and uses every
+    // configured thread for its only requested image.
+    if (!bf16 && !q8_K_blocks) { quantize_q8_0(x,q8_0_blocks,n,stream); return; }
+    if (!bf16 && !q8_0_blocks) { quantize_q8_K(x,q8_K_blocks,n,stream); return; }
+    if (kQaWave32 && bf16 && qa_env_flag("STRATA_QA_PARTIAL_IMAGES")) {
+        if (q8_0_blocks && !q8_K_blocks) {
+            const auto nb=n/QK8_0;
+            const unsigned grid=element_grid(nb,4);
+            if(grid) {
+                quantize_q80_bf16_kernel<<<grid,128,0,(cudaStream_t)stream>>>(x,q8_0_blocks,bf16,nb);
+                check_launch("quantize_partial_q80_bf16",stream); return;
+            }
+        } else if(q8_K_blocks && !q8_0_blocks && (uintptr_t(x)&15u)==0u &&
+                  (uintptr_t(q8_K_blocks)&3u)==0u) {
+            const auto nb=n/QK_K;
+            const unsigned grid=element_grid(nb,4);
+            if(grid) {
+                const bool ref=!STRATA_QA_WARP_Q8_0 || !qa_env_flag("STRATA_Q8K_WAVE32",true);
+                if(ref) quantize_q8k_bf16_kernel<true><<<grid,128,0,(cudaStream_t)stream>>>(x,q8_K_blocks,bf16,nb);
+                else quantize_q8k_bf16_kernel<false><<<grid,128,0,(cudaStream_t)stream>>>(x,q8_K_blocks,bf16,nb);
+                check_launch("quantize_partial_q8k_bf16",stream); return;
+            }
+        }
     }
     if (quantize_pair_images_try(x, n, q8_0_blocks, q8_K_blocks, bf16, stream)) return;
 #if STRATA_QA_WARP_Q8_0

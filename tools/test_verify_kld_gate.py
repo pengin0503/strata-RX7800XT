@@ -124,6 +124,37 @@ class FixedBaseline(unittest.TestCase):
             self.assertEqual(sum(tuple(c.args[0]) in baseline for c in check.call_args_list), 2)
             self.assertEqual(check.call_count, 8)  # two base + six candidate computations
 
+    def test_mixed_exact_and_changed_rows_skip_exp_and_topk_for_exact(self):
+        base=self.base/"base.bin";cand=self.cand/"cand.bin"
+        base.write_bytes(struct.pack("<ii9f",3,3,1,2,3,4,5,6,7,8,9))
+        cand.write_bytes(struct.pack("<ii9f",3,3,1,2,3,4,5,6.125,7,8,9))
+        b=kld.load_logit_dump(base);c=kld.load_logit_dump(cand)
+        with patch.object(kld,"_log_normalizer",wraps=kld._log_normalizer) as n,patch.object(kld,"_topk_indices",wraps=kld._topk_indices) as top:
+            actual=kld.compare_dumps("a","c",b,c)
+            self.assertEqual(n.call_count,2);self.assertEqual(top.call_count,2)
+        ref=kld.compute_row_kl_tv_top([4,5,6],[4,5,6.125])
+        self.assertAlmostEqual(actual.kl_mean,ref[0]/3)
+        self.assertEqual(actual.kl_max,ref[0]);self.assertAlmostEqual(actual.tv_mean,ref[1]/3)
+        self.assertFalse(actual.byte_exact)
+        base.write_bytes(struct.pack("<ii9f",3,3,float('inf'),2,3,4,5,6,7,8,9))
+        cand.write_bytes(struct.pack("<ii9f",3,3,float('inf'),2,3,4,5,6.125,7,8,9))
+        with self.assertRaisesRegex(ValueError,"finite"):
+            kld.compare_dumps("a","c",kld.load_logit_dump(base),kld.load_logit_dump(cand))
+
+    def test_logit_file_replacement_during_read_is_not_evidence(self):
+        p=self.base/"logits";p.write_bytes(struct.pack("<2f",1,2))
+        old=p.stat()
+        original=kld.stat_identity
+        count=0
+        def identity(st):
+            nonlocal count
+            count+=1
+            if count==2:
+                tmp=p.with_suffix(".new");tmp.write_bytes(struct.pack("<2f",2,1));tmp.replace(p)
+            return original(st)
+        with patch.object(kld,"stat_identity",side_effect=identity),self.assertRaisesRegex(ValueError,"changed"):
+            kld.load_logit_dump(p,fmt="raw")
+
     def test_headered_vocab_is_also_checked(self):
         path = self.base / "ja.logits"
         path.write_bytes(struct.pack("<ii2f", 2, 1, 1., 0.))

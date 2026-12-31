@@ -502,9 +502,9 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
 }
 
 uint64_t FileExpertSource::expert_bytes() const {
-    uint64_t total = 0;
-    for (uint64_t b : layer_blob_bytes_) total += b * (uint64_t) n_expert_;
-    return total;
+    // Both open paths validate the sum against the physical layout size.
+    // Every periodic prefetch-capacity check can reuse that invariant.
+    return total_expert_bytes_;
 }
 
 #if defined(_WIN32)

@@ -10,6 +10,7 @@
 #include "pm4_ib_engine.hpp"
 #include "vram_allocator.hpp"
 #include "glimmer_weight_loader.hpp"
+#include "glimmer_quant_dequant.hpp"
 
 #include <algorithm>
 #include <array>
@@ -204,6 +205,11 @@ struct alignas(8) Df2TopK16MergeArgs {
 };
 static_assert(sizeof(Df2TopK16MergeArgs) == 40 && offsetof(Df2TopK16MergeArgs, d_tiles) == 32);
 
+struct alignas(8) Df2DynamicTopKMergeArgs {
+    uint64_t part_val,part_idx,top_val,top_idx,tiles;
+    uint32_t parts,pad{};
+};
+static_assert(offsetof(Df2DynamicTopKMergeArgs,parts)==40&&sizeof(Df2DynamicTopKMergeArgs)==48);
 struct alignas(8) Df2SelectorWalkArgs {
     uint64_t d_top16_val;
     uint64_t d_top16_idx;
@@ -324,25 +330,23 @@ public:
             std::cerr << "[FAIL] Df2KfdEngine load_from_mapped: " << err << "\n";
             return false;
         }
-        {
-            const uint32_t df_ctx = wmap.summary.dflash_context_length;
-            const std::string_view df_base = wmap.summary.base_model_name;
-            const bool ctx_mismatch =
-                (target_max_context >= 524288u && df_ctx > 0u && df_ctx < 524288u);
-            const bool ver_mismatch =
-                (target_model_name.find("1.5") != std::string_view::npos &&
-                 !df_base.empty() && df_base.find("1.5") == std::string_view::npos);
-            if (ctx_mismatch || ver_mismatch) {
-                std::cerr << "[WARN] [DF2 BASE-MODEL MISMATCH] Drafter '" << df2_path
-                          << "' (base_model='" << (df_base.empty() ? "unknown" : std::string(df_base))
-                          << "', dflash.context_length=" << df_ctx
-                          << ") does not match target '"
-                          << (target_model_name.empty() ? "unknown" : std::string(target_model_name))
-                          << "' (max_context=" << target_max_context
-                          << "); speculative acceptance will collapse (~1.0 tok/round). "
-                          << "Use a drafter trained for the matching target revision (e.g. dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf).\n";
-            }
+        if (const uint32_t df_ctx = wmap.summary.dflash_context_length;
+            df_ctx && target_max_context && df_ctx < target_max_context) {
+            std::cerr << "[KFD DF2] configured draft context (" << df_ctx
+                      << ") below target context (" << target_max_context
+                      << "); target verification remains exact.\n";
         }
+        (void)target_model_name; // Names do not establish graph compatibility.
+        const auto& df_config = wmap.summary.parsed_dflash;
+        if (df_config.block_size != kBlockSize || df_config.selector_rank != kSelectorRank ||
+            df_config.conv_kernel_size != glimmer::DFlash2Config::kConvKernelSize ||
+            df_config.selector_top_k != glimmer::DFlash2Config::kSelectorTopK) {
+            std::cerr << "[FAIL] Df2 GGUF graph geometry differs from native block/conv/selector ABI\n";
+            return false;
+        }
+        const auto enabled=[](const char* n){const char* v=std::getenv(n);return v&&std::string_view(v)=="1";};
+        const bool convert_bf16=enabled("STRATA_KFD_DF2_BF16_CONVERSION");
+        const bool generated_staging=enabled("STRATA_KFD_DF2_GENERATED_STAGING")&&!direct_vram_load;
         using Kind = Df2MatrixLayout::Kind;
         using Upload = Df2MatrixLayout::Upload;
         struct PlanEntry {
@@ -354,7 +358,6 @@ public:
         std::vector<PlanEntry> plan;
         plan.reserve(6 + 15 * kNumLayers);
         uint64_t slab_sz = 0;
-        has_q8_0_ = false;
         auto add_t = [&](const std::string& n, uint64_t* out_va, Df2MatrixLayout layout,
                          uint32_t* out_qt = nullptr, uint32_t fused_gate_qt = 0) -> bool {
             const auto* tv = wmap.find(n);
@@ -363,7 +366,7 @@ public:
                 return false;
             }
             const uint32_t qt = static_cast<uint32_t>(tv->ggml_type);
-            const auto upload = layout.upload(tv->dims, qt, fused_gate_qt);
+            const auto upload = layout.upload(tv->dims, qt, fused_gate_qt,convert_bf16);
             if (upload == Upload::Invalid) {
                 std::cerr << "[FAIL] Df2 incompatible tensor " << n << " (ggml_type=" << qt;
                 if (layout.kind == Kind::F32) std::cerr << ", expected " << layout.rows * layout.cols << " floats";
@@ -372,11 +375,19 @@ public:
                 std::cerr << ")\n";
                 return false;
             }
-            if (out_qt) *out_qt = qt;
-            if (upload == Upload::Repack && qt == 8u) has_q8_0_ = true;
+            if (out_qt) *out_qt = upload == Upload::ExpandBf16 ? 30u : qt;
+            uint64_t bytes=tv->byte_size;
+            if (upload == Upload::ExpandBf16) {
+                const auto wire=df2_bf16_wire(qt);
+                const auto expanded=wire?wire->expanded(bytes):std::nullopt;
+                if(!expanded)return false;
+                bytes=*expanded;
+            }
+            if(slab_sz>UINT64_MAX-255)return false;
             slab_sz = abi::align_up(slab_sz, 256ull);
+            if(bytes>UINT64_MAX-slab_sz)return false;
             *out_va = slab_sz;
-            slab_sz += upload == Upload::ExpandBf16 ? df2_q8_0_bf16_bytes(tv->byte_size) : tv->byte_size;
+            slab_sz += bytes;
             plan.push_back({tv, out_va, layout, upload});
             return true;
         };
@@ -459,40 +470,61 @@ public:
                 stream_repack_ms += std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - st0).count();
             } else if (entry.upload == Upload::ExpandBf16) {
-                const size_t total_blocks = static_cast<size_t>(entry.tv->byte_size / 34ull);
-                constexpr size_t kChunkBlocks = 16384u; // 1 MiB BF16 per chunk
-                const size_t scratch_count=std::min(total_blocks,kChunkBlocks)*32u;
-                if (!direct_expand&&q8_bf16_chunk.size()<scratch_count) q8_bf16_chunk.resize(scratch_count);
-                const auto* src_bytes = static_cast<const uint8_t*>(entry.tv->host_ptr);
-                uint64_t dst_va = *entry.out_va;
-                for (size_t off = 0; off < total_blocks; off += kChunkBlocks) {
-                    const size_t nb = std::min(kChunkBlocks, total_blocks - off);
-                    const uint64_t chunk_bytes = static_cast<uint64_t>(nb) * 64ull;
+                const auto qt=static_cast<uint32_t>(entry.tv->ggml_type);
+                const auto wire=*df2_bf16_wire(qt);
+                const size_t total_blocks=static_cast<size_t>(entry.tv->byte_size/wire.input_bytes);
+                const auto* src_bytes=static_cast<const uint8_t*>(entry.tv->host_ptr);
+                const auto generate=[&](void* dst,uint64_t off,uint64_t blocks) {
+                    auto* out=static_cast<uint16_t*>(dst);
+                    const auto* src=src_bytes+off*wire.input_bytes;
+                    if(qt==8u) {
+                        df2_dequant_q8_0_blocks_to_bf16(src,out,blocks);
+                    } else if(qt==12u) {
+                        std::array<float,256> decoded{};
+                        for(uint64_t i=0;i<blocks;++i) {
+                            if(!glimmer::quant::dequantize_row_q4_k(src+i*144,decoded.data(),256))return false;
+                            for(size_t j=0;j<256;++j) out[i*256+j]=df2_f32_to_bf16_rne(decoded[j]);
+                        }
+                    } else {
+                        for(uint64_t i=0;i<blocks;++i) {
+                            float v;
+                            if(qt==0u)std::memcpy(&v,src+i*4,4);
+                            else v=df2_fp16_to_f32(glimmer::quant::read_le_u16(src+i*2));
+                            out[i]=df2_f32_to_bf16_rne(v);
+                        }
+                    }
+                    return true;
+                };
+                if(generated_staging) {
+                    if(!staging.upload_generated(*entry.out_va,total_blocks,wire.output_bytes(),
+                                                 alignof(uint16_t),generate))return false;
+                    continue;
+                }
+                const size_t chunk_blocks= (1u<<20)/wire.output_bytes();
+                const size_t scratch_count=std::min(total_blocks,chunk_blocks)*wire.elements;
+                if(!direct_expand&&q8_bf16_chunk.size()<scratch_count)q8_bf16_chunk.resize(scratch_count);
+                uint64_t dst_va=*entry.out_va;
+                for(size_t off=0;off<total_blocks;off+=chunk_blocks) {
+                    const size_t nb=std::min(chunk_blocks,total_blocks-off);
+                    const uint64_t bytes=nb*wire.output_bytes();
                     bool uploaded=false;
                     if(direct_expand) {
                         const uint64_t offset=dst_va-weight_slab_.gpu_va;
-                        if(dst_va>=weight_slab_.gpu_va && chunk_bytes<=weight_slab_.size &&
-                            offset<=weight_slab_.size-chunk_bytes && !(offset&1u)) {
-                            // The existing direct upload path already owns
-                            // a writable BAR mapping; avoid host scratch and
-                            // its redundant copy. One final slab flush remains.
-                            df2_dequant_q8_0_blocks_to_bf16(src_bytes+off*34ull,
-                                reinterpret_cast<uint16_t*>(slab_host+offset),nb);
-                            if(direct_vram_bytes)*direct_vram_bytes+=chunk_bytes;
-                            uploaded=true;
+                        if(dst_va>=weight_slab_.gpu_va&&bytes<=weight_slab_.size&&
+                           offset<=weight_slab_.size-bytes&&!(offset&1u)) {
+                            uploaded=generate(slab_host+offset,off,nb);
+                            if(uploaded&&direct_vram_bytes)*direct_vram_bytes+=bytes;
                         }
-                    } else {
-                        df2_dequant_q8_0_blocks_to_bf16(src_bytes + off * 34ull, q8_bf16_chunk.data(), nb);
+                    } else if(generate(q8_bf16_chunk.data(),off,nb)) {
                         uploaded=direct_vram_load
-                            ? direct_write(dst_va, q8_bf16_chunk.data(), chunk_bytes)
-                            : staging.upload_tensor(q8_bf16_chunk.data(), dst_va, chunk_bytes,
-                                                    upload_max_gap);
+                            ? direct_write(dst_va,q8_bf16_chunk.data(),bytes)
+                            : staging.upload_tensor(q8_bf16_chunk.data(),dst_va,bytes,upload_max_gap);
                     }
-                    if (!uploaded) {
-                        std::cerr << "[FAIL] Df2 Q8_0->BF16 selector upload failed\n";
+                    if(!uploaded) {
+                        std::cerr << "[FAIL] Df2 BF16 conversion upload failed\n";
                         return false;
                     }
-                    dst_va += chunk_bytes;
+                    dst_va+=bytes;
                 }
             } else {
                 const bool uploaded = direct_vram_load
@@ -535,12 +567,42 @@ public:
                    bool profile_df2 = false, bool host_tree32 = false,
                    uint64_t tap_bytes = 0, uint32_t target_slack = 0,
                    const KfdBuffer* prefill_workspace = nullptr, int prefill_rows = 0,
-                   bool zero_init_ib = true) {
+                   bool zero_init_ib = true,
+                   std::string_view hsaco_dir = {}) {
         KfdDriver& drv = *drv_;
         const int32_t V_out = V_out_w_;
-        const int32_t V_draft = (draft_vocab_limit >= 1024 && draft_vocab_limit < V_out)
-                                    ? std::min(V_out, (draft_vocab_limit + 63) & ~63)
-                                    : V_out;
+        const int32_t V_draft=effective_draft_vocab(V_out,draft_vocab_limit);
+        const char* dynamic_flag=std::getenv("STRATA_KFD_DF2_DYNAMIC_TOPK");
+        const bool dynamic_requested=dynamic_flag&&std::string_view(dynamic_flag)=="1";
+        const auto old_plan=draft_dynamic_topk_plan(static_cast<uint32_t>(V_draft),false);
+        auto topk_plan=draft_dynamic_topk_plan(static_cast<uint32_t>(V_draft),dynamic_requested);
+        if(!topk_plan||!old_plan){
+            std::cerr<<"[FAIL] DFlash-2 top16 geometry cannot cover this vocabulary\n";return false;
+        }
+        const elf::ResolvedKernel* dynamic_part=nullptr;
+        const elf::ResolvedKernel* dynamic_merge=nullptr;
+        if(topk_plan->dynamic){
+            constexpr const char* module="glimmer_df2_dynamic_topk_gfx1101.gfx1101.hsaco";
+            if(!hsaco_dir.empty()&&reg.load_file(drv,std::string(hsaco_dir)+"/"+module)){
+                dynamic_part=reg.find_in_module(module,"glimmer_df2_dynamic_topk_part_kernel");
+                dynamic_merge=reg.find_in_module(module,"glimmer_df2_dynamic_topk_merge_kernel");
+            }
+            const auto valid=[](const elf::ResolvedKernel* k,uint32_t abi_min,uint32_t abi_max){
+                return k&&k->wave32&&!k->private_segment_fixed_size&&
+                    k->kernarg_size>=abi_min&&k->kernarg_size<=abi_max;
+            };
+            if(!valid(dynamic_part,sizeof(Df2TopK16PartArgs),sizeof(Df2TopK16PartArgs)+sizeof(elf::Cov5ImplicitArgs))||
+               !valid(dynamic_merge,44u,sizeof(Df2DynamicTopKMergeArgs)+sizeof(elf::Cov5ImplicitArgs))||
+               dynamic_merge->group_segment_fixed_size+topk_plan->merge_lds_bytes>abi::kGfx1101LdsMaxBytes){
+                if(old_plan->dynamic||drv.cleanup_failed()){
+                    std::cerr<<"[FAIL] Exact full-vocab DFlash-2 top16 requires the matching dynamic topk HSACO; rebuild glimmer_hsaco_offline\n";
+                    return false;
+                }
+                std::cerr<<"[WARN] Dynamic top16 optional module unavailable; using exact legacy top16\n";
+                topk_plan=old_plan;
+            }else std::cout<<"[KFD DF2] dynamic top16 parts="<<topk_plan->parts
+                             <<" chunk="<<topk_plan->chunk<<" merge_lds="<<topk_plan->merge_lds_bytes<<"\n";
+        }
         const int32_t H = H_;
         const uint64_t target_out_w_va = target_out_w_va_;
         const uint64_t target_tok_embd_va = target_tok_embd_va_;
@@ -577,10 +639,10 @@ public:
         const auto* k_topk_sorted=reg.find("df2_topk16_sorted_head_wave_kernel");
         const char* sorted_flag=std::getenv("STRATA_GLIMMER_DF2_SORTED_MERGE");
         const bool sorted_requested=sorted_flag && std::strcmp(sorted_flag,"1")==0;
-        const bool sorted_merge=sorted_requested && k_topk_sorted && k_topk_sorted->wave32 &&
+        const bool sorted_merge=!topk_plan->dynamic&&sorted_requested && k_topk_sorted && k_topk_sorted->wave32 &&
             !k_topk_sorted->private_segment_fixed_size && !k_topk_sorted->group_segment_fixed_size &&
             k_topk_sorted->kernarg_size==sizeof(Df2TopK16MergeArgs);
-        if(sorted_requested && !sorted_merge) {
+        if(sorted_requested && !sorted_merge&&!topk_plan->dynamic) {
             std::cerr << "[WARN] Sorted-head top16 needs the spill-free gfx1101 HSACO; using legacy merge\n";
         } else if(sorted_merge) {
             std::cout << "[KFD DF2] sorted-head wave top16 merge active\n";
@@ -591,19 +653,44 @@ public:
             std::cerr << "[FAIL] Rebuild glimmer_hsaco_offline for the suffix-aware tree ABI\n";
             return false;
         }
-        if (has_q8_0_ && (!k_q8_0 || !k_q8_0_kv2 || !k_q8_0_qkv4 || !k_q8_0_gu)) {
-            std::cerr << "[FAIL] DFlash-2 Q8_0 drafter requires rebuilt glimmer_hsaco_offline with Q8_0 Tile-16-SOA kernels\n";
-            return false;
-        }
-        if (!embedding || !native_embedding_kernel_compatible(*embedding,k_embd) || !k_rms_f16 || !k_q4k || !k_q4k_qkv4 || !k_q4k_qkv2 || !k_q4k_gu ||
-            !k_bf16 || !k_q6k || !k_conv_s0 || !k_conv_s1 || !k_inj5 || !k_qk_b ||
-            !k_bidir || !k_topk_p8 || !k_topk_p13 || !k_topk_p16 || !k_topk_mrg || !k_sel_w32) {
+        const auto values=draft_topk_values_per_thread(static_cast<int32_t>(topk_plan->chunk));
+        const auto* legacy_part=values==8?k_topk_p8:values==13?k_topk_p13:k_topk_p16;
+        const auto* legacy_merge=sorted_merge?k_topk_sorted:k_topk_mrg;
+        auto pick_lin = [&](uint32_t qt) -> const elf::ResolvedKernel* {
+            return qt == 8u ? k_q8_0 : (qt==12u ? k_q4k : nullptr);
+        };
+        auto pick_projection = [&](uint32_t qt) {
+            return qt==30u?k_bf16:pick_lin(qt);
+        };
+        auto pick_kv2 = [&](const auto& lv) -> const elf::ResolvedKernel* {
+            if(lv.qt_wk!=lv.qt_wv)return nullptr;
+            return lv.qt_wk==8u?k_q8_0_kv2:(lv.qt_wk==12u?k_q4k_qkv2:nullptr);
+        };
+        auto pick_qkv4 = [&](const auto& lv) -> const elf::ResolvedKernel* {
+            if(lv.qt_wq!=lv.qt_wk||lv.qt_wk!=lv.qt_wv)return nullptr;
+            return lv.qt_wq==8u?k_q8_0_qkv4:(lv.qt_wq==12u?k_q4k_qkv4:nullptr);
+        };
+        auto pick_gu = [&](const auto& lv) -> const elf::ResolvedKernel* {
+            if(lv.qt_ffn_gate!=lv.qt_ffn_up)return nullptr;
+            return lv.qt_ffn_gate==8u?k_q8_0_gu:(lv.qt_ffn_gate==12u?k_q4k_gu:nullptr);
+        };
+        if (!embedding || !native_embedding_kernel_compatible(*embedding,k_embd) || !k_rms_f16 ||
+            !k_q6k || (!k_conv_s0&&!k_conv_s0_sk4) ||
+            (!k_conv_s1&&(!k_conv_s1_sk2||!k_conv_s1_sk4)) || !k_inj5 || !k_qk_b ||
+            !k_bidir || (!topk_plan->dynamic&&(!legacy_part||!legacy_merge)) || (!tree_commit&&!k_sel_w32) ||
+            !pick_lin(qt_fc_) || !pick_projection(qt_sel_hidden_)) {
             std::cerr << "[FAIL] Df2KfdEngine: missing required DFlash-2 .hsaco symbol\n";
             return false;
         }
-        auto pick_lin = [&](uint32_t qt) -> const elf::ResolvedKernel* {
-            return (qt == 8u) ? k_q8_0 : k_q4k;
-        };
+        for(const auto& lv:layers_) {
+            if(!pick_projection(lv.qt_attn_conv_proj)||!pick_projection(lv.qt_ffn_conv_proj)||
+               !pick_lin(lv.qt_wo)||!pick_lin(lv.qt_ffn_down)||!pick_gu(lv)||
+               (!pick_kv2(lv)&&(!pick_lin(lv.qt_wk)||!pick_lin(lv.qt_wv)))||
+               (!pick_qkv4(lv)&&(!pick_lin(lv.qt_wq)||!pick_lin(lv.qt_wk)||!pick_lin(lv.qt_wv)))) {
+                std::cerr<<"[FAIL] Df2 .hsaco missing decoder for selected physical projection\n";
+                return false;
+            }
+        }
 
         bool scratch_failed = false;
         auto alloc_v = [&](uint64_t bytes, bool map = false, bool exec = false) -> uint64_t {
@@ -636,14 +723,23 @@ public:
         const uint64_t d_norm      = alloc_draft(static_cast<uint64_t>(kBlockSize) * H * 4);
         const uint64_t d_norm_f16  = alloc_draft(static_cast<uint64_t>(kBlockSize) * H * 2);
         const uint64_t d_dyn       = alloc_draft(static_cast<uint64_t>(kBlockSize) * 1664 * 4);
-        const uint64_t d_dyn_part  = alloc_draft(4ull * static_cast<uint64_t>(kBlockSize) * 1664 * 4);
-        const uint64_t d_conv_f16  = alloc_draft(static_cast<uint64_t>(kBlockSize) * H * 2);
-        const uint64_t d_q         = alloc_draft(static_cast<uint64_t>(kBlockSize) * 4096 * 4);
-        const uint64_t d_k         = alloc_draft(static_cast<uint64_t>(kBlockSize) * 1024 * 4);
-        const uint64_t d_v         = alloc_draft(static_cast<uint64_t>(kBlockSize) * 1024 * 4);
-        const uint64_t d_attn_f16  = alloc_draft(static_cast<uint64_t>(kBlockSize) * 4096 * 2);
-        const uint64_t d_proj      = alloc_draft(4ull * static_cast<uint64_t>(kBlockSize) * H * 4);
-        const uint64_t d_ffn_f16   = alloc_draft(static_cast<uint64_t>(kBlockSize) * kFfnInter * 2);
+        const char* reuse_flag=std::getenv("STRATA_KFD_DF2_REUSE_SCRATCH");
+        const bool reuse=reuse_flag&&std::string_view(reuse_flag)=="1";
+        const Df2TransientPlan phase(kBlockSize,H,kFfnInter,k_conv_s0_sk4!=nullptr,
+                                    k_conv_s1_sk2!=nullptr,k_conv_s1_sk4!=nullptr);
+        const uint64_t shared_proj=reuse?alloc_draft(phase.proj_bytes):0;
+        const uint64_t d_dyn_part=reuse?(phase.dyn_part?shared_proj:0):
+            alloc_draft(4ull*static_cast<uint64_t>(kBlockSize)*1664*4);
+        const uint64_t d_conv_f16=alloc_draft(static_cast<uint64_t>(kBlockSize)*H*2);
+        const uint64_t shared_attention=reuse?alloc_draft(phase.phase_bytes):0;
+        const uint64_t q_bytes=uint64_t(kBlockSize)*4096*4,kv_bytes=uint64_t(kBlockSize)*1024*4;
+        const uint64_t d_q=reuse?shared_attention:alloc_draft(q_bytes);
+        const uint64_t d_k=reuse?shared_attention+q_bytes:alloc_draft(kv_bytes);
+        const uint64_t d_v=reuse?shared_attention+q_bytes+kv_bytes:alloc_draft(kv_bytes);
+        const uint64_t d_attn_f16=reuse?shared_attention+q_bytes+2*kv_bytes:
+            alloc_draft(static_cast<uint64_t>(kBlockSize)*4096*2);
+        const uint64_t d_proj=reuse?shared_proj:alloc_draft(4ull*static_cast<uint64_t>(kBlockSize)*H*4);
+        const uint64_t d_ffn_f16=reuse?shared_attention:alloc_draft(static_cast<uint64_t>(kBlockSize)*kFfnInter*2);
         // A single prompt can bake an identity map into the IB as nullptr.
         // Batch/serve build the IB before reading prompts. Both the sliced
         // head and the top-k merge must use the same per-request indices.
@@ -667,8 +763,8 @@ public:
         }
         const uint64_t d_logits = alloc_draft(static_cast<uint64_t>(kBlockSize - 1) * V_draft * 4);
         const uint64_t d_sel_gate  = alloc_draft(static_cast<uint64_t>(kBlockSize - 1) * kSelectorRank * 4);
-        const uint64_t d_part_v    = alloc_draft(static_cast<uint64_t>(kBlockSize - 1) * kTopKParts * 16 * 4);
-        const uint64_t d_part_i    = alloc_draft(static_cast<uint64_t>(kBlockSize - 1) * kTopKParts * 16 * 4);
+        const uint64_t d_part_v    = alloc_draft(static_cast<uint64_t>(kBlockSize-1)*topk_plan->parts*16*4);
+        const uint64_t d_part_i    = alloc_draft(static_cast<uint64_t>(kBlockSize-1)*topk_plan->parts*16*4);
         // Only tree32 consumes raw top-16 on the host. Reuse the dead norm
         // scratch for the on-device merge and selector after the final FFN.
         if (scratch_failed || kBlockSize * H * sizeof(float) < sizeof(slot_->top_scores) + sizeof(slot_->top_ids))
@@ -679,7 +775,9 @@ public:
 
         // The server must use this exact ring when deciding whether a
         // previous answer can be regenerated without a full prefill.
-        ring_ = plan_window_kv(live_bound, kSwaWindow, workspace.slack(target_slack));
+        const uint64_t reclaimed=reuse?(4ull*kBlockSize*1664*4+4ull*kBlockSize*H*4+
+            phase.attention_phase+phase.ffn-phase.phase_bytes-phase.proj_bytes):0;
+        ring_ = plan_window_kv(live_bound, kSwaWindow, workspace.slack(target_slack,reclaimed));
         const auto ring = ring_;
         const uint64_t per_kv = static_cast<uint64_t>(ring.capacity) * 8 * 128 * sizeof(uint16_t);
         auto kv = drv.alloc_buffer(MemoryDomain::VramData, per_kv * 2ull * kNumLayers, false);
@@ -751,8 +849,7 @@ public:
                 const auto& lv = layers_[static_cast<size_t>(l)];
                 const uint64_t kl = wide ? fc_out + layout.k_offset(l) : d_ctx_k + projection.offset(l, first_row);
                 const uint64_t vl = wide ? fc_out + layout.v_offset(l) : d_ctx_v + projection.offset(l, first_row);
-                if (lv.qt_wk == lv.qt_wv && (lv.qt_wk == 8u || lv.qt_wk == 12u)) {
-                    const auto* k_kv2 = (lv.qt_wk == 8u) ? k_q8_0_kv2 : k_q4k_qkv2;
+                if (const auto* k_kv2=pick_kv2(lv)) {
                     for (int sub = 0; sub < L; sub += kBlockSize) {
                         const auto in = norm + sub * Df2PrefillProjection::norm_bytes;
                         const auto off = sub * Df2PrefillProjection::kv_bytes;
@@ -833,8 +930,8 @@ public:
         // column grid and K order. The fused KV kernels stay M=16.
         if (prefill_workspace && qt_fc_ == 12u && fc32 && !fc32->kernarg_preload &&
             !fc32->private_segment_fixed_size && !k_inj5->kernarg_preload &&
-            std::all_of(layers_.begin(), layers_.end(), [](const auto& layer) {
-                return layer.qt_wk == layer.qt_wv && (layer.qt_wk == 12u || layer.qt_wk == 8u);
+            std::all_of(layers_.begin(), layers_.end(), [&](const auto& layer) {
+                return pick_kv2(layer)!=nullptr;
             })) {
             wide_limit_ = Df2PrefillProjection::limit(prefill_rows, prefill_workspace->size);
             constexpr uint32_t slice = ctx_dw / 4;
@@ -924,8 +1021,7 @@ public:
             { uint32_t t1 = dp_mark(); dp_rec("conv_s0", dp_cur, t1); dp_cur = t1; }
 
             // Fused Q+K+V Q4_K or Q8_0 WMMA (4-wave 128t s_X LDS)
-            if (lv.qt_wq == lv.qt_wk && lv.qt_wk == lv.qt_wv && (lv.qt_wq == 8u || lv.qt_wq == 12u)) {
-                const auto* k_qkv4 = (lv.qt_wq == 8u) ? k_q8_0_qkv4 : k_q4k_qkv4;
+            if (const auto* k_qkv4=pick_qkv4(lv)) {
                 if (!HsacoRegistry::emit_kernel(
                     ib_draft_, arena, drv, *k_qkv4, qkv_gx, 1u, 1u, 128u, 1u, 1u,
                     Df2GemmWmmaQ4kQkvM16Args{
@@ -1005,7 +1101,7 @@ public:
             { uint32_t t1 = dp_mark(); dp_rec("conv_s0", dp_cur, t1); dp_cur = t1; }
 
             // Fused FFN Gate+Up+SiLU (Q4_K or Q8_0: 4-wave s_X LDS) -> d_ffn_f16
-            const auto* k_gu = (lv.qt_ffn_gate == 8u && lv.qt_ffn_up == 8u) ? k_q8_0_gu : k_q4k_gu;
+            const auto* k_gu = pick_gu(lv);
             if (!HsacoRegistry::emit_kernel(
                 ib_draft_, arena, drv, *k_gu, static_cast<uint32_t>((kFfnInter + 63) / 64), 1u, 1u, 128u, 1u, 1u,
                 Df2GemmWmmaQ4kFusedGuSiluArgs{
@@ -1054,17 +1150,22 @@ public:
             { uint32_t t1 = dp_mark(); dp_rec("lm_head_q6k+sel", dp_cur, t1); dp_cur = t1; }
 
             // 3) Top-16 part + merge
-            const int32_t chunk = (V_draft + kTopKParts - 1) / kTopKParts;
-            const auto values = draft_topk_values_per_thread(chunk);
-            const auto* k_topk_p = values == 8 ? k_topk_p8 : (values == 13 ? k_topk_p13 : k_topk_p16);
-            if (!HsacoRegistry::emit_kernel(
-                ib_draft_, arena, drv, *k_topk_p, kMSlots, kTopKParts, 1u, 256u, 1u, 1u,
-                Df2TopK16PartArgs{d_logits, V_draft, 0, d_part_v, d_part_i})) return false;
-            ib_draft_.emit_intra_chain_barrier();
-            if (!HsacoRegistry::emit_kernel(
-                ib_draft_, arena, drv, *(sorted_merge ? k_topk_sorted : k_topk_mrg), kMSlots, 1u, 1u,
-                sorted_merge ? 32u : 256u, 1u, 1u,
-                Df2TopK16MergeArgs{d_part_v, d_part_i, d_top16_v, d_top16_i, d_tiles})) return false;
+            if(topk_plan->dynamic){
+                if(!HsacoRegistry::emit_kernel(ib_draft_,arena,drv,*dynamic_part,kMSlots,topk_plan->parts,
+                    1u,256u,1u,1u,Df2TopK16PartArgs{d_logits,V_draft,
+                        static_cast<int32_t>(topk_plan->chunk),d_part_v,d_part_i}))return false;
+                ib_draft_.emit_intra_chain_barrier();
+                if(!HsacoRegistry::emit_kernel(ib_draft_,arena,drv,*dynamic_merge,kMSlots,1u,1u,
+                    32u,1u,1u,Df2DynamicTopKMergeArgs{d_part_v,d_part_i,d_top16_v,d_top16_i,d_tiles,
+                        topk_plan->parts,0},topk_plan->merge_lds_bytes))return false;
+            }else{
+                if(!HsacoRegistry::emit_kernel(ib_draft_,arena,drv,*legacy_part,kMSlots,kTopKParts,
+                    1u,256u,1u,1u,Df2TopK16PartArgs{d_logits,V_draft,0,d_part_v,d_part_i}))return false;
+                ib_draft_.emit_intra_chain_barrier();
+                if(!HsacoRegistry::emit_kernel(ib_draft_,arena,drv,*legacy_merge,kMSlots,1u,1u,
+                    sorted_merge?32u:256u,1u,1u,Df2TopK16MergeArgs{d_part_v,d_part_i,d_top16_v,d_top16_i,d_tiles}))
+                    return false;
+            }
             ib_draft_.emit_intra_chain_barrier();
             { uint32_t t1 = dp_mark(); dp_rec("topk_part+merge", dp_cur, t1); dp_cur = t1; }
         }
@@ -1093,7 +1194,9 @@ public:
         ib_draft_.finalize();
         const char* receipt_flag = std::getenv("STRATA_BENCH_FLAG_RECEIPT");
         sorted_receipt_ = receipt_flag && (std::strcmp(receipt_flag, "STRATA_GLIMMER_DF2_SORTED_MERGE") == 0 || std::strcmp(receipt_flag, "all") == 0);
-        sorted_receipt_selected_ = sorted_merge;
+        sorted_receipt_selected_=sorted_merge;
+        dynamic_receipt_=receipt_flag&&(std::strcmp(receipt_flag,"STRATA_KFD_DF2_DYNAMIC_TOPK")==0||std::strcmp(receipt_flag,"all")==0);
+        dynamic_receipt_selected_=topk_plan->dynamic;
         sorted_receipt_neural_ = 0;
 
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -1195,7 +1298,7 @@ public:
             return -1.0;
         }
         auto t1 = std::chrono::steady_clock::now();
-        if (sorted_receipt_) ++sorted_receipt_neural_;
+        if(sorted_receipt_||dynamic_receipt_)++sorted_receipt_neural_;
         const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         if (profile_df2_ && df2_prof_host_ && !df2_prof_spans_.empty()) {
             const uint64_t total_ticks = (df2_prof_host_[df2_prof_t1_] > df2_prof_host_[df2_prof_t0_])
@@ -1255,6 +1358,8 @@ public:
                       << (sorted_receipt_selected_ ? sorted_receipt_neural_ : 0)
                       << " neural=" << sorted_receipt_neural_ << "\n";
         }
+        if(dynamic_receipt_)std::cout<<"[STRATA FLAG] STRATA_KFD_DF2_DYNAMIC_TOPK selected="
+            <<(dynamic_receipt_selected_?sorted_receipt_neural_:0)<<" neural="<<sorted_receipt_neural_<<"\n";
         // Retire ACE first. The same queue may still reference every
         // following allocation if a fence or queue destroy failed.
         if(!drv_->destroy_queue(ace_q_))return;
@@ -1336,7 +1441,6 @@ private:
 
     uint64_t w_fc_{0}, w_enc_norm_{0}, w_out_norm_{0};
     uint32_t qt_fc_{12u};
-    bool     has_q8_0_{false};
     uint64_t w_sel_hidden_{0}, w_sel_pred_{0}, w_sel_succ_{0};
     uint32_t qt_sel_hidden_{30u};
     std::array<LayerVram, kNumLayers> layers_{};
@@ -1347,7 +1451,8 @@ private:
     bool ctx_submit_failed_{false};
     uint32_t ctx_seq_{0};
     uint32_t draft_seq_{0};
-    bool sorted_receipt_{false}, sorted_receipt_selected_{false};
+    bool sorted_receipt_{false},sorted_receipt_selected_{false};
+    bool dynamic_receipt_{false},dynamic_receipt_selected_{false};
     uint64_t sorted_receipt_neural_{0};
 
     bool profile_df2_{false};

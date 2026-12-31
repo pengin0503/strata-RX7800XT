@@ -4671,7 +4671,7 @@ int main(int argc, char** argv) {
                                   profile_df2, tree32_mode, keep_swa ? d_btaps_f16->size : 0,
                                   static_cast<uint32_t>(swa_cap - swa_ar),
                                   row_prefill ? &*layer_buf : nullptr, max_prefill_m,
-                                  /*zero_init_ib=*/false)) return 1;
+                                  /*zero_init_ib=*/false,hsaco_dir)) return 1;
         if (tree_mode) commit.finalize();
     }
 

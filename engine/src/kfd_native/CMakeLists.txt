@@ -317,6 +317,7 @@ if(STRATA_BUILD_OFFLINE_HSACO)
     "${_glimmer_dir}/hip/glimmer_mckp_q3k_iq3s_gfx1101.hip"
     "${_glimmer_dir}/hip/glimmer_e2e_gfx1101.hip"
     "${_glimmer_dir}/hip/glimmer_dflash2_gfx1101.hip"
+    "${_glimmer_dir}/hip/glimmer_df2_dynamic_topk_gfx1101.hip"
     "${_glimmer_dir}/hip/glimmer_native_norm_gfx1101.hip"
     "${_glimmer_dir}/hip/glimmer_q8_projection_gfx1101.hip"
     "${_glimmer_dir}/hip/glimmer_q4_0_projection_gfx1101.hip"

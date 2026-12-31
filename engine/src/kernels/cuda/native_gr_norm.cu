@@ -23,6 +23,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_gr_norm.hpp"
+#include "strata/kernels/element_launch_geometry.hpp"
 #include "strata/common/rdna3_wave32_primitives.hpp"
 
 #include <cuda_runtime.h>
@@ -86,7 +87,7 @@ __device__ __forceinline__ float norm_block_scale(float partial, int n_cols, flo
     return (denom > 0.0f && isfinite(denom)) ? rsqrtf(denom) : 0.0f;
 }
 
-template<int BlockSize>
+template<int BlockSize,int RegCap=4>
 __global__ void STRATA_GR_NORM_LAUNCH_BOUNDS(BlockSize) weighted_rms_norm(const float* input,
                                    const float* __restrict__ gamma,
                                    float* output, int n_cols, float epsilon) {
@@ -98,7 +99,7 @@ __global__ void STRATA_GR_NORM_LAUNCH_BOUNDS(BlockSize) weighted_rms_norm(const 
     output += row_offset;
     // Cache up to 4 elements/thread in registers (covers all n_cols <= 4096 with BlockSize=1024 and
     // all n_cols < 1024 with BlockSize=256) to halve global reads of `input` while remaining bit-exact.
-    constexpr int kRegCap = 4;
+    constexpr int kRegCap = RegCap;
     float vals[kRegCap];
     float partial = 0.0f;
     const bool cached = (n_cols <= BlockSize * kRegCap);
@@ -112,7 +113,7 @@ __global__ void STRATA_GR_NORM_LAUNCH_BOUNDS(BlockSize) weighted_rms_norm(const 
             partial += value * value;
         }
     } else {
-        for (int col = tid; col < n_cols; col += BlockSize) {
+        for (int64_t col = tid; col < n_cols; col += BlockSize) {
             const float value = input[col];
             partial += value * value;
         }
@@ -127,7 +128,7 @@ __global__ void STRATA_GR_NORM_LAUNCH_BOUNDS(BlockSize) weighted_rms_norm(const 
             if (col < n_cols) output[col] = scale * vals[r] * __ldg(gamma + col);
         }
     } else {
-        for (int col = tid; col < n_cols; col += BlockSize) {
+        for (int64_t col = tid; col < n_cols; col += BlockSize) {
             output[col] = scale * input[col] * __ldg(gamma + col);
         }
     }
@@ -151,7 +152,7 @@ inline bool norm_aligned16(const void* p) {
     return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
 }
 
-template<int BlockSize>
+template<int BlockSize,int VecCap=4>
 __global__ void STRATA_GR_NORM_LAUNCH_BOUNDS(BlockSize) weighted_rms_norm_vec4(const float4* input4,
                                         const float4* __restrict__ gamma4,
                                         float4* output4, int n_cols4, float epsilon) {
@@ -161,7 +162,7 @@ __global__ void STRATA_GR_NORM_LAUNCH_BOUNDS(BlockSize) weighted_rms_norm_vec4(c
     input4 += row_offset4;
     gamma4 += std::size_t(blockIdx.x) * n_cols4;
     output4 += row_offset4;
-    constexpr int kVecCap = 4;  // up to 4 float4/thread = 4096 cols at BlockSize=256
+    constexpr int kVecCap = VecCap;  // up to 4 float4/thread = 4096 cols at BlockSize=256
     float4 vals[kVecCap];
     float partial = 0.0f;
     const bool cached = (n_cols4 <= BlockSize * kVecCap);
@@ -223,6 +224,13 @@ void native_gr_rms_norm_weighted_multi(const float* input, const float* gamma, f
     check_pointer(input);
     check_pointer(gamma);
     check_pointer(output);
+    const int64_t row_count=int64_t(n_rows)*n_tok;
+    const size_t data_bytes=contiguous_span_bytes(row_count,n_cols,sizeof(float));
+    const size_t gamma_bytes=contiguous_span_bytes(n_rows,n_cols,sizeof(float));
+    if (!data_bytes || !gamma_bytes || data_bytes>UINTPTR_MAX-reinterpret_cast<uintptr_t>(input) ||
+        data_bytes>UINTPTR_MAX-reinterpret_cast<uintptr_t>(output) || gamma_bytes>UINTPTR_MAX-reinterpret_cast<uintptr_t>(gamma))
+        throw std::invalid_argument("native GR RMSNorm span overflow");
+    const bool cache8=strata::common::env_flag_enabled("STRATA_NATIVE_GR_NORM_CACHE8");
     const auto cuda_stream = static_cast<cudaStream_t>(stream);
     constexpr int kMaxGridY = 65535;
     const std::size_t tok_stride = std::size_t(n_rows) * std::size_t(n_cols);
@@ -232,12 +240,17 @@ void native_gr_rms_norm_weighted_multi(const float* input, const float* gamma, f
         const dim3 grid{unsigned(n_rows), unsigned(chunk), 1u};
         const float* in_ptr = input + std::size_t(t0) * tok_stride;
         float* out_ptr = output + std::size_t(t0) * tok_stride;
-        if (vec4_req && norm_aligned16(in_ptr) && norm_aligned16(out_ptr))
+        if (vec4_req && norm_aligned16(in_ptr) && norm_aligned16(out_ptr) && cache8 && n_cols>4096 && n_cols<=8192)
+            weighted_rms_norm_vec4<256,8><<<grid,256,0,cuda_stream>>>(reinterpret_cast<const float4*>(in_ptr),
+                reinterpret_cast<const float4*>(gamma),reinterpret_cast<float4*>(out_ptr),n_cols>>2,epsilon);
+        else if (vec4_req && norm_aligned16(in_ptr) && norm_aligned16(out_ptr))
             weighted_rms_norm_vec4<256><<<grid, 256, 0, cuda_stream>>>(
                 reinterpret_cast<const float4*>(in_ptr), reinterpret_cast<const float4*>(gamma),
                 reinterpret_cast<float4*>(out_ptr), n_cols >> 2, epsilon);
         else if (n_cols < 1024)
             weighted_rms_norm<256><<<grid, 256, 0, cuda_stream>>>(in_ptr, gamma, out_ptr, n_cols, epsilon);
+        else if(cache8 && n_cols>4096 && n_cols<=8192)
+            weighted_rms_norm<1024,8><<<grid,1024,0,cuda_stream>>>(in_ptr,gamma,out_ptr,n_cols,epsilon);
         else
             weighted_rms_norm<1024><<<grid, 1024, 0, cuda_stream>>>(in_ptr, gamma, out_ptr, n_cols, epsilon);
         const auto error = cudaGetLastError();

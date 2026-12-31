@@ -1118,6 +1118,10 @@ class StrataEngine:
         self._prompt_wire = None
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
+        self.top_k_vocab=None
+        self.full_penalty_window=False
+        self.unsigned_sampling_seed=False
+        self._legacy_sampling_warned=False
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
@@ -1213,6 +1217,13 @@ class StrataEngine:
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
+                self.top_k_vocab,self.full_penalty_window,self.unsigned_sampling_seed=self._sampling_capabilities(f[2:])
+                if self.top_k_vocab is not None:
+                    self.info["sampling_top_k_vocab"]=self.top_k_vocab
+                if self.full_penalty_window:
+                    self.info["sampling_full_penalty_window"]=True
+                if self.unsigned_sampling_seed:
+                    self.info["sampling_unsigned_seed"]=True
                 if "idsuffix1" in f[2:] and not self.batch and array("i").itemsize == 4:
                     self._prompt_wire = _PromptWire(
                         proc, branch="idprefix2" in f[2:],
@@ -1819,7 +1830,44 @@ class StrataEngine:
         return f" pen_from={orig_len - 1}"
 
     @staticmethod
-    def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False) -> str:
+    def _sampling_capabilities(tags):
+        claims=[t for t in tags if t.startswith("topk_full1=")]
+        vocab=None
+        if len(claims)==1:
+            raw=claims[0].partition("=")[2]
+            if 0<len(raw)<=10 and raw.isascii() and raw.isdecimal():
+                n=int(raw)
+                if 0<n<=2147483647:vocab=n
+        return vocab,tags.count("penalty_full1")==1,tags.count("seed_u641")==1
+
+    def _negotiated_sampling_keys(self,sampling: dict) -> str:
+        vocab=getattr(self,"top_k_vocab",None)
+        full_penalty=getattr(self,"full_penalty_window",False)
+        unsigned_seed=getattr(self,"unsigned_sampling_seed",False)
+        tk=sampling.get("top_k")
+        # Legacy engines have a real narrow sampler. Keep their established
+        # behavior for compatibility, but make the actual effective cap
+        # explicit once when a client asks beyond the advertised support.
+        if not getattr(self,"_legacy_sampling_warned",False):
+            notes=[]
+            if vocab is None and type(tk) is int and (tk==0 or tk>64):
+                notes.append(f"requested top_k={tk}, effective top_k=64")
+            pln=sampling.get("penalty_last_n")
+            if not full_penalty and type(pln) is int and pln<=0:
+                notes.append(f"requested penalty_last_n={pln}, legacy default=64")
+            seed=sampling.get("seed")
+            if not unsigned_seed and type(seed) is int and seed>(1<<63)-1:
+                notes.append("requested seed exceeds legacy signed 64-bit route; seed not forwarded")
+            if notes:
+                self._legacy_sampling_warned=True
+                print("[strata] sampler capability: "+"; ".join(notes),flush=True)
+        return self.sampling_keys(sampling,hy4=getattr(self,"hy4_engine",False),
+            inkling=getattr(self,"inkling_engine",False),top_k_vocab=vocab,
+            full_penalty=full_penalty,unsigned_seed=unsigned_seed)
+
+    @staticmethod
+    def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False,
+                      top_k_vocab: int | None = None,full_penalty: bool=False,unsigned_seed: bool=False) -> str:
         parts: list[str] = []
         append = parts.append
         raw = sampling.get("_hy4_flash_raw")
@@ -1836,8 +1884,11 @@ class StrataEngine:
             append(f" top_p={float(tp)!r}")
         tk = sampling.get("top_k")
         if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
-            # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
-            append(f" top_k={tk if 1 <= tk <= 64 else 64}")
+            if top_k_vocab is not None:
+                # Zero disables filtering, and K>V is exactly equivalent to V.
+                append(f" top_k={min(tk,top_k_vocab)}")
+            else:
+                append(f" top_k={tk if 1 <= tk <= 64 else 64}")
         mp = sampling.get("min_p")
         if _finite_float(mp) and 0.0 < float(mp) <= 1.0:
             append(f" min_p={float(mp)!r}")
@@ -1856,12 +1907,14 @@ class StrataEngine:
         if rp_on or pf_on or pp_on:
             # a penalty without a window counts over nothing: the engine's default is the last 64 tokens
             pln = sampling.get("penalty_last_n")
-            if isinstance(pln, int) and not isinstance(pln, bool) and pln > 0:
+            if full_penalty and type(pln) is int and pln>=-1:
+                append(f" penalty_last_n={min(pln,2147483647)}")
+            elif isinstance(pln, int) and not isinstance(pln, bool) and pln > 0:
                 append(f" penalty_last_n={pln}")
             else:
                 append(" penalty_last_n=64")
         seed = sampling.get("seed")
-        if isinstance(seed, int) and not isinstance(seed, bool) and 0 < seed <= (1 << 63) - 1:
+        if isinstance(seed, int) and not isinstance(seed, bool) and 0 < seed <= (1 << (64 if unsigned_seed else 63)) - 1:
             append(f" seed={seed}")
         elif seed is None and t_pos:
             append(f" seed={_SYS_RANDOM.randrange(1, 2**31)}")
@@ -2779,9 +2832,7 @@ class StrataEngine:
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
-        keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
-                                   hy4=getattr(self, "hy4_engine", False),
-                                   inkling=getattr(self, "inkling_engine", False))   # (the hold's key goes on per leg: leg_keys below)
+        keys0 = self._negotiated_sampling_keys({k:v for k,v in (sampling or {}).items() if k!=HOLD_KEY})   # (the hold's key goes on per leg: leg_keys below)
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
         # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
@@ -3465,8 +3516,8 @@ class StrataEngine:
             cancel._strata_lp_lines = lp_lines
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False))} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False))}"
+        keys=self._negotiated_sampling_keys(sampling or {})
+        head=f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")

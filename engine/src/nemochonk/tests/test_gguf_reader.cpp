@@ -6,6 +6,8 @@
 #include "cpu/nemochonk_packed_weight_bank.hpp"
 #include "cpu/nemochonk_packed_forward.hpp"
 #include <cfenv>
+#include <chrono>
+#include <cstdlib>
 
 #include <atomic>
 #include <cassert>
@@ -1071,6 +1073,21 @@ void test_packed_cpu_matrix_and_moe(const ScopedTempDir& dir) {
       CHECK(m.matrix().gemv(std::span<const float>(multi).subspan(bidx*256,256),
                             std::span<float>(oracle).subspan(bidx*3,3),scratch));
     CHECK(std::memcmp(out.data(),oracle.data(),out.size()*sizeof(float))==0);
+    const int saved_mode=std::fegetround();
+    for(int mode:{FE_TONEAREST,FE_DOWNWARD,FE_UPWARD,FE_TOWARDZERO}) {
+      CHECK(std::fesetround(mode)==0);
+      for(size_t batch:{2U,3U,4U,5U,8U,9U}) {
+        multi.resize(batch*256);out.resize(batch*3);oracle.resize(batch*3);
+        for(size_t k=0;k<multi.size();++k)multi[k]=float(int(k%29)-14)*0.03125f;
+        multi[256+5]=std::numeric_limits<float>::infinity();
+        CHECK(m.matrix().gemv_batch(multi,out,scratch));
+        for(size_t t=0;t<batch;++t)
+          CHECK(m.matrix().gemv(std::span<const float>(multi).subspan(t*256,256),
+                                std::span<float>(oracle).subspan(t*3,3),scratch));
+        CHECK(std::memcmp(out.data(),oracle.data(),out.size()*sizeof(float))==0);
+      }
+    }
+    CHECK(std::fesetround(saved_mode)==0);
     const std::array<uint32_t,5> ids{2,2,0,1,1};
     std::vector<float> emb(ids.size()*256);
     CHECK(m.matrix().gather_rows(ids,emb));
@@ -1129,6 +1146,26 @@ void test_packed_cpu_matrix_and_moe(const ScopedTempDir& dir) {
     CHECK(parallel.stats().moe_vram_hits==0);
   }
   CHECK(backend.stats().moe_ram_hits==7U*kMoeTopK&&backend.stats().moe_vram_hits==0);
+  // Resident expert grouping exercises actual identical routes plus varying
+  // input and shortcut rows, preserving token-local pick order exactly.
+  for(uint32_t threads:{1U,4U,8U})for(int mode:{FE_TONEAREST,FE_DOWNWARD,FE_UPWARD}) {
+    const int old_mode=std::fegetround();CHECK(std::fesetround(mode)==0);
+    NemoChonkBackendOpts o{};o.cpu_threads=threads;
+    CpuNemoChonkBackend serial,tiled;
+    CHECK(serial.init(dims,o,&err)&&tiled.init(dims,o,&err));
+    std::vector<float> xs(9*D),shortcuts(xs.size()),sout(xs.size()),tout(xs.size());
+    for(size_t i=0;i<xs.size();++i){xs[i]=float(int(i%31)-15)*0.125f;shortcuts[i]=float(int(i%13)-6)*0.25f;}
+    auto sw=w;sw.apply_shortcut_moe_pos1=true;
+    for(size_t t=0;t<9;++t) {
+      sw.shortcut_residual=shortcuts.data()+t*D;
+      CHECK(serial.moe_512_top10_step(0,xs.data()+t*D,sw,sout.data()+t*D));
+    }
+    CHECK(tiled.moe_512_top10_batch(0,xs,sw,shortcuts,tout));
+    CHECK(std::memcmp(sout.data(),tout.data(),sout.size()*sizeof(float))==0);
+    CHECK(tiled.stats().moe_ram_hits==serial.stats().moe_ram_hits&&tiled.stats().moe_vram_hits==0);
+    CHECK(std::fesetround(old_mode)==0);
+  }
+
   w.packed_cpu_experts=std::span<const PackedGgufExpertPair>(pairs).first(E-1);
   CHECK(!backend.moe_512_top10_step(0,x.data(),w,y.data(),&diag));
   w.packed_cpu_experts=pairs;
@@ -1152,6 +1189,14 @@ void test_packed_cpu_matrix_and_moe(const ScopedTempDir& dir) {
   ff.w_gate=gf.data();packed_ff.gate=dg.matrix();
   CHECK(backend.dense_ffn_step(x.data(),ff,ref.data()));
   CHECK(backend.dense_ffn_step(x.data(),fp,y.data())&&y==ref);
+  for(bool gated:{false,true}) {
+    packed_ff.gate=gated?std::optional<PackedGgufCpuMatrixView>(dg.matrix()):std::nullopt;
+    std::vector<float> xs(9*D),result(xs.size()),serial(xs.size());
+    for(size_t i=0;i<xs.size();++i)xs[i]=float(int(i%31)-15)*0.0625f;
+    CHECK(backend.dense_ffn_batch(xs,fp,result));
+    for(size_t t=0;t<9;++t)CHECK(backend.dense_ffn_step(xs.data()+t*D,fp,serial.data()+t*D));
+    CHECK(std::memcmp(result.data(),serial.data(),result.size()*sizeof(float))==0);
+  }
   packed_ff.gate=dd.matrix();CHECK(!backend.dense_ffn_step(x.data(),fp,y.data()));
 
   std::vector<float> logits1(128),logits2(128),lb(128,0.125f);
@@ -1316,6 +1361,45 @@ void test_packed_attention_and_moe_projections(const ScopedTempDir& dir) {
       sa.dsa_idx_k_fp8==sb.dsa_idx_k_fp8&&sa.dsa_k_scales==sb.dsa_k_scales&&sa.dsa_v_scales==sb.dsa_v_scales&&
       sa.dsa_idx_k_scales==sb.dsa_idx_k_scales&&sa.dsa_k_f32==sb.dsa_k_f32&&sa.dsa_v_f32==sb.dsa_v_f32&&
       sa.dsa_idx_k_f32==sb.dsa_idx_k_f32);
+    for(int mode:{FE_TONEAREST,FE_DOWNWARD,FE_UPWARD}) {
+      const int old_mode=std::fegetround();CHECK(std::fesetround(mode)==0);
+      for(bool raw:{false,true}) {
+        CpuNemoChonkBackend serial,tiled;
+        CHECK(serial.init(dims,opts,&err)&&tiled.init(dims,opts,&err));
+        constexpr size_t N=13;
+        std::vector<float> in(N*dims.dim),sout(in.size()),tout(in.size()),
+                           s_attn(in.size()),t_attn(in.size());
+        for(size_t k=0;k<in.size();++k)in[k]=float(int((k*7+11)%47)-23)*0.015625f;
+        const auto& w=raw?dense_g:packed_g;
+        for(size_t t=0;t<N;++t)CHECK(serial.gdp_linear_step(0,in.data()+t*dims.dim,w,sout.data()+t*dims.dim));
+        CHECK(tiled.gdp_linear_batch(0,in,w,tout));
+        CHECK(std::memcmp(sout.data(),tout.data(),sout.size()*sizeof(float))==0);
+        for(uint32_t kind=0;kind<3;++kind) {
+          serial.reset_state();tiled.reset_state();
+          auto d=raw?dense_d:packed_d;
+          std::vector<float> idx_weights(dims.dsa_indexer_heads,kind==0?1.f:0.f);
+          if(kind==1)idx_weights.back()=1.f;
+          d.idx_head_weights=idx_weights.data();
+          for(size_t t=0;t<N;++t)CHECK(serial.dsa_sparse_mqa_step(0,static_cast<uint32_t>(t),
+              in.data()+t*dims.dim,d,s_attn.data()+t*dims.dim));
+          // One tile straddles the dense/sparse boundary, the next appends
+          // a sparse-only suffix. Include all/partial/zero head weights.
+          const size_t first=10U*dims.dim;
+          CHECK(tiled.dsa_sparse_mqa_batch(0,0,std::span<const float>(in).first(first),d,
+                                           std::span<float>(t_attn).first(first)));
+          CHECK(tiled.dsa_sparse_mqa_batch(0,10,std::span<const float>(in).subspan(first),d,
+                                           std::span<float>(t_attn).subspan(first)));
+          CHECK(std::memcmp(s_attn.data(),t_attn.data(),s_attn.size()*sizeof(float))==0);
+          NemoChonkStateSnapshot p1,p2;CHECK(serial.snapshot_state(p1)&&tiled.snapshot_state(p2));
+          CHECK(p1.dsa_layer_seq_lens==p2.dsa_layer_seq_lens&&p1.state_epoch==p2.state_epoch&&
+                p1.dsa_k_fp8==p2.dsa_k_fp8&&p1.dsa_v_fp8==p2.dsa_v_fp8&&
+                p1.dsa_idx_k_fp8==p2.dsa_idx_k_fp8&&p1.dsa_k_scales==p2.dsa_k_scales&&
+                p1.dsa_v_scales==p2.dsa_v_scales&&p1.dsa_idx_k_scales==p2.dsa_idx_k_scales&&
+                p1.dsa_k_f32==p2.dsa_k_f32&&p1.dsa_v_f32==p2.dsa_v_f32&&p1.dsa_idx_k_f32==p2.dsa_idx_k_f32);
+        }
+      }
+      CHECK(std::fesetround(old_mode)==0);
+    }
     // Present invalid packed view must refuse before committing recurrence,
     // even if a legitimate legacy FP32 pointer exists.
     auto badg=wg;badg.out=q.view();GdpStepWeights g=dense_g;g.packed_wire=&badg;
@@ -1365,6 +1449,33 @@ void test_packed_attention_and_moe_projections(const ScopedTempDir& dir) {
     layers.push_back(l);
   }
   PackedCpuForwardPlan plan{wired(dq),wired(dq),layers,norm,{},0};
+  // Optional host timing of actual file-backed compact 72-sublayer
+  // inference. This is intentionally not a GPU or full 95B benchmark.
+  if(std::getenv("NEMOCHONK_PACKED_CPU_BENCH")) {
+    std::vector<TokenId> ids(48);for(size_t i=0;i<ids.size();++i)ids[i]=TokenId((i*13+7)%dims.vocab_size);
+    for(bool fp8:{false,true}) {
+      NemoChonkBackendOpts opts{};opts.fp8_dsa_kv=fp8;opts.cpu_threads=1;
+      CpuNemoChonkBackend refs,tiles;
+      CHECK(refs.init(dims,opts,&err)&&tiles.init(dims,opts,&err));
+      PackedCpuForwardRunner sr(refs,plan,1),tr(tiles,plan,8);
+      std::vector<float> a,b;
+      CHECK(sr.forward_tokens(0,ids,true,a)&&tr.forward_tokens(0,ids,true,b)&&a==b);
+      std::array<double,5> serial{},tiled{};
+      auto timed=[&](PackedCpuForwardRunner& r,std::vector<float>& result) {
+        r.reset();const auto t0=std::chrono::steady_clock::now();
+        CHECK(r.forward_tokens(0,ids,true,result));
+        return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+      };
+      for(size_t trial=0;trial<serial.size();++trial) {
+        if(trial%2==0){serial[trial]=timed(sr,a);tiled[trial]=timed(tr,b);}
+        else {tiled[trial]=timed(tr,b);serial[trial]=timed(sr,a);}
+        CHECK(std::memcmp(a.data(),b.data(),a.size()*sizeof(float))==0);
+      }
+      std::sort(serial.begin(),serial.end());std::sort(tiled.begin(),tiled.end());
+      std::printf("[CPU_BENCH compact72 T48 %s] tile1 %.3f ms tile8 %.3f ms, identical logits\n",
+                   fp8?"FP8KV":"FP32KV",serial[2],tiled[2]);
+    }
+  }
   CpuNemoChonkBackend one_backend,batch_backend;
   CHECK(one_backend.init(dims,NemoChonkBackendOpts{},&err)&&batch_backend.init(dims,NemoChonkBackendOpts{},&err));
   PackedCpuForwardRunner one(one_backend,plan),batched(batch_backend,plan);
@@ -1375,6 +1486,21 @@ void test_packed_attention_and_moe_projections(const ScopedTempDir& dir) {
     CHECK(one.forward_tokens(i,std::span<const TokenId>(prompt).subspan(i,1),true,a_head));
   CHECK(batched.forward_tokens(0,prompt,false,b_head));
   CHECK(a_head==b_head&&batched.head_rows_projected()==1&&one.head_rows_projected()==prompt.size());
+  for(uint32_t tile:{1U,2U,4U,8U,13U}) {
+    CpuNemoChonkBackend tb,rb;
+    CHECK(tb.init(dims,NemoChonkBackendOpts{},&err)&&rb.init(dims,NemoChonkBackendOpts{},&err));
+    PackedCpuForwardRunner tiled(tb,plan,tile),serial(rb,plan,1);
+    const std::array<TokenId,13> tokens{1,1,2,3,3,4,5,6,7,9,10,11,12};
+    std::vector<float> a,b;
+    CHECK(tiled.forward_tokens(0,tokens,true,a)&&serial.forward_tokens(0,tokens,true,b));
+    CHECK(std::memcmp(a.data(),b.data(),a.size()*sizeof(float))==0);
+    NemoChonkStateSnapshot ts,rs;CHECK(tb.snapshot_state(ts)&&rb.snapshot_state(rs));
+    CHECK(ts.state_epoch==rs.state_epoch&&ts.seq_len==rs.seq_len&&
+          ts.gdp_conv_states==rs.gdp_conv_states&&ts.gdp_recurrent_states==rs.gdp_recurrent_states&&
+          ts.dsa_k_fp8==rs.dsa_k_fp8&&ts.dsa_v_fp8==rs.dsa_v_fp8&&ts.dsa_idx_k_fp8==rs.dsa_idx_k_fp8&&
+          ts.dsa_k_f32==rs.dsa_k_f32&&ts.dsa_v_f32==rs.dsa_v_f32&&ts.dsa_idx_k_f32==rs.dsa_idx_k_f32);
+  }
+
   CHECK(batched.begin_speculative(7,3));
   const std::array<TokenId,4> verify{4,5,6,7};
   CHECK(batched.forward_tokens(7,verify,true,b_head)&&batched.finish_speculative(9));

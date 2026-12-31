@@ -955,14 +955,7 @@ public:
             }
             const auto target = plan_.current_slot;
             if (!pending_bytes_) {
-                const auto observed = *fence_ptr_;
-                std::atomic_thread_fence(std::memory_order_acquire);
-                plan_.mark_completed(observed);
-                if (plan_.slot_needs_wait(target, observed)) {
-                    if (telemetry_) telemetry_->record_stall();
-                    if(!wait_confirm(plan_.slot_fence[target]))return false;
-                }
-                pending_dst_ = dst_vram_va + copied;
+                if(!begin_slot(dst_vram_va+copied))return false;
             }
             const uint64_t chunk = std::min(total - copied, cap - pending_bytes_);
             auto* host = static_cast<uint8_t*>(slots_[target].host_ptr);
@@ -975,6 +968,41 @@ public:
             pending_bytes_ += chunk;
             if(pending_bytes_==cap&&!submit_pending())return false;
             copied += chunk;
+        }
+        return true;
+    }
+
+    // Generate complete wire units into the currently owned GTT slot.
+    // The producer may write only its supplied span and cannot retain it.
+    // Flushing a partial slot when needed preserves unit alignment and
+    // avoids a host intermediate + second copy before the SDMA transfer.
+    template<class Produce>
+    [[nodiscard]] bool upload_generated(uint64_t dst_va,uint64_t units,uint64_t unit_bytes,
+                                         uint32_t alignment,Produce&& produce) {
+        if(!units)return true;
+        if(!valid_||!unit_bytes||!alignment||(alignment&(alignment-1u))||
+           unit_bytes%alignment||dst_va%alignment||units>UINT64_MAX/unit_bytes||
+           unit_bytes>plan_.max_chunk_bytes()||
+           !destination_safe(dst_va,units*unit_bytes)||!drain_copyback())return false;
+        const auto cap=plan_.max_chunk_bytes();
+        uint64_t offset=0;
+        while(offset<units){
+            auto* host=static_cast<uint8_t*>(slots_[plan_.current_slot].host_ptr);
+            if(pending_bytes_&&(dst_va+offset*unit_bytes!=pending_dst_+pending_bytes_||
+               (reinterpret_cast<uintptr_t>(host+pending_bytes_)&(alignment-1u))||
+               cap-pending_bytes_<unit_bytes)){
+                if(!submit_pending())return false;
+                host=static_cast<uint8_t*>(slots_[plan_.current_slot].host_ptr);
+            }
+            if(!pending_bytes_){
+                if(reinterpret_cast<uintptr_t>(host)&(alignment-1u))return false;
+                if(!begin_slot(dst_va+offset*unit_bytes))return false;
+            }
+            const uint64_t n=std::min(units-offset,(cap-pending_bytes_)/unit_bytes);
+            if(!n||!produce(host+pending_bytes_,offset,n))return false;
+            pending_bytes_+=n*unit_bytes;
+            offset+=n;
+            if(pending_bytes_==cap&&!submit_pending())return false;
         }
         return true;
     }
@@ -1065,6 +1093,18 @@ private:
         return true;
     }
 
+    [[nodiscard]] bool begin_slot(uint64_t destination) {
+        const uint32_t observed=*fence_ptr_;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        plan_.mark_completed(observed);
+        const auto slot=plan_.current_slot;
+        if(plan_.slot_needs_wait(slot,observed)){
+            if(telemetry_)telemetry_->record_stall();
+            if(!wait_confirm(plan_.slot_fence[slot]))return false;
+        }
+        pending_dst_=destination;
+        return true;
+    }
     // Stage a contiguous destination span into the double-buffered slots.
     // `zero` fills the span with zeroes (slab alignment padding) without
     // touching the source.
@@ -1077,14 +1117,7 @@ private:
             }
             const auto target = plan_.current_slot;
             if (!pending_bytes_) {
-                const auto observed = *fence_ptr_;
-                std::atomic_thread_fence(std::memory_order_acquire);
-                plan_.mark_completed(observed);
-                if (plan_.slot_needs_wait(target, observed)) {
-                    if (telemetry_) telemetry_->record_stall();
-                    if(!wait_confirm(plan_.slot_fence[target]))return false;
-                }
-                pending_dst_ = dst_vram_va;
+                if(!begin_slot(dst_vram_va))return false;
             }
             const uint64_t chunk = std::min(bytes, cap - pending_bytes_);
             auto* host = static_cast<uint8_t*>(slots_[target].host_ptr);

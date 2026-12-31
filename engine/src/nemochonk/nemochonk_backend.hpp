@@ -503,6 +503,16 @@ class CpuNemoChonkBackend final : public INemoChonkBackend {
                       const DenseFfnWeights& weights,
                       float* y_out) override;
 
+  // Ordered causal token tile: projection rows are shared, recurrence remains serial.
+  bool gdp_linear_batch(uint32_t layer,std::span<const float> inputs,const GdpStepWeights& weights,
+                        std::span<float> outputs);
+  bool dsa_sparse_mqa_batch(uint32_t layer,uint32_t pos,std::span<const float> inputs,
+                            const DsaStepWeights& weights,std::span<float> outputs);
+  bool moe_512_top10_batch(uint32_t layer,std::span<const float> inputs,const MoeStepWeights& weights,
+                          std::span<const float> shortcuts,std::span<float> outputs);
+  bool dense_ffn_batch(std::span<const float> inputs,const DenseFfnWeights& weights,
+                       std::span<float> outputs);
+
   bool wide_residual_mix(float* streams_flat,
                          uint32_t num_streams,
                          const float* sublayer_out,
@@ -542,6 +552,14 @@ class CpuNemoChonkBackend final : public INemoChonkBackend {
     std::vector<float> recurrent_state; // [gdp_num_v_heads * gdp_v_dim * gdp_qk_dim]
   };
 
+  void gdp_recurrence(GdpLayerState&,const GdpStepWeights&,
+                      std::span<const float> q,std::span<const float> k,
+                      std::span<const float> v,std::span<const float> beta,
+                      std::span<const float> decay,std::span<const float> z,
+                      std::span<float> heads);
+  std::array<std::vector<float>,8> scratch_gdp_batch_;
+  std::vector<float> scratch_dense_hidden_batch_,scratch_dense_gate_batch_;
+
   struct DsaLayerKvCache {
     uint32_t seq_len = 0U;
     uint32_t allocated_rows = 0U;
@@ -558,6 +576,13 @@ class CpuNemoChonkBackend final : public INemoChonkBackend {
     std::vector<float> v_f32;        // [max_ctx * dsa_head_dim] when fp8_dsa_kv == false
     std::vector<float> idx_k_f32;    // [max_ctx * dsa_indexer_head_dim] when fp8_dsa_kv == false
   };
+
+  bool dsa_attention(DsaLayerKvCache&,uint32_t pos,const DsaStepWeights&,
+                     std::span<float> q,std::span<float> k,std::span<const float> v,
+                     std::span<const float> iq,std::span<const float> ik,std::span<float> heads,
+                     bool score_indexer);
+  std::array<std::vector<float>,6> scratch_dsa_batch_;
+  std::vector<float> scratch_dsa_head_batch_;
 
   bool initialized_ = false;
   NemoChonkModelDims dims_{};
@@ -603,7 +628,7 @@ class CpuNemoChonkBackend final : public INemoChonkBackend {
   std::vector<float> scratch_moe_hidden_;
   std::vector<float> scratch_wire_row_;
   struct alignas(64) PackedWorkerScratch {
-    std::vector<float> hidden,row;
+    std::vector<float> hidden,row,latent;
   };
   std::unique_ptr<strata::common::StaticThreadPool> packed_expert_pool_;
   std::vector<PackedWorkerScratch> packed_worker_scratch_;
@@ -612,6 +637,9 @@ class CpuNemoChonkBackend final : public INemoChonkBackend {
   uint64_t packed_parallel_dispatches_=0,packed_parallel_fallbacks_=0;
   bool run_parallel_packed_experts(const MoeStepWeights&,const std::array<RoutedExpertPick,kMoeTopK>&,
                                    uint32_t top_k,uint32_t latent,uint32_t hidden);
+  std::array<std::vector<float>,8> scratch_moe_batch_;
+  std::vector<std::array<RoutedExpertPick,kMoeTopK>> scratch_moe_batch_picks_;
+  std::vector<size_t> scratch_moe_batch_routes_;
   std::vector<float> scratch_moe_shared_hidden_;
   std::vector<float> scratch_moe_shared_out_;
   std::vector<float> scratch_moe_routed_out_;
@@ -638,6 +666,11 @@ class CpuNemoChonkBackend final : public INemoChonkBackend {
   bool rope_cache_valid_ = false;
   std::vector<double> rope_cache_freq_;
   std::vector<float> rope_cache_cos_, rope_cache_sin_;
+  int rope_cache_rounding_=0;
+  uint32_t rope_tile_start_=0,rope_tile_count_=0;
+  std::vector<float> rope_tile_cos_,rope_tile_sin_;
+  void prepare_rope_frequency(uint32_t head_dim,float theta);
+  void prepare_rope_tile(uint32_t pos,uint32_t count,uint32_t head_dim,float theta);
   bool ensure_dsa_rows(DsaLayerKvCache& cache, uint32_t needed);
 };
 

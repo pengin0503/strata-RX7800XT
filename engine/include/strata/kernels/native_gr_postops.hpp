@@ -1,6 +1,9 @@
 #pragma once
 
 namespace strata::kernels {
+// STRATA_NATIVE_GR_POST_GAIN_ONCE=1 shares per-channel gain in a CTA;
+// STRATA_NATIVE_GR_POST_SCALAR_FOLD=1 reuses block_out for unaligned rows.
+// Candidates default OFF, preserve rounded gain and FMA order.
 
 // Pinned llama.cpp 3cf03257f219afbe7334045ff7c6a06ac68c627d contiguous F32
 // single-token GR post-operations. Explicit stream, no allocation or wait; null

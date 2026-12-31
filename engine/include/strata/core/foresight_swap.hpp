@@ -22,7 +22,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
+
 #include <memory>
 #include <mutex>
 #include <string>
@@ -37,12 +37,15 @@ struct ForesightSwap {
     struct Slot {
         int32_t expert = -1;
         bool ready = false;                  ///< the copy has landed (dispatch thread only)
+        bool landed = false;                 ///< positive DMA receipt, distinct from optional content verification
         bool loading = false;                ///< a copy is assigned and not yet seen landed (dispatch thread only)
         std::atomic<bool> issued{false};     ///< the filler has queued the copy and recorded `ev`
         uint64_t last_ref = 0;               ///< finished-window count when a plan last pointed here
         unsigned long long dptr = 0;         ///< the slot's device address
         const uint8_t* src = nullptr;        ///< the host blob being copied in
         uint64_t bytes = 0;
+        int64_t queue_prev = -1, queue_next = -1;
+        bool queued = false;                  ///< intrusive mailbox under mu_, no per-copy allocation
         void* ev = nullptr;                  ///< cudaEvent_t on the layer's card
     };
 
@@ -53,11 +56,19 @@ struct ForesightSwap {
     std::vector<uint8_t> miss_cnt;           ///< STRATA_FS_ADMIT > 1: recent misses per (layer, expert)
     std::vector<uint64_t> miss_at;
     std::vector<int> layer_card, layer_dev;
+    std::vector<size_t> layer_key_offset; ///< active expert layers only
+    size_t key_of(int64_t layer,int32_t expert) const noexcept {
+        return layer_key_offset[(size_t)layer]+(size_t)expert;
+    }
+    std::vector<uint64_t> layer_bytes; ///< zero: dense/no expert work on this layer
     std::vector<void*> card_stream;          ///< cudaStream_t per card
     std::vector<void*> card_mem;             ///< the slots' allocation per card
     std::vector<int> card_dev;
     std::vector<uint64_t> card_round;
     std::vector<int> card_used;
+    std::vector<uint64_t> card_used_bytes;
+    uint64_t byte_budget=0; ///< optional per-card/per-window traffic budget, zero = unchanged
+    uint64_t copied_bytes=0;
     std::atomic<uint64_t> completed{0};      ///< finished verify windows (the serve loops count them)
     std::atomic<bool> failed{false};
     // counters (dispatch thread)
@@ -95,7 +106,21 @@ private:
     std::mutex smu_;                         ///< slot, where, card_* and the counters: the pool thread and the look-ahead thread
     std::mutex mu_;
     std::condition_variable cv_;
-    std::deque<int64_t> queue_;              ///< slot indices whose copy the filler issues
+    int64_t queue_head_=-1,queue_tail_=-1;
+    bool queue_empty() const noexcept{return queue_head_<0;}
+    void queue_push(int64_t idx) noexcept {
+        auto& item=slot[(size_t)idx];
+        item.queue_prev=queue_tail_;item.queue_next=-1;item.queued=true;
+        if(queue_tail_>=0)slot[(size_t)queue_tail_].queue_next=idx;else queue_head_=idx;
+        queue_tail_=idx;
+    }
+    void queue_erase(int64_t idx) noexcept {
+        auto& item=slot[(size_t)idx];
+        if(!item.queued)return;
+        if(item.queue_prev>=0)slot[(size_t)item.queue_prev].queue_next=item.queue_next;else queue_head_=item.queue_next;
+        if(item.queue_next>=0)slot[(size_t)item.queue_next].queue_prev=item.queue_prev;else queue_tail_=item.queue_prev;
+        item.queue_prev=item.queue_next=-1;item.queued=false;
+    }
     bool antithrash_ = true;                 ///< immutable per-instance admission policy
     bool stop_ = false;
     std::thread filler_;

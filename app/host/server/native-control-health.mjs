@@ -110,30 +110,11 @@ const PRIVATE_INSTANCE_KEYS = new Set([
   'lastFullRequestsTotal', 'lastMcp', 'pollTicks',
 ]);
 
-function fastCloneValue(value, depth = 0) {
-  if (value === null || typeof value !== 'object' || depth > 16) return value;
-  if (Array.isArray(value)) {
-    const len = value.length;
-    const out = new Array(len);
-    for (let i = 0; i < len; i++) out[i] = fastCloneValue(value[i], depth + 1);
-    return out;
-  }
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) return structuredClone(value);
-  const out = {};
-  for (const k in value) {
-    if (Object.prototype.hasOwnProperty.call(value, k)) out[k] = fastCloneValue(value[k], depth + 1);
-  }
-  return out;
-}
-
 function clonePublicInstance(inst) {
-  const out = {};
-  for (const k in inst) {
-    if (!Object.prototype.hasOwnProperty.call(inst, k) || PRIVATE_INSTANCE_KEYS.has(k)) continue;
-    out[k] = fastCloneValue(inst[k], 1);
-  }
-  return out;
+  const out=Object.fromEntries(Object.entries(inst).filter(([k])=>!PRIVATE_INSTANCE_KEYS.has(k)));
+  // Native structured clone owns nested metrics/settings and preserves
+  // unusually deep JSON fields instead of returning shared references.
+  return structuredClone(out);
 }
 
 /** Node 18-compatible combined timeout + optional parent AbortSignal without timer or listener leaks. */
@@ -191,6 +172,12 @@ export function followsRuntimeCeiling(text, marker) {
   return RUNTIME_CEILING_REF_RE.test(line) && !LITERAL_600_RE.test(line);
 }
 
+const sourceIdentity=path=>{
+ const s=statSync(path,{bigint:true});
+ if(!s.isFile())throw new Error('Source is not a regular file');
+ return [s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs].join(':');
+};
+
 export function createStartWaitHelper(control, getSnapshot) {
   let ceilingCache = { dir: '', time: 0, value: START_WAIT_CEILING, f0: '', f1: '', f2: '' };
 
@@ -206,14 +193,9 @@ export function createStartWaitHelper(control, getSnapshot) {
       f1 = join(base, 'journal.py');
       f2 = join(base, 'runtime.py');
     }
-    let time = 0;
-    try {
-      const t0 = statSync(f0).mtimeMs;
-      const t1 = statSync(f1).mtimeMs;
-      const t2 = statSync(f2).mtimeMs;
-      time = t0 > t1 ? (t0 > t2 ? t0 : t2) : (t1 > t2 ? t1 : t2);
-    } catch { return START_WAIT_CEILING; }
-    if (ceilingCache.dir === dir && ceilingCache.time === time) return ceilingCache.value;
+    let time;
+    try{time=[f0,f1,f2].map(sourceIdentity).join('|');}catch{return START_WAIT_CEILING;}
+    if(ceilingCache.dir===dir&&ceilingCache.time===time)return ceilingCache.value;
     let value = START_WAIT_CEILING;
     try {
       const management = readFileSync(f0, 'utf8');
@@ -223,6 +205,7 @@ export function createStartWaitHelper(control, getSnapshot) {
         if (Number.isFinite(declared) && declared > value) value = declared;
       }
     } catch { value = START_WAIT_CEILING; }
+    try{if([f0,f1,f2].map(sourceIdentity).join('|')!==time)return START_WAIT_CEILING;}catch{return START_WAIT_CEILING;}
     ceilingCache = { dir, time, value, f0, f1, f2 };
     return value;
   }
@@ -291,16 +274,17 @@ export function createSourceMetaCache(getSourceDir) {
   function sourceMeta() {
     try {
       const path = join(getSourceDir(), 'serve/server.py');
-      const time = statSync(path).mtimeMs;
+      const time = sourceIdentity(path);
       if (cache.path === path && cache.time === time && cache.fields) return cache;
       const text = readFileSync(path, 'utf8');
+      if(sourceIdentity(path)!==time)throw new Error('Source changed while reading');
       cache = { path, time, fields: computeFields(text), responses: text.includes('/v1/responses') };
       return cache;
     } catch {
       return fallbackMeta ??= { path: '', time: -1, fields: computeFields(''), responses: false };
     }
   }
-  function nativeFields() { return sourceMeta().fields.map(f => ({ ...f })); }
+  function nativeFields() { return structuredClone(sourceMeta().fields); }
   function resetSourceCache() { cache = { path: '', time: -1, fields: null, responses: false }; }
   return { sourceMeta, nativeFields, resetSourceCache };
 }
@@ -446,11 +430,12 @@ export function formatNativeState({
   const publicInstances = [];
   for (const inst of instances.values()) publicInstances.push(clonePublicInstance(inst));
   const publicJobs = [];
-  let skipJobs = jobs.size > 12 ? jobs.size - 12 : 0;
+  let doneCount=0;for(const j of jobs.values())if(j.state!=='running')doneCount++;
+  let skipJobs=Math.max(0,doneCount-12);
   for (const j of jobs.values()) {
-    if (skipJobs > 0) { skipJobs--; continue; }
+    if(j.state!=='running'&&skipJobs>0){skipJobs--;continue;}
     const { process: _p, abort: _a, engineAbort: _ea, rawResult: _rr, ...pubJob } = j;
-    publicJobs.push(pubJob);
+    publicJobs.push(structuredClone(pubJob));
   }
   return {
     ...snapshot,
@@ -459,7 +444,7 @@ export function formatNativeState({
     downloadFreeBytes: space?.free ?? null,
     downloadTotalBytes: space?.total ?? null,
     dataFolderOffline: dataFolderOffline === true,
-    fields: meta.fields.map(f => ({ ...f })),
+    fields: structuredClone(meta.fields),
     instances: publicInstances,
     defaultId,
     stoppedForUpdate: stoppedForUpdate ? { updated: stoppedForUpdate.updated, at: stoppedForUpdate.at, models: stoppedForUpdate.instances.map(i => ({ id: i.id, label: i.label })) } : null,
@@ -531,7 +516,7 @@ export function createJobLifecycle({
     const job = { id: randomUUID(), kind, state: 'running', startedAt: new Date().toISOString(), summary: 'Starting…', result: null, error: null, ...metadata };
     for (const [id, old] of jobs) if (jobs.size >= 12 && old.state !== 'running') jobs.delete(id);
     jobs.set(job.id, job); emit();
-    const completion = run(job).then(result => {
+    const completion = Promise.resolve().then(()=>run(job)).then(result => {
       if (job.state === 'running') Object.assign(job, { state: 'done', summary: result?.summary ?? 'Complete', result, finishedAt: new Date().toISOString() });
     }).catch(error => {
       const msg = error?.message ?? String(error);
@@ -636,6 +621,28 @@ async function safeJsonResponse(response) {
   try { return await response.json(); } catch { return null; }
 }
 
+/** Lightweight latest-window reconciliation. Do not discard distinct
+ * requests that share the engine's second-resolution timestamps. */
+export function mergeMetricRequests(older,recent,{full=false,previousCount,currentCount}={}){
+ const reset=Number.isSafeInteger(previousCount)&&Number.isSafeInteger(currentCount)&&currentCount<previousCount;
+ if(!Array.isArray(recent))return full||reset?recent:older;
+ if(full||reset||!Array.isArray(older)){
+   return recent.length>MAX_METRICS_REQUESTS?recent.slice().sort((a,b)=>(Number(b?.time)||0)-(Number(a?.time)||0)).slice(0,MAX_METRICS_REQUESTS):recent.slice();
+ }
+ if(!recent.length)return older.slice(0,MAX_METRICS_REQUESTS);
+ const seen=new Map(),key=r=>r?.id!==undefined&&r.id!==null?'id:'+String(r.id):'event:'+JSON.stringify(r);
+ // IDs are unique when available. On an older server with no IDs, use a
+ // multiset of exact rows rather than collapsing equal same-second events.
+ for(const r of recent){const id=key(r);seen.set(id,(seen.get(id)??0)+1);}
+ const merged=[...recent];
+ for(const r of older){
+   const id=key(r),n=seen.get(id)??0;
+   if(n>0){seen.set(id,n-1);continue;}
+   merged.push(r);
+ }
+ return merged.sort((a,b)=>(Number(b?.time)||0)-(Number(a?.time)||0)).slice(0,MAX_METRICS_REQUESTS);
+}
+
 export function createHealthController({
   directory, fetcher, control, requests,
   instances, processes, jobs,
@@ -643,7 +650,7 @@ export function createHealthController({
   emit, getState, onPower,
 }) {
   let timer = null, polling = false;
-  const pollEndpoints = new WeakMap();
+  const pollEndpoints = new WeakMap(),pollControllers=new Map();
 
   function getPollEndpoints(instance) {
     let ep = pollEndpoints.get(instance);
@@ -661,92 +668,59 @@ export function createHealthController({
     return ep;
   }
 
-  async function reconcileLost(instance) {
-    if (instance.misses < 3 || instance.status !== 'ready' || !instance.profile || typeof control?.status !== 'function') return;
-    let st = null;
-    try { st = await control.status(instance.profile); } catch { return; }
-    if (instance.status === 'ready' && TERMINAL_INSTANCE_STATES.has(st?.state)) {
-      instance.status = 'error';
-      instance.error = 'Engine stopped. Open diagnostics or reload.';
+  const stillReady=(instance,ep)=>!isClosing()&&instances.get(instance.id)===instance&&instance.status==='ready'&&instance.port===ep.port&&instance.key===ep.key;
+  async function reconcileLost(instance,ep) {
+    if(instance.misses<3||!stillReady(instance,ep)||!instance.profile||typeof control?.status!=='function')return;
+    let st=null;try{st=await control.status(instance.profile);}catch{return;}
+    if(stillReady(instance,ep)&&TERMINAL_INSTANCE_STATES.has(st?.state)){
+      instance.status='error';instance.error='Engine stopped. Open diagnostics or reload.';
     }
   }
-
+  async function boundedPoll(url,headers,parent){
+    const sig=createFetchSignal(1500,parent);
+    try{
+      const response=await fetcher(url,{headers,signal:sig.signal,redirect:'error'});
+      if(!response.ok){await response.body?.cancel?.().catch(()=>{});throw new Error('Metrics unavailable');}
+      const fresh=await safeJsonResponse(response);
+      if(!fresh||typeof fresh!=='object'||Array.isArray(fresh))throw new Error('Metrics malformed');
+      return fresh;
+    }finally{sig.cleanup();}
+  }
   async function pollOne(instance) {
-    if (!instance || instance.status !== 'ready') return;
-    const ep = getPollEndpoints(instance);
-    try {
-      const hadMetrics = !!instance.metrics;
-      const full = !hadMetrics || instance.metrics.totals?.requests !== instance.lastFullRequestsTotal;
-      const mSig = createFetchSignal(1500);
-      let fresh;
-      try {
-        const response = await fetcher(full ? ep.metricsAllUrl : ep.metricsUrl, {
-          headers: ep.headers,
-          signal: mSig.signal,
-        });
-        if (!response.ok) {
-          response.body?.cancel?.().catch(() => {});
-          throw new Error('Metrics unavailable');
-        }
-        // Headers alone are not a successful poll: a stalled body would
-        // otherwise hold the shared polling flag for every instance.
-        fresh = await safeJsonResponse(response);
-      } finally { mSig.cleanup(); }
-      if (!fresh || typeof fresh !== 'object' || Array.isArray(fresh)) throw new Error('Metrics malformed');
-      if (full) instance.lastFullRequestsTotal = fresh.totals?.requests;
-      const older = instance.metrics?.requests, recent = fresh.requests;
-      let merged;
-      if (full || !Array.isArray(older) || !Array.isArray(recent) || !recent.length) {
-        merged = recent;
-      } else {
-        let cutoff = Infinity;
-        for (let i = 0; i < recent.length; i++) {
-          const t = Number(recent[i]?.time);
-          if (Number.isFinite(t) && t < cutoff) cutoff = t;
-        }
-        merged = recent.slice();
-        for (let i = 0; i < older.length; i++) {
-          const r = older[i];
-          const t = Number(r?.time);
-          if (Number.isFinite(t) && t < cutoff) merged.push(r);
-        }
+    if(!instance||instance.status!=='ready')return;
+    const ep=getPollEndpoints(instance),controller=new AbortController();
+    pollControllers.set(instance,controller);
+    const hadMetrics=!!instance.metrics,ticks=instance.pollTicks??0;
+    const totalsCount=instance.metrics?.totals?.requests;
+    // With no count receipt, periodically fetch the bounded history instead
+    // of assuming the first partial response will stay complete forever.
+    const full=!hadMetrics||totalsCount!==instance.lastFullRequestsTotal||(!Number.isSafeInteger(totalsCount)&&ticks%15===0);
+    const wantMcp=!hadMetrics||instance.lastMcp===undefined||ticks%15===0;
+    const mcp=wantMcp?boundedPoll(ep.mcpUrl,ep.headers,controller.signal).catch(()=>null):null;
+    try{
+      const fresh=await boundedPoll(full?ep.metricsAllUrl:ep.metricsUrl,ep.headers,controller.signal);
+      if(!stillReady(instance,ep)||controller.signal.aborted)return;
+      if(full)instance.lastFullRequestsTotal=fresh.totals?.requests;
+      const older=instance.metrics?.requests,recent=fresh.requests;
+      const merged=mergeMetricRequests(older,recent,{full,previousCount:totalsCount,currentCount:fresh.totals?.requests});
+      instance.metrics=Array.isArray(merged)?{...fresh,requests:merged}:fresh;
+      instance.pollTicks=ticks+1;
+      instance.phase=instance.metrics.live?.state??'idle';
+      instance.misses=0;onPower(instance,true);
+      if(mcp){
+        const tools=await mcp;
+        if(!stillReady(instance,ep)||controller.signal.aborted)return;
+        instance.lastMcp=tools;
       }
-      if (Array.isArray(merged) && merged.length > MAX_METRICS_REQUESTS) {
-        const toSort = merged === recent ? merged.slice() : merged;
-        merged = toSort.sort((a, b) => (Number(b?.time) || 0) - (Number(a?.time) || 0)).slice(0, MAX_METRICS_REQUESTS);
-      }
-      instance.metrics = Array.isArray(merged) ? { ...fresh, requests: merged } : fresh;
-      const ticks = instance.pollTicks ?? 0;
-      const wantMcp = !hadMetrics || instance.lastMcp === undefined || ticks % 15 === 0;
-      instance.pollTicks = ticks + 1;
-      if (wantMcp) {
-        const mcpSig = createFetchSignal(1500);
-        try {
-          const tools = await fetcher(ep.mcpUrl, {
-            headers: ep.headers,
-            signal: mcpSig.signal,
-          });
-          if (tools.ok) {
-            instance.lastMcp = await safeJsonResponse(tools);
-          } else {
-            tools.body?.cancel?.().catch(() => {});
-            instance.lastMcp = null;
-          }
-        } catch {
-          instance.lastMcp = null;
-        } finally { mcpSig.cleanup(); }
-      }
-      if (instance.lastMcp) instance.metrics.mcp = instance.lastMcp;
-      instance.phase = instance.metrics.live?.state ?? 'idle';
-      instance.misses = 0;
-      onPower(instance, true);
-    } catch {
-      instance.metrics = null;
-      instance.pollTicks = 0;
-      onPower(instance, false);
-      instance.phase = 'unavailable';
-      instance.misses = (instance.misses ?? 0) + 1;
-      await reconcileLost(instance);
+      if(instance.lastMcp)instance.metrics.mcp=instance.lastMcp;
+    }catch{
+      if(!stillReady(instance,ep)||controller.signal.aborted)return;
+      instance.metrics=null;instance.pollTicks=0;onPower(instance,false);
+      instance.phase='unavailable';instance.misses=(instance.misses??0)+1;
+      await reconcileLost(instance,ep);
+    }finally{
+      controller.abort();
+      if(pollControllers.get(instance)===controller)pollControllers.delete(instance);
     }
   }
 
@@ -786,6 +760,7 @@ export function createHealthController({
 
   function stopPoll() {
     if (timer) { clearInterval(timer); timer = null; }
+    for(const controller of pollControllers.values())controller.abort();
   }
 
   function resolveInstance(id) {
@@ -877,6 +852,7 @@ export function createHealthController({
       throw new Error('Finish or cancel this model’s requests first.');
     }
     instance.status = 'unloading';
+    pollControllers.get(instance)?.abort();
     if (instance.profile) {
       try { await control.stop(instance.profile); }
       catch (error) {

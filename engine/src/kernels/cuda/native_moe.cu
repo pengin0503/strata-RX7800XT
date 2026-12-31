@@ -31,6 +31,8 @@
 #include "strata/core/hip_wave32_primitives.cuh"
 #include <cuda_runtime.h>
 #include "strata/kernels/moe_rank_source.hpp"
+#include "strata/kernels/element_launch_geometry.hpp"
+#include "strata/common/rdna3_wave32_primitives.hpp"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -89,10 +91,25 @@ inline void check_moe_launch() {
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 
+__device__ __forceinline__ float shared_gate_value(float v) {
+    return !isfinite(v) ? 0.0f : (v <= -80.0f ? 0.0f : (v >= 80.0f ? 1.0f : __fdividef(1.0f, 1.0f + __expf(-v))));
+}
+// Each token has one shared logit, not n_embd independent sigmoid inputs.
+template<bool GATED, bool Once>
+__device__ __forceinline__ float shared_gate_load(const float* sg,int64_t tk) {
+    if constexpr (GATED && Once) {
+        __shared__ float gain;
+        if (threadIdx.x == 0) gain=shared_gate_value(sg[tk]);
+        moe_sync_lds();
+        return gain;
+    }
+    return 0.0f;
+}
+
 // GATED (S26 STRATA_LFUSE): `shared` is the shared expert's unscaled output and sg its raw gate logit per token;
 // the row is scaled here as shared_expert_multi did (native_scalar_sigmoid_multi_kernel's expression, then one
 // rounded multiply = scale_rows_kernel's `out *= g`), then added as before
-template<bool ZADD = false, bool GATED = false, bool SKIP_ZERO = false>
+template<bool ZADD = false, bool GATED = false, bool SKIP_ZERO = false, bool GateOnce = false>
 __global__ void __launch_bounds__(kMoeScalarThreads, 2)
 combine(const float* __restrict__ parts, const float* __restrict__ weights,
         const float* __restrict__ shared, float* __restrict__ output,
@@ -100,6 +117,7 @@ combine(const float* __restrict__ parts, const float* __restrict__ weights,
     // blockIdx.y = the token of a multi-token launch (0 for the single one)
     const int64_t tk = blockIdx.y;
     parts += tk * k * n_embd; weights += tk * k; if (shared) shared += tk * n_embd; output += tk * n_embd;
+    const float gain=shared_gate_load<GATED,GateOnce>(sg,tk);
     const int64_t col = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (col >= n_embd) return;
     // ZADD: a part is 0.0f + hit (the zeroed row plus moe_hit_add of the verify window), rounded as that add
@@ -124,8 +142,7 @@ combine(const float* __restrict__ parts, const float* __restrict__ weights,
 #if defined(__HIPCC__)
 #pragma clang fp contract(off)
 #endif
-        const float sg_v = sg[tk];
-        const float g = !isfinite(sg_v) ? 0.0f : (sg_v <= -80.0f ? 0.0f : (sg_v >= 80.0f ? 1.0f : __fdividef(1.0f, 1.0f + __expf(-sg_v))));
+        const float g = GateOnce ? gain : shared_gate_value(sg[tk]);
 #if defined(__HIPCC__)
         const float sh = shared[col] * g;
 #else
@@ -138,15 +155,17 @@ combine(const float* __restrict__ parts, const float* __restrict__ weights,
     output[col] = sum;
 }
 
-template<bool ZADD = false, bool GATED = false, bool SKIP_ZERO = false>
+template<bool ZADD = false, bool GATED = false, bool SKIP_ZERO = false, bool GateOnce = false, bool Generic = false>
 __global__ void __launch_bounds__(kMoeVec4Threads, kMoeVec4MinBlocks)
 combine_k10_vec4(const float4* __restrict__ parts4, const float* __restrict__ weights,
                  const float4* __restrict__ shared4, float4* __restrict__ output4,
-                 int64_t n4, const float* __restrict__ sg = nullptr) {
+                 int64_t n4, const float* __restrict__ sg = nullptr,int k_runtime=KU) {
     const int64_t tk = blockIdx.y;
-    parts4 += tk * KU * n4;
-    weights += tk * KU;
-    shared4 += tk * n4;
+    const int k=Generic?k_runtime:KU;
+    parts4 += tk * k * n4;
+    weights += tk * k;
+    if (shared4) shared4 += tk * n4;
+    const float gain=shared_gate_load<GATED,GateOnce>(sg,tk);
     output4 += tk * n4;
     const int64_t c4 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c4 >= n4) return;
@@ -161,7 +180,7 @@ combine_k10_vec4(const float4* __restrict__ parts4, const float* __restrict__ we
         }
     }
 #pragma unroll
-    for (int expert = 1; expert < KU; ++expert) {
+    for (int expert = 1; expert < k; ++expert) {
         const float w = __ldg(weights + expert);
         if constexpr (SKIP_ZERO) {
             if (w == 0.0f) continue;
@@ -182,13 +201,13 @@ combine_k10_vec4(const float4* __restrict__ parts4, const float* __restrict__ we
             sum.w = fmaf(p.w, w, sum.w);
         }
     }
+    if (!Generic || shared4) {
     const float4 sh = shared4[c4];
     if constexpr (GATED) {
 #if defined(__HIPCC__)
 #pragma clang fp contract(off)
 #endif
-        const float sg_v = sg[tk];
-        const float g = !isfinite(sg_v) ? 0.0f : (sg_v <= -80.0f ? 0.0f : (sg_v >= 80.0f ? 1.0f : __fdividef(1.0f, 1.0f + __expf(-sg_v))));
+        const float g = GateOnce ? gain : shared_gate_value(sg[tk]);
 #if defined(__HIPCC__)
         sum.x += sh.x * g;
         sum.y += sh.y * g;
@@ -205,6 +224,7 @@ combine_k10_vec4(const float4* __restrict__ parts4, const float* __restrict__ we
         sum.y += sh.y;
         sum.z += sh.z;
         sum.w += sh.w;
+    }
     }
     output4[c4] = sum;
 }
@@ -297,11 +317,33 @@ bool overlap(const void* a, size_t an, const void* b, size_t bn) {
     return ap < bp + bn && bp < ap + an;
 }
 
+bool generic_vector_enabled() {
+    return strata::common::env_flag_enabled("STRATA_NATIVE_MOE_GENERIC_VEC4");
+}
+void check_combine_buffers(const float* parts,const float* weights,const float* shared,const float* shared_gate,
+                           float* output,int64_t n_embd,int64_t k,int n_tok,void* stream) {
+    const int64_t row_width=positive_product(k,n_embd);
+    const size_t parts_bytes=contiguous_span_bytes(n_tok,row_width,sizeof(float));
+    const size_t rows_bytes=contiguous_span_bytes(n_tok,n_embd,sizeof(float));
+    const size_t weights_bytes=contiguous_span_bytes(n_tok,k,sizeof(float));
+    const size_t gate_bytes=contiguous_span_bytes(n_tok,1,sizeof(float));
+    // Scalar grid is the fallback for any alignment; k is the actual kernel loop's int.
+    if (!stream || k>INT32_MAX || !parts_bytes || !rows_bytes || !weights_bytes || !gate_bytes ||
+        !element_grid(n_embd,kMoeScalarThreads) ||
+        !valid_span(parts,parts_bytes) || !valid_span(weights,weights_bytes) || !valid_span(output,rows_bytes) ||
+        (shared && !valid_span(shared,rows_bytes)) || (shared_gate && !valid_span(shared_gate,gate_bytes)) ||
+        overlap(output,rows_bytes,parts,parts_bytes) || overlap(output,rows_bytes,weights,weights_bytes) ||
+        (shared && overlap(output,rows_bytes,shared,rows_bytes)) ||
+        (shared_gate && overlap(output,rows_bytes,shared_gate,gate_bytes)))
+        throw std::invalid_argument("native MoE combine requires valid geometry, aligned bounded spans and disjoint output");
+}
 template<bool ZADD, bool GATED>
 void launch_moe_combine_impl(const float* parts, const float* weights, const float* shared,
                              float* output, int64_t n_embd, int64_t k, int n_tok, void* stream,
                              const float* shared_gate = nullptr) {
     const bool skip_zero = decoupled_skip_zero_enabled();
+    check_combine_buffers(parts,weights,shared,shared_gate,output,n_embd,k,n_tok,stream);
+    const bool gate_once=GATED && strata::common::env_flag_enabled("STRATA_NATIVE_MOE_GATE_ONCE");
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
 #if defined(__HIP_PLATFORM_AMD__)
     namespace w7b = strata::kernels::swift_w7_moe_router_bridge;
@@ -321,7 +363,7 @@ void launch_moe_combine_impl(const float* parts, const float* weights, const flo
         throw std::invalid_argument("native MoE combine requires non-null parts, weights, and output");
 #if defined(__HIP_PLATFORM_AMD__) && defined(__HIPCC__)
     if constexpr (!ZADD && !GATED) {
-        if (k == w7b::kTopK && n_tok == 1 && shared == nullptr &&
+        if (k == w7b::kTopK && n_tok == 1 && shared == nullptr && n_embd <= INT32_MAX &&
             w7b::try_launch_moe_down_top8_reduce_w7(parts, weights, output, static_cast<int>(n_embd), cs)) {
             check_moe_launch();
             return;
@@ -329,8 +371,11 @@ void launch_moe_combine_impl(const float* parts, const float* weights, const flo
     }
 #endif
     constexpr int kMaxGridY = 65535;
-    const bool use_vec4 = kAllowVec4 && is_vec4_combine_eligible(parts, shared, output, n_embd, k);
-    for (int t0 = 0; t0 < n_tok; t0 += kMaxGridY) {
+    const bool old_vec4 = kAllowVec4 && is_vec4_combine_eligible(parts, shared, output, n_embd, k);
+    const bool generic_vec4= !old_vec4 && generic_vector_enabled() && n_embd%4==0 &&
+        ((uintptr_t(parts)|uintptr_t(shared)|uintptr_t(output)) & 15u)==0;
+    const bool use_vec4=old_vec4 || generic_vec4;
+    for (int64_t t0 = 0; t0 < n_tok; t0 += kMaxGridY) {
         const unsigned chunk = unsigned((n_tok - t0 < kMaxGridY) ? (n_tok - t0) : kMaxGridY);
         const float* p_cur = parts + size_t(t0) * size_t(k) * size_t(n_embd);
         const float* w_cur = weights + size_t(t0) * size_t(k);
@@ -340,24 +385,36 @@ void launch_moe_combine_impl(const float* parts, const float* weights, const flo
         if (use_vec4) {
             const int64_t n4 = n_embd >> 2;
             const dim3 grid(unsigned((n4 + kMoeVec4Threads - 1) / kMoeVec4Threads), chunk);
-            if (skip_zero) {
-                combine_k10_vec4<ZADD, GATED, true><<<grid, kMoeVec4Threads, 0, cs>>>(
-                    reinterpret_cast<const float4*>(p_cur), w_cur, reinterpret_cast<const float4*>(s_cur),
-                    reinterpret_cast<float4*>(o_cur), n4, g_cur);
-            } else {
-                combine_k10_vec4<ZADD, GATED, false><<<grid, kMoeVec4Threads, 0, cs>>>(
-                    reinterpret_cast<const float4*>(p_cur), w_cur, reinterpret_cast<const float4*>(s_cur),
-                    reinterpret_cast<float4*>(o_cur), n4, g_cur);
-            }
+            auto launch_vec = [&]<bool Skip,bool Once,bool Generic>() {
+                combine_k10_vec4<ZADD,GATED,Skip,Once,Generic><<<grid,kMoeVec4Threads,0,cs>>>(
+                    reinterpret_cast<const float4*>(p_cur),w_cur,reinterpret_cast<const float4*>(s_cur),
+                    reinterpret_cast<float4*>(o_cur),n4,g_cur,int(k));
+            };
+            auto dispatch_vec = [&]<bool Generic>() {
+                if constexpr (GATED) {
+                    if (gate_once) {
+                        if (skip_zero) launch_vec.template operator()<true,true,Generic>();
+                        else launch_vec.template operator()<false,true,Generic>();
+                        return;
+                    }
+                }
+                if (skip_zero) launch_vec.template operator()<true,false,Generic>();
+                else launch_vec.template operator()<false,false,Generic>();
+            };
+            if(generic_vec4) dispatch_vec.template operator()<true>();
+            else dispatch_vec.template operator()<false>();
         } else {
             const dim3 grid(unsigned((n_embd + kMoeScalarThreads - 1) / kMoeScalarThreads), chunk);
-            if (skip_zero) {
-                combine<ZADD, GATED, true><<<grid, kMoeScalarThreads, 0, cs>>>(
-                    p_cur, w_cur, s_cur, o_cur, n_embd, int(k), g_cur);
-            } else {
-                combine<ZADD, GATED, false><<<grid, kMoeScalarThreads, 0, cs>>>(
-                    p_cur, w_cur, s_cur, o_cur, n_embd, int(k), g_cur);
+            if constexpr (GATED) {
+                if(gate_once) {
+                    if(skip_zero) combine<ZADD,GATED,true,true><<<grid,kMoeScalarThreads,0,cs>>>(p_cur,w_cur,s_cur,o_cur,n_embd,int(k),g_cur);
+                    else combine<ZADD,GATED,false,true><<<grid,kMoeScalarThreads,0,cs>>>(p_cur,w_cur,s_cur,o_cur,n_embd,int(k),g_cur);
+                    check_moe_launch();
+                    continue;
+                }
             }
+            if(skip_zero) combine<ZADD,GATED,true,false><<<grid,kMoeScalarThreads,0,cs>>>(p_cur,w_cur,s_cur,o_cur,n_embd,int(k),g_cur);
+            else combine<ZADD,GATED,false,false><<<grid,kMoeScalarThreads,0,cs>>>(p_cur,w_cur,s_cur,o_cur,n_embd,int(k),g_cur);
         }
         check_moe_launch();
     }
@@ -369,16 +426,6 @@ bool native_moe_combine_enabled() { return enabled.load(std::memory_order_relaxe
 
 void native_moe_combine(const float* parts, const float* weights, const float* shared,
                         float* output, int64_t n_embd, int64_t k, void* stream) {
-    if (!stream || n_embd <= 0 || n_embd > std::numeric_limits<int>::max() || k < 1 || k > 15)
-        throw std::invalid_argument("native MoE combine requires a stream, positive width and 1..15 experts");
-    const size_t row_bytes = size_t(n_embd) * sizeof(float);
-    const size_t part_bytes = row_bytes * size_t(k), weight_bytes = size_t(k) * sizeof(float);
-    if (!valid_span(parts, part_bytes) || !valid_span(weights, weight_bytes) || !valid_span(output, row_bytes)
-            || (shared && !valid_span(shared, row_bytes))
-            || overlap(output, row_bytes, parts, part_bytes)
-            || overlap(output, row_bytes, weights, weight_bytes)
-            || (shared && overlap(output, row_bytes, shared, row_bytes)))
-        throw std::invalid_argument("native MoE combine requires aligned spans and disjoint output");
     launch_moe_combine_impl<false, false>(parts, weights, shared, output, n_embd, k, 1, stream);
 }
 
@@ -420,23 +467,18 @@ void native_moe_combine_multi_rank_direct(const float* cpu, const float* hits, c
 
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream) {
-    if (!stream || n_embd <= 0 || n_embd > std::numeric_limits<int>::max() || k < 1 || k > 15 || n_tok < 1)
-        throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
     launch_moe_combine_impl<false, false>(parts, weights, shared, output, n_embd, k, n_tok, stream);
 }
 
 void native_moe_combine_multi_hits_gated(const float* hits, const float* weights, const float* shared,
                                          const float* shared_gate, float* output, int64_t n_embd, int64_t k, int n_tok,
                                          void* stream) {
-    if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 || !shared || !shared_gate)
-        throw std::invalid_argument("native MoE combine (hits, gated) requires a stream, width, 1..15 experts, tokens");
+    if (!shared || !shared_gate) throw std::invalid_argument("native MoE gated combine needs shared rows and gate logits");
     launch_moe_combine_impl<true, true>(hits, weights, shared, output, n_embd, k, n_tok, stream, shared_gate);
 }
 
 void native_moe_combine_multi_hits(const float* hits, const float* weights, const float* shared, float* output,
                                    int64_t n_embd, int64_t k, int n_tok, void* stream) {
-    if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
-        throw std::invalid_argument("native MoE combine (hits) requires a stream, width, 1..15 experts, tokens");
     launch_moe_combine_impl<true, false>(hits, weights, shared, output, n_embd, k, n_tok, stream);
 }
 }  // namespace strata::kernels

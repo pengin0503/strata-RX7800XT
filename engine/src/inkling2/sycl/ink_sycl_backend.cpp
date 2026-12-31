@@ -320,7 +320,9 @@ public:
                                  float temperature, int top_k, float top_p, float min_p,
                                  uint64_t rng_seed, uint64_t rng_offset,
                                  int32_t* out_emitted, int* out_drafted, std::string& err) override {
-        if (!runner_.use_dflash2 || !ink_sycl::arc_cfg().active) return 0;
+        const int k=sampled_spec_k(mod_.man.c.vocab_unpadded,top_k);
+        if(k==0)return 0;
+        top_k=k;
         // the shared hook passes a (seed, offset) pair; the runner takes one 64-bit step seed
         const uint64_t step_seed = rng_seed ^ (rng_offset * 0x9e3779b97f4a7c15ull);
         const int r = runner_.dflash2_spec_step_sampled(

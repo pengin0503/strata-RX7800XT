@@ -364,6 +364,7 @@ __device__ __forceinline__ float rms_inv_from_acc(float acc, float cols_f, float
 #endif
 }
 
+template<int RegCap=8>
 __global__ void STRATA_EW_LAUNCH_BOUNDS(128, 4)
 rms_norm_weighted_kernel(float* __restrict__ x, const float* __restrict__ w, int64_t rows,
                          int64_t cols, float eps) {
@@ -371,7 +372,7 @@ rms_norm_weighted_kernel(float* __restrict__ x, const float* __restrict__ w, int
     const int64_t row = ((int64_t) blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
     if (row >= rows) return;
     float* r = x + row * cols;
-    constexpr int kRegCap = 8;
+    constexpr int kRegCap = RegCap;
     float reg[kRegCap];
     float acc = 0.0f;
     const bool cached = (cols <= (int64_t) (kRegCap * kWarpSize));
@@ -411,6 +412,7 @@ __device__ __forceinline__ float4 rms_scale_f4(float4 v, const float4* __restric
     return make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
 }
 
+template<int RegF4=4>
 __global__ void STRATA_EW_LAUNCH_BOUNDS(128, 4)
 rms_norm_weighted_f4_kernel(float4* __restrict__ x, const float4* __restrict__ w, int64_t rows,
                             int64_t cols4, float eps) {
@@ -418,7 +420,7 @@ rms_norm_weighted_f4_kernel(float4* __restrict__ x, const float4* __restrict__ w
     const int64_t row = ((int64_t) blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
     if (row >= rows) return;
     float4* r = x + row * cols4;
-    constexpr int kRegF4 = 4;
+    constexpr int kRegF4 = RegF4;
     float4 reg[kRegF4];
     float acc = 0.0f;
     const bool cached = (cols4 <= (int64_t) (kRegF4 * kWarpSize));
@@ -926,14 +928,27 @@ void doorbell_ring(uint32_t* d_seq, void* stream) {
 
 void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, float eps, void* stream) {
     if (rows <= 0 || cols <= 0 || !x) return;
+    const size_t xb=contiguous_span_bytes(rows,cols,sizeof(float)), wb=contiguous_span_bytes(1,cols,sizeof(float));
+    if(!xb || !wb || xb>UINTPTR_MAX-uintptr_t(x) || (w && wb>UINTPTR_MAX-uintptr_t(w))) {
+        std::fprintf(stderr,"rms_norm_weighted: overflowing row span\n"); std::exit(1);
+    }
+    const char* env=std::getenv("STRATA_RMS_LONG_REG_CACHE");
+    const bool cache=env && env[0]=='1' && env[1]=='\0';
     constexpr unsigned warps_per_block = 4;
     const unsigned grid = grid_for(rows, warps_per_block);
     if (cols > 256 && universal_fused_act_enabled() && is_aligned_f4(x, w ? w : x, cols)) {
-        rms_norm_weighted_f4_kernel<<<grid, warps_per_block * kWarpSize, 0, (cudaStream_t) stream>>>(
-            (float4*) x, (const float4*) w, rows, cols >> 2, eps);
+        if(cache && cols>512 && cols<=2048)
+            rms_norm_weighted_f4_kernel<16><<<grid,warps_per_block*kWarpSize,0,(cudaStream_t)stream>>>((float4*)x,(const float4*)w,rows,cols>>2,eps);
+        else
+            rms_norm_weighted_f4_kernel<4><<<grid, warps_per_block * kWarpSize, 0, (cudaStream_t) stream>>>(
+                (float4*) x, (const float4*) w, rows, cols >> 2, eps);
     } else {
-        rms_norm_weighted_kernel<<<grid, warps_per_block * kWarpSize, 0, (cudaStream_t) stream>>>(
-            x, w, rows, cols, eps);
+        if(cache && cols>256 && cols<=512)
+            rms_norm_weighted_kernel<16><<<grid,warps_per_block*kWarpSize,0,(cudaStream_t)stream>>>(x,w,rows,cols,eps);
+        else if(cache && cols>512 && cols<=1024)
+            rms_norm_weighted_kernel<32><<<grid,warps_per_block*kWarpSize,0,(cudaStream_t)stream>>>(x,w,rows,cols,eps);
+        else
+            rms_norm_weighted_kernel<8><<<grid, warps_per_block * kWarpSize, 0, (cudaStream_t) stream>>>(x,w,rows,cols,eps);
     }
     finish_launch("rms_norm_weighted", stream);
 }

@@ -446,6 +446,8 @@ void test_source_contracts() {
 int main() {
     using strata::kernels::positive_product;
     using strata::kernels::element_grid;
+    using strata::kernels::element_span_bytes;
+    using strata::kernels::contiguous_span_bytes;
     using strata::kernels::vector_rows_usable;
     CHECK(positive_product(INT64_MAX, 1) == INT64_MAX);
     CHECK(positive_product(INT64_MAX, 2) == 0);
@@ -457,6 +459,22 @@ int main() {
     for (int64_t n : {1LL, 2LL, 7LL, 8LL, 65535LL, 65536LL, 1048576LL})
         for (int t : {1, 32, 128, 256})
             CHECK(element_grid(n, t) == uint32_t((n + t - 1) / t));
+    CHECK(element_span_bytes(1,9,0,4)==36);
+    CHECK(element_span_bytes(17,9,0,4)==36); // broadcast read-only input
+    CHECK(element_span_bytes(3,9,16,4)==164);
+    CHECK(element_span_bytes(3,9,4,4)==68); // overlapping read-only rows
+    CHECK(!element_span_bytes(INT64_MAX,INT64_MAX,INT64_MAX,4));
+    CHECK(!element_span_bytes(1,INT64_MAX,0,4));
+    CHECK(!element_span_bytes(3,9,-1,4));
+    CHECK(!element_span_bytes(0,9,0,4));
+    CHECK(!element_span_bytes(1,0,0,4));
+    CHECK(!element_span_bytes(1,9,0,0));
+    CHECK(contiguous_span_bytes(65536,128,4)==33554432);
+    CHECK(contiguous_span_bytes(33,2048,4)==270336);
+    for(int rows:{1,2,31,33,65536})
+        for(int width:{1,3,31,32,33,257})
+            for(int padding:{0,1,19})
+                CHECK(element_span_bytes(rows,width,width+padding,4)==size_t((int64_t(rows)-1)*(width+padding)+width)*4);
     for (int w = 1; w <= 256; ++w)
         for (uint64_t a : {0x1000ull, 0x1002ull, 0x1004ull})
             CHECK(vector_rows_usable(w, a, a, 8, 16) == (w % 8 == 0 && a % 16 == 0));

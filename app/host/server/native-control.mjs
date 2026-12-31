@@ -3,7 +3,7 @@ import { missingFilesError } from './missing-files.mjs';
 import { createJobStore } from './native-job-store.mjs';
 import { isHy4, isHy4Family, hy4VisionShard, withoutHy4Vision } from './hy4.mjs';
 import { isInkling, isInklingFamily, inklingVisionShard, withoutInklingVision } from './inkling.mjs';
-import { metricsPowerW, noteEnginePower } from './energy-meter.mjs';
+import { noteEngineMetricsPower, noteEnginePower } from './energy-meter.mjs';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync, statfsSync } from 'node:fs';
@@ -205,7 +205,7 @@ export function createNativeControl({ directory, requests = () => [], changed = 
     directory, fetcher, control, requests, instances, processes, jobs,
     getDefaultId: () => defaultId, setDefaultId: v => { defaultId = v; },
     isClosing: () => closing, emit, getState: state,
-    onPower: (instance, ok) => { if (ok) noteEnginePower(instance.id,metricsPowerW(instance.metrics)); else noteEnginePower(instance.id,null); },
+    onPower: (instance, ok) => { if (ok) noteEngineMetricsPower(instance,snapshot.hardware?.gpus); else noteEnginePower(instance.id,null); },
   });
   const { poll, ensurePoll, stopPoll, resolveInstance, benchmark, unload, dropFailedInstances } = health;
 
@@ -251,7 +251,7 @@ export function createNativeControl({ directory, requests = () => [], changed = 
     let vision = false;
     if (!entry.picturesMissing && cfg.ui_vision_enabled !== false) {
       try { vision = !!(runtimeVision(cfg) || hy4VisionShard(cfg) || inklingVisionShard(cfg)); }
-      catch { return; } // Incomplete settings must not hide other installed models.
+      catch { vision=false; } // A missing optional reader must not hide the text model.
     }
     lazy.set(entry.model, {
       model: entry.model, apiModelId: entry.model, label: entry.model_name || entry.model,

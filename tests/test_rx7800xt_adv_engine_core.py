@@ -292,7 +292,7 @@ class TestAdvR2T01CoreDeep(unittest.TestCase):
         src = (REPO_ROOT / "engine/src/core/router_lookahead.inl").read_text(encoding="utf-8")
         self.assertIn('if (thread_.joinable()) { err = "RouterLookahead: already started"; return false; }', src)
         self.assertIn("(uint64_t) SIZE_MAX / (uint64_t) n_expert", src)
-        self.assertIn("if (layer < -1 || layer + 1 >= (int64_t) routers_.size() || n_tok <= 0 || x == nullptr) return;", src)
+        self.assertIn("if(layer < -1 || layer >= (int64_t)routers_.size()-1 || n_tok<=0 || !x)return;", src)
 
     def test_device_sync_event_pool_release_noexcept_safety(self) -> None:
         src = (REPO_ROOT / "engine/src/core/device.cu").read_text(encoding="utf-8")

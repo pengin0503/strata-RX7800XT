@@ -33,6 +33,7 @@ class Engine:
             if line.startswith("INFO "):
                 self.info = dict(part.split("=", 1) for part in line.split()[1:] if "=" in part)
             if line.startswith("READY "):
+                self.ready=line
                 break
 
     def request(self, ids, pin=20, slot=None, ckpt=None, image=None):
@@ -116,6 +117,29 @@ class CandidateFallback(unittest.TestCase):
             self.assertTrue(lines[-1].startswith("DONE "), lines)
         finally:
             proc.close()
+
+
+class WideSampler(unittest.TestCase):
+    def test_wide_and_unfiltered_topk_use_exact_full_rows(self):
+        with patch.dict(os.environ, {"INK_TEST_WIDE_VOCAB":"1","INK_TEST_CANDIDATE":"must_not_run","STRATA_INK_SPEC":"tree"}):
+            for topk in (0,256,10000):
+                engine=Engine()
+                try:
+                    self.assertIn("topk_full1=257",engine.ready)
+                    engine.p.stdin.write("GEN 100 temperature=1 top_k="+str(topk)+" seed=42 1,2,3,4\n")
+                    engine.p.stdin.flush()
+                    toks=[]
+                    while True:
+                        line=engine.p.stdout.readline()
+                        self.assertTrue(line)
+                        if line.startswith("T "): toks.append(int(line.split()[1]))
+                        if line.startswith("DONE "): break
+                        self.assertFalse(line.startswith("ERR "),line)
+                    self.assertEqual(len(toks),100)
+                    self.assertTrue(any(t>=128 for t in toks))
+                    self.assertTrue(all(0<=t<257 for t in toks))
+                finally:
+                    engine.close()
 
 
 class ImagePrefix(unittest.TestCase):

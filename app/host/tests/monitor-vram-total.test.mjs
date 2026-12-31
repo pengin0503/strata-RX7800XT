@@ -6,7 +6,8 @@ import { build, transform } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 
 const src = name => readFileSync(new URL(`../src/${name}`, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
-const { code } = await transform(src('lib/monitor-hardware.ts'), { loader: 'ts', format: 'esm' });
+const bundle=await build({entryPoints:['src/lib/monitor-hardware.ts'],bundle:true,platform:'node',format:'esm',write:false});
+const {text:code}=bundle.outputFiles[0];
 const { gpuTotalShown } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
 
 const strix = [{ id: 'amd:0', vendor: 'amd', index: 0, name: 'Radeon 8060S', vramGb: 64, unified: false }];

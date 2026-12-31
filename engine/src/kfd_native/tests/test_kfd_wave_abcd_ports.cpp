@@ -2793,6 +2793,9 @@ void test_df2_weight_layout() {
     KFD_CHECK(selector.upload(full, 8) == Upload::ExpandBf16);
     KFD_CHECK(selector.upload(full, 30) == Upload::Direct);
     KFD_CHECK(selector.upload(full, 12) == Upload::Invalid);
+    KFD_CHECK(selector.upload(full, 12, 0, true) == Upload::ExpandBf16);
+    KFD_CHECK(selector.upload(full, 1, 0, true) == Upload::ExpandBf16);
+    KFD_CHECK(selector.upload(full, 0, 0, true) == Upload::ExpandBf16);
     // A missing row still leaves a whole number of Q8_0 blocks.
     KFD_CHECK(selector.upload(short_table, 8) == Upload::Invalid);
     KFD_CHECK(selector.upload(transposed, 30) == Upload::Invalid);
@@ -2803,11 +2806,14 @@ void test_df2_weight_layout() {
     KFD_CHECK(conv.upload(shape, 12) == Upload::Repack);
     KFD_CHECK(conv.upload(shape, 30) == Upload::Direct);
     KFD_CHECK(conv.upload(shape, 1) == Upload::Invalid);
+    KFD_CHECK(conv.upload(shape, 1, 0, true) == Upload::ExpandBf16);
+    KFD_CHECK(conv.upload(shape, 0, 0, true) == Upload::ExpandBf16);
     KFD_CHECK(conv.upload({}, 8) == Upload::Invalid);
 
     constexpr Df2MatrixLayout ffn{19968, 6656};
     constexpr uint64_t matrix[]{6656, 19968};
     KFD_CHECK(ffn.upload(matrix, 30) == Upload::Invalid);
+    KFD_CHECK(ffn.upload(matrix, 1, 0, true) == Upload::Invalid);
     KFD_CHECK(ffn.upload(matrix, 14) == Upload::Invalid);
     for (uint32_t gate : {8u, 12u}) {
         KFD_CHECK(ffn.upload(matrix, gate) == Upload::Repack);

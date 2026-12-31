@@ -14,6 +14,8 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/native_gr_postops.hpp"
+#include "strata/kernels/native_gr_norm.hpp"
+#include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
@@ -105,6 +107,64 @@ void gr_post(cudaStream_t s) {
     }
 }
 
+void compute_candidates(cudaStream_t st) {
+    auto env=[](const char* key,const char* value) {
+#if defined(_WIN32)
+        _putenv_s(key,value);
+#else
+        setenv(key,value,1);
+#endif
+    };
+    std::mt19937 rng(1904);
+    std::normal_distribution<float> dist(0.f,1.f);
+    auto fill=[&](std::vector<float>& h){for(auto& x:h)x=dist(rng);};
+    for(int width:{256,259}) {
+        const int hc=5,t=3,rs=width*hc+8,bs=width+4,is=hc+2;
+        std::vector<float> r(size_t(t)*rs),b(size_t(t)*bs),g(size_t(t)*is);
+        fill(r);fill(b);fill(g);
+        auto* d0=upload(r);auto* d1=upload(r);auto* d2=upload(r);
+        auto* db=upload(b);auto* dg=upload(g);
+        env("STRATA_NATIVE_GR_POST_GAIN_ONCE","0");env("STRATA_NATIVE_GR_POST_SCALAR_FOLD","0");
+        k::native_gr_post_multi(d0,db,dg,d0,width,hc,t,rs,bs,is,st);
+        env("STRATA_NATIVE_GR_POST_SCALAR_FOLD","1");
+        k::native_gr_post_multi(d1,db,dg,d1,width,hc,t,rs,bs,is,st);
+        env("STRATA_NATIVE_GR_POST_GAIN_ONCE","1");
+        k::native_gr_post_multi(d2,db,dg,d2,width,hc,t,rs,bs,is,st);
+        ck(cudaStreamSynchronize(st),"post candidates");
+        report("native GR shared gain/scalar fold with strides",equal_bits(d0,d1,r.size())&&equal_bits(d0,d2,r.size()));
+        for(auto* p:{d0,d1,d2,db,dg}) cudaFree(p);
+    }
+    env("STRATA_NATIVE_GR_POST_GAIN_ONCE","0");env("STRATA_NATIVE_GR_POST_SCALAR_FOLD","0");
+    for(int width:{5001,8192}) for(bool vec:{false,true}) {
+        constexpr int rows=2,t=3;
+        std::vector<float> x(size_t(rows)*t*width),g(size_t(rows)*width);
+        fill(x);fill(g);
+        auto *a=upload(x),*b=upload(x),*d=upload(g);
+        env("STRATA_GR_NORM_VEC4",vec?"1":"0");
+        env("STRATA_NATIVE_GR_NORM_CACHE8","0");
+        k::native_gr_rms_norm_weighted_multi(a,d,a,width,rows,t,1e-6f,st);
+        env("STRATA_NATIVE_GR_NORM_CACHE8","1");
+        k::native_gr_rms_norm_weighted_multi(b,d,b,width,rows,t,1e-6f,st);
+        ck(cudaStreamSynchronize(st),"GR norm register cache");
+        report("native GR extended register cache",equal_bits(a,b,x.size()));
+        cudaFree(a);cudaFree(b);cudaFree(d);
+    }
+    env("STRATA_GR_NORM_VEC4","0");env("STRATA_NATIVE_GR_NORM_CACHE8","0");
+    for(int width:{511,1024,2048}) for(bool vec:{false,true}) {
+        if(width==2048 && !vec) continue;
+        constexpr int rows=3;
+        std::vector<float> x(size_t(rows)*width),g(width);fill(x);fill(g);
+        auto *a=upload(x),*b=upload(x),*d=upload(g);
+        env("STRATA_UNIVERSAL_FUSED_ACT",vec?"1":"0");
+        env("STRATA_RMS_LONG_REG_CACHE","0"); k::rms_norm_weighted(a,d,rows,width,1e-6f,st);
+        env("STRATA_RMS_LONG_REG_CACHE","1"); k::rms_norm_weighted(b,d,rows,width,1e-6f,st);
+        ck(cudaStreamSynchronize(st),"RMS long register cache");
+        report("generic RMS extended register cache",equal_bits(a,b,x.size()));
+        cudaFree(a);cudaFree(b);cudaFree(d);
+    }
+    env("STRATA_UNIVERSAL_FUSED_ACT","0");env("STRATA_RMS_LONG_REG_CACHE","0");
+}
+
 // ---- 2. the PLE post-ops of a window, with the commit's history snapshots
 void ple(cudaStream_t s) {
     constexpr int N = k::NG_N_EMBD, D = k::NG_HC_DIM, HS = k::NG_HIST * k::NG_HC_DIM;
@@ -177,6 +237,7 @@ int main() {
     cudaStream_t s = nullptr;
     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
     gr_post(s);
+    compute_candidates(s);
     // the engine's own rule for the batched PLE post-ops (prefill.cpp ple_batch_enabled, same toolkit arguments): off for a CUDA 12.8 build on a 12.0 card unless STRATA_PLE_BATCH says otherwise
 #if defined(CUDART_VERSION) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     constexpr int kRt = CUDART_VERSION;

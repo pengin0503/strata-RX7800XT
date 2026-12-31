@@ -1,3 +1,4 @@
+import {normalizePciBus,resolveInventoryGpu} from '../src/lib/gpu-identity.mjs';
 /**
  * GPU energy since the host started, in Wh (#3628): the power reading held for the time since the last tick, added up.
  * A long gap (the PC slept, the host was paused) counts for at most 5 s, so a sleep never adds a made-up hour of use.
@@ -7,6 +8,7 @@ const meter = { wh: 0, at: null };
 
 export function addEnergy(powerW, at = Date.now()) {
   if (typeof at !== 'number' || !Number.isFinite(at)) return meter.wh;
+  if(meter.at!==null&&at<meter.at)return meter.wh;
   const dt = meter.at !== null ? Math.min((at - meter.at) / 1000, 5) : 0;
   meter.at = at;
   if (validWatts(powerW) && dt > 0) meter.wh += powerW * dt / 3600;
@@ -24,33 +26,92 @@ export const ENGINE_POWER_MAX_AGE_MS = 6000;
 const enginePower = new Map();
 
 /** Note what one engine instance reports (a number of watts, or null when it reports none). */
-export function noteEnginePower(instanceId, powerW, at = Date.now()) {
+export function noteEnginePower(instanceId,powerW,at=Date.now(),devicePowers=null) {
   if (instanceId === null || instanceId === undefined || instanceId === '') return;
-  if (validWatts(powerW) && typeof at === 'number' && Number.isFinite(at)) enginePower.set(instanceId, { powerW, at });
+  if (validWatts(powerW) && typeof at === 'number' && Number.isFinite(at)) enginePower.set(instanceId,{powerW,at,devicePowers});
   else enginePower.delete(instanceId);
 }
 
 /** The sum of the engines' fresh readings, or null when no engine reports one. */
-export function enginePowerW(at = Date.now()) {
-  if (typeof at !== 'number' || !Number.isFinite(at)) return null;
-  let sum = null;
-  for (const [id, r] of enginePower) {
-    if (at - r.at > ENGINE_POWER_MAX_AGE_MS) { enginePower.delete(id); continue; }
-    sum = (sum ?? 0) + r.powerW;
-  }
-  return sum;
+function physicalKey(row){
+ const bus=normalizePciBus(row?.busId??row?.bus??row?.pci_bus_id??row?.pciBusId);
+ if(bus)return 'pci:'+bus;
+ const id=row?.uuid??row?.id;
+ return typeof id==='string'&&id.trim()?'id:'+id.trim().toLowerCase():null;
+}
+function freshEngineCards(at){
+ const byDevice=new Map();let legacy=null,unknown=null;
+ for(const [id,r] of enginePower){
+   if(at-r.at>ENGINE_POWER_MAX_AGE_MS||r.at>at){if(at-r.at>ENGINE_POWER_MAX_AGE_MS)enginePower.delete(id);continue;}
+   if(r.devicePowers===null){legacy=(legacy??0)+r.powerW;continue;}
+   if(!r.devicePowers.length){unknown=Math.max(unknown??0,r.powerW);continue;}
+   for(const [key,powerW] of r.devicePowers){
+     const prev=byDevice.get(key);
+     if(!prev||r.at>=prev.at)byDevice.set(key,{powerW,at:r.at});
+   }
+ }
+ return {byDevice,legacy,unknown};
+}
+function sumCards(cards){
+ let sum=null;for(const row of cards.values())sum=(sum??0)+row.powerW;return sum;
+}
+export function enginePowerW(at=Date.now()){
+ if(typeof at!=='number'||!Number.isFinite(at))return null;
+ const {byDevice,legacy,unknown}=freshEngineCards(at);
+ const known=sumCards(byDevice);
+ return known===null&&legacy===null&&unknown===null?null:Math.max((known??0)+(legacy??0),unknown??0);
 }
 
-/**
- * What the meter adds: the host's own sum over the cards that report a power, or the engines' when that is more (the host has no reading of its own for
- * some cards; the same card in both is not added twice).
- */
-export function meteredPowerW(hostW, at = Date.now()) {
-  const host = validWatts(hostW) ? hostW : null;
-  const engines = enginePowerW(at);
-  return host === null ? engines : engines === null ? host : Math.max(host, engines);
+/** Aggregate physical host and engine readings, never add the same card
+ * once per loaded model. Unidentified legacy totals remain a lower-bound
+ * alternative, not additional measured watts. */
+export function meteredPowerW(hostW,at=Date.now()){
+ if(!Array.isArray(hostW)){
+   const host=validWatts(hostW)?hostW:null,engines=enginePowerW(at);
+   return host===null?engines:engines===null?host:Math.max(host,engines);
+ }
+ const {byDevice,legacy,unknown}=freshEngineCards(at);
+ let hostUnknown=null;
+ for(const reading of hostW){
+   if(!validWatts(reading?.powerW))continue;
+   const key=physicalKey(reading);
+   if(!key){hostUnknown=(hostUnknown??0)+reading.powerW;continue;}
+   const prev=byDevice.get(key),time=Date.parse(reading.sampledAt);
+   // Unknown age must not supersede an observed newer driver receipt.
+   if(!prev||Number.isFinite(time)&&time>=prev.at)byDevice.set(key,{powerW:reading.powerW,at:Number.isFinite(time)?time:at});
+ }
+ const known=sumCards(byDevice);
+ if([known,legacy,unknown,hostUnknown].every(v=>v===null))return null;
+ return Math.max(known??0,legacy??0,unknown??0,hostUnknown??0);
 }
 
+export function noteEngineMetricsPower(instance,inventory,at=Date.now()){
+ const metrics=instance?.metrics,watts=metricsPowerW(metrics);
+ if(watts===null){noteEnginePower(instance.id,null,at);return;}
+ const cards=(inventory??[]).map(g=>({...g,id:g.uuid??g.id??(normalizePciBus(g.bus??g.pci_bus_id)?'drm:'+normalizePciBus(g.bus??g.pci_bus_id):undefined)}));
+ const mapped=new Map(),rows=Array.isArray(metrics?.hardware?.gpus)?metrics.hardware.gpus:[];
+ let incomplete=false;
+ for(const row of rows){
+   if(!validWatts(row?.power))continue;
+   let gpu=resolveInventoryGpu(row,cards);
+   if(!gpu&&!row?.bus&&!row?.uuid&&!row?.name){
+     const candidates=cards.filter(g=>g.index===row?.index&&(!row.vendor||row.vendor===g.vendor));
+     if(candidates.length===1)gpu=candidates[0];
+   }
+   const key=physicalKey(gpu??row);
+   if(!key){incomplete=true;continue;}
+   mapped.set(key,Math.max(mapped.get(key)??0,row.power));
+ }
+ if(!rows.length&&!incomplete){
+   const indices=Array.isArray(instance.gpus)?instance.gpus:[];
+   const targets=indices.length===1?cards.filter(g=>g.index===indices[0]):cards.length===1?cards:[];
+   const key=targets.length===1?physicalKey(targets[0]):null;
+   if(key)mapped.set(key,watts);
+ }
+ // A partially unresolved total cannot safely be added to other model
+ // totals. Keep only a conservative alternate total in that case.
+ noteEnginePower(instance.id,watts,at,incomplete?[]:[...mapped]);
+}
 /** The watts in an engine's /metrics answer: the sum of `hardware.gpus[].power`, else the top-level `hardware.gpu_power`; null when it has none. */
 export function metricsPowerW(metrics) {
   const hardware = metrics?.hardware;

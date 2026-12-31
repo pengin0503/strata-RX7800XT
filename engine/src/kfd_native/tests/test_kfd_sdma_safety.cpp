@@ -110,6 +110,31 @@ int main() {
         fence=ring.last_submitted_seq();
         check(ring.flush_all(),"resumed copy drained");
     }
+    {
+        alignas(64) std::array<uint8_t,320> slots_host{};
+        std::array<uint8_t,320> received{};
+        volatile uint32_t done=0;
+        const std::array<SdmaStagingSlot,2> ss{{{slots_host.data(),0x4000,160},{slots_host.data()+160,0x5000,160}}};
+        size_t packets=0;
+        SdmaStagingRing staged(ss,&done,0x7000,[&](const uint32_t* dw,uint32_t n){
+            if(n!=11)return false;
+            const uint64_t source=uint64_t(dw[3])|(uint64_t(dw[4])<<32);
+            const uint64_t destination=uint64_t(dw[5])|(uint64_t(dw[6])<<32);
+            const uint32_t bytes=dw[1]+1;
+            if(destination<0x8000||destination-0x8000+bytes>received.size())return false;
+            const auto* srcp=source==0x4000?slots_host.data():slots_host.data()+160;
+            std::memcpy(received.data()+destination-0x8000,srcp,bytes);
+            ++packets;done=dw[10];return true;
+        },[&](uint32_t seq){return done==seq;});
+        bool ok=staged.upload_generated(0x8000,5,64,2,[&](void* dst,uint64_t first,uint64_t count){
+            auto* b=static_cast<uint8_t*>(dst);
+            for(uint64_t i=0;i<count*64u;++i)b[i]=static_cast<uint8_t>((first*64+i)%251);
+            return true;
+        });
+        check(ok&&staged.flush_all()&&packets==3,"direct generated staging has three exact packets");
+        bool same=true;for(unsigned i=0;i<received.size();++i)same&=received[i]==i%251;
+        check(same,"generated staging covers every intended byte");
+    }
     check(repack_chunk_count(0xfffffff0ull,0xfffffff0u,32ull)==0x8000000u,
         "repack quotient cannot overflow row addition");
     return errors?1:0;

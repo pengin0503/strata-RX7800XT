@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <cstring>
 #include <numeric>
+#include <optional>
+#include <utility>
 #include <span>
 #include <vector>
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
@@ -111,16 +113,16 @@ struct Df2DraftWorkspace {
     uint64_t base{}, capacity{}, used{};
 
     static constexpr Df2DraftWorkspace after_verify(uint64_t taps, uint64_t bytes) noexcept {
-        if (bytes <= verify_bytes) return {};
+        if (!taps || bytes <= verify_bytes || taps > UINT64_MAX - bytes) return {};
         return {taps + verify_bytes, bytes - verify_bytes};
     }
 
     // Preserve the page alignment of standalone VRAM allocations. A miss
     // leaves the space available for subsequent smaller temporaries.
     [[nodiscard]] constexpr uint64_t take(uint64_t bytes) noexcept {
-        if (!bytes || bytes > capacity - used) return 0;
+        if (!base || used > capacity || !bytes || bytes > capacity - used || bytes > UINT64_MAX - 4095) return 0;
         const uint64_t aligned = (bytes + 4095) & ~uint64_t{4095};
-        if (aligned > capacity - used) return 0;
+        if (aligned > capacity - used || base > UINT64_MAX - used - aligned) return 0;
         const auto address = base + used;
         used += aligned;
         return address;
@@ -128,12 +130,27 @@ struct Df2DraftWorkspace {
 
     // Spend only the bytes already saved. Retain up to 256 answer tokens
     // for a retry, bounded by the target ring and rounded to whole blocks.
-    [[nodiscard]] constexpr int32_t slack(uint64_t target_slack) const noexcept {
+    [[nodiscard]] constexpr int32_t slack(uint64_t target_slack,uint64_t reclaimed = 0) const noexcept {
         constexpr uint64_t block = Config::kBlockSize;
-        const auto extra = used / (kv_row_bytes * block);
+        const auto available=used>UINT64_MAX-reclaimed?UINT64_MAX:used+reclaimed;
+        const auto extra = available / (kv_row_bytes * block);
         return static_cast<int32_t>(block * std::max<uint64_t>(1,
             std::min({1 + extra, target_slack / block, 256 / block})));
     }
+};
+
+// Draft queue phases are separated by explicit IB barriers. Reuse only
+// non-overlapping lifetimes: conv split output dies before O/Down, and
+// Q/K/V + attention die before gate/up. Context (ACE) stays separate.
+struct Df2TransientPlan {
+    uint64_t dyn_part{},proj{},attention_phase{},ffn{},phase_bytes{},proj_bytes{};
+    constexpr Df2TransientPlan(uint32_t rows,uint32_t hidden,uint32_t inter,
+                               bool conv4,bool o2,bool down4) noexcept
+      : dyn_part(conv4?4ull*rows*1664*4:0),
+        proj(uint64_t(rows)*hidden*4*std::max(o2?2u:1u,down4?4u:1u)),
+        attention_phase(uint64_t(rows)*(4096+1024+1024)*4+uint64_t(rows)*4096*2),
+        ffn(uint64_t(rows)*inter*2),
+        phase_bytes(std::max(attention_phase,ffn)),proj_bytes(std::max(dyn_part,proj)) {}
 };
 
 // Each 256-thread partition aligns its first float4 down. An unaligned
@@ -141,6 +158,40 @@ struct Df2DraftWorkspace {
 [[nodiscard]] inline constexpr int32_t draft_topk_values_per_thread(int32_t chunk) noexcept {
     const int32_t needed = chunk + ((chunk & 3) ? 3 : 0);
     return needed <= 2048 ? 8 : (needed <= 3328 ? 13 : 16);
+}
+
+// Physical coverage of the legacy 64-part register kernel and the new
+// aligned variable-partition path. The latter is mandatory only when the
+// legacy geometry cannot cover every logit, otherwise explicitly opt-in.
+struct DraftDynamicTopKPlan {
+    bool dynamic{};
+    uint32_t parts{},chunk{},merge_lds_bytes{};
+};
+[[nodiscard]] constexpr std::optional<DraftDynamicTopKPlan> draft_dynamic_topk_plan(
+        uint32_t vocab,bool requested) noexcept {
+    if(!vocab||vocab%16||vocab>static_cast<uint32_t>(INT32_MAX))return {};
+    const uint32_t old_chunk=(vocab+63u)/64u;
+    const bool legacy=old_chunk+((old_chunk&3u)?3u:0u)<=4096u&&uint64_t(old_chunk)*63u<vocab;
+    if(legacy&&!requested)return DraftDynamicTopKPlan{false,64,old_chunk,0};
+    constexpr uint32_t span=4096u;
+    const uint32_t parts=vocab/span+(vocab%span!=0);
+    const uint32_t groups=vocab/16u;
+    const uint32_t chunk=(groups/parts+(groups%parts!=0))*16u;
+    if(!parts||chunk>span||uint64_t(parts-1)*chunk>=vocab)return {};
+    // One uint32 per sorted run in dynamic LDS; actual wave32 ABI cap.
+    if(uint64_t(parts)*sizeof(uint32_t)>65536u)return {};
+    return DraftDynamicTopKPlan{true,parts,chunk,parts*uint32_t(sizeof(uint32_t))};
+}
+[[nodiscard]] constexpr std::pair<uint32_t,uint32_t> draft_dynamic_topk_range(
+        uint32_t vocab,DraftDynamicTopKPlan p,uint32_t part) noexcept {
+    if(part>=p.parts)return {vocab,vocab};
+    const auto beg=std::min<uint64_t>(vocab,uint64_t(part)*p.chunk);
+    return {static_cast<uint32_t>(beg),static_cast<uint32_t>(std::min<uint64_t>(vocab,beg+p.chunk))};
+}
+[[nodiscard]] constexpr int32_t effective_draft_vocab(int32_t vocab,int32_t limit) noexcept {
+    if(vocab<=0)return 0;
+    if(limit<1024||limit>=vocab)return vocab;
+    return static_cast<int32_t>(std::min<uint64_t>(vocab,(uint64_t(limit)+63u)&~uint64_t{63}));
 }
 
 // Logical tile -> original REPACK16 group. An empty table means identity.
@@ -699,7 +750,8 @@ struct Df2MatrixLayout {
     Kind kind{Kind::Linear};
 
     [[nodiscard]] constexpr Upload upload(std::span<const uint64_t> dims, uint32_t qt,
-                                          uint32_t fused_gate_qt = 0) const noexcept {
+                                          uint32_t fused_gate_qt = 0,
+                                          bool allow_bf16_conversion = false) const noexcept {
         if (rows <= 0 || cols <= 0 || dims.empty()) return Upload::Invalid;
         if (kind == Kind::F32) {
             // Norms and convolution bases are flat arrays to the kernels.
@@ -717,7 +769,14 @@ struct Df2MatrixLayout {
         // The fused gate/up kernel has one decoder for both weight matrices.
         if (fused_gate_qt && qt != fused_gate_qt) return Upload::Invalid;
         if (qt == 30u && kind != Kind::Linear) return Upload::Direct;
-        if (kind == Kind::Codebook) return qt == 8u ? Upload::ExpandBf16 : Upload::Invalid;
+        if (kind == Kind::Codebook) {
+            if (qt == 8u && cols % 32 == 0) return Upload::ExpandBf16;
+            if (allow_bf16_conversion && ((qt == 12u && cols % 256 == 0) || qt == 0u || qt == 1u))
+                return Upload::ExpandBf16;
+            return Upload::Invalid;
+        }
+        if (kind == Kind::Projection && allow_bf16_conversion && (qt == 0u || qt == 1u))
+            return Upload::ExpandBf16;
         return qt == 8u || qt == 12u ? Upload::Repack : Upload::Invalid;
     }
 };
@@ -725,6 +784,24 @@ struct Df2MatrixLayout {
 // ============================================================================
 // Pure C++23 Q8_0 -> BF16 Exact Dequant Helpers for DFlash-2 Selector Codebooks
 // ============================================================================
+
+struct Df2Bf16Wire {
+    uint64_t input_bytes, elements;
+    constexpr uint64_t output_bytes() const noexcept { return elements*2; }
+    constexpr std::optional<uint64_t> expanded(uint64_t input) const noexcept {
+        if (!input || input % input_bytes || input / input_bytes > UINT64_MAX / output_bytes()) return {};
+        return input / input_bytes * output_bytes();
+    }
+};
+[[nodiscard]] constexpr std::optional<Df2Bf16Wire> df2_bf16_wire(uint32_t qt) noexcept {
+    switch(qt) {
+        case 0: return Df2Bf16Wire{4,1};
+        case 1: return Df2Bf16Wire{2,1};
+        case 8: return Df2Bf16Wire{34,32};
+        case 12:return Df2Bf16Wire{144,256};
+        default:return {};
+    }
+}
 
 [[nodiscard]] inline constexpr uint64_t df2_q8_0_bf16_bytes(uint64_t q8_0_bytes) noexcept {
     return (q8_0_bytes / 34ull) * 64ull;

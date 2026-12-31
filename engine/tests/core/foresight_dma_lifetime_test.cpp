@@ -18,7 +18,7 @@ struct MockStream { std::mutex mu; std::vector<MockCopy> pending; };
 struct MockEvent { MockStream* stream=nullptr; };
 using cudaStream_t=MockStream*;
 using cudaEvent_t=MockEvent*;
-static std::atomic<int> calls{0}, event_waits{0}, stream_waits{0}, allocs{0};
+static std::atomic<int> calls{0}, event_waits{0}, stream_waits{0}, allocs{0},event_queries{0},blob_reads{0};
 static std::atomic<bool> fail_record{false}, fail_copy{false}, fail_dev{false},
                          pause_worker{false}, worker_entered{false};
 static thread_local int current_device=0;
@@ -37,7 +37,7 @@ static int cudaMemcpyAsync(void* dst,const void* src,size_t bytes,int,cudaStream
 }
 static int cudaEventRecord(cudaEvent_t e,cudaStream_t s){if(fail_record.exchange(false))return 2;e->stream=s;return 0;}
 static int cudaStreamQuery(cudaStream_t s){std::lock_guard<std::mutex> lk(s->mu);return s->pending.empty()?0:1;}
-static int cudaEventQuery(cudaEvent_t e){return e->stream?cudaStreamQuery(e->stream):2;}
+static int cudaEventQuery(cudaEvent_t e){++event_queries;return e->stream?cudaStreamQuery(e->stream):2;}
 static int cudaStreamSynchronize(cudaStream_t s){
     ++stream_waits;std::lock_guard<std::mutex> lk(s->mu);
     for(const auto& c:s->pending)std::memcpy(c.dst,c.src,c.size);
@@ -65,7 +65,7 @@ class ExpertSource {
 public:
     std::array<std::array<uint8_t,4>,4> bytes{{{{1,2,3,4}},{{5,6,7,8}},{{9,10,11,12}},{{13,14,15,16}}}};
     bool pinned(int64_t,int32_t){return true;}
-    const uint8_t* blob(int64_t,int32_t e){return bytes[(size_t)e].data();}
+    const uint8_t* blob(int64_t,int32_t e){++blob_reads;return bytes[(size_t)e].data();}
 };
 #include "../../src/core/expert_source_foresight.inl"
 }
@@ -129,6 +129,58 @@ int main(){
         ForesightSwap fs;check(!fs.init(2,1,4,{0},{0},err)&&allocs==before,"invalid model byte geometry rejected before allocation");
         strata::kernels::cpu::layout.bytes={4};
         ForesightSwap bad;fail_dev=true;check(!bad.init(1,1,4,{0},{1},err)&&allocs==before,"owner selection failure allocates nothing");fail_dev=false;
+    }
+    {
+        // Same physical device through two layer-card aliases, one dense layer.
+        // Exactly two valid expert rows in the directory and no default miss
+        // history, one allocation/stream and one shared byte budget.
+        ExpertSource src;ForesightSwap fs;strata::kernels::cpu::layout.bytes={4,0,4};
+        const int before=allocs;
+        check(fs.init(2,3,4,{0,1,1},{0,0},err),"mixed dense/MoE geometry accepted");
+        check(allocs==before+1 && fs.card_dev.size()==1 && fs.where.size()==8 &&
+              fs.miss_cnt.empty() && fs.miss_at.empty() && !fs.slot[2].ev && !fs.slot[3].ev,
+              "no dense allocation/history and duplicate device coalesced");
+        const int reads=blob_reads;
+        fs.note_miss(&src,1,0);check(blob_reads==reads&&fs.copies==0,"dense request touches no source");
+        fs.byte_budget=4;
+        fs.note_miss(&src,0,0);fs.note_miss(&src,2,1);
+        check(fs.copies==1&&fs.over_budget==1&&fs.copied_bytes==4,"byte budget shared by physical device");
+        fs.completed=1;fs.note_miss(&src,2,1);
+        wait_for([&]{return fs.slot[4].issued.load();});
+        check(fs.copies==2&&fs.copied_bytes==8,"budget resets on next completed window");
+        strata::kernels::cpu::layout.bytes={4};
+    }
+    {
+        ExpertSource src;ForesightSwap fs;
+        check(fs.init(2,1,4,{0},{0},err),"receipt fixture");
+        fs.note_miss(&src,0,0);wait_for([&]{return fs.slot[0].issued.load();});
+        cudaStreamSynchronize((cudaStream_t)fs.card_stream[0]);
+        fs.completed=8;
+        const int q=event_queries;
+        fs.note_miss(&src,0,1);wait_for([&]{return fs.slot[1].issued.load();});
+        check(event_queries==q,"empty slot bypasses polling older receipt");
+        cudaStreamSynchronize((cudaStream_t)fs.card_stream[0]);
+        fs.completed=16;
+        fs.note_miss(&src,0,2);wait_for([&]{return fs.slot[0].issued.load();});
+        check(fs.slot[1].landed&&!fs.slot[1].ready,"candidate scan retains only positive receipt");
+        const int q2=event_queries;unsigned long long ptr=0;
+        fs.verify=true;
+        check(fs.take(0,1,ptr)&&event_queries==q2&&fs.verify_ok==1,"take reuses exact receipt but still verifies");
+        const int r=blob_reads;fs.note_miss(&src,0,3);
+        check(blob_reads==r&&fs.busy==1,"no reusable slot avoids a redundant source fetch");
+    }
+    {
+        // O(1) cancellation of a middle queued item must not disturb
+        // either neighbor (or publish a stale borrower).
+        pause_worker=true;worker_entered=false;
+        ExpertSource src;ForesightSwap fs;
+        check(fs.init(3,1,4,{0},{0},err),"intrusive mailbox fixture");
+        wait_for([&]{return worker_entered.load();});
+        const int before=calls;
+        fs.note_miss(&src,0,0);fs.note_miss(&src,0,1);fs.note_miss(&src,0,2);
+        fs.hold(0,1);src.bytes[1].fill(99);pause_worker=false;
+        wait_for([&]{return fs.slot[0].issued.load()&&fs.slot[2].issued.load();});
+        check(calls==before+2&&!fs.slot[1].issued.load(),"middle cancel preserves two real receipts");
     }
     std::printf("foresight DMA lifetime: %d checks passed\n",checks);
 }

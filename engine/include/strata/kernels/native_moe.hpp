@@ -7,8 +7,9 @@ namespace strata::kernels {
 void native_moe_combine_set_enabled(bool enabled);
 bool native_moe_combine_enabled();
 
-// Pinned CUDA weighted-reduction contract for one token, k in [1, 15].
-// The backend fuses k=2..15; k=1 is its ordinary multiply/contiguous/add path.
+// Pinned CUDA weighted-reduction contract for one token, positive k and representable spans.
+// STRATA_NATIVE_MOE_GENERIC_VEC4=1 adds optional aligned generic vector path;
+// STRATA_NATIVE_MOE_GATE_ONCE=1 shares exact sigmoid gains per block (both OFF by default).
 // parts: k contiguous F32 rows of n_embd; weights: k F32 values. The first
 // product rounds to F32, following products accumulate with FMA in expert order,
 // and optional shared is added once afterward. Shared is not router weighted.

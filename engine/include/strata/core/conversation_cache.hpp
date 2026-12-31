@@ -235,7 +235,7 @@ inline size_t fast_token_prefix_length(const int32_t* a, const Token* b, size_t 
 template<class Token>
 inline size_t fast_token_prefix_length(const std::vector<int32_t>& a, const std::vector<Token>& b, size_t n) {
     if constexpr (std::is_same_v<Token, int32_t> || std::is_same_v<Token, int64_t>) {
-        return fast_token_prefix_length(a.data(), b.data(), n);
+        return fast_token_prefix_length(a.data(), b.data(), std::min({n, a.size(), b.size()}));
     } else {
         return token_prefix_length(a, b, n);
     }
@@ -243,6 +243,7 @@ inline size_t fast_token_prefix_length(const std::vector<int32_t>& a, const std:
 
 template<class Token>
 inline bool fast_token_prefix_equal(const std::vector<int32_t>& a, const std::vector<Token>& b, size_t n) {
+    if (n > a.size() || n > b.size()) return false;
     if (n == 0) return true;
     if constexpr (std::is_same_v<Token, int32_t> || std::is_same_v<Token, int64_t>) {
         return fast_token_prefix_length(a.data(), b.data(), n) == n;
@@ -255,6 +256,7 @@ inline bool fast_token_prefix_equal(const std::vector<int32_t>& a, const std::ve
 // Never truncates int64_t tokens and never produces false negatives.
 template<class Token>
 inline bool probe_points_match(const std::vector<int32_t>& a, const std::vector<Token>& b, size_t n) noexcept {
+    if (n > a.size() || n > b.size()) return false;
     if (n == 0) return true;
     if constexpr (std::is_same_v<Token, int32_t> || std::is_same_v<Token, int64_t>) {
         if (static_cast<int64_t>(a[0]) != static_cast<int64_t>(b[0])) return false;
@@ -440,12 +442,22 @@ inline bool conversation_checkpoints_merge(ConversationCheckpointSplit&& split, 
     for (bool c : split.complete) (c ? whole : other) += 1;
     if (!split.complete.empty() && (whole != split.stage0.size() || other != split.rest.size())) return false;
     if (split.complete.empty() && !split.rest.empty()) return false;
-    if (split.complete.empty()) split.complete.assign(split.stage0.size(), true);   // a restored image: all whole
+    const bool all_whole = split.complete.empty();   // a restored image: all whole
     for (size_t j = 0; j < split.stage0.size(); ++j)
         for (const auto& p : split.parts)
-            if (p[j].ids != split.stage0[j].ids) return false;
+            if (p[j].ids != split.stage0[j].ids || p[j].imgs != split.stage0[j].imgs ||
+                !p[j].stage_parts.empty()) return false;
+    // Allocate the directories before moving any of the running-state payloads.
+    // stage0 from split() already retains sufficient stage_parts capacity.
+    out.reserve(all_whole ? split.stage0.size() : split.complete.size());
+    for (auto& cp : split.stage0) {
+        if (!cp.stage_parts.empty()) return false;
+        cp.stage_parts.reserve(split.parts.size());
+    }
     size_t w = 0, r = 0;
-    for (bool c : split.complete) {
+    const size_t count = all_whole ? split.stage0.size() : split.complete.size();
+    for (size_t i = 0; i < count; ++i) {
+        const bool c = all_whole || split.complete[i];
         if (!c) { out.push_back(std::move(split.rest[r++])); continue; }
         ConversationCheckpoint cp = std::move(split.stage0[w]);
         for (auto& p : split.parts) cp.stage_parts.push_back(std::move(p[w]));
@@ -493,7 +505,7 @@ struct SavedConversation {
 
     size_t bytes() const {
         size_t n = live.bytes() + checkpoints.capacity() * sizeof(ConversationCheckpoint) +
-                   kv.capacity() * sizeof(ConversationKv);
+                   kv.capacity() * sizeof(ConversationKv) + stage_images.capacity() * sizeof(SavedConversation);
         for (const auto& s : stage_images) n += s.bytes();
         for (const auto& c : checkpoints) n += c.bytes();
         for (const auto& k : kv) n += k.bytes();
@@ -648,8 +660,14 @@ public:
     template<class Token>
     ConversationKvReuse take_reuse_for(const std::vector<Token>& live) {
         ConversationKvReuse r = std::exchange(reuse_, {});
-        const int64_t n = std::min<int64_t>((int64_t) r.ids.size(), (int64_t) live.size());
-        const int64_t same = n > 0 ? (int64_t) detail::fast_token_prefix_length(r.ids, live, (size_t) n) : 0;
+        // The dirty frontier already makes every later token unusable. Do
+        // not walk a potentially million-token continuation just to discard
+        // that result. Include the latest stage frontier for generic callers.
+        if (r.unchanged_tokens <= 0) return {};
+        int64_t frontier = r.unchanged_tokens;
+        for (const auto& st : r.stages) frontier = std::max(frontier, st.unchanged_tokens);
+        const size_t n = std::min({r.ids.size(), live.size(), static_cast<size_t>(frontier)});
+        const int64_t same = n ? (int64_t) detail::fast_token_prefix_length(r.ids, live, n) : 0;
         r.unchanged_tokens = std::min(r.unchanged_tokens, same);
         for (auto& st : r.stages) st.unchanged_tokens = std::min(st.unchanged_tokens, same);
         if (r.unchanged_tokens <= 0) return {};
@@ -761,18 +779,9 @@ public:
     // with take() but still alive during the exchange; count it against RAM too.
     bool make_room(size_t incoming, size_t held = 0) {
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
-        // #5697: decide before anything goes (single pass checks both guarded donor and pinned prefixes).
-        size_t kept = 0, kept_bytes = 0;
-        bool has_guarded = false;
-        for (size_t i = 0; i < entries_.size(); ++i) {
-            const bool is_guarded = (guarded_ != 0 && serials_[i] == guarded_);
-            if (is_guarded) has_guarded = true;
-            if (entries_[i].pinned() || is_guarded) { ++kept; kept_bytes += entries_[i].bytes(); }
-        }
-        if (kept >= slots_ || kept_bytes > budget_ - held - incoming) {
-            if (has_guarded) guard_blocked_ = true;
-            return false;
-        }
+        // #5697: decide before anything goes. When everything already
+        // fits, there is no need to walk all protected checkpoints.
+        if (!protected_room_available(incoming, held)) return false;
         // the pool's idle bytes go first (never an image for them); the decisions below read the images only, so they are
         // the ones the cache makes with no pool
         trim_pool(held + incoming);
@@ -833,8 +842,27 @@ public:
         const size_t n = e.live.ids.size();
         if (n == 0 || n > ids.size() || e.pinned() || !detail::probe_points_match(e.live.ids, ids, n) || !detail::fast_token_prefix_equal(e.live.ids, ids, n)) return false;
         size_t within = 0;
-        for (const auto& m : images) if (m.start < (int64_t) n) ++within;
+        bool sorted = true, exact = true;
+        int64_t last = -1;
+        for (const auto& m : images) {
+            sorted &= m.start > last;
+            last = m.start;
+            if (m.start >= (int64_t) n) continue;
+            exact &= within < e.live.imgs.size() && e.live.imgs[within] == m;
+            ++within;
+        }
         if (within != e.live.imgs.size()) return false;
+        if (exact) return true;
+        if (sorted) {
+            // Both snapshots are normally strictly ordered. If the older
+            // one is too, any order-preserving mismatch is definitive.
+            last = -1;
+            bool older_sorted = true;
+            for (const auto& k : e.live.imgs) { older_sorted &= k.start > last; last = k.start; }
+            if (older_sorted) return false;
+        }
+        // Preserve the original membership test for legacy unordered or
+        // repeated image keys (ordinary snapshots have already validated them).
         for (const auto& k : e.live.imgs) {
             bool found = false;
             for (const auto& m : images) if (m == k) { found = true; break; }
@@ -846,15 +874,23 @@ public:
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
                            std::vector<size_t>* dropped_tokens = nullptr) {
         size_t dropped = 0;
+        // Erasing leaves only false-positive Bloom bits. Rebuild once after
+        // the sweep instead of hashing all remaining tokens for each victim.
+        struct RebuildOnExit {
+            ConversationCache& cache;
+            const size_t& dropped;
+            ~RebuildOnExit() { if (dropped != 0) cache.rebuild_first_token_filter(); }
+        } rebuild{*this, dropped};
         for (size_t i = 0; i < entries_.size();) {
             const auto& e = entries_[i];
             const ConversationCheckpoint* deepest = deepest_checkpoint(e);
             if (e.cvec == cvec && !(guarded_ != 0 && serials_[i] == guarded_) &&
-                ((deepest && !deepest->ids.empty() && checkpoint_held(*deepest, ids, images, checkpoints)) ||
+                ((deepest && !deepest->ids.empty() && checkpoint_held(*deepest, ids, images, checkpoints) &&
+                   preserves_pinned_checkpoints(e, checkpoints)) ||
                  live_extended_by(e, ids, images))) {
                 const size_t eb = e.bytes();
                 if (dropped_tokens) dropped_tokens->push_back(e.live.ids.size());
-                erase(i);
+                erase(i, false);
                 bytes_ -= eb;
                 ++dropped;
                 continue;
@@ -872,6 +908,7 @@ public:
             const ConversationCheckpoint* deepest = deepest_checkpoint(e);
             if (e.cvec != cvec || !deepest || deepest->ids.empty() ||
                 !checkpoint_held(*deepest, ids, images, checkpoints) ||
+                !preserves_pinned_checkpoints(e, checkpoints) ||
                 (guarded_ != 0 && serials_[i] == guarded_))
                 continue;
             for (const auto& c : e.checkpoints)
@@ -887,10 +924,12 @@ public:
     size_t parked_prefix_tokens(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                                 const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
         size_t longest = 0;
-        for (const auto& e : entries_) {
-            if (e.cvec != cvec) continue;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const auto& e = entries_[i];
+            if (e.cvec != cvec || (guarded_ != 0 && serials_[i] == guarded_)) continue;
             const ConversationCheckpoint* deepest = deepest_checkpoint(e);
-            if (deepest && !deepest->ids.empty() && checkpoint_held(*deepest, ids, images, checkpoints))
+            if (deepest && !deepest->ids.empty() && checkpoint_held(*deepest, ids, images, checkpoints) &&
+                preserves_pinned_checkpoints(e, checkpoints))
                 longest = std::max(longest, deepest->ids.size());
             else if (live_extended_by(e, ids, images))
                 longest = std::max(longest, e.live.ids.size());   // (no checkpoint chain to report)
@@ -902,17 +941,7 @@ public:
         const size_t n = image.bytes();
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
         // Refuse before dropping superseded entries if protected entries alone prevent admission.
-        size_t protected_bytes = 0, protected_count = 0;
-        for (size_t i = 0; i < entries_.size(); ++i) {
-            if (is_protected(i)) {
-                const size_t eb = entries_[i].bytes();
-                protected_bytes = (protected_bytes > (std::numeric_limits<size_t>::max)() - eb)
-                                      ? (std::numeric_limits<size_t>::max)()
-                                      : (protected_bytes + eb);
-                ++protected_count;
-            }
-        }
-        if (protected_count >= slots_ || protected_bytes > budget_ - held - n) return false;
+        if (!protected_room_available(n, held)) return false;
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
         if (!make_room(n, held)) return false;
         serials_.push_back(next_serial_);
@@ -959,6 +988,40 @@ public:
     }
 
 private:
+    bool protected_room_available(size_t incoming, size_t held) {
+        if (can_fit(incoming, held)) return true;
+        // The public callers checked incoming + held against budget already.
+        size_t kept = 0, kept_bytes = 0;
+        bool has_guarded = false;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const bool is_guarded = guarded_ != 0 && serials_[i] == guarded_;
+            has_guarded |= is_guarded;
+            if (is_guarded || entries_[i].pinned()) {
+                ++kept;
+                const size_t n = entries_[i].bytes();
+                kept_bytes += std::min(n, SIZE_MAX - kept_bytes);
+            }
+        }
+        if (kept >= slots_ || kept_bytes > budget_ - held - incoming) {
+            if (has_guarded) guard_blocked_ = true;
+            return false;
+        }
+        return true;
+    }
+    static bool preserves_pinned_checkpoints(const SavedConversation& e,
+                                              const std::vector<ConversationCheckpoint>& outgoing) {
+        for (const auto& c : e.checkpoints) {
+            if (!c.pinned) continue;
+            bool transferred = false;
+            for (const auto& k : outgoing)
+                if (k.pinned && ids_equal_fast(c.ids, k.ids) && c.imgs == k.imgs) {
+                    transferred = true;
+                    break;
+                }
+            if (!transferred) return false;
+        }
+        return true;
+    }
     bool is_protected(size_t i) const {
         return entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_);
     }
@@ -1040,13 +1103,13 @@ private:
         first_tok_bloom_[1].fill(0);
         for (const auto& e : entries_) index_entry_first_tokens(e);
     }
-    void erase(size_t index) {
+    void erase(size_t index, bool rebuild = true) {
 #if defined(STRATA_MIXED_SPLIT)
         if (!taking_ && on_drop) on_drop(entries_[index]);
 #endif
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         serials_.erase(serials_.begin() + (std::ptrdiff_t) index);
-        rebuild_first_token_filter();
+        if (rebuild) rebuild_first_token_filter();
     }
     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0, borrowed_ = 0;
     int64_t min_tokens_ = 0;   // --conversation-cache-min-tokens: 0 parks every conversation, whatever its size

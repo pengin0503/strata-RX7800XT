@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strata/common/owned_string_map.hpp"
 #include "nemochonk_config.hpp"
 #include "nemochonk_mtp_controller.hpp"
 #include "nemochonk_sampler.hpp"
@@ -247,11 +248,11 @@ class MtpGgufTensorTable {
   }
 
   bool contains(std::string_view name) const {
-    return tensors_.find(std::string(name)) != tensors_.end();
+    return strata::common::find_string(tensors_, name) != tensors_.end();
   }
 
   const std::vector<float>* find(std::string_view name) const {
-    const auto it = tensors_.find(std::string(name));
+    const auto it = strata::common::find_string(tensors_, name);
     if (it == tensors_.end()) return nullptr;
     return &it->second;
   }
@@ -259,7 +260,7 @@ class MtpGgufTensorTable {
   size_t size() const noexcept { return tensors_.size(); }
 
  private:
-  std::unordered_map<std::string, std::vector<float>> tensors_;
+  strata::common::OwnedStringMap<std::vector<float>> tensors_;
 };
 
 // Detects upstream llama.cpp#35052 combined-GGUF MTP tensors at `blk.<il>.nextn.*`.

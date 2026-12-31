@@ -576,28 +576,20 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
                          stage_buf_.size(), (double) stage_buf_.size() * (double) stage_blob_ / 1073741824.0);
         }
     } else {
+        // #1237: prove DMA completion before changing even the victim's
+        // identity. A failed fence leaves the original buffer/cache entry intact.
+        if (v >= stage_ev_live_.size() || v >= stage_ev_.size())
+            exit_device_error("FileExpertSource: invalid stage event directory", "DMA completion state missing");
+        const auto status = complete_stage_read(stage_ev_live_[v], stage_ev_[v] != nullptr,
+            cudaSuccess, cudaErrorNotReady, cudaErrorInvalidValue,
+            [&] { return cudaEventQuery((cudaEvent_t) stage_ev_[v]); },
+            [&] {
+                stage_fence_waits_.fetch_add(1, std::memory_order_relaxed);
+                return cudaEventSynchronize((cudaEvent_t) stage_ev_[v]);
+            });
+        if (status != cudaSuccess) { (void) cudaGetLastError(); return false; }
         stage_of_.erase(stage_key_[v]);
-        if (stage_pf_[v]) { stage_pf_[v] = 0; io_pf_unused_.fetch_add(1, std::memory_order_relaxed); }   // read ahead, never asked for
-        // #1237: a page-locked buffer is read by the DMA after the copy call returned: it is refilled only once the
-        // last copy queued out of it (note_async_read) has finished.  Rare: the pool is sized so that a buffer asked
-        // for has long been consumed; a wait here means the stream is more than a pool behind.
-        if (v < stage_ev_live_.size() && stage_ev_live_[v]) {
-            if (stage_ev_[v] != nullptr) {
-                const cudaError_t qrc = cudaEventQuery((cudaEvent_t) stage_ev_[v]);
-                if (qrc == cudaErrorNotReady) {
-                    stage_fence_waits_.fetch_add(1, std::memory_order_relaxed);
-                    const cudaError_t src = cudaEventSynchronize((cudaEvent_t) stage_ev_[v]);
-                    if (src != cudaSuccess) {
-                        (void) cudaGetLastError();
-                        return false;
-                    }
-                } else if (qrc != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    return false;
-                }
-            }
-            stage_ev_live_[v] = 0;
-        }
+        if (stage_pf_[v]) { stage_pf_[v] = 0; io_pf_unused_.fetch_add(1, std::memory_order_relaxed); }
     }
     stage_key_[v] = key;
     stage_epoch_[v] = epoch_;
@@ -797,24 +789,44 @@ void FileExpertSource::note_async_read(const uint8_t* blob, void* stream) {
     if (it == stage_idx_.end()) return;                 // not a stage buffer: the mapping or the resident arena
     const size_t v = it->second;
     if (!stage_buf_[v].get_deleter().pinned) return;    // pageable: the driver copied it before the call returned
+    // A failed event can fall back to a blocking stream fence, but an
+    // unfenced read cannot be ignored: the caller's interface returns void.
+    // Use the engine's fatal-GPU protocol rather than recycle uncertain RAM.
+    const auto fence_stream = [&] {
+        const auto status = cudaStreamSynchronize((cudaStream_t) stream);
+        if (status != cudaSuccess)
+            exit_device_error("FileExpertSource: unable to fence pinned DMA source", cudaGetErrorString(status));
+    };
     if (stage_ev_[v] == nullptr) {
         cudaEvent_t ev = nullptr;
         if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
             (void) cudaGetLastError();
-            if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess) (void) cudaGetLastError();   // no event: wait for the copy itself
+            fence_stream();   // no event: wait for the copy itself
             return;
         }
         stage_ev_[v] = ev;
     }
     if (cudaEventRecord((cudaEvent_t) stage_ev_[v], (cudaStream_t) stream) != cudaSuccess) {
         (void) cudaGetLastError();
-        if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess) (void) cudaGetLastError();
+        fence_stream();
         return;
     }
     stage_ev_live_[v] = 1;
 }
 
 void FileExpertSource::stage_free_events() {
+    // Both startup release and close retire the same owned pinned buffers.
+    // An incomplete fence must never be turned into a successful free.
+    if (stage_ev_live_.size() != stage_ev_.size())
+        exit_device_error("FileExpertSource: invalid stage event directory", "DMA completion state missing");
+    for (size_t i = 0; i < stage_ev_.size(); ++i) {
+        const auto status = complete_stage_read(stage_ev_live_[i], stage_ev_[i] != nullptr,
+            cudaSuccess, cudaErrorNotReady, cudaErrorInvalidValue,
+            [&] { return cudaEventQuery((cudaEvent_t) stage_ev_[i]); },
+            [&] { return cudaEventSynchronize((cudaEvent_t) stage_ev_[i]); });
+        if (status != cudaSuccess)
+            exit_device_error("FileExpertSource: unable to retire pinned DMA source", cudaGetErrorString(status));
+    }
     for (void*& e : stage_ev_)
         if (e != nullptr) { (void) cudaEventDestroy((cudaEvent_t) e); e = nullptr; }
     stage_ev_.clear();

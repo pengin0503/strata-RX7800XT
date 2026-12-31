@@ -212,12 +212,9 @@ class Zen5ColdExpertExecutor {
     const auto* entry = registry.find(codec_name);
     if (!entry || !entry->dot_row || !matrix_weights || !act || !out) return false;
     if (rows == 0U) return true;
-    const uint64_t default_stride = registry.row_stride_bytes(codec_name, k);
-    const uint64_t stride = (row_stride_bytes_override != 0ULL)
-                                ? row_stride_bytes_override
-                                : default_stride;
-    if (k > 0U && (stride == 0ULL || (default_stride > 0ULL && stride < default_stride))) return false;
-    if (stride > std::numeric_limits<size_t>::max() / static_cast<size_t>(rows)) return false;
+    uint64_t stride = 0ULL;
+    if (!resolve_dot_row_stride(dot_row_min_bytes(*entry, k), row_stride_bytes_override,
+                                k, rows, stride)) return false;
 
     const DotRowFn fn = entry->dot_row;
     const uint64_t act_bytes = static_cast<uint64_t>(k) * sizeof(float);
@@ -308,8 +305,8 @@ class Zen5ColdExpertExecutor {
     if (!entry || !entry->dot_row) return false;
     const DotRowFn fn = entry->dot_row;
 
-    const uint64_t default_up_stride = registry.row_stride_bytes(codec_name, dims.latent_dim);
-    const uint64_t default_down_stride = registry.row_stride_bytes(codec_name, dims.hidden_dim);
+    const uint64_t default_up_stride = dot_row_min_bytes(*entry, dims.latent_dim);
+    const uint64_t default_down_stride = dot_row_min_bytes(*entry, dims.hidden_dim);
 
     // Validate all picks up front and collect active (non-zero weight) experts in fixed order.
     active_experts_.clear();
@@ -325,15 +322,11 @@ class Zen5ColdExpertExecutor {
 
       const BottleneckExpertWeights& ew = expert_weights_table[eid];
       if (!ew.w_up || !ew.w_down) return false;
-      const uint64_t up_s =
-          (ew.up_row_stride_bytes != 0ULL) ? ew.up_row_stride_bytes : default_up_stride;
-      const uint64_t down_s =
-          (ew.down_row_stride_bytes != 0ULL) ? ew.down_row_stride_bytes : default_down_stride;
-      if (up_s == 0ULL || down_s == 0ULL) return false;
-      if ((default_up_stride > 0ULL && up_s < default_up_stride) ||
-          (default_down_stride > 0ULL && down_s < default_down_stride)) {
-        return false;
-      }
+      uint64_t up_s = 0ULL, down_s = 0ULL;
+      if (!resolve_dot_row_stride(default_up_stride, ew.up_row_stride_bytes,
+                                  dims.latent_dim, dims.hidden_dim, up_s) ||
+          !resolve_dot_row_stride(default_down_stride, ew.down_row_stride_bytes,
+                                  dims.hidden_dim, dims.latent_dim, down_s)) return false;
 
       max_up_stride = std::max(max_up_stride, up_s);
       max_down_stride = std::max(max_down_stride, down_s);

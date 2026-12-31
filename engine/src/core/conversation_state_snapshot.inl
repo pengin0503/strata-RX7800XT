@@ -17,68 +17,75 @@ bool swap_env_disabled() noexcept {
 }
 } // namespace
 
-bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& ss,
-                                 const ModelGeometry& g, const QsaState* draft, size_t& bytes, std::string& error) {
+namespace {
+// Metadata + a single allocation peak calculation per layer. Retained
+// buffers can be priced directly: do not estimate fresh, subtract that
+// estimate, then recompute the peak for the same live K/V layout.
+bool snapshot_estimate(const ConversationKvReuse* reuse, const ConversationView& view, const SessionState& ss,
+                       const ModelGeometry& g, const QsaState* draft, size_t& bytes, std::string& error,
+                       const std::vector<ConversationCheckpoint>* moved = nullptr) {
     bytes = 0;
-    if (!view_validate(view, ss, g, error)) return false;
     ConversationStateSizes z;
-    if (!conversation_session_sizes(g, ss, z, error)) return false;
+    if (!view_validate(view, ss, g, z, error)) return false;
+    size_t count = view.checkpoints.size();
+    if (moved && !add(count, moved->size())) return fail(error, "checkpoint directory overflow");
+    const size_t qsa = owned_qsa(ss), nlayers = qsa + (draft ? 1 : 0);
+    const int64_t upto = (int64_t) view.ids.size(); // view_validate bounds this by signed max_cells
+    const bool retained = reuse && !reuse->kv.empty();
+    if (retained && (reuse->kv.size() != nlayers || reuse->unchanged_tokens < 0 ||
+                     reuse->unchanged_tokens > reuse->captured_tokens || reuse->unchanged_tokens > upto))
+        return fail(error, "invalid retained K/V prefix");
+
     size_t ids = 0, images = 0, checkpoints = 0, layers = 0, tails = 0, dead = 0, positions = 0;
-    const auto qsa = (uint64_t) owned_qsa(ss);
     if (!product(ids, {view.ids.size(), sizeof(int32_t)}) ||
         !product(images, {view.images.size(), sizeof(ConversationImageKey)}) ||
-        !product(checkpoints, {view.checkpoints.size(), sizeof(ConversationCheckpoint)}) ||
-        !product(layers, {qsa + (draft ? 1 : 0), sizeof(ConversationKv)}) ||
+        !product(checkpoints, {count, sizeof(ConversationCheckpoint)}) ||
+        !product(layers, {retained ? reuse->kv.capacity() : nlayers, sizeof(ConversationKv)}) ||
         !product(tails, {qsa, z.tail}) || !product(dead, {qsa, z.dead}) ||
         !product(positions, {qsa, z.block_pos})) return fail(error, "snapshot metadata byte count overflow");
     for (size_t n : {ids, images, checkpoints, layers, tails, dead, positions, z.gdn, ss.ple_hist ? z.ple : 0})
         if (!add(bytes, n)) return fail(error, "snapshot byte count overflow");
     for (const auto& c : view.checkpoints)
         if (!metadata_bytes(c, bytes)) return fail(error, "checkpoint byte count overflow");
-    const int64_t upto = (int64_t) view.ids.size(); // view_validate bounds this by signed max_cells
-    for (uint64_t i = 0; i < qsa + (draft ? 1 : 0); ++i) {
-        const auto& st = i == qsa ? *draft : owned(ss, (size_t) i);
-        const size_t n = conversation_kv_bytes(st, g, upto, i != qsa);
-        if (!n || !add(bytes, n)) {
-            // #4384: say which part and why - the estimate itself only goes to zero; the capture's check has the reason
-            std::string why;
-            size_t unused = 0;
-            if (!n) (void) conversation_kv_capture_bytes(ConversationKv{}, st, g, upto, i != qsa, unused, why);
+    if (moved) for (const auto& c : *moved) {
+        if (!checkpoint_in_view(c, view, ss, z, error)) return false;
+        // A moved checkpoint transfers its actual allocated capacity rather
+        // than a fresh copy's logical size.
+        if (!add(bytes, c.bytes())) return fail(error, "moved checkpoint byte count overflow");
+    }
+
+    const ConversationKv empty;
+    for (size_t i = 0; i < nlayers; ++i) {
+        const bool index = i < qsa;
+        const auto& st = index ? owned(ss, i) : *draft;
+        if (retained) {
+            if (!conversation_kv_validate(reuse->kv[i], st, g, reuse->captured_tokens, index, error)) return false;
+            if (reuse->unchanged_tokens && !reuse->kv[i].host_payload_ready())
+                return fail(error, "retained K/V host transfer failed");
+        }
+        size_t n = 0;
+        std::string why;
+        if (!conversation_kv_capture_bytes(retained ? reuse->kv[i] : empty, st, g, upto, index, n, why) ||
+            !n || !add(bytes, n)) {
             const std::string what = std::string("invalid or overflowing K/V byte estimate (") +
-                                     (i == qsa ? std::string("the draft part") : "layer " + std::to_string(i)) +
+                                     (index ? "layer " + std::to_string(i) : std::string("the draft part")) +
                                      (why.empty() ? std::string() : ": " + why) + ")";
             return fail(error, what.c_str());
         }
     }
     return true;
 }
+} // namespace
+
+bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& ss,
+                                 const ModelGeometry& g, const QsaState* draft, size_t& bytes, std::string& error) {
+    return snapshot_estimate(nullptr, view, ss, g, draft, bytes, error);
+}
 
 bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const ConversationView& view,
                                          const SessionState& ss, const ModelGeometry& g,
                                          const QsaState* draft, size_t& bytes, std::string& error) {
-    if (!conversation_snapshot_bytes(view, ss, g, draft, bytes, error)) return false;
-    if (reuse.kv.empty()) return true;
-    const size_t layers = owned_qsa(ss) + (draft ? 1 : 0);
-    if (reuse.kv.size() != layers || reuse.unchanged_tokens < 0 ||
-        reuse.unchanged_tokens > reuse.captured_tokens || reuse.unchanged_tokens > int64_t(view.ids.size()))
-        return fail(error, "invalid retained K/V prefix");
-    for (size_t i = 0; i < layers; ++i) {
-        const bool index = i < owned_qsa(ss);
-        const auto& st = index ? owned(ss, i) : *draft;
-        if (!conversation_kv_validate(reuse.kv[i], st, g, reuse.captured_tokens, index, error)) return false;
-        if (reuse.unchanged_tokens && !reuse.kv[i].host_payload_ready())
-            return fail(error, "retained K/V host transfer failed");
-        const size_t fresh = conversation_kv_bytes(st, g, int64_t(view.ids.size()), index);
-        size_t retained = 0;
-        if (!conversation_kv_capture_bytes(reuse.kv[i], st, g, int64_t(view.ids.size()), index, retained, error)) return false;
-        if (fresh > bytes) return fail(error, "invalid retained K/V byte estimate");
-        bytes -= fresh;
-        if (!add(bytes, retained)) return fail(error, "retained K/V allocation overflow");
-    }
-    size_t directory = 0;
-    if (!product(directory, {reuse.kv.capacity() - layers, sizeof(ConversationKv)}) || !add(bytes, directory))
-        return fail(error, "retained K/V directory overflow");
-    return true;
+    return snapshot_estimate(&reuse, view, ss, g, draft, bytes, error);
 }
 
 // (conversation_snapshot.cpp) STRATA_PARK_TRACE: conversation_kv_save's time since the park's begin, by part (ms)
@@ -100,7 +107,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     conversation_park_join();                // the previous park's K/V DMA
     const auto p0 = maybe_now();
     size_t estimate = 0;
-    if (!conversation_snapshot_capture_bytes(reuse, view, ss, g, draft, estimate, error) || !sync(error)) return false;
+    if (!snapshot_estimate(&reuse, view, ss, g, draft, estimate, error, moved) || !sync(error)) return false;
     // Build into a new object so a failure cannot publish a partial snapshot.
     SavedConversation captured;
     captured.geometry = geometry_key(g);
@@ -170,9 +177,11 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
         if (conversation_kv_part_sizes(q, g, upto, idx, parts, ignore)) return (size_t) parts[4];
         return conversation_kv_bytes(q, g, upto, idx);
     };
-    for (size_t j = 0; j < layers; ++j)
-        if (!add(kv_need, stage_bytes(owned(ss, j), true))) return fail(error, "staging K/V byte count overflow");
-    if (draft && !add(kv_need, stage_bytes(*draft, false))) return fail(error, "staging K/V byte count overflow");
+    if (conversation_park_async_enabled()) {
+        for (size_t j = 0; j < layers; ++j)
+            if (!add(kv_need, stage_bytes(owned(ss, j), true))) return fail(error, "staging K/V byte count overflow");
+        if (draft && !add(kv_need, stage_bytes(*draft, false))) return fail(error, "staging K/V byte count overflow");
+    }
     const bool staged = conversation_park_async_begin(kv_need);
     const auto p4 = maybe_now();
     struct Abandon { bool on; ~Abandon() { if (on) conversation_park_async_abandon(); } } abandon{staged};
@@ -256,7 +265,8 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
 bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionKvSource>& sources,
                                    const ConversationView& view, const SessionState& ss, const ModelGeometry& g,
                                    const QsaState* draft, std::string& error) {
-    if (!view_validate(view, ss, g, error) || !sync(error)) return false;
+    ConversationStateSizes z;
+    if (!view_validate(view, ss, g, z, error) || !sync(error)) return false;
     SavedConversation captured;
     captured.geometry = geometry_key(g);
     captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
@@ -287,14 +297,27 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
     if (layers && !ss.qsa_states) return fail(error, "invalid session running-state targets");
     // Token IDs are read before individual K/V parts. A page-rounded byte
     // limit may fit one extra logical token, or a later layer may be smaller.
-    const auto bound = [&](const QsaState& st) {
-        if (st.max_cells < 0) return false;
+    const auto shape = strata::kernels::qsa_real_shapes();
+    if (shape.page_size <= 0 || (layers && shape.idx_block <= 0))
+        return fail(error, "invalid K/V page/index geometry");
+    const auto saturated_mul = [](uint64_t a, uint64_t b) {
+        return b && a > UINT64_MAX / b ? UINT64_MAX : a * b;
+    };
+    const auto bound = [&](const QsaState& st, bool index) {
+        if (st.max_cells < 0 || st.n_pages < 0 || (index && st.idx_pooled_rows < 0)) return false;
         tokens = (std::min<uint64_t>)(tokens, (uint64_t) st.max_cells);
+        // A logical max_cells alone does not guarantee that the final
+        // rounded page or the indexer's moving spare row has storage.
+        tokens = std::min(tokens, saturated_mul((uint64_t) st.n_pages, (uint64_t) shape.page_size));
+        if (index) {
+            const uint64_t extent = saturated_mul((uint64_t) st.idx_pooled_rows, (uint64_t) shape.idx_block);
+            tokens = std::min(tokens, extent == 0 ? 0 : extent - 1);
+        }
         return true;
     };
     for (size_t j = 0; j < layers; ++j)
-        if (!bound(owned(ss, j))) return fail(error, "invalid QSA context capacity");
-    if (draft && !bound(*draft)) return fail(error, "invalid draft context capacity");
+        if (!bound(owned(ss, j), true)) return fail(error, "invalid QSA context capacity");
+    if (draft && !bound(*draft, false)) return fail(error, "invalid draft context capacity");
     size_t tails = 0, dead = 0, block_pos = 0;
     if (!product(tails, {layers, z.tail}) || !product(dead, {layers, z.dead}) ||
         !product(block_pos, {layers, z.block_pos})) return fail(error, "indexer byte count overflow");
@@ -326,7 +349,8 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
     if (image.layer_lo != ss.layer_lo || image.layer_hi != ss.layer_hi)
         return fail(error, "snapshot from another session layer range");
     const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec};
-    if (!view_validate(view, ss, g, error) || !conversation_checkpoint_validate(image.live, ss, g, error)) return false;
+    ConversationStateSizes z;
+    if (!view_validate(view, ss, g, z, error) || !checkpoint_payload(image.live, ss, z, error)) return false;
     const size_t layers = owned_qsa(ss);
     if (image.kv.size() != layers + (draft ? 1 : 0)) return fail(error, "invalid K/V layer count");
     const int64_t upto = (int64_t) image.live.ids.size();

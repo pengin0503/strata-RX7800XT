@@ -1,6 +1,7 @@
 // Exercise the production staging ring with deferred DMA, including failed submissions.
 // No SDK, GPU, model or filesystem access; the pack test restores its environment.
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/stage_read_fence.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -437,6 +438,21 @@ void growth_cases() {
 }
 } // namespace
 int main() {
+    {
+        // Source lifetime is not transferable after any unsuccessful fence.
+        for (int query : {0, 1, 2}) for (int sync : {0, 2}) {
+            char live = 1;
+            int queries = 0, waits = 0;
+            const auto result = strata::core::complete_stage_read(live,true,0,1,2,
+                [&]{++queries;return query;},[&]{++waits;return sync;});
+            CHECK(queries == 1 && waits == (query == 1 ? 1 : 0));
+            CHECK(result == (query == 1 ? sync : query) && bool(live) == (result != 0));
+        }
+        char live=1;
+        CHECK(strata::core::complete_stage_read(live,false,0,1,2,[]{return 0;},[]{return 0;})==2 && live);
+        live=0;
+        CHECK(strata::core::complete_stage_read(live,false,0,1,2,[]{return 2;},[]{return 2;})==0 && !live);
+    }
     exercise();
     CHECK(current == 1 && !pinned && dma.empty());
     pinned_cases();

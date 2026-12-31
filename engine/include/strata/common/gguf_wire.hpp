@@ -26,6 +26,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <type_traits>
 #if !defined(_WIN32)
 #include <sys/types.h>
 #endif
@@ -432,6 +433,31 @@ class GgufCursor {
     uint64_t raw = 0ULL;
     if (!read_u64(raw, err)) return false;
     out = static_cast<int64_t>(raw);
+    return true;
+  }
+
+  // GGUF scalar arrays are tightly packed little-endian. Read the validated
+  // range in one cursor operation instead of calling read_u32/u64 per value.
+  // The caller supplies an existing typed destination; no extra temporary or
+  // allocation, no per-value conversion on little-endian hosts.
+  template<class T>
+  bool read_le_integral_array(T* out,size_t count,std::string* err=nullptr) {
+    static_assert(std::is_integral<T>::value && !std::is_same<T,bool>::value &&
+                  (sizeof(T)==1 || sizeof(T)==2 || sizeof(T)==4 || sizeof(T)==8),
+                  "integer wire element required");
+    if(count > (std::numeric_limits<size_t>::max)()/sizeof(T)) {
+      if(err) *err="GGUF integer array size overflow";
+      return false;
+    }
+    if(!read_bytes(out,count*sizeof(T),err)) return false;
+    const uint16_t one=1;
+    if(sizeof(T)>1 && *reinterpret_cast<const unsigned char*>(&one)!=1) {
+      // Endianness conversion in place, including signed integer bit images.
+      for(size_t i=0;i<count;++i) {
+        auto* b=reinterpret_cast<unsigned char*>(out+i);
+        std::reverse(b,b+sizeof(T));
+      }
+    }
     return true;
   }
 

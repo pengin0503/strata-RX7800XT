@@ -310,6 +310,8 @@ void conversation_kv_save_trace(double& attrs_ms, double& resize_ms, double& cop
 
 long conversation_kv_save_trace_faults() { return kv_save_trace().resize_faults; }
 
+bool conversation_park_async_enabled() { return park_async_on(); }
+
 bool conversation_park_async_begin(size_t need) {
     if (park_trace_on()) kv_save_trace() = {};   // (the sums cover this park's saves)
     conversation_park_join();   // (the stage is reused)

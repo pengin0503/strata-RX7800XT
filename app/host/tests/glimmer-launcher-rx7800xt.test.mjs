@@ -11,6 +11,7 @@ import {
   selectPreferredGlimmerModel,
 } from '../server/glimmer-launcher.mjs';
 import { kfdVramCapEnv, VRAM_CAP_KEYS } from '../server/rx7800xt/vram-budget.mjs';
+import { ggufFixture } from './helpers/local-gguf.mjs';
 
 test('KFD respects the tightest cap and leaves render-device detection to the driver', () => {
   assert.deepEqual(kfdVramCapEnv({ DISPLAY: ':0' }), {});
@@ -355,7 +356,7 @@ test('a cancel targets one load, waits for cleanup and cannot stop the next mode
     await launcher.stop();
     rmSync(dir, { recursive: true, force: true });
   });
-  writeFileSync(modelPath, 'fixture');
+  ggufFixture(modelPath);
   writeFileSync(llamaBin, `#!/usr/bin/env node
 const arg = key => process.argv[process.argv.indexOf(key) + 1];
 require('node:http').createServer((req, res) => {

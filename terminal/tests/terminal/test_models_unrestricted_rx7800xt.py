@@ -188,6 +188,18 @@ class UnrestrictedModelImportRX7800XTTests(unittest.TestCase):
         self.assertEqual(cand["family"], "hy4-flash")
         self.assertFalse(cand.get("launch_only", False))
 
+    def test_preflight_rejects_flattened_quant_rows_duplicate_and_empty_unknown(self):
+        path = self.root / "bad-geometry.gguf"
+        for tensors, error in [
+            ([("w", (16, 2), 2, 18)], "encoding or shape"),
+            ([("w", (8,), 0, 32), ("w", (8,), 0, 32)], "duplicated"),
+            ([("new", (64,), 250, 0)], "shorter"),
+        ]:
+            with self.subTest(tensors=tensors):
+                path.write_bytes(build_gguf(tensors=tensors))
+                with self.assertRaisesRegex(gguf_preflight.ProfileError,error):
+                    gguf_preflight.inspect_metadata(path)
+
     def test_unknown_ggml_tensor_type_id_does_not_raise_profile_error(self) -> None:
         path = self.root / "FutureQuant-TYPE250.gguf"
         # type_id=250 is not in GGML_TYPES or BLOCK_GEOMETRY; include 128 payload bytes

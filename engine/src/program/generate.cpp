@@ -16118,7 +16118,10 @@ int main(int argc, char** argv) {
             stage_reuse.resize(n_st);
             reuse.stages.clear();
             // the later stages' estimates, each with its own retained K/V when it still fits
-            size_t stage_estimate = 0, stage_retained = 0;
+            // Each additional GPU stage has its own image descriptor, even
+            // before any of that stage's running-state vectors are allocated.
+            if (n_st > SIZE_MAX / sizeof(strata::core::SavedConversation)) return false;
+            size_t stage_estimate = n_st * sizeof(strata::core::SavedConversation), stage_retained = 0;
             for (size_t k = 0; k < n_st; ++k) {
                 auto& st = stages[k];
                 const strata::core::OnDevice on(st->dev);
@@ -16141,6 +16144,7 @@ int main(int argc, char** argv) {
                         err.clear();
                     }
                 }
+                if (b > SIZE_MAX - stage_estimate) return false;
                 stage_estimate += b;
             }
             size_t estimate = 0;
@@ -16156,6 +16160,7 @@ int main(int argc, char** argv) {
                 estimate = fresh_estimate;
                 err.clear();
             }
+            if (stage_estimate > SIZE_MAX - estimate) return false;
             estimate += stage_estimate;
             // A park carrying its own retained K/V replaces memory the cache
             // already held, so capacity is make_room's call - it runs next either
@@ -16269,6 +16274,7 @@ int main(int argc, char** argv) {
                 for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
                 if (!saved) return false;
                 pool_topup();   // what the park took (and what moved out) is allocated again, in the background
+                image.stage_images.reserve(n_st);
                 for (size_t k = 0; k < n_st; ++k) {   // the later stages (the last one with the draft layer's K/V)
                     auto& st = stages[k];
                     const strata::core::OnDevice on(st->dev);

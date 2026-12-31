@@ -195,8 +195,8 @@ void publication_allocation_failures() {
             check(cache.index_of(serials[i]) == i - 1, "successful replacement keeps unrelated entries in order");
     }
     {
-        // Ordinary put keeps the baseline order: drop superseded, then refuse
-        // before queue insertion when a pinned entry leaves too little room.
+        // Protected preflight must preserve ALL the old entries if a pinned
+        // entry leaves too little room, before any queue insertion.
         ConversationCheckpoint checkpoint;
         checkpoint.ids = {10, 11}; checkpoint.gdn = {1, 2, 3};
         auto old = image({10, 11, 12});
@@ -233,12 +233,12 @@ void publication_allocation_failures() {
         try { accepted = cache.put(std::move(replacement)); }
         catch (const std::bad_alloc&) { threw = true; }
         fail_after = -1; count_allocations = false;
-        check(!threw && !accepted && allocation_count == 0 && cache.size() == seed_count - 1 &&
-              cache.find(serials.front()) == nullptr && cache.bytes() == before_bytes - old_bytes &&
-              cache.superseded() == 1 && cache.evictions() == 0 && replacement.bytes() == replacement_bytes,
-              "ordinary refusal drops the superseded entry before refusing without queue allocations");
-        for (size_t i = 1; i < serials.size(); ++i)
-            check(cache.index_of(serials[i]) == i - 1, "ordinary refusal preserves the other serials in order");
+        check(!threw && !accepted && allocation_count == 0 && cache.size() == seed_count &&
+              cache.find(serials.front()) != nullptr && cache.bytes() == before_bytes &&
+              cache.superseded() == 0 && cache.evictions() == 0 && replacement.bytes() == replacement_bytes,
+              "ordinary refusal preserves every entry without queue allocations");
+        for (size_t i = 0; i < serials.size(); ++i)
+            check(cache.index_of(serials[i]) == i, "ordinary refusal preserves every serial in order");
         (void) cache.take(cache.index_of(serials.back()));
         check(cache.can_fit(replacement_bytes) && cache.put(std::move(replacement)),
               "ordinary replacement can be retried after the pinned entry is taken");
@@ -1156,6 +1156,14 @@ int main() {
         for (auto& p : restored.parts) { auto c = running({4, 5}, 12, 0); p.push_back(std::move(c)); }
         check(conversation_checkpoints_merge(std::move(restored), back) && back.size() == 1 &&
               back[0].stage_parts.size() == 2, "a restored image's parts are all whole");
+        auto changed_image = conversation_checkpoints_split(std::vector<ConversationCheckpoint>(original), 2);
+        changed_image.parts[1][0].imgs = {{1, 12345}};
+        check(!conversation_checkpoints_merge(std::move(changed_image), back) && back.empty(),
+              "same tokens with another image identity cannot merge across GPU stages");
+        auto nested = conversation_checkpoints_split(std::vector<ConversationCheckpoint>(original), 2);
+        nested.parts[1][0].stage_parts.emplace_back();
+        check(!conversation_checkpoints_merge(std::move(nested), back) && back.empty(),
+              "nested stage state is not accepted as a single stage checkpoint");
         auto none = conversation_checkpoints_split({}, 3);
         check(conversation_checkpoints_merge(std::move(none), back) && back.empty(), "no checkpoints: nothing to do");
     }
@@ -1466,6 +1474,98 @@ int main() {
 
         check(conversation_checkpoints_prefixing(checks, live, true).empty(),
               "#2518: an image prompt carries no checkpoints (its tokens do not match again)");
+    }
+    {
+        // Explicit bounds on all vector fast paths, including empty inputs.
+        const std::vector<int32_t> a{7,8,9}, b{7,8};
+        const std::vector<int64_t> wide{7,8};
+        check(detail::fast_token_prefix_length(a,b,999) == b.size() &&
+              detail::fast_token_prefix_length(a,wide,999) == wide.size(),
+              "oversized LCP is limited by both actual vector sizes");
+        check(!detail::fast_token_prefix_equal(a,b,3) && !detail::fast_token_prefix_equal(a,wide,3) &&
+              !detail::probe_points_match(a,b,3) && !detail::probe_points_match(a,wide,3),
+              "oversized equality/probe rejects instead of reading outside vector");
+        check(detail::fast_token_prefix_length(a,std::vector<int32_t>{},1) == 0 &&
+              !detail::probe_points_match(a,std::vector<int64_t>{},1),
+              "empty vector obeys explicit bounds");
+    }
+    {
+        // Count actual token comparisons rather than relying on elapsed time.
+        struct CountedToken {
+            int32_t value;
+            size_t* seen;
+            bool operator==(int32_t id) const { ++*seen; return id == value; }
+        };
+        constexpr size_t n = 1u << 18;
+        std::vector<int32_t> original(n, 3);
+        size_t count = 0;
+        const std::vector<CountedToken> live(n, {3,&count});
+        ConversationCache cache(16u << 20, 4);
+        std::vector<ConversationKv> kv(1);
+        kv.front().k.resize(64, 0x42);
+        cache.retain(std::move(kv), n, {}, original);
+        cache.limit_reuse(129);
+        auto reused = cache.take_reuse_for(live);
+        check(reused.unchanged_tokens == 129 && reused.kv.size() == 1 && count == 129,
+              "retained identification stops at dirty frontier (129 of 262144)");
+    }
+    {
+        // A matching deepest checkpoint by itself is not evidence that the
+        // outgoing chain retained its pinned root. Keep the pinned image.
+        ConversationCheckpoint pin, tail;
+        pin.ids = {1,2}; pin.imgs = {{1,11}}; pin.pinned = true;
+        tail.ids = {1,2,3}; tail.imgs = pin.imgs;
+        auto old = image({1,2,3,4}); old.live.imgs = pin.imgs;
+        old.checkpoints = {pin,tail};
+        ConversationCache cache(1<<20, 4);
+        check(cache.put(std::move(old)), "park pinned image with later checkpoint");
+        const auto entry = cache.best(std::vector<int32_t>{1,2,3,4,9},pin.imgs,true);
+        const std::vector<int32_t> new_ids{1,2,3,5};
+        std::vector<ConversationCheckpoint> chain{tail};
+        check(cache.drop_superseded(new_ids,pin.imgs,chain,true) == 0 &&
+              cache.parked_prefix_tokens(new_ids,pin.imgs,chain,true) == 0 &&
+              cache.find(entry.serial), "missing pin prevents a supersession");
+        pin.pinned = false;
+        chain.insert(chain.begin(),pin);
+        check(cache.drop_superseded(new_ids,pin.imgs,chain,true) == 0,
+              "copy without a pin mark does not supersede a pinned root");
+        chain[0].pinned = true;
+        cache.guard(entry.serial);
+        check(cache.parked_prefix_tokens(new_ids,pin.imgs,chain,true) == 0 &&
+              cache.drop_superseded(new_ids,pin.imgs,chain,true) == 0,
+              "guarded donor is not a park-gain candidate");
+        cache.unguard();
+        check(cache.parked_prefix_tokens(new_ids,pin.imgs,chain,true) == 3 &&
+              cache.drop_superseded(new_ids,pin.imgs,chain,true) == 1,
+              "only a chain preserving the actual pin can supersede the old image");
+    }
+    {
+        // Preserve image identity for ordered and legacy unordered metadata.
+        ConversationCache cache(1<<20, 4);
+        auto picture = image({1,2,3,4});
+        picture.live.imgs = {{1,101},{2,202}};
+        const std::vector<int32_t> continuation{1,2,3,4,5};
+        check(cache.live_extended_by(picture,continuation,{{1,101},{2,202},{4,303}}),
+              "ordered images match exactly and later images do not count");
+        check(!cache.live_extended_by(picture,continuation,{{1,101},{2,999},{4,303}}),
+              "ordered image identity mismatch is rejected");
+        check(cache.live_extended_by(picture,continuation,{{2,202},{1,101},{4,303}}),
+              "legacy unordered image list preserves membership behavior");
+    }
+    {
+        auto im = image({1,2,3});
+        const size_t first = im.bytes();
+        im.stage_images.reserve(5);
+        const size_t directory = im.stage_images.capacity() * sizeof(SavedConversation);
+        check(im.bytes() == first + directory, "all spare stage-image descriptors are admitted");
+        auto extra = image({1,2,3});
+        const size_t extra_bytes = extra.bytes();
+        im.stage_images.push_back(std::move(extra));
+        check(im.bytes() == first + directory + extra_bytes, "stage image directory and payload both counted");
+        ConversationCache short_cache(first + extra_bytes, 4), exact(im.bytes(),4);
+        check(!short_cache.put(std::move(im)) && short_cache.size()==0, "stage directory cannot overcommit the cache budget");
+        check(exact.put(std::move(im)) && exact.bytes()==first+directory+extra_bytes,
+              "exact stage-inclusive budget can park the image");
     }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

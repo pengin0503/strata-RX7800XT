@@ -701,6 +701,33 @@ void test_bottleneck_expert_ffn_and_routed_accumulation() {
   }
 }
 
+
+// A backing buffer large enough to let the old (unsafe) path return without
+// reading beyond this fixture. The declared row stride is still invalid.
+void test_shared_row_geometry_admission() {
+  ExpertDequantDotRegistry reg;
+  constexpr uint32_t k = 32;
+  std::vector<uint8_t> weights(k * (kQ8_0BytesPerBlock + 8), 0U);
+  std::vector<float> act(k, 1.f), out(k, 99.f);
+  EXPECT_TRUE(!reg.gemv("Q8_0", weights.data(), kQ8_0BytesPerBlock-1,
+                        act.data(), out.data(), k, k));
+  EXPECT_TRUE(out[0] == 99.f);
+  const BottleneckExpertDims dims{k,k};
+  BottleneckExpertWeights ew{weights.data(), weights.data(),
+                            kQ8_0BytesPerBlock-1, kQ8_0BytesPerBlock};
+  EXPECT_TRUE(!run_bottleneck_expert_ffn(reg, "Q8_0", ew, act.data(), out.data(), dims));
+  ew.up_row_stride_bytes = kQ8_0BytesPerBlock;
+  ew.down_row_stride_bytes = kQ8_0BytesPerBlock-1;
+  EXPECT_TRUE(!run_bottleneck_expert_ffn(reg, "Q8_0", ew, act.data(), out.data(), dims));
+  ew.down_row_stride_bytes = kQ8_0BytesPerBlock+8;
+  EXPECT_TRUE(run_bottleneck_expert_ffn(reg, "Q8_0", ew, act.data(), out.data(), dims));
+  EXPECT_TRUE(reg.gemv("Q8_0", weights.data(), kQ8_0BytesPerBlock+8,
+                       act.data(), out.data(), k, k));
+  EXPECT_TRUE(reg.register_kernel("custom explicit stride", &dot_row_ternary_custom, k, 0));
+  EXPECT_TRUE(reg.gemv("custom explicit stride", weights.data(), 8,
+                       act.data(), out.data(), k, k));
+}
+
 } // namespace
 
 int main() {
@@ -716,6 +743,7 @@ int main() {
   test_block_gtq3_correctness_and_parity();
   test_nan_inf_subnormal_parity();
   test_pluggable_registry_and_custom_codec();
+  test_shared_row_geometry_admission();
   test_bottleneck_expert_ffn_and_routed_accumulation();
 
   if (g_failures == 0) {

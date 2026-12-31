@@ -106,26 +106,44 @@ bool checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t t
     return true;
 }
 
+bool checkpoint_payload(const ConversationCheckpoint& c, const SessionState& ss,
+                        const ConversationStateSizes& z, std::string& error) {
+    const size_t layers = owned_qsa(ss);
+    if (c.gdn.size() != z.gdn || c.ple.size() != (ss.ple_hist ? z.ple : 0) ||
+        c.tails.size() != layers * z.tail || c.dead.size() != layers * z.dead ||
+        c.block_pos.size() != layers * z.block_pos || !image_keys(c.imgs, c.ids.size()))
+        return fail(error, "invalid checkpoint running-state payload");
+    return true;
+}
+
+// The view has already validated the running-state targets at its largest
+// extent. Every nonempty prefix has <= that extent; the target capacity
+// and checked pooled-row requirements are monotone. Payloads and identities
+// still need individual validation.
+bool checkpoint_in_view(const ConversationCheckpoint& c, const ConversationView& view,
+                        const SessionState& ss, const ConversationStateSizes& z, std::string& error) {
+    if (!c.stage_parts.empty() || c.ids.empty() || c.ids.size() > view.ids.size() ||
+        !token_prefix_equal(c.ids, view.ids, c.ids.size()))
+        return fail(error, "checkpoint is not a live token prefix");
+    if (!checkpoint_payload(c, ss, z, error)) return false;
+    size_t image = 0;
+    for (const auto& key : view.images) {
+        if ((uint64_t) key.start >= c.ids.size()) break;
+        if (image >= c.imgs.size() || !(c.imgs[image++] == key))
+            return fail(error, "checkpoint image identity differs");
+    }
+    if (image != c.imgs.size()) return fail(error, "checkpoint image prefix differs");
+    return true;
+}
+
 bool view_validate(const ConversationView& view, const SessionState& ss,
-                   const ModelGeometry& g, std::string& error) {
-    ConversationStateSizes z;
+                   const ModelGeometry& g, ConversationStateSizes& z, std::string& error) {
     if (!checkpoint_targets(ss, g, view.ids.size(), z, error)) return false;
     if (view.ids.empty() || !image_keys(view.images, view.ids.size()) ||
         std::any_of(view.ids.begin(), view.ids.end(), [](int32_t id) { return id < 0; }))
         return fail(error, "invalid live token/image metadata");
-    for (const auto& c : view.checkpoints) {
-        if (!c.stage_parts.empty() || c.ids.empty() || c.ids.size() > view.ids.size() ||
-            !std::equal(c.ids.begin(), c.ids.end(), view.ids.begin()))
-            return fail(error, "checkpoint is not a live token prefix");
-        if (!conversation_checkpoint_validate(c, ss, g, error)) return false;
-        size_t image = 0;
-        for (const auto& key : view.images) {
-            if ((uint64_t) key.start >= c.ids.size()) break;
-            if (image >= c.imgs.size() || !(c.imgs[image++] == key))
-                return fail(error, "checkpoint image identity differs");
-        }
-        if (image != c.imgs.size()) return fail(error, "checkpoint image prefix differs");
-    }
+    for (const auto& c : view.checkpoints)
+        if (!checkpoint_in_view(c, view, ss, z, error)) return false;
     return true;
 }
 
@@ -205,12 +223,7 @@ bool conversation_checkpoint_validate(const ConversationCheckpoint& c, const Ses
                                       const ModelGeometry& g, std::string& error) {
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
-    const size_t layers = owned_qsa(ss);
-    if (c.gdn.size() != z.gdn || c.ple.size() != (ss.ple_hist ? z.ple : 0) ||
-        c.tails.size() != layers * z.tail || c.dead.size() != layers * z.dead ||
-        c.block_pos.size() != layers * z.block_pos || !image_keys(c.imgs, c.ids.size()))
-        return fail(error, "invalid checkpoint running-state payload");
-    return true;
+    return checkpoint_payload(c, ss, z, error);
 }
 
 namespace {
@@ -529,9 +542,8 @@ bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState&
 
 bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionState& ss,
                                      const ModelGeometry& g, std::string& error) {
-    if (!conversation_checkpoint_validate(c, ss, g, error)) return false;
     ConversationStateSizes z;
-    if (!conversation_session_sizes(g, ss, z, error)) return false;
+    if (!checkpoint_targets(ss, g, c.ids.size(), z, error) || !checkpoint_payload(c, ss, z, error)) return false;
     if (!sync(error)) return false;   // the copies below no longer ride the legacy stream's implicit ordering
     bool from_slot = false;
     if (c.dev_tag != 0 && !c.gdn.empty()) {

@@ -9,6 +9,8 @@
 #include "kfd_ioctl_abi.hpp"
 #include "kfd_pf64_prefill.hpp"
 #include "kfd_model_contract.hpp"
+#include "../glimmer/hip/glimmer_post_norm_contract.hpp"
+#include <bit>
 #include "kfd_hetero_2gpu.hpp"
 #include "strata/kernels/df2_topk_sorted_runs.hpp"
 #include "strata/kernels/df2_sm86_work_plan.hpp"
@@ -721,6 +723,140 @@ static void test_k_quant_bytes() {
 }
 
 static void test_ffn_down_inputs() {
+    using strata::glimmer::df2_hip::postnorm_i8_input;
+    auto round=[](float x){ return std::bit_cast<uint16_t>(_Float16(x)); };
+    auto expand=[](uint16_t x){ return float(std::bit_cast<_Float16>(x)); };
+    unsigned witnesses=0;
+    for(uint32_t h=0;h<65536u;h++){
+        if((h&0x7fffu)>0x7c00u)continue;
+        const float center=expand(static_cast<uint16_t>(h));
+        for(float y:{center,std::nextafter(center,0.f),std::nextafter(center, INFINITY)}) {
+            uint16_t out=0xdead;
+            const float expected=postnorm_i8_input<false>(y,&out,round,expand);
+            const float elided=postnorm_i8_input<true>(y,nullptr,round,expand);
+            const float legacy_no_output=postnorm_i8_input<false>(y,nullptr,round,expand);
+            KFD_CHECK(std::bit_cast<uint32_t>(expected)==std::bit_cast<uint32_t>(elided));
+            KFD_CHECK(out==round(y));
+            KFD_CHECK(std::bit_cast<uint32_t>(legacy_no_output)==std::bit_cast<uint32_t>(y));
+            witnesses+=(std::bit_cast<uint32_t>(expected)!=std::bit_cast<uint32_t>(y));
+        }
+    }
+    KFD_CHECK(witnesses>1000u);
+    std::cout<<"postnorm rounding: "<<witnesses<<" F32 inputs require preserved half conversion\n";
+    // Legacy materialization/cast and the new optional-output helper agree
+    // over mixed, F16-only and packed-only input demand for varied shapes.
+    using strata::glimmer::df2_hip::packed_activation_scale_index;
+    uint64_t compared=0;
+    for(int H:{32,96,256,288,6656})for(int rows:{1,8,16}){
+        std::vector<float> x(H),w(H);
+        std::vector<uint16_t> staged(H),fused(H);
+        std::vector<float> trial(H),scale(static_cast<size_t>(H/32)*rows,-1.f);
+        for(int row=0;row<rows;row++){
+            for(int i=0;i<H;i++){
+                x[i]=float(((i*113+row*17)%1031)-515)/79.0f;
+                w[i]=float(((i*97+row*31)%371)-185)/63.0f;
+            }
+            // Compute a shared CPU inverse RMS to isolate epilogue parity.
+            // Device reductions use the same source reduction sequence,
+            // but physical numerical identity is still a board gate.
+            float ss[256]{};
+            for(int t=0;t<256;t++)for(int i=t;i<H;i+=256)ss[t]+=x[i]*x[i];
+            float total=0;
+            for(int i=0;i<256;i++)total+=ss[i];
+            const float inv=1.f/std::sqrt(total/static_cast<float>(H)+1e-5f);
+            for(int i=0;i<H;i++){
+                const float y=x[i]*inv*w[i];
+                staged[i]=round(y);
+                trial[i]=postnorm_i8_input<true>(y,&fused[i],round,expand);
+                KFD_CHECK(staged[i]==fused[i]);
+                KFD_CHECK(std::bit_cast<uint32_t>(expand(staged[i]))==std::bit_cast<uint32_t>(trial[i]));
+            }
+            for(int blk=0;blk<H/32;blk++){
+                float a=0,b=0;
+                for(int i=blk*32;i<(blk+1)*32;i++){
+                    a=std::max(a,std::abs(expand(staged[i])));
+                    b=std::max(b,std::abs(trial[i]));
+                }
+                KFD_CHECK(a==b);
+                const auto idx=packed_activation_scale_index(blk,rows,row);
+                KFD_CHECK(idx==static_cast<size_t>(blk)*rows+row&&scale[idx]<0.f);
+                scale[idx]=a/127.0f;
+                for(int i=blk*32;i<(blk+1)*32;i++){
+                    const float ref=std::nearbyint(expand(staged[i])*(a>0?127.f/a:0.f));
+                    const float actual=std::nearbyint(trial[i]*(b>0?127.f/b:0.f));
+                    KFD_CHECK(ref==actual);
+                    ++compared;
+                }
+            }
+        }
+        for(float v:scale)KFD_CHECK(v>=0.f);
+    }
+    std::cout<<"entry norm host epilogues: "<<compared<<" values exact\n";
+
+
+    constexpr uint32_t types[]={12,13,14,18,21,8,0xffffffffu};
+    for(unsigned a:types)for(unsigned b:types)for(unsigned c:types)for(unsigned d:types){
+        const bool all_iq=(a==18||a==21)&&(b==18||b==21)&&(c==18||c==21)&&(d==18||d==21);
+        const bool all_fp16=(a>=12&&a<=14)&&(b>=12&&b<=14)&&(c>=12&&c<=14)&&(d>=12&&d<=14);
+        auto demand=row_activation_demand(a,b,c,d);
+        KFD_CHECK(demand.packed_only()==all_iq);
+        KFD_CHECK(demand.f16_only()==all_fp16);
+        KFD_CHECK(row_postnorm_half_only(true,true,false,demand)==all_iq);
+        KFD_CHECK(!row_postnorm_half_only(false,true,false,demand));
+        KFD_CHECK(!row_postnorm_half_only(true,false,false,demand));
+        KFD_CHECK(!row_postnorm_half_only(true,true,true,demand));
+        for(bool request:{false,true})for(bool f16_available:{false,true})for(bool pack_available:{false,true}){
+            const auto plan=entry_norm_output_plan(request,f16_available,pack_available,demand,true);
+            const bool use=request&&demand.valid&&(demand.packed?pack_available:f16_available);
+            KFD_CHECK(plan.fused==use);
+            KFD_CHECK(!plan.fused||(plan.write_f16==demand.f16&&plan.write_i8==demand.packed));
+            KFD_CHECK(!entry_norm_output_plan(request,f16_available,pack_available,demand,false).fused);
+        }
+    }
+
+    // A packed epilogue can reuse idle scratch only when actual byte
+    // ranges are large enough and do not alias any live F32 reader.
+    constexpr PackedEpilogueView input{0x100000, 4096*4*16},
+        second{0x200000,4096*4*16},out{0x300000,4096*16},
+        scales{0x400000,4096*16/8};
+    for(int m:{1,8,16})for(int k:{32,96,128,4096}){
+        const auto p=packed_epilogue_plan(true,m,k,input,{},out,scales,false);
+        KFD_CHECK(p&&p->gx==uint32_t((k+127)/128)&&p->gy==uint32_t(m));
+        KFD_CHECK(packed_epilogue_plan(true,m,k,input,second,out,scales,true));
+        KFD_CHECK(!packed_epilogue_plan(false,m,k,input,second,out,scales,true));
+        KFD_CHECK(!packed_epilogue_plan(true,m,k,input,second,input,scales,true));
+        KFD_CHECK(!packed_epilogue_plan(true,m,k,input,second,out,out,true));
+        KFD_CHECK(!packed_epilogue_plan(true,m,k,input,second,out,second,true));
+        KFD_CHECK(!packed_epilogue_plan(true,m,k,input,{0,0},out,scales,true));
+        KFD_CHECK(!packed_epilogue_plan(true,m,k,input,{},out,{scales.va,1},false));
+        KFD_CHECK(!packed_epilogue_plan(true,m,k,input,{},out,{UINT64_MAX-1,64},false));
+    }
+    KFD_CHECK(!packed_epilogue_plan(true,1,31,input,{},out,scales,false));
+    KFD_CHECK(!packed_epilogue_plan(true,INT32_MAX,4096,input,{},out,scales,false));
+    using strata::glimmer::df2_hip::packed_silu_value;
+    uint64_t silu_checks=0;
+    for(float g:{-100.f,-88.001f,-88.f,-87.999f,-1.f,-0.f,0.f,1.f,87.999f,88.f,88.001f,100.f})
+    for(float u:{-127.f,-1.f,0.f,1.f,127.f}){
+        const float s=(g< -88.f)?0.0f:((g>88.f)?g:g/(1.0f+exp2f(-g*1.44269504088896340736f)));
+        KFD_CHECK(std::bit_cast<uint32_t>(packed_silu_value(g,u))==std::bit_cast<uint32_t>(s*u));
+        ++silu_checks;
+    }
+    for(int t=0;t<65536;t++){
+        const float g=static_cast<float>((t*137)%27731-13865)/97.f;
+        const float u=static_cast<float>((t*47)%2129-1064)/53.f;
+        const float old=((g< -88.f)?0.f:((g>88.f)?g:g/(1.f+exp2f(-g*1.44269504088896340736f))))*u;
+        const auto v=packed_silu_value(g,u);
+        KFD_CHECK(round(v)==round(old));
+        ++silu_checks;
+    }
+    const auto legacy_silu=ffn_down_inputs(18u,false,0x500000,input.va,second.va);
+    const auto silu_plan=packed_epilogue_plan(true,16,4096,input,second,out,scales,true);
+    const auto fused_silu=packed_silu_outputs(legacy_silu,silu_plan);
+    KFD_CHECK(!fused_silu.f16&&fused_silu.i8==out.va&&fused_silu.scale==scales.va);
+    KFD_CHECK(packed_silu_outputs(legacy_silu,{}).f16==legacy_silu.f16);
+    const auto already_fused=ffn_down_inputs(18u,true,0x500000,input.va,second.va);
+    KFD_CHECK(packed_silu_outputs(already_fused,silu_plan).i8==already_fused.i8);
+    std::cout<<"SiLU packed half rounding: "<<silu_checks<<" values exact\n";
     KFD_CHECK(!needs_iq3_input(12u, 13u));
     KFD_CHECK(!needs_iq3_input(12u, 13u, 14u, 12u));
     for (auto iq : {18u, 21u}) {
@@ -972,6 +1108,146 @@ static void test_df2_sm86_work_plan() {
         }
         for(int i=0;i<16;++i) KFD_CHECK(seen[i]==(i<ctx || i>=8));
     }
+}
+
+static void test_df2_attention_tiles() {
+    using namespace strata::kernels;
+    for (int anchor=0; anchor<4100; ++anchor) for (int window : {1,7,128,129,512,2048}) {
+        const int lo=std::max(0,anchor-window+1), nkeys=anchor-lo+8;
+        const int live=df2_live_attention_chunks(anchor,window);
+        for (int c=0;c<17;++c) KFD_CHECK((c<live)==(c*128<nkeys));
+        // Empty slots can contain stale values from an earlier long request.
+        // The new merge must not read them and must preserve live order.
+        float oldm=-INFINITY,newm=-INFINITY,oldv=0,newv=0;
+        float maxima[17], stale[17];
+        for(int c=0;c<17;++c) {
+            maxima[c]=(c<live && (c+anchor)%5!=0)?float(c%7-4):-INFINITY;
+            stale[c]=c<live?maxima[c]:10000.0f;
+            oldm=std::fmax(oldm,maxima[c]);
+            if(c<live) newm=std::fmax(newm,stale[c]);
+        }
+        for(int c=0;c<17;++c) if(maxima[c]!=-INFINITY)
+            oldv=std::fma(float(c+1),std::exp(maxima[c]-oldm),oldv);
+        for(int c=0;c<live;++c) if(stale[c]!=-INFINITY)
+            newv=std::fma(float(c+1),std::exp(stale[c]-newm),newv);
+        KFD_CHECK(oldm==newm && std::memcmp(&oldv,&newv,sizeof(float))==0);
+    }
+    for(int nh=4;nh<=128;nh+=4) for(int nkv=1;nkv<=32;++nkv) {
+        const bool good=nkv<=nh/4 && (nh/4)%nkv==0;
+        KFD_CHECK(df2_tc_group_geometry(nh,nkv)==good);
+        if(!good) continue;
+        for(int g=0;g<nh/4;++g) {
+            const int kh=df2_tc_kv_head(g,nh,nkv);
+            KFD_CHECK(kh>=0 && kh<nkv && kh==g/(nh/4/nkv));
+            for(int row=0;row<8;++row) for(int h=0;h<4;++h) {
+                KFD_CHECK(df2_tc_query_head_index(row,g,h,nh)==row*nh+g*4+h);
+            }
+        }
+    }
+    KFD_CHECK(!df2_tc_group_geometry(7,2) && !df2_tc_group_geometry(16,3));
+}
+
+static void test_df2_bf16_ring_contract() {
+    using namespace strata::kernels;
+    for (int major : {7,8,9}) for(int minor : {0,6,9}) {
+        for(bool generic : {false,true}) for(bool tc : {false,true}) {
+            KFD_CHECK(df2_bf16_ring_admitted(major,minor,32,8,generic,tc)==(major==8&&minor==6&&tc));
+            KFD_CHECK(df2_bf16_ring_admitted(major,minor,16,2,generic,tc)==(major==8&&minor==6&&generic&&tc));
+            KFD_CHECK(!df2_bf16_ring_admitted(major,minor,16,3,generic,tc));
+        }
+    }
+    for(int kv : {1,2,8}) for(int slots : {1,7,128,2048}) {
+        const uint64_t bytes=uint64_t{2}*kv*slots*128;
+        KFD_CHECK(df2_ring_plane_bytes(slots,kv,128,true)==bytes);
+        KFD_CHECK(df2_ring_plane_bytes(slots,kv,128,false)==2*bytes);
+        for(int p=0;p<slots+2;++p) for(int h=0;h<kv;++h) {
+            const size_t i=df2_ring_element(h,p%slots,slots,128,0);
+            KFD_CHECK(i==((size_t)h*slots+p%slots)*128 && (i+127)*2<bytes);
+            KFD_CHECK(i%4==0);
+        }
+    }
+    // Bitwise model of finite F32->BF16 round-to-nearest-even. Repeated
+    // conversion of the same source vs preconverting the immutable ring.
+    uint32_t rnd=0x435553u;
+    auto rne=[](uint32_t bits)->uint16_t {return uint16_t((bits+0x7fff+((bits>>16)&1))>>16);};
+    for(uint32_t u=0;u<65536;++u) if ((u&0x7f80)!=0x7f80) KFD_CHECK(rne(u<<16)==u);
+    for(unsigned i=0;i<100000;++i) {
+        rnd=rnd*1664525u+1013904223u;
+        if((rnd&0x7f800000)==0x7f800000) continue;
+        const uint16_t stored=rne(rnd);
+        KFD_CHECK(stored==rne(rnd));
+        if((stored&0x7f80)!=0x7f80) KFD_CHECK(rne(uint32_t(stored)<<16)==stored);
+    }
+}
+
+static void test_df2_head_upload_plan() {
+    using namespace strata::kernels;
+    KFD_CHECK(df2_head_wire_row_bytes(14,2048)==1680);
+    KFD_CHECK(df2_head_wire_row_bytes(8,2048)==2176);
+    KFD_CHECK(df2_head_wire_row_bytes(30,2048)==4096);
+    KFD_CHECK(!df2_head_wire_row_bytes(14,2049) && !df2_head_wire_row_bytes(12,2048));
+    const int32_t good[]{0,3,1}, bad[]{0,4,1}, neg[]{-1,0,1};
+    KFD_CHECK(df2_head_mapping_admitted(3,4,good) && df2_head_mapping_admitted(4,4,nullptr));
+    KFD_CHECK(!df2_head_mapping_admitted(3,4,bad) && !df2_head_mapping_admitted(3,4,neg));
+    KFD_CHECK(!df2_head_mapping_admitted(5,4,nullptr) && !df2_head_mapping_admitted(1,0,nullptr));
+    uint64_t base=123,owned=100,total=base+owned;
+    for(uint64_t next : {25u,0u,123u,250u}) {
+        KFD_CHECK(df2_head_uncharge(total,owned) && total==base && owned==0);
+        total+=next; owned=next;
+    }
+    owned=total+1;
+    const auto prev=total;
+    KFD_CHECK(!df2_head_uncharge(total,owned) && total==prev && owned==prev+1);
+
+    const size_t cap=df2_q6_head_stage_blocks(10000000,true);
+    KFD_CHECK(cap*210<=4u*1024*1024 && (cap+1)*210>4u*1024*1024);
+    for(size_t total : {size_t{1},cap-1,cap,cap+1,cap*2+7,size_t{202048}*8,size_t{248320}*10}) {
+        const size_t n=df2_q6_head_stage_blocks(total,true);
+        KFD_CHECK(n<=cap && n<=total && df2_q6_head_stage_blocks(total,false)==total);
+        size_t seen=0;
+        for(size_t first=0;first<total;first+=n) {
+            const auto live=std::min(n,total-first);
+            KFD_CHECK(first==seen && live>0);
+            // One global block range maps into the four packed planes;
+            // no destination bytes overlap with adjacent ranges.
+            for(size_t stride : {128u,64u,16u,2u}) {
+                KFD_CHECK((first+live)*stride<=total*stride);
+                KFD_CHECK(first*stride+live*stride==(first+live)*stride);
+            }
+            seen+=live;
+        }
+        KFD_CHECK(seen==total);
+    }
+}
+
+static void test_df2_pack_upload_plan() {
+    using namespace strata::kernels;
+    for (bool q4 : {false,true}) for(int rows : {8,24,256}) for(int cols : {512,2048,10240}) {
+        size_t rowb=(cols/32)*(q4?18:34);
+        for(size_t cap : {rowb*8,rowb*19,rowb*rows,size_t{4u<<20}}) {
+            const Df2PackTilePlan plan=Df2PackTilePlan::make(rows,cols,rowb*rows,q4,cap);
+            KFD_CHECK(plan.chunk_rows>=8 && plan.chunk_rows%8==0 && plan.row_bytes==rowb);
+            size_t covered=0;
+            for(int first=0;first<rows;first+=plan.chunk_rows) {
+                const int count=std::min(plan.chunk_rows,rows-first);
+                KFD_CHECK(count%8==0 && count*rowb<=cap);
+                const auto qoff=plan.quant_offset(first),doff=plan.scale_offset(first);
+                for(int r=0;r<count;++r) for(int b=0;b<cols/32;++b) {
+                    const size_t actual_q=qoff+(r/8)*8*cols/(q4?2:1)+(b/16)*(q4?2048:4096)+(r%8)*(q4?256:512)+(b%16)*(q4?16:32);
+                    const size_t global_q=((first+r)/8)*8*cols/(q4?2:1)+(b/16)*(q4?2048:4096)+((first+r)%8)*(q4?256:512)+(b%16)*(q4?16:32);
+                    const size_t actual_d=doff+(r/8)*8*(cols/32)*2+(b/16)*256+(r%8)*32+(b%16)*2;
+                    const size_t global_d=((first+r)/8)*8*(cols/32)*2+(b/16)*256+((first+r)%8)*32+(b%16)*2;
+                    KFD_CHECK(actual_q==global_q && actual_d==global_d);
+                }
+                covered+=count;
+            }
+            KFD_CHECK(covered==size_t(rows));
+        }
+    }
+    KFD_CHECK(!Df2PackTilePlan::make(7,512,7*16*34,false,4096).chunk_rows);
+    KFD_CHECK(!Df2PackTilePlan::make(8,513,4096,false,4096).chunk_rows);
+    KFD_CHECK(!Df2PackTilePlan::make(8,512,1,false,4096).chunk_rows);
+    KFD_CHECK(!Df2PackTilePlan::make(8,512,8*16*34,false,4096).chunk_rows);
 }
 
 static void test_df2_sorted_runs() {
@@ -1252,6 +1528,10 @@ int main() {
     test_cuda_ple_dedup();
     test_df2_context_pipeline();
     test_df2_sm86_work_plan();
+    test_df2_attention_tiles();
+    test_df2_bf16_ring_contract();
+    test_df2_head_upload_plan();
+    test_df2_pack_upload_plan();
     test_df2_sorted_runs();
     test_hetero_repack_budget();
     test_hetero_relay();

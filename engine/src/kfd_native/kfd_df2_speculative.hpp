@@ -1096,6 +1096,10 @@ public:
         ib_draft_.emit_intra_chain_barrier();
         { uint32_t t1 = dp_mark(); dp_rec("sel_walk", dp_cur, t1); df2_prof_t1_ = t1; }
         ib_draft_.finalize();
+        const char* receipt_flag = std::getenv("STRATA_BENCH_FLAG_RECEIPT");
+        sorted_receipt_ = receipt_flag && std::strcmp(receipt_flag, "STRATA_GLIMMER_DF2_SORTED_MERGE") == 0;
+        sorted_receipt_selected_ = sorted_merge;
+        sorted_receipt_neural_ = 0;
 
         std::atomic_thread_fence(std::memory_order_seq_cst);
         (void)*reinterpret_cast<const volatile uint32_t*>(ib_ctx1_buf_.host_ptr);
@@ -1190,6 +1194,7 @@ public:
             return -1.0;
         }
         auto t1 = std::chrono::steady_clock::now();
+        if (sorted_receipt_) ++sorted_receipt_neural_;
         const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         if (profile_df2_ && df2_prof_host_ && !df2_prof_spans_.empty()) {
             const uint64_t total_ticks = (df2_prof_host_[df2_prof_t1_] > df2_prof_host_[df2_prof_t0_])
@@ -1242,6 +1247,12 @@ public:
 
     void destroy() {
         if (!initialized_ || !drv_) return;
+        if (sorted_receipt_) {
+            // Completed neural IBs only; CopyOnly rounds never enter run_draft16.
+            std::cout << "[STRATA FLAG] STRATA_GLIMMER_DF2_SORTED_MERGE selected="
+                      << (sorted_receipt_selected_ ? sorted_receipt_neural_ : 0)
+                      << " neural=" << sorted_receipt_neural_ << "\n";
+        }
         if (df2_prof_buf_.size) drv_->free_buffer(df2_prof_buf_);
         if (ib_draft_buf_.size) drv_->free_buffer(ib_draft_buf_);
         if (ib_ctx16_buf_.size) drv_->free_buffer(ib_ctx16_buf_);
@@ -1326,6 +1337,8 @@ private:
     uint64_t* p_ctx16_btaps_va_{nullptr};
     uint32_t ctx_seq_{0};
     uint32_t draft_seq_{0};
+    bool sorted_receipt_{false}, sorted_receipt_selected_{false};
+    uint64_t sorted_receipt_neural_{0};
 
     bool profile_df2_{false};
     KfdBuffer df2_prof_buf_{};

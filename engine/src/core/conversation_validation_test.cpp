@@ -205,7 +205,42 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
             check(!conversation_session_read_limits(limits,ss,g,short_draft,INT64_MAX,1,error) && limits.max_tokens==37,
                   "invalid capacity does not publish new bounds");
             layers.back().max_cells = previous;
+            const auto original_pages = layers.back().n_pages;
+            const auto original_pooled = layers.back().idx_pooled_rows;
+            const auto shapes = strata::kernels::qsa_real_shapes();
+            layers.back().n_pages = 3;
+            check(conversation_session_read_limits(limits,ss,g,short_draft,INT64_MAX,1,error) &&
+                  limits.max_tokens==3*uint64_t(shapes.page_size),
+                  "disk token limit also honors physical page capacity");
+            layers.back().n_pages = original_pages;
+            layers.back().idx_pooled_rows = 3;
+            check(conversation_session_read_limits(limits,ss,g,short_draft,INT64_MAX,1,error) &&
+                  limits.max_tokens==3*uint64_t(shapes.idx_block)-1,
+                  "disk token limit reserves the moving spare indexer row");
+            layers.back().idx_pooled_rows = original_pooled;
         }
+    }
+    {
+        // Every valid prefix still has to match payload and image keys; the
+        // largest-extent target check can cover any order or number of them.
+        auto many = image;
+        for (size_t n : {8u,3u,7u,2u,6u,4u}) many.checkpoints.push_back(checkpoint(n));
+        check(conversation_snapshot_validate(many,ss,g,draft.st,error),
+              "unsorted validated checkpoint prefixes share one target admission");
+        many.checkpoints.back().ids.back() ^= 32;
+        check(!conversation_snapshot_validate(many,ss,g,draft.st,error),
+              "late prefix mismatch is not hidden by sharing target checks");
+        // A moved checkpoint is not necessarily part of view.checkpoints.
+        // Its identities still need checking before touching a live target.
+        std::vector<ConversationCheckpoint> moved{checkpoint(5)};
+        moved.front().imgs.front().hash ^= 1;
+        SavedConversation unpublished;
+        unpublished.live.ids = {777};
+        const ConversationView view{image.live.ids,image.live.imgs,image.checkpoints,true};
+        check(!conversation_snapshot_save(unpublished,view,ss,g,&draft.st,error,{},nullptr,nullptr,&moved) &&
+              unpublished.live.ids == std::vector<int32_t>{777} &&
+              error.find("checkpoint image identity") != std::string::npos,
+              "malformed moved checkpoint rejected before any GPU operation or publishing image");
     }
     auto bad_geometry = g; bad_geometry.ssm_state_size = std::numeric_limits<int64_t>::max();
     check(!conversation_state_sizes(bad_geometry,z,error), "running-state arithmetic overflow rejected");

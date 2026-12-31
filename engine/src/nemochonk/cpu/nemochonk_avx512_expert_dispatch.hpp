@@ -4,8 +4,10 @@
 #include "../nemochonk_moe_scheduler.hpp"
 #if __has_include("strata/common/cpu_simd_utils.hpp")
 #include "strata/common/cpu_simd_utils.hpp"
+#include "strata/common/owned_string_map.hpp"
 #else
 #include "../../../include/strata/common/cpu_simd_utils.hpp"
+#include "../../../include/strata/common/owned_string_map.hpp"
 #endif
 #if __has_include("strata/quant/scalar_codecs.hpp")
 #include "strata/quant/scalar_codecs.hpp"
@@ -1287,6 +1289,24 @@ struct DotKernelEntry {
   const char* active_isa = "scalar";
 };
 
+// Byte geometry from an already-resolved executable kernel.  A codec with
+// no byte descriptor can only be used with an explicit nonzero stride.
+inline uint64_t dot_row_min_bytes(const DotKernelEntry& entry, uint32_t k) noexcept {
+  if (entry.block_size == 0U || entry.bytes_per_block == 0U || k == 0U) return 0ULL;
+  const uint64_t blocks = (static_cast<uint64_t>(k) + entry.block_size - 1ULL) / entry.block_size;
+  return blocks * static_cast<uint64_t>(entry.bytes_per_block);
+}
+
+// Shared serial/parallel admission. Padded rows are legal; short packed rows
+// are not. This checks declared geometry, not ownership of the backing buffer.
+inline bool resolve_dot_row_stride(uint64_t minimum, uint64_t override_bytes,
+                                   uint32_t k, uint32_t rows, uint64_t& stride) noexcept {
+  stride = override_bytes != 0ULL ? override_bytes : minimum;
+  if (rows == 0U) return true;
+  if (k != 0U && (stride == 0ULL || stride < minimum)) return false;
+  return stride <= std::numeric_limits<size_t>::max() / static_cast<size_t>(rows);
+}
+
 class ExpertDequantDotRegistry {
  public:
   ExpertDequantDotRegistry() { register_builtins(); }
@@ -1308,7 +1328,7 @@ class ExpertDequantDotRegistry {
   }
 
   const DotKernelEntry* find(std::string_view codec_name) const {
-    auto it = kernels_.find(std::string(codec_name));
+    auto it = strata::common::find_string(kernels_, codec_name);
     if (it == kernels_.end()) return nullptr;
     return &it->second;
   }
@@ -1330,9 +1350,7 @@ class ExpertDequantDotRegistry {
 
   uint64_t row_stride_bytes(std::string_view codec_name, uint32_t k) const {
     const auto* entry = find(codec_name);
-    if (!entry || entry->block_size == 0U || entry->bytes_per_block == 0U || k == 0U) return 0ULL;
-    const uint64_t blocks = (static_cast<uint64_t>(k) + entry->block_size - 1ULL) / entry->block_size;
-    return blocks * static_cast<uint64_t>(entry->bytes_per_block);
+    return entry ? dot_row_min_bytes(*entry, k) : 0ULL;
   }
 
   float dot_row(std::string_view codec_name,
@@ -1360,13 +1378,9 @@ class ExpertDequantDotRegistry {
             uint32_t k) const {
     const auto* entry = find(codec_name);
     if (!entry || !entry->dot_row || !matrix_weights || !act || !out) return false;
-    const uint64_t stride = (row_stride_bytes_override != 0ULL)
-                                ? row_stride_bytes_override
-                                : row_stride_bytes(codec_name, k);
-    if (rows > 0U && k > 0U && stride == 0ULL) return false;
-    if (rows > 0U && stride > std::numeric_limits<size_t>::max() / static_cast<size_t>(rows)) {
-      return false;
-    }
+    uint64_t stride = 0ULL;
+    if (!resolve_dot_row_stride(dot_row_min_bytes(*entry, k), row_stride_bytes_override,
+                                k, rows, stride)) return false;
     const DotRowFn fn = entry->dot_row;
     const size_t total_mat_bytes = static_cast<size_t>(rows) * static_cast<size_t>(stride);
     for (uint32_t r = 0; r < rows; ++r) {
@@ -1392,7 +1406,7 @@ class ExpertDequantDotRegistry {
                      &dot_row_block_gtq3, &dot_row_block_gtq3_scalar, isa});
   }
 
-  std::unordered_map<std::string, DotKernelEntry> kernels_;
+  strata::common::OwnedStringMap<DotKernelEntry> kernels_;
 };
 
 // ============================================================================
@@ -1416,37 +1430,26 @@ struct BottleneckExpertWeights {
 //   h[j]        = squared_relu_tanh_clamp16(dot(w_up[j],   x_latent, latent_dim))
 //   y_latent[i] = dot(w_down[i], h, hidden_dim)
 // Quantization-agnostic: dispatches through `registry` for `codec_name`.
-inline bool run_bottleneck_expert_ffn(const ExpertDequantDotRegistry& registry,
-                                      std::string_view codec_name,
+inline bool run_bottleneck_expert_ffn_resolved(const DotKernelEntry& entry,
                                       const BottleneckExpertWeights& weights,
                                       const float* x_latent,
                                       float* y_latent,
-                                      const BottleneckExpertDims& dims = BottleneckExpertDims{},
+                                      const BottleneckExpertDims& dims,
                                       std::vector<float>* scratch_hidden = nullptr) {
-  if (!weights.w_up || !weights.w_down || !x_latent || !y_latent) return false;
+  if (!weights.w_up || !weights.w_down || !x_latent || !y_latent || !entry.dot_row) return false;
   if (dims.latent_dim == 0U || dims.hidden_dim == 0U) return false;
 
-  const auto* entry = registry.find(codec_name);
-  if (!entry || !entry->dot_row) return false;
-
-  const uint64_t up_stride = (weights.up_row_stride_bytes != 0ULL)
-                                 ? weights.up_row_stride_bytes
-                                 : registry.row_stride_bytes(codec_name, dims.latent_dim);
-  const uint64_t down_stride = (weights.down_row_stride_bytes != 0ULL)
-                                   ? weights.down_row_stride_bytes
-                                   : registry.row_stride_bytes(codec_name, dims.hidden_dim);
-  if (up_stride == 0ULL || down_stride == 0ULL) return false;
+  uint64_t up_stride = 0ULL, down_stride = 0ULL;
+  if (!resolve_dot_row_stride(dot_row_min_bytes(entry, dims.latent_dim), weights.up_row_stride_bytes,
+                              dims.latent_dim, dims.hidden_dim, up_stride) ||
+      !resolve_dot_row_stride(dot_row_min_bytes(entry, dims.hidden_dim), weights.down_row_stride_bytes,
+                              dims.hidden_dim, dims.latent_dim, down_stride)) return false;
 
   std::vector<float> local_scratch;
   std::vector<float>& hidden = scratch_hidden ? *scratch_hidden : local_scratch;
   hidden.resize(dims.hidden_dim);
 
-  if (up_stride > std::numeric_limits<size_t>::max() / static_cast<size_t>(dims.hidden_dim) ||
-      down_stride > std::numeric_limits<size_t>::max() / static_cast<size_t>(dims.latent_dim)) {
-    return false;
-  }
-
-  const DotRowFn fn = entry->dot_row;
+  const DotRowFn fn = entry.dot_row;
   const size_t total_up_bytes = static_cast<size_t>(dims.hidden_dim) * static_cast<size_t>(up_stride);
   for (uint32_t j = 0; j < dims.hidden_dim; ++j) {
     const size_t off = static_cast<size_t>(j) * static_cast<size_t>(up_stride);
@@ -1463,6 +1466,18 @@ inline bool run_bottleneck_expert_ffn(const ExpertDequantDotRegistry& registry,
     y_latent[i] = sanitize_finite_f32(val);
   }
   return true;
+}
+
+inline bool run_bottleneck_expert_ffn(const ExpertDequantDotRegistry& registry,
+                                      std::string_view codec_name,
+                                      const BottleneckExpertWeights& weights,
+                                      const float* x_latent,
+                                      float* y_latent,
+                                      const BottleneckExpertDims& dims = BottleneckExpertDims{},
+                                      std::vector<float>* scratch_hidden = nullptr) {
+  const auto* entry = registry.find(codec_name);
+  return entry && run_bottleneck_expert_ffn_resolved(*entry, weights, x_latent, y_latent,
+                                                     dims, scratch_hidden);
 }
 
 // Accumulates weighted outputs of multiple routed cold experts in bottleneck latent space:
@@ -1501,6 +1516,7 @@ inline bool accumulate_routed_cold_experts_ffn(
 
   std::vector<float> scratch_hidden(dims.hidden_dim);
   std::vector<float> expert_out(dims.latent_dim);
+  const DotKernelEntry* entry = nullptr;
 
   for (uint32_t p = 0; p < num_picks; ++p) {
     const uint16_t eid = picks[p].expert_id;
@@ -1508,8 +1524,10 @@ inline bool accumulate_routed_cold_experts_ffn(
     if (eid >= num_experts_in_table) return false;
     if (route_w == 0.0f) continue;
 
-    if (!run_bottleneck_expert_ffn(registry, codec_name, expert_weights_table[eid],
-                                   x_latent, expert_out.data(), dims, &scratch_hidden)) {
+    if (!entry) entry = registry.find(codec_name);
+    if (!entry || !run_bottleneck_expert_ffn_resolved(*entry, expert_weights_table[eid],
+                                                      x_latent, expert_out.data(), dims,
+                                                      &scratch_hidden)) {
       return false;
     }
     for (uint32_t i = 0; i < dims.latent_dim; ++i) {

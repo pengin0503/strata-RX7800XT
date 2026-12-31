@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strata/common/owned_string_map.hpp"
 #include "nemochonk_config.hpp"
 #if __has_include("strata/common/checked_io.hpp")
 #include "strata/common/checked_io.hpp"
@@ -187,7 +188,7 @@ class QuantCodecRegistry {
   }
 
   std::optional<QuantFormatSpec> find(std::string_view name) const {
-    auto it = codecs_.find(std::string(name));
+    auto it = strata::common::find_string(codecs_, name);
     if (it == codecs_.end()) return std::nullopt;
     return it->second;
   }
@@ -232,7 +233,7 @@ class QuantCodecRegistry {
     }
   }
 
-  std::unordered_map<std::string, QuantFormatSpec> codecs_;
+  strata::common::OwnedStringMap<QuantFormatSpec> codecs_;
 };
 
 // Heterogeneous quantization plan: allows keeping trunk & hot experts at higher precision

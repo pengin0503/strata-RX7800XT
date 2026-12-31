@@ -68,9 +68,42 @@ bool hash_sampled_file(const std::filesystem::path& path, std::vector<uint8_t>& 
     return true;
 }
 
+#if !defined(_WIN32)
+bool hash_sampled_gguf(const std::filesystem::path& path, const strata::GgufFile& file,
+                       std::vector<uint8_t>& buf, uint64_t& h, std::string& err) {
+    struct Close { int fd; ~Close() { if (fd >= 0) ::close(fd); } } source{file.duplicate_readonly_fd()};
+    struct stat st{};
+    if (source.fd < 0 || fstat(source.fd, &st) != 0 || st.st_size < 0 ||
+        uint64_t(st.st_size) != file.file_size()) {
+        err = "ArenaExpertSource: validated source changed while hashing " + path.string();
+        return false;
+    }
+    const uint64_t bytes = file.file_size();
+    hash_text(h, path.filename().string());
+    hash_u64(h, bytes);
+    constexpr uint64_t sample = 64u << 10;
+    const size_t n = (size_t) std::min<uint64_t>(sample, bytes);
+    if (!n) return true;
+    const uint64_t starts[3] = {0, bytes / 2, bytes > sample ? bytes - sample : 0};
+    for (uint64_t off : starts) {
+        const uint64_t at = std::min<uint64_t>(off, bytes - uint64_t(n));
+        size_t got = 0;
+        while (got < n) {
+            const auto r = ::pread(source.fd, buf.data() + got, n - got, (off_t)(at + got));
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) { err = "ArenaExpertSource: short read hashing validated GGUF " + path.string(); return false; }
+            got += size_t(r);
+        }
+        hash_u64(h, at);
+        h = fnv1a64(buf.data(), uint64_t(n), h);
+    }
+    return true;
+}
+#endif
+
 bool shared_arena_pack_hash(const std::string& pack_dir, const std::string& experts_path,
                             const std::string& gguf, const strata::kernels::cpu::ExpertLayout& lay,
-                            uint64_t& out, std::string& err) {
+                            uint64_t& out, std::string& err, const ExpertGgufFiles* validated = nullptr) {
     uint64_t h = 1469598103934665603ull;
     hash_text(h, "strata-shared-expert-arena-pack-v1");
     hash_u64(h, (uint64_t) lay.n_layers);
@@ -86,7 +119,7 @@ bool shared_arena_pack_hash(const std::string& pack_dir, const std::string& expe
     }
 
     std::error_code exists_ec;
-    if (std::filesystem::exists(experts_path, exists_ec) && !exists_ec) {
+    if (!validated && std::filesystem::exists(experts_path, exists_ec) && !exists_ec) {
         if (!hash_sampled_file(experts_path, scratch, h, err)) return false;
     } else if (!gguf.empty()) {
         // Native packs may read experts straight from one or more GGUF shards.  Sample every distinct source
@@ -94,7 +127,22 @@ bool shared_arena_pack_hash(const std::string& pack_dir, const std::string& expe
         // bytes rather than only to an equal-size layout.
         const std::filesystem::path first(gguf);
         const std::filesystem::path dir = first.parent_path();
-        if (!hash_sampled_file(first, scratch, h, err)) return false;
+        auto sample_source = [&](const std::filesystem::path& path) {
+#if !defined(_WIN32)
+            if (validated) {
+                const auto it = validated->find(path.string());
+                if (it != validated->end()) return hash_sampled_gguf(path, *it->second, scratch, h, err);
+                // Path joining can normalize redundant slash / dot elements.
+                // Bind any such spelling to the checked descriptor as well.
+                const auto normalized = path.lexically_normal();
+                for (const auto& [name, file] : *validated)
+                    if (std::filesystem::path(name).lexically_normal() == normalized)
+                        return hash_sampled_gguf(path, *file, scratch, h, err);
+            }
+#endif
+            return hash_sampled_file(path, scratch, h, err);
+        };
+        if (!sample_source(first)) return false;
         std::unordered_set<std::string> seen_names;
         std::unordered_set<std::string> seen_paths;
         seen_paths.insert(first.string());
@@ -102,7 +150,7 @@ bool shared_arena_pack_hash(const std::string& pack_dir, const std::string& expe
             if (name.empty() || !seen_names.insert(name).second) continue;
             const std::filesystem::path p = dir / name;
             if (!seen_paths.insert(p.string()).second) continue;
-            if (!hash_sampled_file(p, scratch, h, err)) return false;
+            if (!sample_source(p)) return false;
         }
     }
 
@@ -137,17 +185,42 @@ namespace {
 bool check_experts_gguf_files(const std::string& gguf, const strata::kernels::cpu::ExpertLayout& lay, std::string& err,
                              ExpertGgufFiles& files) {
     static constexpr const char* roles[3] = {"gate", "up", "down"};
-    if (lay.n_layers < 0 || lay.n_expert < 0 ||
-        lay.fmt.size() < (size_t) lay.n_layers || lay.bytes.size() < (size_t) lay.n_layers ||
-        lay.gguf_off.size() != (size_t) (3 * lay.n_layers)) {
+    if (!lay.native || lay.n_layers <= 0 || lay.n_expert <= 0 ||
+        lay.n_layers > INT64_MAX / 3 || lay.fmt.size() < (size_t) lay.n_layers ||
+        lay.bytes.size() < (size_t) lay.n_layers || lay.offset.size() < (size_t) lay.n_layers ||
+        lay.gguf_off.size() != (size_t) (3 * lay.n_layers) ||
+        (!lay.gguf_file.empty() && lay.gguf_file.size() != lay.gguf_off.size())) {
         err = "native_experts.txt has no GGUF offsets (a pack older than v2): repack it with tools/iq_pack.py";
         return false;
+    }
+    // Validate the entire destination plan before opening any shard or
+    // touching caller memory; even a public caller may pass a forged layout.
+    uint64_t at = 0;
+    for (size_t l = 0; l < size_t(lay.n_layers); ++l) {
+        const uint64_t blob = lay.bytes[l];
+        if (!blob || lay.offset[l] != at || blob > (UINT64_MAX - at) / uint64_t(lay.n_expert)) {
+            err = "native_experts.txt has an invalid destination extent at layer " + std::to_string(l);
+            return false;
+        }
+        at += blob * uint64_t(lay.n_expert);
+    }
+    if (at != lay.total || at > SIZE_MAX) {
+        err = "native_experts.txt total does not match the destination extent";
+        return false;
+    }
+    // Refuse untrusted path traversal before the first shard is opened,
+    // including the cold arena path (the mmap path had its own late guard).
+    for (const auto& name : lay.gguf_file) {
+        const std::filesystem::path relative(name);
+        if (relative.is_absolute()) { err = "native_experts.txt absolute GGUF shard: " + name; return false; }
+        for (const auto& piece : relative)
+            if (piece == "..") { err = "native_experts.txt invalid GGUF shard: " + name; return false; }
     }
     try {
         for (int64_t l = 0; l < lay.n_layers; ++l) {
             const auto& fm = lay.fmt[(size_t) l];
             const uint64_t blob = lay.bytes[(size_t) l];
-            if (fm.down_off > blob || fm.up_off > fm.down_off || fm.up_off > fm.down_off - fm.up_off) {
+            if (fm.down_off > blob || fm.up_off > fm.down_off || fm.up_off != fm.down_off - fm.up_off) {
                 err = "native_experts.txt has invalid blob layout (up_off/down_off) at layer " + std::to_string(l);
                 return false;
             }
@@ -215,9 +288,10 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
 // #255, gopinath87607).  The caller checks the spans first (check_experts_gguf).
 // `unbuffered` (Windows, experts_unbuffered): each chunk's 4 KiB-aligned window is read with FILE_FLAG_NO_BUFFERING into
 // an aligned buffer and scattered into the blobs - no copy through the file cache when the drive is read anyway.
-LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata::kernels::cpu::ExpertLayout& lay,
+namespace {
+LoadStats load_experts_gguf_validated(const std::string& gguf, uint8_t* dst, const strata::kernels::cpu::ExpertLayout& lay,
                             int threads, bool unbuffered, const std::atomic<int>* ready, const PadMap* pad,
-                            bool drop_behind) {
+                            bool drop_behind, const ExpertGgufFiles& files) {
     // where blob (l, e) goes in `dst`: packed (experts.bin) or the padded layout of pin by need
     auto dst_blob = [&lay, pad](int64_t l, int64_t e) -> uint64_t {
         return pad != nullptr ? pad->blob_off(l, e) : lay.blob_offset(l, e);
@@ -235,6 +309,57 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
         st.error = "invalid destination or expert layout while reading experts from the GGUF";
         return st;
     }
+    if (pad) {
+        uint64_t at = 0;
+        for (size_t l = 0; l < size_t(lay.n_layers); ++l) {
+            if (l >= pad->dst_off.size() || l >= pad->stride.size() ||
+                lay.bytes[l] > pad->stride[l] || pad->dst_off[l] < at ||
+                pad->dst_off[l] > pad->total ||
+                pad->stride[l] > (pad->total - pad->dst_off[l]) / uint64_t(lay.n_expert)) {
+                st.seconds = -1.0; st.ok = false;
+                st.error = "invalid padded expert destination extent";
+                return st;
+            }
+            at = pad->dst_off[l] + pad->stride[l] * uint64_t(lay.n_expert);
+        }
+        if (pad->total > SIZE_MAX) { st.seconds = -1.0; st.ok = false; st.error = "padded arena too large"; return st; }
+    }
+#if !defined(_WIN32)
+    // Exactly one descriptor per validated source, shared through pread's
+    // positional interface by all readers. No repeated filename opens per
+    // worker/role: a replaced pathname cannot select another model's bytes.
+    struct ReadFiles {
+        struct Entry { int fd = -1; struct stat initial{}; };
+        std::map<std::string, Entry> fd;
+        ~ReadFiles() { for (const auto& item : fd) if (item.second.fd >= 0) ::close(item.second.fd); }
+    } sources;
+    std::vector<int> role_fd(size_t(lay.n_layers) * 3, -1);
+    for (const auto& [name, file] : files) {
+        auto it = sources.fd.try_emplace(name).first;
+        auto& entry = it->second;
+        entry.fd = file->duplicate_readonly_fd();
+        auto& info = entry.initial;
+        if (entry.fd < 0 || fstat(entry.fd, &info) != 0 || info.st_size < 0 ||
+            uint64_t(info.st_size) != file->file_size()) {
+            st.seconds = -1.0; st.ok = false;
+            st.error = "validated GGUF source unavailable: " + name;
+            return st;
+        }
+#if defined(__linux__)
+        (void) ::posix_fadvise(entry.fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+    }
+    for (int64_t l = 0; l < lay.n_layers; ++l)
+        for (int r = 0; r < 3; ++r) {
+            const auto it = sources.fd.find(expert_gguf_file(gguf, lay, l, r));
+            if (it == sources.fd.end()) {
+                st.seconds = -1.0; st.ok = false; st.error = "GGUF role was not validated"; return st;
+            }
+            role_fd[size_t(3*l+r)] = it->second.fd;
+        }
+#else
+    (void) files;
+#endif
     st.layers = (uint64_t) lay.n_layers;
     const auto t0 = std::chrono::steady_clock::now();
     alignas(64) std::atomic<int64_t> next{0};
@@ -248,15 +373,10 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
             std::FILE* fp = nullptr;
             ~FileCloser() { if (fp != nullptr) std::fclose(fp); }
         } file;
-#else
-        // POSIX pread() directly into chunk buffer: avoids stdio double-buffering and extra lseek syscalls.
-        struct FdCloser {
-            int fd = -1;
-            ~FdCloser() { if (fd >= 0) ::close(fd); }
-        } file;
-#endif
         std::string open_name;
-        std::vector<uint8_t> buf;
+#endif
+        std::unique_ptr<uint8_t[]> buf;
+        size_t buf_capacity = 0;
         for (;;) {
             const int64_t l = next.fetch_add(1, std::memory_order_relaxed);
             if (l >= lay.n_layers || bad.load(std::memory_order_relaxed)) break;
@@ -285,26 +405,17 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                     bad.store(true, std::memory_order_relaxed);
                     return;
                 }
-                // the handle is kept while consecutive roles share a file (every layer of a v3 pack)
+#if defined(_WIN32)
                 const std::string name = expert_gguf_file(gguf, lay, l, r);
                 if (name != open_name) {
-#if defined(_WIN32)
                     if (file.fp != nullptr) { std::fclose(file.fp); file.fp = nullptr; }
                     file.fp = std::fopen(name.c_str(), "rb");
                     if (file.fp == nullptr) { bad.store(true, std::memory_order_relaxed); return; }
-#else
-                    if (file.fd >= 0) { ::close(file.fd); file.fd = -1; }
-                    for (;;) {
-                        file.fd = ::open(name.c_str(), O_RDONLY | O_CLOEXEC);
-                        if (file.fd >= 0 || errno != EINTR) break;
-                    }
-                    if (file.fd < 0) { bad.store(true, std::memory_order_relaxed); return; }
-#if defined(__linux__)
-                    (void) ::posix_fadvise(file.fd, 0, 0, POSIX_FADV_SEQUENTIAL);
-#endif
-#endif
                     open_name = name;
                 }
+#else
+                const int fd = role_fd[size_t(3*l+r)];
+#endif
                 const uint64_t src = lay.gguf_off[(size_t) (3 * l + r)];
                 const uint64_t total = per[r] * (uint64_t) lay.n_expert;
 #if defined(_WIN32)
@@ -326,20 +437,26 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                     bad.store(true, std::memory_order_relaxed);
                     return;
                 }
-                if (buf.size() < (size_t) chunk) buf.resize((size_t) chunk);
+                if (buf_capacity < (size_t) chunk) {
+                    // All bytes are overwritten by a checked read before
+                    // scatter; value-initializing a multi-MiB tile is wasted.
+                    auto fresh = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[(size_t) chunk]);
+                    if (!fresh) { bad.store(true, std::memory_order_relaxed); return; }
+                    buf = std::move(fresh);
+                    buf_capacity = (size_t) chunk;
+                }
                 for (uint64_t done = 0; done < total; done += chunk) {
                     const uint64_t n = (std::min<uint64_t>)(chunk, total - done);
 #if defined(_WIN32)
                     if (STRATA_FSEEK64(file.fp, src + done) != 0 ||
-                        std::fread(buf.data(), 1, (size_t) n, file.fp) != (size_t) n) {
+                        std::fread(buf.get(), 1, (size_t) n, file.fp) != (size_t) n) {
                         bad.store(true, std::memory_order_relaxed);
                         return;
                     }
 #else
-                    const int fd = file.fd;
                     uint64_t got = 0;
                     while (got < n) {
-                        const ssize_t rbytes = ::pread(fd, buf.data() + got, (size_t) (n - got),
+                        const ssize_t rbytes = ::pread(fd, buf.get() + got, (size_t) (n - got),
                                                        (off_t) (src + done + got));
                         if (rbytes < 0) {
                             if (errno == EINTR) continue;
@@ -353,7 +470,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                     const uint64_t count = n / per[r];
                     const uint64_t e0 = done / per[r];
                     for (uint64_t k = 0; k < count; ++k) {
-                        std::memcpy(dst + dst_blob(l, (int64_t) (e0 + k)) + at[r], buf.data() + k * per[r], (size_t) per[r]);
+                        std::memcpy(dst + dst_blob(l, (int64_t) (e0 + k)) + at[r], buf.get() + k * per[r], (size_t) per[r]);
                     }
 #if defined(__linux__)
                     // Q4-45 (#10221): drop clean file-cache pages behind buffered expert reads so they do not evict an
@@ -365,7 +482,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                 }
 #if defined(__linux__)
                 if (unbuffered) {
-                    (void) ::posix_fadvise(file.fd, (off_t) src, (off_t) total, POSIX_FADV_DONTNEED);
+                    (void) ::posix_fadvise(fd, (off_t) src, (off_t) total, POSIX_FADV_DONTNEED);
                 }
 #endif
             }
@@ -385,7 +502,40 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
         st.error = "short read or unreadable shard while reading the experts from the GGUF";
         return st;
     }
+#if !defined(_WIN32)
+    // Path replacement is harmless (the lease is on the original inode).
+    // In-place writes to that inode during DMA preparation are not: the
+    // arena may combine bytes from different model generations. Refuse to
+    // publish such an arena, without relying on a mutable pathname.
+    for (const auto& [name, entry] : sources.fd) {
+        struct stat after{};
+        const auto& before = entry.initial;
+        if (fstat(entry.fd, &after) != 0 || after.st_size != before.st_size ||
+            after.st_mtime != before.st_mtime
+#if defined(__linux__)
+            || after.st_mtim.tv_nsec != before.st_mtim.tv_nsec
+#endif
+        ) {
+            st.seconds = -1.0; st.ok = false;
+            st.error = "GGUF source changed during arena load: " + name;
+            return st;
+        }
+    }
+#endif
     st.bytes = lay.total;
     st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return st;
+}
+
+} // namespace
+
+LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata::kernels::cpu::ExpertLayout& lay,
+                            int threads, bool unbuffered, const std::atomic<int>* ready, const PadMap* pad,
+                            bool drop_behind) {
+    ExpertGgufFiles files;
+    std::string error;
+    if (!check_experts_gguf_files(gguf, lay, error, files)) {
+        LoadStats st; st.ok = false; st.seconds = -1.0; st.error = std::move(error); return st;
+    }
+    return load_experts_gguf_validated(gguf, dst, lay, threads, unbuffered, ready, pad, drop_behind, files);
 }

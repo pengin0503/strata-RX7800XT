@@ -682,8 +682,8 @@ class GlimmerBpeTokenizer {
     int32_t bos_id = GlimmerConfig::kBosTokenId;
     int32_t eos_id = GlimmerConfig::kEosTokenId;
 
+    std::string key;
     for (uint64_t i = 0; i < hdr.kv_count; ++i) {
-      std::string key;
       if (!cursor.read_string(key, true, err)) {
         return false;
       }
@@ -745,6 +745,10 @@ class GlimmerBpeTokenizer {
       if (err) *err = "GGUF tokenizer string array exceeds safety limit";
       return false;
     }
+    if (count > cursor.remaining()/8) {
+      if (err) *err="truncated GGUF tokenizer string array";
+      return false;
+    }
     out.clear();
     out.reserve(static_cast<size_t>(count));
     for (uint64_t i = 0; i < count; ++i) {
@@ -774,13 +778,12 @@ class GlimmerBpeTokenizer {
       if (err) *err = "GGUF token_type array exceeds safety limit";
       return false;
     }
-    out.resize(static_cast<size_t>(count));
-    for (uint64_t i = 0; i < count; ++i) {
-      int32_t v = 0;
-      if (!cursor.read_i32(v, err)) return false;
-      out[static_cast<size_t>(i)] = v;
+    if (count > cursor.remaining()/sizeof(int32_t)) {
+      if (err) *err="truncated GGUF tokenizer token_type array";
+      return false;
     }
-    return true;
+    out.resize(static_cast<size_t>(count));
+    return cursor.read_le_integral_array(out.data(),out.size(),err);
   }
 
   bool is_special(size_t id) const noexcept {

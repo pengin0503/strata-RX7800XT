@@ -29,11 +29,12 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     // SIZE CHECK BEFORE THE ALLOCATION, not after.  A wrong pack should name the two numbers rather than spend
     // 34 GB and a minute of loading first.
     uint64_t existing_file_bytes = 0;
+    ExpertGgufFiles validated_gguf;
     if (from_gguf) {
         // every (file, offset) of native_experts.txt must be the tensor it claims, of the pack's type and
         // dimensions and inside its file - before the allocation, so a pack of another model or a truncated
         // shard is a message rather than an arena of plausible wrong experts
-        if (!check_experts_gguf(gguf_, lay, err)) { err = "ArenaExpertSource: " + err; return false; }
+        if (!check_experts_gguf_files(gguf_, lay, err, validated_gguf)) { err = "ArenaExpertSource: " + err; return false; }
     } else {
         std::ifstream f(path, std::ios::binary | std::ios::ate);
         if (!f) { err = "ArenaExpertSource: cannot open " + path; return false; }
@@ -275,7 +276,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
 
     uint64_t pack_hash = 0;
     if (!shared_arena_file.empty() &&
-        !shared_arena_pack_hash(pack_dir, path, gguf_, lay, pack_hash, err)) return false;
+        !shared_arena_pack_hash(pack_dir, path, gguf_, lay, pack_hash, err, from_gguf ? &validated_gguf : nullptr)) return false;
 
     // one layer per registration slice, so no expert straddles two registrations.  The arena is one blob
     // longer than the file: a copy of a whole VRAM slot (the largest blob) may then start at any expert.
@@ -519,8 +520,8 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         st.seconds = 0.0;
         std::fprintf(stderr, "strata generate: shared expert arena: already filled by another engine; the read is skipped\n");
     } else if (from_gguf) {
-        st = load_experts_gguf(gguf_, a->data(), lay, readers, unbuffered, rp, padded_ ? &pad_ : nullptr,
-                               drop_behind_read);
+        st = load_experts_gguf_validated(gguf_, a->data(), lay, readers, unbuffered, rp, padded_ ? &pad_ : nullptr,
+                                         drop_behind_read, validated_gguf);
     } else {
         if (unbuffered && !padded_) st = load_experts_direct(path, a->data(), loff, lbytes, readers, /*chunk=*/8u << 20, rp);
         if (!unbuffered || padded_ || (!st.ok && st.error.empty()))   // unaligned ranges / the padded layout: the buffered reader

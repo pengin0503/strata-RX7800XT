@@ -48,3 +48,39 @@ Run the model-free CTests `iq_format_contract_on`,
 IQ wire size to the independent scalar codec table and cover mixed expert
 layouts with/without Q6K experts; native GPU parity tests are still mandatory
 before changing defaults.
+
+### Read-only intake: choose model-free fixtures for a new GGUF
+
+`python3 tools/model_kernel_plan.py /path/new-model.gguf` reads the tensor
+directory (including all numbered shards), not tensor payloads. It groups
+ordinary recognized dense projections by real GGUF wire format and shape;
+it groups gate/up/down expert triplets by actual hidden size, FF size and
+format pair. Shared shape/format across layers requires only one synthetic
+trial, not one per layer. Unsupported names, unknown wire layouts, unmatched
+expert triplets and shape coverage gaps must be examined separately.
+
+For a configured and built HIP or CUDA build, save its CTest inventory:
+```sh
+ctest --test-dir build-rx --show-only=json-v1 > rx-tests.json
+python3 tools/model_kernel_plan.py /path/new-model.gguf --ctest-json rx-tests.json --build-dir build-rx
+```
+The plan prints the relevant existing executable targets and synthetic
+commands. It does not assume CUDA-only fixtures exist on HIP, or select
+negative/refusal tests. Use an incremental build only for the listed targets
+when they need rebuilding. The expert fixture can consume multiple unique
+pairs at one H/FF size in one process with its existing dimension overrides;
+no model weights are loaded. A dense fixture with a matching format but a
+different shape remains explicitly a coverage gap. For independent Q4_1
+and Q2_K candidates the test receives only that format's trial toggle.
+
+Optional `--execute --backend hip --build-dir build-rx --amd-uuid GPU-... --nvidia-uuid GPU-...`
+re-reads the *local* current CTest inventory, checks the configured target
+architecture and both physical device UUIDs, then runs the existing fixtures
+serially on the selected board. For CUDA use its separate sm_86 build and
+`--backend cuda`. The current mixed-device verification expects RX 7800 XT
+and RTX 3060 12 GB. Exit 77, skipped or absent individual receipts, failures,
+artifact changes and nonzero/unknown swap are never a pass. Do not treat this
+as the full-model graph, placement, routing, Hadamard semantics, attention,
+real expert counts, speed or release qualification. A successfully tested
+synthetic pair does not by itself authorize changing runtime flags or
+enabling a new model path.

@@ -31,7 +31,7 @@ GGML_TYPES: dict[int, str] = {
     21: "IQ3_S", 22: "IQ2_S", 23: "IQ4_XS", 24: "I8", 25: "I16", 26: "I32", 27: "I64",
     28: "F64", 29: "IQ1_M", 30: "BF16", 31: "Q4_0_4_4", 32: "Q4_0_4_8", 33: "Q4_0_8_8",
     34: "TQ1_0", 35: "TQ2_0", 36: "IQ4_NL_4_4", 37: "IQ4_NL_4_8", 38: "IQ4_NL_8_8",
-    39: "MXFP4", 40: "NVFP4", 41: "Q4_0_8_8", 42: "Q2_0", 43: "F8_E4M3",
+    39: "MXFP4", 40: "NVFP4", 41: "Q1_0", 42: "Q2_0", 43: "F8_E4M3",
     # Agention's llama.cpp fork (agentionai/llama.cpp): the APR trellis expert types (128-value blocks)
     143: "PTQ1_0", 144: "TQ2_T", 145: "TQK6", 146: "TQK7",
     # pair-trellis family added for Gyro-L (agentionai llama.cpp release/gyro-l)
@@ -57,11 +57,26 @@ BLOCK_GEOMETRY: dict[str, tuple[int, int]] = {
     "Q6_K": (256, 210), "Q8_K": (256, 292),
     "IQ2_XXS": (256, 66), "IQ2_XS": (256, 74), "IQ3_XXS": (256, 98), "IQ1_S": (256, 50),
     "IQ4_NL": (32, 18), "IQ3_S": (256, 110), "IQ2_S": (256, 82), "IQ4_XS": (256, 136),
-    "IQ1_M": (256, 56), "Q2_0": (64, 18), "MXFP4": (32, 17), "NVFP4": (64, 36),
+    "IQ1_M": (256, 56), "Q1_0": (128, 18), "Q2_0": (64, 18), "MXFP4": (32, 17), "NVFP4": (64, 36),
+    "TQ1_0": (256, 54), "TQ2_0": (256, 66),
     # fp16 scale + trellis stream (32 steps x 8 / 6 / 7 bits); PTQ1_0: 26 B of trits + fp16 scale
     "TQ2_T": (128, 34), "TQK6": (128, 26), "TQK7": (128, 30), "PTQ1_0": (128, 28),
     # TQP5/6/7: fp16 scale + 8*K bytes of a 64-step x K-bit circular stream (K = 5/6/7)
     "TQP5": (128, 42), "TQP6": (128, 50), "TQP7": (128, 58),
+}
+
+
+# GGUF general.file_type is a *model label*, not the per-tensor ggml_type ID.
+# The app derives its display labels from this table. Unknown labels never
+# imply known tensor geometry or actual hardware support.
+# Source: ggml-org/llama.cpp include/llama.h and gguf-py/gguf/constants.py.
+GGUF_FILE_TYPE_LABELS: dict[int, str] = {
+    0:"F32", 1:"F16", 2:"Q4_0", 3:"Q4_1", 7:"Q8_0", 8:"Q5_0", 9:"Q5_1",
+    10:"Q2_K", 11:"Q3_K_S", 12:"Q3_K_M", 13:"Q3_K_L", 14:"Q4_K_S", 15:"Q4_K_M",
+    16:"Q5_K_S", 17:"Q5_K_M", 18:"Q6_K", 19:"IQ2_XXS", 20:"IQ2_XS", 21:"Q2_K_S",
+    22:"IQ3_XS", 23:"IQ3_XXS", 24:"IQ1_S", 25:"IQ4_NL", 26:"IQ3_S", 27:"IQ3_M",
+    28:"IQ2_S", 29:"IQ2_M", 30:"IQ4_XS", 31:"IQ1_M", 32:"BF16", 36:"TQ1_0",
+    37:"TQ2_0", 38:"MXFP4", 39:"NVFP4", 40:"Q1_0", 41:"Q2_0", 42:"F8_E4M3",
 }
 
 
@@ -85,6 +100,8 @@ class TensorInfo:
         if geom is None:
             return None
         block_elems, block_bytes = geom
+        if not self.shape or any(d <= 0 for d in self.shape) or self.shape[0] % block_elems:
+            return None
         if self.elements % block_elems:
             return None
         return self.elements // block_elems * block_bytes
@@ -109,15 +126,15 @@ class GGUFFile:
         with self.path.open("rb") as fh:
             opened = os.fstat(fh.fileno())
             self._size = opened.st_size
+            self._source_stamp = self._stamp(opened)
             self._pos = 0
             try:
                 self._parse(fh, keep_metadata)
                 if keep_metadata is not None:
                     closed = os.fstat(fh.fileno())
-                    if (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns) != (
-                            closed.st_size, closed.st_mtime_ns, closed.st_ctime_ns):
+                    if self._stamp(closed) != self._source_stamp:
                         raise ValueError("GGUF changed while parsing its projected header")
-            except ValueError as e:
+            except (ValueError, EOFError) as e:
                 raise ValueError(f"{self.path.name}: {e}") from None
         self.data_start = self._data_start
 
@@ -273,6 +290,49 @@ class GGUFFile:
             return self._unpack(fh, f"<{_META_FMT[name]}")[0]
         self._skip(fh, size)
         return None
+
+    @staticmethod
+    def _stamp(s):
+        return (s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
+
+    def current_size(self) -> int:
+        """Bind the post-inspection pathname to the opened descriptor."""
+        s = self.path.stat()
+        if self._stamp(s) != self._source_stamp:
+            raise ValueError("GGUF changed after metadata inspection")
+        return s.st_size
+
+    def minimum_payload_extent(self) -> tuple[int, bool]:
+        """Absolute minimum size and whether every tensor extent is known.
+
+        Unknown wire types are header-recognizable, not validated encodings.
+        Their starts still need one byte and must not overlap a known range.
+        Metadata-only shards need no tensor alignment padding.
+        """
+        if not self.tensors:
+            return min(self.data_start,self._size),True
+        names=set()
+        ranges=[]
+        exact=True
+        for t in self.tensors:
+            if not t.name or t.name in names:
+                raise ValueError("duplicate or empty GGUF tensor name")
+            names.add(t.name)
+            if not t.shape or any(d<=0 for d in t.shape) or t.offset % self.alignment:
+                raise ValueError("GGUF tensor shape or offset is invalid")
+            n=t.expected_bytes()
+            if n is None:
+                if t.type_name in BLOCK_GEOMETRY:
+                    raise ValueError("GGUF quantized first-axis row is invalid")
+                n=1
+                exact=False
+            ranges.append((t.offset,t.offset+n))
+        # Normal GGUF tensor order is by offset; Python's stable adaptive sort
+        # is linear on that case and still handles reordered valid directories.
+        ranges.sort()
+        if any(start < end for (_,end),(start,_) in zip(ranges,ranges[1:])):
+            raise ValueError("GGUF tensor byte ranges overlap")
+        return self.data_start+ranges[-1][1],exact
 
     # ------------------------------------------------------------------ helpers
     def by_type(self) -> dict[str, int]:

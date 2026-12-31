@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strata/common/owned_string_map.hpp"
 #include "nemochonk_config.hpp"
 
 #include <algorithm>
@@ -275,11 +276,11 @@ struct JsonValue {
   std::string str_val;
   std::string raw_number;
   std::vector<JsonValue> arr_val;
-  std::unordered_map<std::string, JsonValue> obj_val;
+  strata::common::OwnedStringMap<JsonValue> obj_val;
 
-  const JsonValue* find(const std::string& key) const {
+  const JsonValue* find(std::string_view key) const {
     if (kind != Kind::Object) return nullptr;
-    const auto it = obj_val.find(key);
+    const auto it = strata::common::find_string(obj_val, key);
     return (it == obj_val.end()) ? nullptr : &it->second;
   }
 
@@ -704,6 +705,16 @@ class TekkenTokenizer {
         if (err) *err = "tekken.json vocab must be an array";
         return false;
       }
+      // Published Tekken vocabularies normally have dense rank IDs. Use
+      // direct rank-indexing instead of hundreds of thousands of hash nodes.
+      // Keep the sparse path for small fixtures/custom dictionaries and cap
+      // the allocation even when a malformed config declares a huge range.
+      const size_t n_entries=std::min<size_t>(vocab->arr_val.size(),max_vocab_rank);
+      if(max_vocab_rank <= (1u<<20) && n_entries >= (size_t(max_vocab_rank)+1)/2)
+        next.dense_vocab_.resize(max_vocab_rank);
+      else
+        next.vocab_id_to_bytes_.reserve(n_entries);
+      next.bytes_to_rank_.reserve(n_entries);
       for (const auto& entry : vocab->arr_val) {
         if (entry.kind != tekken_detail::JsonValue::Kind::Object) {
           if (err) *err = "tekken.json vocab entry must be an object";
@@ -765,11 +776,11 @@ class TekkenTokenizer {
   const std::string& version() const noexcept { return version_; }
   uint32_t vocab_size() const noexcept { return vocab_size_; }
   uint32_t num_special_tokens() const noexcept { return num_special_tokens_; }
-  std::size_t loaded_vocab_entries() const noexcept { return vocab_id_to_bytes_.size(); }
+  std::size_t loaded_vocab_entries() const noexcept { return loaded_vocab_count_; }
   std::size_t loaded_special_tokens() const noexcept { return special_id_to_str_.size(); }
 
   std::optional<uint32_t> special_token_id(std::string_view token_str) const {
-    const auto it = special_str_to_id_.find(std::string(token_str));
+    const auto it = strata::common::find_string(special_str_to_id_, token_str);
     if (it == special_str_to_id_.end()) return std::nullopt;
     return it->second;
   }
@@ -852,10 +863,7 @@ class TekkenTokenizer {
           out.append(it->second);
         }
       } else {
-        const auto it = vocab_id_to_bytes_.find(id);
-        if (it != vocab_id_to_bytes_.end()) {
-          out.append(it->second);
-        }
+        if(const auto* bytes=vocab_bytes(id)) out.append(*bytes);
       }
     }
     return out;
@@ -973,7 +981,7 @@ class TekkenTokenizer {
     out.reserve(256);
 
     auto append_special = [&](std::string_view tok) {
-      const auto it = special_str_to_id_.find(std::string(tok));
+      const auto it = strata::common::find_string(special_str_to_id_, tok);
       if (it != special_str_to_id_.end()) {
         out.push_back(it->second);
       } else {
@@ -1088,15 +1096,34 @@ class TekkenTokenizer {
   static constexpr uint32_t kInvalidByteId = std::numeric_limits<uint32_t>::max();
   static constexpr std::size_t kInvalidNode = std::numeric_limits<std::size_t>::max();
 
-  struct ByteStringHash {
-    using is_transparent=void;
-    size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
-  };
-  using ByteRankMap=std::unordered_map<std::string,uint32_t,ByteStringHash,std::equal_to<>>;
+  using ByteRankMap = strata::common::OwnedStringMap<uint32_t>;
 
   static size_t pair_index(char a,char b) noexcept {
     return (size_t(static_cast<uint8_t>(a))<<8U) | static_cast<uint8_t>(b);
   }
+  // A missing dense string is unambiguous: registration requires a nonempty
+  // byte sequence, so no extra occupancy bitmap is needed.
+  const std::string* vocab_bytes(uint32_t id) const noexcept {
+    if(id<num_special_tokens_ || id>=vocab_size_) return nullptr;
+    if(!dense_vocab_.empty()) {
+      const auto& bytes=dense_vocab_[id-num_special_tokens_];
+      return bytes.empty()?nullptr:&bytes;
+    }
+    const auto it=vocab_id_to_bytes_.find(id);
+    return it==vocab_id_to_bytes_.end()?nullptr:&it->second;
+  }
+  void put_vocab_bytes(uint32_t id,std::string bytes) {
+    if(!dense_vocab_.empty()) {
+      auto& slot=dense_vocab_[id-num_special_tokens_];
+      if(slot.empty()) ++loaded_vocab_count_;
+      slot=std::move(bytes);
+    } else {
+      auto [it,inserted]=vocab_id_to_bytes_.insert_or_assign(id,std::move(bytes));
+      (void)it;
+      if(inserted) ++loaded_vocab_count_;
+    }
+  }
+
   void clear_tables() {
     initialized_ = false;
     has_merges_ = false;
@@ -1107,6 +1134,8 @@ class TekkenTokenizer {
     special_str_to_id_.clear();
     for(auto& bucket:special_buckets_) bucket.clear();
     vocab_id_to_bytes_.clear();
+    dense_vocab_.clear();
+    loaded_vocab_count_=0;
     bytes_to_rank_.clear();
     byte_pair_ranks_.clear();
     max_bpe_bytes_=0;
@@ -1146,7 +1175,7 @@ class TekkenTokenizer {
     for (const auto& [id, tok] : kDefaults) {
       if (id >= num_special_tokens_) continue;
       if (!overwrite) {
-        if (special_str_to_id_.find(std::string(tok)) != special_str_to_id_.end()) continue;
+        if (strata::common::find_string(special_str_to_id_, tok) != special_str_to_id_.end()) continue;
         if (special_id_to_str_.find(id) != special_id_to_str_.end()) continue;
       }
       register_special_token(id, tok);
@@ -1173,7 +1202,7 @@ class TekkenTokenizer {
       if(byte_pair_ranks_.empty()) byte_pair_ranks_.assign(65536,kInvalidByteId);
       byte_pair_ranks_[pair_index(bytes[0],bytes[1])]=it->second;
     }
-    vocab_id_to_bytes_[token_id] = std::move(bytes);
+    put_vocab_bytes(token_id,std::move(bytes));
   }
 
   bool ensure_byte_fallback_tokens() {
@@ -1182,20 +1211,18 @@ class TekkenTokenizer {
       if (byte_to_id_[b] != kInvalidByteId) continue;
       std::string single(1U, static_cast<char>(b));
       uint32_t token_id = num_special_tokens_ + b;
-      auto existing = vocab_id_to_bytes_.find(token_id);
-      if (token_id >= vocab_size_ || (existing != vocab_id_to_bytes_.end() && existing->second != single)) {
+      const auto* existing=vocab_bytes(token_id);
+      if (token_id >= vocab_size_ || (existing && *existing != single)) {
         // Avoid colliding with an already-occupied multi-byte vocab token; find an unoccupied slot.
-        while (next_free_id < vocab_size_ && vocab_id_to_bytes_.find(next_free_id) != vocab_id_to_bytes_.end()) {
+        while (next_free_id < vocab_size_ && vocab_bytes(next_free_id)) {
           ++next_free_id;
         }
         if (next_free_id >= vocab_size_) return false;
         token_id = next_free_id++;
       }
       byte_to_id_[b] = token_id;
-      vocab_id_to_bytes_[token_id] = single;
-      if (bytes_to_rank_.find(single) == bytes_to_rank_.end()) {
-        bytes_to_rank_[std::move(single)] = token_id - num_special_tokens_;
-      }
+      put_vocab_bytes(token_id,single);
+      bytes_to_rank_.try_emplace(std::move(single),token_id-num_special_tokens_);
     }
     return true;
   }
@@ -1338,10 +1365,12 @@ class TekkenTokenizer {
   uint32_t num_special_tokens_ = kDefaultNumSpecialTokens;
 
   std::unordered_map<uint32_t, std::string> special_id_to_str_;
-  std::unordered_map<std::string, uint32_t> special_str_to_id_;
+  ByteRankMap special_str_to_id_;
   std::array<std::vector<std::pair<std::string,uint32_t>>,256> special_buckets_;
 
   std::unordered_map<uint32_t, std::string> vocab_id_to_bytes_;
+  std::vector<std::string> dense_vocab_;
+  size_t loaded_vocab_count_=0;
   ByteRankMap bytes_to_rank_;
   std::vector<uint32_t> byte_pair_ranks_;
   size_t max_bpe_bytes_=0;

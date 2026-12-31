@@ -357,6 +357,26 @@ class BenchmarkCommandTest(unittest.TestCase):
                 rc = exc.code
         return rc, stdout.getvalue(), stderr.getvalue()
 
+    def test_observe_sorted_flag_records_completed_receipt_not_env_alone(self):
+        name="STRATA_GLIMMER_DF2_SORTED_MERGE"
+        exe=self.root/"test-runner"
+        src=exe.read_text().replace("'decode_tok': 4,","'rounds': 2, 'decode_tok': 4,")
+        exe.write_text(src+f"\nimport os\nassert os.getenv('STRATA_BENCH_FLAG_RECEIPT')=={name!r}\n"
+                       f"if os.getenv({name!r})=='1': print('[STRATA FLAG] {name} selected=26 neural=26')\n")
+        with patch.dict(bench.os.environ,{name:"1"}):
+            dst=self.root/"observed.json"
+            rc,_,error=self.run_benchmark(dst,"--observe-flag",name)
+            self.assertEqual(rc,0,error)
+            self.assertEqual(json.loads(dst.read_text())["flag_trial"]["observed_processes"]["batch"]["selected"],26)
+            exe.write_text(src)
+            rc,_,error=self.run_benchmark(dst,"--observe-flag",name)
+            self.assertEqual(rc,1,error)
+            self.assertFalse(json.loads(dst.read_text())["gates"]["flag_adoption_ok"])
+        with patch.object(bench,"run_with_telemetry",side_effect=AssertionError("unsupported flag must stop before launch")):
+            rc,_,error=self.run_benchmark(dst,"--observe-flag","STRATA_KFD_PF_CU_TAIL")
+            self.assertEqual(rc,2)
+            self.assertIn("no runtime execution receipt",error)
+
     def test_short_screen_retains_needle_and_does_not_match_full_baseline(self):
         quick = self.root/"short.json"
         rc, _, error = self.run_benchmark(quick, "--screen")

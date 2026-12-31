@@ -3,12 +3,14 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, symlinkSync, utimesSync } from 'node:fs';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createServer } from 'node:net';
 import { readGGUF } from '../server/gguf.mjs';
-import { browseLocalModels, inspectLocalModel, createLocalModels } from '../server/local-models.mjs';
+import { browseLocalModels, inspectGgufSet, inspectLocalModel, createLocalModels } from '../server/local-models.mjs';
 import { ggufFixture } from './helpers/local-gguf.mjs';
 const cwd=fileURLToPath(new URL('..',import.meta.url)),pause=ms=>new Promise(r=>setTimeout(r,ms));
 function fixture(t){const root=mkdtempSync(join(tmpdir(),'strata-local-model-'));t.after(()=>rmSync(root,{recursive:true,force:true}));return root;}
@@ -16,7 +18,7 @@ function writeRawGGUF(file,{version=3,entries=[],tensors=[],payloadBytes=64}={})
  const u32=n=>{const b=Buffer.alloc(4);b.writeUInt32LE(n);return b;};
  const u64=n=>{const b=Buffer.alloc(8);b.writeBigUInt64LE(BigInt(n));return b;};
  const str=s=>Buffer.concat([u64(Buffer.byteLength(s)),Buffer.from(s)]);
- const scalar=(type,value)=>type===8?str(value):type===9?Buffer.concat([u32(8),u64(value.length),...value.map(str)]):u32(value);
+ const scalar=(type,value)=>type===8?str(value):type===9?(Array.isArray(value)?Buffer.concat([u32(8),u64(value.length),...value.map(str)]):Buffer.concat([u32(value.elem),u64(value.values.length),...value.values.map(u32)])):u32(value);
  const header=Buffer.concat([
   Buffer.from('GGUF'),u32(version),u64(tensors.length),u64(entries.length),
   ...entries.map(([key,type,value])=>Buffer.concat([str(key),u32(type),scalar(type,value)])),
@@ -62,6 +64,63 @@ test('choosing any shard finds the first, validates every shard and catches miss
  ggufFixture(second,{splitNo:0,splitCount:2,tensorName:'b.weight'});assert.throws(()=>inspectLocalModel(first),/matching set/);
  ggufFixture(second,{splitNo:1,splitCount:2,arch:'llama'});assert.throws(()=>inspectLocalModel(first),/different architectures/);
  rmSync(first);assert.throws(()=>inspectLocalModel(second),/first shard/);
+});
+
+test('warm model-set inspection reuses only unchanged descriptor identities', t => {
+ const root=fixture(t), first=join(root,'set-00001-of-00002.gguf'), second=join(root,'set-00002-of-00002.gguf');
+ ggufFixture(first,{splitNo:0,splitCount:2,tensorName:'a.weight'});
+ ggufFixture(second,{splitNo:1,splitCount:2,tensorName:'b.weight'});
+ let reads=0;
+ const original=fs.readSync;
+ fs.readSync=(...args)=>{reads++;return original(...args);};
+ syncBuiltinESMExports();
+ try {
+  const cold=inspectGgufSet(first); assert.ok(reads>0);
+  const coldReads=reads;
+  const warm=inspectGgufSet(second);
+  assert.equal(reads,coldReads);
+  assert.deepEqual(warm.files,cold.files);
+  warm.m['general.name']='mutated caller';
+  assert.notEqual(inspectGgufSet(first).m['general.name'],'mutated caller');
+  const old=statSync(second), replaced=join(root,'replacement.gguf');
+  ggufFixture(replaced,{splitNo:1,splitCount:2,tensorName:'a.weight'});
+  assert.equal(statSync(replaced).size,old.size);
+  utimesSync(replaced,old.atime,old.mtime);
+  renameSync(replaced,second);
+  assert.throws(()=>inspectGgufSet(first),/duplicate tensor/);
+  assert.ok(reads>coldReads);
+ } finally {fs.readSync=original;syncBuiltinESMExports();}
+});
+
+test('split symlink aliases retain the requested set and invalidate if a shard is retargeted',t=>{
+ const root=fixture(t),dir=join(root,'alias');mkdirSync(dir);
+ const a=join(root,'blob-a'), b=join(root,'blob-b'), other=join(root,'blob-c');
+ ggufFixture(a,{splitNo:0,splitCount:2,tensorName:'a.weight'});
+ ggufFixture(b,{splitNo:1,splitCount:2,tensorName:'b.weight'});
+ ggufFixture(other,{splitNo:1,splitCount:2,tensorName:'a.weight'});
+ const one=join(dir,'x-00001-of-00002.gguf'),two=join(dir,'x-00002-of-00002.gguf');
+ symlinkSync(a,one);symlinkSync(b,two);
+ const preview=inspectLocalModel(two);
+ assert.equal(preview.variant.local.shards,2);
+ assert.equal(preview.variant.local.path,one); // loader can discover siblings by alias
+ assert.deepEqual(preview.variant.local.files.map(f=>f.path),[a,b]);
+ const service=createLocalModels(join(root,'data'));service.add(preview);
+ assert.ok(service.ready(service.list()[0]));
+ rmSync(two);symlinkSync(other,two);
+ assert.equal(service.ready(service.list()[0]),false);
+ assert.throws(()=>inspectLocalModel(one),/duplicate tensor/);
+});
+
+test('metadata-only unpadded first shard does not require tensor padding',t=>{
+ const root=fixture(t),first=join(root,'new-00001-of-00002.gguf'),second=join(root,'new-00002-of-00002.gguf');
+ ggufFixture(first,{splitNo:0,splitCount:2,splitTotal:1,tensorCount:0});
+ ggufFixture(second,{splitNo:1,splitCount:2,splitTotal:1});
+ // This fixture ends in an integer followed by alignment padding; removing
+ // one byte leaves its declared metadata complete but its tensor offset past EOF.
+ const bytes=readFileSync(first);
+ assert.equal(bytes.length%32,0);
+ writeFileSync(first,bytes.subarray(0,bytes.length-1));
+ assert.equal(inspectGgufSet(second).files.length,2);
 });
 
 test('folder browsing shows only folders/GGUFs; reference persistence, deduplication and removal preserve original weights',t=>{
@@ -165,6 +224,56 @@ test('unknown GGML tensor type ID (e.g. 99) and newer tensor types import withou
  const modernInfo=readGGUF(modernFile);
  assert.deepEqual(modernInfo.unknownTypes,[]);
  assert.equal(modernInfo.tensorCount,4);
+});
+
+test('picker rejects overlapping tensor extents, accepts valid reverse directory order',t=>{
+ const root=fixture(t),file=join(root,'ordered.gguf');
+ const a={name:'a',dims:[16],type:0,offset:0},b={name:'b',dims:[8],type:0,offset:32};
+ writeRawGGUF(file,{tensors:[a,b],payloadBytes:128});
+ assert.throws(()=>readGGUF(file),/overlap/);
+ writeRawGGUF(file,{tensors:[{...b,offset:64},a],payloadBytes:96});
+ assert.equal(readGGUF(file).tensorCount,2);
+ writeRawGGUF(file,{tensors:[a,{...b,type:250}],payloadBytes:128});
+ assert.throws(()=>readGGUF(file),/overlap/);
+});
+
+test('per-layer attention geometry is bounded and estimates hybrid KV from actual layers',t=>{
+ const root=fixture(t),file=join(root,'hybrid.gguf');
+ const arr=values=>({elem:4,values});
+ const entries=[
+  ['general.architecture',8,'hybrid'],['hybrid.block_count',4,4],['hybrid.embedding_length',4,1024],
+  ['hybrid.attention.head_count',9,arr([16,0,8,8])],
+  ['hybrid.attention.head_count_kv',9,arr([4,0,2,2])],
+  ['hybrid.attention.key_length',9,arr([64,0,128,64])],
+  ['hybrid.attention.value_length',9,arr([64,0,64,64])],
+ ];
+ writeRawGGUF(file,{entries,tensors:[{dims:[16],type:0}],payloadBytes:64});
+ const preview=inspectLocalModel(file);
+ assert.equal(preview.variant.layerCount,4);
+ assert.equal(preview.variant.kvKbPerToken,1.125);
+ assert.ok(preview.warnings.some(w=>/recurrent/i.test(w)));
+ const model=inspectGgufSet(file);model.m['hybrid.attention.head_count'].values[0]=999;
+ assert.equal(inspectGgufSet(file).m['hybrid.attention.head_count'].values[0],16);
+ entries[3][2]=arr([16,8]); // does not describe all four layers
+ writeRawGGUF(file,{entries,tensors:[{dims:[16],type:0}],payloadBytes:64});
+ assert.throws(()=>inspectLocalModel(file),/head_count/);
+});
+
+test('wire IDs and model file-type labels are separate for new quantizations',t=>{
+ const root=fixture(t);
+ for(const [wireId,fileType,width,bytes,label] of [[40,39,64,36,'NVFP4'],[41,40,128,18,'Q1_0'],[42,41,64,18,'Q2_0'],[43,42,1,1,'F8_E4M3'],[34,36,256,54,'TQ1_0'],[35,37,256,66,'TQ2_0']]){
+  const file=join(root,label+'.gguf');
+  const entries=[['general.architecture',8,'custom'],['general.file_type',4,fileType]];
+  writeRawGGUF(file,{entries,tensors:[{dims:[width],type:wireId}],payloadBytes:bytes});
+  assert.deepEqual(readGGUF(file).unknownTypes,[]);
+  assert.equal(inspectLocalModel(file).variant.quant,label);
+  writeRawGGUF(file,{entries,tensors:[{dims:[width],type:wireId}],payloadBytes:bytes-1});
+  assert.throws(()=>readGGUF(file),/incomplete/);
+ }
+ // Retired interleaved runtime types do not invent a known on-disk layout.
+ const removed=join(root,'legacy.gguf');
+ writeRawGGUF(removed,{tensors:[{dims:[32],type:31}],payloadBytes:18});
+ assert.deepEqual(readGGUF(removed).unknownTypes,[31]);
 });
 
 test('.mix files are listed in browseLocalModels and accepted by inspectLocalModel',t=>{

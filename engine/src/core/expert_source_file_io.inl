@@ -880,22 +880,6 @@ void FileExpertSource::close() {
     pdirect_.clear();
     {
         std::lock_guard<std::mutex> lk(stage_mu_);
-        // the buffers' last copies end before they are freed (#1237): wait only on live copy events when tracked
-        if (!stage_ev_.empty()) {
-            if (stage_ev_live_.size() == stage_ev_.size()) {
-                for (size_t i = 0; i < stage_ev_.size(); ++i) {
-                    if (stage_ev_live_[i] != 0 && stage_ev_[i] != nullptr) {
-                        if (cudaEventQuery((cudaEvent_t) stage_ev_[i]) == cudaErrorNotReady) {
-                            (void) cudaEventSynchronize((cudaEvent_t) stage_ev_[i]);
-                            (void) cudaGetLastError();
-                        }
-                        stage_ev_live_[i] = 0;
-                    }
-                }
-            } else {
-                (void) cudaDeviceSynchronize();
-            }
-        }
         stage_free_events();
         stage_buf_.clear();
         stage_buf_.shrink_to_fit();

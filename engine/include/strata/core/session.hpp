@@ -15,6 +15,7 @@
 #pragma once
 
 #include "strata/core/hit_hook.hpp"
+#include "strata/core/token_graph_binding.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 
@@ -442,6 +443,7 @@ struct TokenGraph {
     double ms_wait = 0;              ///< host waiting for rings (the GPU is running)
     double ms_pool = 0;              ///< host inside the pool
     int64_t flushes = 0;             ///< cudaStreamQuery calls made because a ring was slow to appear
+    TokenGraphBinding binding;       ///< capture-owned state, model, weights and replay settings
 };
 
 /// Plan v0.3 P4: the VRAM expert tier inside the token graph.  Residency is STATIC during a token (a

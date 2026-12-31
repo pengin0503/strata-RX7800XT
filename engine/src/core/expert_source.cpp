@@ -1,5 +1,7 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "strata/core/stage_read_fence.hpp"
+#include "strata/core/device_error_exit.hpp"
 #include "strata/core/expert_plan_rows.hpp"
 #include "strata/core/expert_dispatch_work.hpp"
 #include "strata/core/expert_activation.hpp"

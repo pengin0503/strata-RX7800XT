@@ -403,6 +403,8 @@ def tensor_types(path: Path, *, shapes: dict[str, tuple[int, ...]] | None = None
                 name = reader.string(capture=True)
                 if not name or len(name) > 256:
                     raise ProfileError("GGUF tensor name is invalid or too long", 5)
+                if name in out:
+                    raise ProfileError("GGUF tensor name is duplicated", 5)
                 dimensions = reader.u32()
                 if not 1 <= dimensions <= 8:
                     raise ProfileError("GGUF tensor dimension count is invalid", 5)
@@ -501,17 +503,24 @@ def inspect_metadata(path: Path) -> dict:
             expert_types: dict[str, int] = {}
             required_payload_bytes = 0
             extents: list[tuple[int, int]] = []
+            tensor_names: set[str] = set()
             has_unknown_geometry = False
             for _ in range(tensors):
                 name = reader.string(capture=True)
                 if not name or len(name) > 256:
                     raise ProfileError("GGUF tensor name is invalid or too long", 5)
+                if name in tensor_names:
+                    raise ProfileError("GGUF tensor name is duplicated", 5)
+                tensor_names.add(name)
                 dimensions = reader.u32()
                 if not 1 <= dimensions <= 8:
                     raise ProfileError("GGUF tensor dimension count is invalid", 5)
                 elements = 1
-                for _ in range(dimensions):
+                first_dim = 0
+                for axis in range(dimensions):
                     size = reader.u64()
+                    if axis == 0:
+                        first_dim = size
                     if size == 0 or size > 1_000_000_000 or elements > (1 << 63) // size:
                         raise ProfileError("GGUF tensor shape is invalid", 5)
                     elements *= size
@@ -523,12 +532,13 @@ def inspect_metadata(path: Path) -> dict:
                 if geometry is None:
                     type_name = f"TYPE_{type_id}"
                     has_unknown_geometry = True
+                    needed = offset + 1  # lower bound only, not validation of unknown encoding
                 else:
-                    if elements % geometry[0]:
+                    if first_dim % geometry[0] or elements % geometry[0]:
                         raise ProfileError("GGUF tensor has an unsupported encoding or shape", 5)
                     needed = offset + elements // geometry[0] * geometry[1]
-                    required_payload_bytes = max(required_payload_bytes, needed)
-                    extents.append((offset, needed))
+                required_payload_bytes = max(required_payload_bytes, needed)
+                extents.append((offset, needed))
                 tensor_types[type_name] = tensor_types.get(type_name, 0) + 1
                 if "_exps" in name or ".experts." in name:
                     expert_types[type_name] = expert_types.get(type_name, 0) + 1

@@ -41,6 +41,7 @@ sys.path.insert(0, str(REPO_ROOT / "tools"))
 
 from artifact_fingerprint import DEFAULT_CACHE, fingerprint
 import kfd_placement_screen as placement
+import kfd_flag_screen as flag_screen
 from kfd_quick_search import screen_cases
 
 try:
@@ -607,6 +608,7 @@ def parse_batch_jsonl_records(
             "decode_tok_per_joule": None,
         }
         rec["timings_ok"] = complete_timings(row)
+        rec["spec_rounds"] = row.get("rounds") if type(row.get("rounds")) is int and row["rounds"] >= 0 else None
         if cid == WRAP_ID:
             rec["wrap_ok"] = check_wrap(rec["prefill_tok"], text)
         if cid in expect_substr_by_id:
@@ -990,6 +992,10 @@ def matched_placement_screen(base, cand):
     return placement.evaluate(base, cand, complete_timings=complete_timings,
                               compare_case_hashes=compare_case_hashes, aggregate_rates=aggregate_rates,
                               suites=RUN_SUITES)
+
+
+def matched_flag_screen(base,cand,name):
+    return flag_screen.evaluate(base,cand,name,matched_placement_screen,RUN_SUITES)
 
 
 def format_ab_markdown(diff: dict[str, Any]) -> str:
@@ -1395,6 +1401,10 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true", help="Run hardware-free unit self-test and exit")
     ap.add_argument("--compare-ab", nargs=2, metavar=("BASE_JSON", "CAND_JSON"), type=pathlib.Path, default=None,
                     help="Compare two benchmark JSON reports and print Markdown A/B diff")
+    ap.add_argument("--observe-flag", choices=flag_screen.FLAGS,
+                    help="Record actual adoption receipt and identity of all other env vars in a single-load run")
+    ap.add_argument("--require-flag-speed", choices=flag_screen.FLAGS,
+                    help="With --compare-ab, require only this runtime flag to differ and actually be selected")
     ap.add_argument("--require-matched-speed", action="store_true",
                     help="With --compare-ab, compare placement only; emit no speed ratios on incomplete/mismatched evidence")
     ap.add_argument("--model", type=pathlib.Path, default=None)
@@ -1446,6 +1456,12 @@ def main() -> int:
         ap.error("--fail-fast applies to a single-load batch, not isolated/serve/probe")
     if args.screen and (args.fit_batch_kv or args.isolated or args.serve_bench or args.probe_dir):
         ap.error("--screen requires single-load fixed allocation and no separate quality/serve test")
+    if args.require_flag_speed and (not args.compare_ab or args.require_matched_speed or args.observe_flag):
+        ap.error("--require-flag-speed needs --compare-ab and is separate from placement comparison/observation")
+    if args.observe_flag and args.observe_flag not in flag_screen.OBSERVABLE_FLAGS:
+        ap.error("this flag has no runtime execution receipt yet; no board time taken")
+    if args.observe_flag and (args.compare_ab or args.isolated or args.serve_bench or args.probe_dir):
+        ap.error("--observe-flag is supported on a single-load batch only")
     if args.require_matched_speed and not args.compare_ab:
         ap.error("--require-matched-speed needs --compare-ab BASE CAND")
     if args.fit_batch_kv and (args.isolated or args.serve_bench or args.kv_2bit):
@@ -1455,6 +1471,10 @@ def main() -> int:
     if args.compare_ab is not None:
         base_doc = json.loads(args.compare_ab[0].read_text(encoding="utf-8"))
         cand_doc = json.loads(args.compare_ab[1].read_text(encoding="utf-8"))
+        if args.require_flag_speed:
+            screen = matched_flag_screen(base_doc,cand_doc,args.require_flag_speed)
+            print(json.dumps(screen,indent=2))
+            return 0 if screen["comparable"] else 1
         if args.require_matched_speed:
             screen = matched_placement_screen(base_doc, cand_doc)
             print(json.dumps(screen, indent=2))
@@ -1513,6 +1533,18 @@ def main() -> int:
     fixed_prompts, chat_prompts = load_prompt_suites(args.depth_json)
     env = os.environ.copy()
     env["STRATA_HIP_SAFE_CAP_MIB"] = env["STRATA_VRAM_CAP_MIB"] = str(args.max_vram_mib)
+    env.pop("STRATA_BENCH_FLAG_RECEIPT",None)
+    flag_trial=None
+    if args.observe_flag:
+        env["STRATA_BENCH_FLAG_RECEIPT"]=args.observe_flag
+        try:
+            flag_trial=flag_screen.request_info(args.observe_flag,env)
+        except ValueError as exc:
+            ap.error(str(exc))
+        if args.observe_flag==flag_screen.SORTED and args.dflash2=="off":
+            ap.error("sorted merge needs DFlash2 enabled")
+        if args.observe_flag.startswith("STRATA_CUDA_") and args.gpu2=="off":
+            ap.error("selected CUDA flag requires CUDA placement")
     sample_nv = args.gpu2 != "off"
     # Only placement settings may differ for the optional matched comparison.
     common_options = [args.dflash2, args.ctx, args.shortlist, args.variant, args.wmma_tail,
@@ -1559,6 +1591,19 @@ def main() -> int:
             ap.error("Regenerate the baseline with this benchmark runner to record the workload fingerprint")
         if not workload_match:
             ap.error("Baseline workload differs. Use matching prompts and --include-wrap settings or regenerate the baseline")
+    if flag_trial is not None and baseline is not None:
+        previous=baseline.get("flag_trial") or {}
+        prev_hw=baseline.get("placement_context") or {}
+        if (flag_trial["requested"]!=1 or previous.get("name")!=args.observe_flag
+                or previous.get("requested")!=0
+                or previous.get("other_env_sha256")!=flag_trial["other_env_sha256"]
+                or {k:v for k,v in prev_hw.items() if k!="env_sha256"} !=
+                   {k:v for k,v in host_context.items() if k!="env_sha256"}
+                or baseline.get("gpu2")!=args.gpu2
+                or baseline.get("ffn_split_nv")!=args.ffn_split_nv
+                or baseline.get("gpu2_graph_disabled",False)!=args.gpu2_no_graph
+                or baseline.get("gates",{}).get("flag_adoption_ok") is not True):
+            ap.error("flag baseline does not match requested OFF trial, environment or static placement")
     baseline_hashes = None
     if args.fail_fast and baseline is not None:
         rows = [r for suite in RUN_SUITES for r in baseline.get(suite,[])]
@@ -1643,6 +1688,9 @@ def main() -> int:
                 max_vram_mib=args.max_vram_mib,
                 expect_substr_by_id=expect_by_id,
             )
+            if flag_trial is not None:
+                receipt=flag_screen.observe(args.observe_flag,flag_trial["requested"],stdout,all_parsed)
+                flag_trial["observed_processes"]={"batch":receipt} if receipt is not None else {}
             # The native engine emits its first token from prefill; decode_tok is
             # gen_ids.size() - 1 in both JSONL and isolated mode. Do not change
             # decode throughput: this adjustment is for whole-process energy only.
@@ -1773,6 +1821,9 @@ def main() -> int:
     report["scope"] = "short-placement-screen" if args.screen else "standard-benchmark"
     report["release_gate_eligible"] = False  # qualification is separate
     report["zero_swap_at_bounds"] = zero_swap_start and placement.zero_swap_used()
+    if flag_trial is not None:
+        report["flag_trial"] = flag_trial
+        report["gates"]["flag_adoption_ok"] = bool(flag_trial["observed_processes"])
     report["placement_context"] = host_context
     report["artifact_set_stable"] = (all(fp.still_current(path) for path, fp in artifacts.items())
              and {p.name for p in args.hsaco_dir.glob("*.hsaco")} == set(hashes["hsaco"]))

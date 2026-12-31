@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strata/common/owned_string_map.hpp"
 #include "nemochonk_checkpoint_loader.hpp"
 #include "nemochonk_config.hpp"
 #include "nemochonk_quant_codec.hpp"
@@ -322,7 +323,7 @@ class SafetensorsShardReader {
 
     const uint64_t data_bytes = total_file_size - data_offset;
     std::unordered_map<std::string, std::string> parsed_metadata;
-    std::unordered_map<std::string, SafetensorsTensorDescriptor> parsed_tensors;
+    strata::common::OwnedStringMap<SafetensorsTensorDescriptor> parsed_tensors;
     parsed_tensors.reserve(root.obj_val.size());
 
     for (const auto& [name, val] : root.obj_val) {
@@ -478,11 +479,11 @@ class SafetensorsShardReader {
   size_t tensor_count() const noexcept { return tensors_.size(); }
 
   bool has_tensor(std::string_view name) const {
-    return tensors_.find(std::string(name)) != tensors_.end();
+    return strata::common::find_string(tensors_, name) != tensors_.end();
   }
 
   const SafetensorsTensorDescriptor* find_tensor(std::string_view name) const {
-    auto it = tensors_.find(std::string(name));
+    auto it = strata::common::find_string(tensors_, name);
     return (it == tensors_.end()) ? nullptr : &it->second;
   }
 
@@ -508,52 +509,12 @@ class SafetensorsShardReader {
       if (err) *err = "tensor not found in shard: " + std::string(name);
       return false;
     }
-    if (desc->byte_length > max_bytes) {
-      if (err) *err = "tensor byte length exceeds safety cap: " + std::string(name);
-      return false;
-    }
-    if (desc->byte_length > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-      if (err) *err = "tensor byte length exceeds host size_t: " + std::string(name);
-      return false;
-    }
-    const uint64_t max_off = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
-    if (desc->file_offset > max_off || desc->byte_length > max_off - desc->file_offset) {
-      if (err) *err = "tensor file range exceeds off_t range: " + std::string(name);
-      return false;
-    }
-
+    if (!validate_payload_range(desc,name,max_bytes,err)) return false;
     out_bytes.resize(static_cast<size_t>(desc->byte_length));
-    if (desc->byte_length == 0ULL) return true;
-
-#if !defined(_WIN32)
-    const int fd = ::fileno(file_.get());
-    if (fd < 0) {
+    if (!read_payload(desc,name,out_bytes.data(),err)) {
       out_bytes.clear();
-      if (err) *err = "invalid file descriptor for shard: " + std::string(name);
       return false;
     }
-    size_t done = 0U;
-    while (done < out_bytes.size()) {
-      ssize_t got = -1;
-      do {
-        got = ::pread(fd, out_bytes.data() + done, out_bytes.size() - done,
-                      static_cast<off_t>(desc->file_offset + static_cast<uint64_t>(done)));
-      } while (got < 0 && errno == EINTR);
-      if (got <= 0) {
-        out_bytes.clear();
-        if (err) *err = "short pread while reading tensor bytes: " + std::string(name);
-        return false;
-      }
-      done += static_cast<size_t>(got);
-    }
-#else
-    if (::fseeko(file_.get(), static_cast<off_t>(desc->file_offset), SEEK_SET) != 0 ||
-        !file_.read_exact(out_bytes.data(), out_bytes.size())) {
-      out_bytes.clear();
-      if (err) *err = "short read while reading tensor bytes: " + std::string(name);
-      return false;
-    }
-#endif
     return true;
   }
 
@@ -567,14 +528,28 @@ class SafetensorsShardReader {
       if (err) *err = "expected scalar tensor (1 element) for: " + std::string(name);
       return false;
     }
-    std::vector<uint8_t> raw;
-    if (!read_tensor_bytes(name, raw, err)) return false;
+    // Known scalar formats have at most eight bytes. Read the validated
+    // descriptor directly into stack scratch; no second tensor lookup or
+    // heap allocation for a qscale.
+    uint8_t raw[8]{};
+    const bool supported=desc->dtype=="F32" || desc->dtype=="FP32" ||
+        desc->dtype=="BF16" || desc->dtype=="F16" || desc->dtype=="FP16" ||
+        desc->dtype=="F64" || desc->dtype=="FP64";
+    if(!supported) {
+      if(err) *err="unsupported scalar dtype '"+desc->dtype+"' for: "+std::string(name);
+      return false;
+    }
+    const size_t n=(desc->dtype=="F32" || desc->dtype=="FP32")?4:
+        (desc->dtype=="F64" || desc->dtype=="FP64")?8:2;
+    if(desc->byte_length!=n) {
+      if(err) *err="unexpected scalar byte size";
+      return false;
+    }
+    if(!file_.is_open()) {if(err) *err="safetensors shard is not open";return false;}
+    if(!validate_payload_range(desc,name,8,err) ||
+       !read_payload(desc,name,raw,err)) return false;
 
     if (desc->dtype == "F32" || desc->dtype == "FP32") {
-      if (raw.size() != 4U) {
-        if (err) *err = "unexpected F32 scalar byte size";
-        return false;
-      }
       uint32_t bits = static_cast<uint32_t>(raw[0]) | (static_cast<uint32_t>(raw[1]) << 8U) |
                       (static_cast<uint32_t>(raw[2]) << 16U) |
                       (static_cast<uint32_t>(raw[3]) << 24U);
@@ -582,30 +557,18 @@ class SafetensorsShardReader {
       return true;
     }
     if (desc->dtype == "BF16") {
-      if (raw.size() != 2U) {
-        if (err) *err = "unexpected BF16 scalar byte size";
-        return false;
-      }
       const uint16_t bits =
           static_cast<uint16_t>(raw[0]) | static_cast<uint16_t>(static_cast<uint16_t>(raw[1]) << 8U);
       out_val = bf16_to_f32(bits);
       return true;
     }
     if (desc->dtype == "F16" || desc->dtype == "FP16") {
-      if (raw.size() != 2U) {
-        if (err) *err = "unexpected F16 scalar byte size";
-        return false;
-      }
       const uint16_t bits =
           static_cast<uint16_t>(raw[0]) | static_cast<uint16_t>(static_cast<uint16_t>(raw[1]) << 8U);
       out_val = f16_to_f32(bits);
       return true;
     }
     if (desc->dtype == "F64" || desc->dtype == "FP64") {
-      if (raw.size() != 8U) {
-        if (err) *err = "unexpected F64 scalar byte size";
-        return false;
-      }
       uint64_t bits = 0;
       for (size_t i = 0; i < 8U; ++i) {
         bits |= (static_cast<uint64_t>(raw[i]) << (8U * i));
@@ -632,20 +595,99 @@ class SafetensorsShardReader {
       if (err) *err = "expected BF16 dtype for tensor '" + std::string(name) + "', got " + desc->dtype;
       return false;
     }
-    std::vector<uint8_t> raw;
-    if (!read_tensor_bytes(name, raw, err)) return false;
-
-    const size_t n = raw.size() / 2U;
+    constexpr uint64_t kLimit=256ULL*1024ULL*1024ULL;
+    if(!file_.is_open()) {if(err) *err="safetensors shard is not open";return false;}
+    if(!validate_payload_range(desc,name,kLimit,err)) return false;
+    if(desc->byte_length%2 || desc->byte_length/2>out_f32.max_size()) {
+      if(err) *err="invalid BF16 payload length";
+      return false;
+    }
+    // The float output is the only large buffer. Read the halfwords into
+    // its first half, then widen backwards. Unsigned-char aliases object
+    // representations legally; backward order never overwrites an unread
+    // halfword. Peak workspace drops from 6 to 4 bytes per element.
+    const size_t n=static_cast<size_t>(desc->byte_length/2);
     out_f32.resize(n);
-    for (size_t i = 0; i < n; ++i) {
-      const uint16_t bits = static_cast<uint16_t>(raw[2U * i]) |
-                            static_cast<uint16_t>(static_cast<uint16_t>(raw[2U * i + 1U]) << 8U);
-      out_f32[i] = bf16_to_f32(bits);
+    auto* raw=reinterpret_cast<uint8_t*>(out_f32.data());
+    if(!read_payload(desc,name,raw,err)) {out_f32.clear();return false;}
+    size_t i=n;
+    // Load a complete tile before expanding, so the compiler can vectorize
+    // the independent inner loop despite source/destination aliasing.
+    const uint16_t one=1;
+    const bool little=*reinterpret_cast<const unsigned char*>(&one)==1;
+    while(i>=16) {
+      i-=16;
+      uint16_t h[16];
+      std::memcpy(h,raw+2*i,sizeof(h));
+      for(size_t j=0;j<16;++j) {
+        const uint16_t bits=little?h[j]:uint16_t((h[j]<<8)|(h[j]>>8));
+        out_f32[i+j]=bf16_to_f32(bits);
+      }
+    }
+    while(i>0) {
+      --i;
+      const uint16_t bits=uint16_t(raw[2*i]) | (uint16_t(raw[2*i+1])<<8);
+      out_f32[i]=bf16_to_f32(bits);
     }
     return true;
   }
 
  private:
+  bool validate_payload_range(const SafetensorsTensorDescriptor* desc,std::string_view name,
+                              uint64_t max_bytes,std::string* err) const {
+    if (desc->byte_length > max_bytes) {
+      if (err) *err = "tensor byte length exceeds safety cap: " + std::string(name);
+      return false;
+    }
+    if (desc->byte_length > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+      if (err) *err = "tensor byte length exceeds host size_t: " + std::string(name);
+      return false;
+    }
+    const uint64_t max_off = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+    if (desc->file_offset > max_off || desc->byte_length > max_off - desc->file_offset) {
+      if (err) *err = "tensor file range exceeds off_t range: " + std::string(name);
+      return false;
+    }
+
+    return true;
+  }
+
+  bool read_payload(const SafetensorsTensorDescriptor* desc,std::string_view name,
+                    uint8_t* dst,std::string* err) const {
+    if (desc->byte_length == 0ULL) return true;
+
+#if !defined(_WIN32)
+    const int fd = ::fileno(file_.get());
+    if (fd < 0) {
+
+      if (err) *err = "invalid file descriptor for shard: " + std::string(name);
+      return false;
+    }
+    size_t done = 0U;
+    while (done < static_cast<size_t>(desc->byte_length)) {
+      ssize_t got = -1;
+      do {
+        got = ::pread(fd, dst + done, static_cast<size_t>(desc->byte_length) - done,
+                      static_cast<off_t>(desc->file_offset + static_cast<uint64_t>(done)));
+      } while (got < 0 && errno == EINTR);
+      if (got <= 0) {
+
+        if (err) *err = "short pread while reading tensor bytes: " + std::string(name);
+        return false;
+      }
+      done += static_cast<size_t>(got);
+    }
+#else
+    if (::fseeko(file_.get(), static_cast<off_t>(desc->file_offset), SEEK_SET) != 0 ||
+        !file_.read_exact(dst, static_cast<size_t>(desc->byte_length))) {
+
+      if (err) *err = "short read while reading tensor bytes: " + std::string(name);
+      return false;
+    }
+#endif
+    return true;
+  }
+
   ScopedFile file_;
   std::string path_;
   uint64_t file_size_ = 0;
@@ -653,7 +695,7 @@ class SafetensorsShardReader {
   uint64_t data_section_offset_ = 0;
   uint64_t data_section_size_ = 0;
   std::unordered_map<std::string, std::string> metadata_;
-  std::unordered_map<std::string, SafetensorsTensorDescriptor> tensors_;
+  strata::common::OwnedStringMap<SafetensorsTensorDescriptor> tensors_;
 };
 
 // ============================================================================
@@ -763,12 +805,12 @@ class ConsolidatedSafetensorsReader {
   size_t tensor_count() const noexcept { return index_.weight_map.size(); }
 
   bool has_tensor(std::string_view tensor_name) const {
-    return index_.weight_map.find(std::string(tensor_name)) != index_.weight_map.end();
+    return strata::common::find_string(index_.weight_map, tensor_name) != index_.weight_map.end();
   }
 
   std::optional<ResolvedTensorLocation> resolve(std::string_view tensor_name,
                                                 std::string* err = nullptr) const {
-    const auto wm_it = index_.weight_map.find(std::string(tensor_name));
+    const auto wm_it = strata::common::find_string(index_.weight_map, tensor_name);
     if (wm_it == index_.weight_map.end()) {
       if (err) *err = "tensor not found in weight_map: " + std::string(tensor_name);
       return std::nullopt;
@@ -793,7 +835,7 @@ class ConsolidatedSafetensorsReader {
   bool read_tensor_bytes(std::string_view tensor_name,
                          std::vector<uint8_t>& out_bytes,
                          std::string* err = nullptr) const {
-    const auto wm_it = index_.weight_map.find(std::string(tensor_name));
+    const auto wm_it = strata::common::find_string(index_.weight_map, tensor_name);
     if (wm_it == index_.weight_map.end()) {
       out_bytes.clear();
       if (err) *err = "tensor not found in weight_map: " + std::string(tensor_name);
@@ -811,7 +853,7 @@ class ConsolidatedSafetensorsReader {
   bool read_scalar_f32(std::string_view tensor_name,
                        float& out_val,
                        std::string* err = nullptr) const {
-    const auto wm_it = index_.weight_map.find(std::string(tensor_name));
+    const auto wm_it = strata::common::find_string(index_.weight_map, tensor_name);
     if (wm_it == index_.weight_map.end()) {
       if (err) *err = "scalar tensor not found in weight_map: " + std::string(tensor_name);
       return false;
@@ -851,7 +893,7 @@ class ConsolidatedSafetensorsReader {
       return false;
     }
 
-    const auto wm_it = index_.weight_map.find(std::string(tensor_name));
+    const auto wm_it = strata::common::find_string(index_.weight_map, tensor_name);
     if (wm_it == index_.weight_map.end()) {
       if (err) *err = "BF16 trunk tensor not found in weight_map: " + std::string(tensor_name);
       return false;

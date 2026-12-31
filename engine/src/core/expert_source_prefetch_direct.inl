@@ -1155,22 +1155,6 @@ bool FileExpertSource::end_startup_unbuffered(std::string& why) {
 void FileExpertSource::release_startup_stage() {
     if (!role_ptr_.empty()) return;
     std::lock_guard<std::mutex> lk(stage_mu_);
-    // Wait only on live per-buffer copy events instead of stalling all GPU streams with cudaDeviceSynchronize().
-    for (size_t i = 0; i < stage_ev_.size(); ++i) {
-        if (i < stage_ev_live_.size() && stage_ev_live_[i] && stage_ev_[i] != nullptr) {
-            const cudaError_t qrc = cudaEventQuery((cudaEvent_t) stage_ev_[i]);
-            if (qrc == cudaErrorNotReady) {
-                const cudaError_t src = cudaEventSynchronize((cudaEvent_t) stage_ev_[i]);
-                if (src != cudaSuccess) {
-                    std::fprintf(stderr, "FileExpertSource: release_startup_stage event sync failed: %s\n", cudaGetErrorString(src));
-                    (void) cudaGetLastError();
-                }
-            } else if (qrc != cudaSuccess) {
-                (void) cudaGetLastError();
-            }
-            stage_ev_live_[i] = 0;
-        }
-    }
     stage_free_events();
     stage_buf_.clear();
     stage_buf_.shrink_to_fit();

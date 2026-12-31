@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strata/common/owned_string_map.hpp"
 #include "nemochonk_config.hpp"
 
 #include "nemochonk_quant_codec.hpp"
@@ -497,11 +498,11 @@ struct JsonValue {
   std::string raw_number;
   std::string str_val;
   std::vector<JsonValue> arr_val;
-  std::unordered_map<std::string, JsonValue> obj_val;
+  strata::common::OwnedStringMap<JsonValue> obj_val;
 
   const JsonValue* find(std::string_view key) const {
     if (kind != Kind::Object) return nullptr;
-    auto it = obj_val.find(std::string(key));
+    auto it = strata::common::find_string(obj_val, key);
     return (it == obj_val.end()) ? nullptr : &it->second;
   }
 
@@ -832,7 +833,7 @@ struct TekkenMetadata {
 
 struct SafetensorsIndexMetadata {
   uint64_t declared_total_size = 0;
-  std::unordered_map<std::string, std::string> weight_map;
+  strata::common::OwnedStringMap<std::string> weight_map;
 };
 
 struct MistralCheckpointValidationResult {
@@ -1337,9 +1338,10 @@ inline bool read_folded_ffn_lengths(strata::common::GgufCursor& cursor, std::str
   for (size_t i = 0; i < kHybridPattern.size(); ++i) {
     if (kHybridPattern[i] == '-') expected[kCheckpointBlockIds[i]] = kHiddenDim;
   }
+  std::array<int32_t, kCheckpointMixerCount> lengths{};
+  if (!cursor.read_le_integral_array(lengths.data(),lengths.size(),err)) return false;
   for (size_t block = 0; block < expected.size(); ++block) {
-    int32_t length = 0;
-    if (!cursor.read_i32(length, err)) return false;
+    const int32_t length=lengths[block];
     if (length != expected[block]) {
       if (err) *err = "nemochonk.feed_forward_length mismatch at block " + std::to_string(block);
       return false;

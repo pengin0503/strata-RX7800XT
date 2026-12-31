@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strata/common/owned_string_map.hpp"
 #include "nemochonk_checkpoint_loader.hpp"
 #include "nemochonk_config.hpp"
 #include "nemochonk_quant_codec.hpp"
@@ -311,6 +312,9 @@ class BoundedFileCursor {
   bool read_i8(int8_t& out, std::string* err) { return cursor_.read_i8(out, err); }
   bool read_u16(uint16_t& out, std::string* err) { return cursor_.read_u16(out, err); }
   bool read_i16(int16_t& out, std::string* err) { return cursor_.read_i16(out, err); }
+  bool read_u64_array(uint64_t* out,size_t count,std::string* err) {
+    return cursor_.read_le_integral_array(out,count,err);
+  }
   bool read_u32(uint32_t& out, std::string* err) { return cursor_.read_u32(out, err); }
   bool read_i32(int32_t& out, std::string* err) { return cursor_.read_i32(out, err); }
   bool read_u64(uint64_t& out, std::string* err) { return cursor_.read_u64(out, err); }
@@ -616,10 +620,10 @@ class GgufReader {
       }
 
       t.dims.resize(n_dims);
+      if (!cursor.read_u64_array(t.dims.data(),t.dims.size(),err)) return false;
       uint64_t num_elems = 1ULL;
       bool elem_ovf = false;
       for (uint32_t d = 0; d < n_dims; ++d) {
-        if (!cursor.read_u64(t.dims[d], err)) return false;
         if (t.dims[d] == 0ULL) {
           if (err) *err = "zero-sized dimension in GGUF tensor: " + t.name;
           return false;
@@ -809,7 +813,7 @@ class GgufReader {
   const std::vector<GgufParsedTensor>& tensors() const noexcept { return tensors_; }
 
   const GgufValue* get_kv(std::string_view key) const {
-    auto it = kv_map_.find(std::string(key));
+    auto it = strata::common::find_string(kv_map_, key);
     return (it == kv_map_.end()) ? nullptr : &it->second;
   }
 
@@ -846,7 +850,7 @@ class GgufReader {
   }
 
   const GgufParsedTensor* find_tensor(std::string_view name) const {
-    auto it = tensor_index_.find(std::string(name));
+    auto it = strata::common::find_string(tensor_index_, name);
     if (it == tensor_index_.end()) return nullptr;
     return &tensors_[it->second];
   }
@@ -968,10 +972,10 @@ class GgufReader {
   uint64_t alignment_ = kGgufDefaultAlignment;
   uint64_t header_end_offset_ = 0;
   uint64_t tensor_data_offset_ = 0;
-  std::unordered_map<std::string, GgufValue> kv_map_;
+  strata::common::OwnedStringMap<GgufValue> kv_map_;
   std::vector<std::string> kv_order_;
   std::vector<GgufParsedTensor> tensors_;
-  std::unordered_map<std::string, size_t> tensor_index_;
+  strata::common::OwnedStringMap<size_t> tensor_index_;
 };
 
 } // namespace strata::nemochonk

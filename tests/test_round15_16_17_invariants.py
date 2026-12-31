@@ -313,6 +313,10 @@ class TestRound151617Invariants(unittest.TestCase):
         if terminal_dir not in sys.path:
             sys.path.insert(0, terminal_dir)
         from tools.gguf_reader import BLOCK_GEOMETRY, GGML_TYPES
+        # Committed portable JS and C++ contract fixtures are derived from the
+        # same registry, with no runtime Python dependency in Desktop.
+        import subprocess
+        subprocess.run([sys.executable,str(REPO_ROOT / "tools/sync_gguf_wire_registry.py"),"--check"],check=True)
 
         expected: dict[int, tuple[str, int, int]] = {}
         for tid, tname in GGML_TYPES.items():

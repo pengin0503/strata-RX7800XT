@@ -222,6 +222,7 @@ constexpr int PS = 36;    // stride of the transposed probabilities P[key][query
 #else
 #define STRATA_DF2_ATTN_BOUNDS __launch_bounds__(128)
 #endif
+template<bool SkipEmpty = false>
 __global__ void STRATA_DF2_ATTN_BOUNDS attn_part_kernel(const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
                                                        const float* __restrict__ kblk, const float* __restrict__ vblk,
                                                        const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant,
@@ -241,6 +242,7 @@ __global__ void STRATA_DF2_ATTN_BOUNDS attn_part_kernel(const float* __restrict_
     const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
     float* const pbase = part + (((size_t) chunk * n_qgrp + qgrp) * 32) * 130;
     if (k_begin >= nkeys) {
+        if constexpr (SkipEmpty) return;
         const float v0 = (tid == 0) ? -INFINITY : 0.0f;
 #pragma unroll 4
         for (int r = 0; r < 32; ++r) pbase[r * 130 + tid] = v0;
@@ -650,11 +652,12 @@ __device__ __forceinline__ void df2_mma_bf16_m16n8k16(float (&d)[4], uint32_t a0
 
 constexpr int AS16 = 136;   // 128 bf16 + 8 pad (16-byte aligned, bank-conflict-free)
 constexpr int VS16 = 36;    // 32 bf16 + 4 pad (8-byte aligned)
+template<bool GeneralGeometry = false, bool SkipEmpty = false, bool PackedRing = false>
 __global__ void __launch_bounds__(128) attn_part_tc_kernel(
-    const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
+    const float* __restrict__ q, const void* __restrict__ kring, const void* __restrict__ vring,
     const float* __restrict__ kblk, const float* __restrict__ vblk,
     const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant,
-    const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, bool causal) {
+    const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, bool causal, int nh, int nkv) {
 #if STRATA_DF2_TC_SM80
     __shared__ alignas(16) uint16_t Qs[32 * AS16];        // 8,704 B
     __shared__ alignas(16) union {
@@ -666,7 +669,11 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     __shared__ alignas(16) float m_s[32], l_s[32], corr_s[32];
     __shared__ alignas(16) unsigned char kvalid[32];
 
-    const int kvh = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
+    const int qgrp = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
+    const int kvh = GeneralGeometry ? df2_tc_kv_head(qgrp,nh,nkv) : qgrp;
+    const int n_qgrp = GeneralGeometry ? nh/kDf2Gqa : kDf2Kv;
+    const int query_heads = GeneralGeometry ? nh : 32;
+    const int kv_heads = GeneralGeometry ? nkv : kDf2Kv;
     const int warp = tid >> 5, lane = tid & 31;
     const int wq = warp >> 1;      // 0..1: 16 queries each
     const int wk = warp & 1;       // 0..1: 16 keys (S) or 64 dims (PV)
@@ -679,8 +686,9 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     const int nkeys = nctx + kDf2Rows;
     const int k_begin = chunk * kDf2Chunk;
     const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
-    float* const pbase = part + (((size_t) chunk * kDf2Kv + kvh) * 32) * 130;
+    float* const pbase = part + (((size_t) chunk * n_qgrp + qgrp) * 32) * 130;
     if (k_begin >= nkeys) {
+        if constexpr (SkipEmpty) return;
         const float v0 = (tid == 0) ? -INFINITY : 0.0f;
 #pragma unroll 4
         for (int r = 0; r < 32; ++r) pbase[r * 130 + tid] = v0;
@@ -699,7 +707,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     for (int i = tid; i < 32 * (HD / 4); i += 128) {
         const int a = i >> 5, d4 = i & 31;
         const int row = a >> 2, gq = a & 3;
-        const float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * 32 + kvh * kDf2Gqa + gq) * HD + d4 * 4);
+        const float4 v = *reinterpret_cast<const float4*>(q + (static_cast<size_t>(df2_tc_query_head_index(row,qgrp,gq,query_heads))) * HD + d4 * 4);
         const uint32_t p0 = f2bf16x2(v.x * scale, v.y * scale);
         const uint32_t p1 = f2bf16x2(v.z * scale, v.w * scale);
         *reinterpret_cast<uint2*>(&Qs[a * AS16 + d4 * 4]) = make_uint2(p0, p1);
@@ -714,43 +722,67 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     const int fetch_t0 = tid >> 5, fetch_d4 = tid & 31;
     const size_t ring_head_off = (size_t) kvh * ring_slots * HD + fetch_d4 * 4;
     const size_t blk_head_off = (size_t) kvh * HD + fetch_d4 * 4;
-    const size_t blk_row_stride = (size_t) kDf2Kv * HD;
+    const size_t blk_row_stride = (size_t) kv_heads * HD;
     const int step4 = (ring_slots > 4) ? 4 : (4 % ring_slots);
-    auto fetch = [&](int k0, float4 (&reg)[8], const float* ring, const float* blk) {
-        const float* const rbase = ring + ring_head_off;
+    using FetchReg = typename std::conditional<PackedRing,uint2,float4>::type;
+    auto fetch = [&](int k0, FetchReg (&reg)[8], const void* ring, const float* blk,bool values) {
         const float* const bbase = blk + blk_head_off;
         int slot = (lo + k0 + fetch_t0) % ring_slots;
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const int k = k0 + fetch_t0 + u * 4;
-            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (k < nctx) v = __ldg(reinterpret_cast<const float4*>(rbase + (size_t) slot * HD));
-            else if (k < nkeys) v = __ldg(reinterpret_cast<const float4*>(bbase + (size_t) (k - nctx) * blk_row_stride));
-            reg[u] = v;
+            if constexpr (PackedRing) {
+                uint2 v=make_uint2(0,0);
+                if(k < nctx) {
+                    const auto* rbase=static_cast<const uint16_t*>(ring)+ring_head_off;
+                    v=__ldg(reinterpret_cast<const uint2*>(rbase+(size_t)slot*HD));
+                } else if(k < nkeys) {
+                    const float4 f=__ldg(reinterpret_cast<const float4*>(bbase+(size_t)(k-nctx)*blk_row_stride));
+                    if (values) {
+                        const uint16_t a=__bfloat16_as_ushort(__float2bfloat16_rn(f.x));
+                        const uint16_t b=__bfloat16_as_ushort(__float2bfloat16_rn(f.y));
+                        const uint16_t c=__bfloat16_as_ushort(__float2bfloat16_rn(f.z));
+                        const uint16_t d=__bfloat16_as_ushort(__float2bfloat16_rn(f.w));
+                        v=make_uint2(uint32_t(a)|(uint32_t(b)<<16),uint32_t(c)|(uint32_t(d)<<16));
+                    } else v=make_uint2(f2bf16x2(f.x,f.y),f2bf16x2(f.z,f.w));
+                }
+                reg[u]=v;
+            } else {
+                const float* const rbase=static_cast<const float*>(ring)+ring_head_off;
+                float4 v=make_float4(0.f,0.f,0.f,0.f);
+                if(k < nctx) v=__ldg(reinterpret_cast<const float4*>(rbase+(size_t)slot*HD));
+                else if(k < nkeys) v=__ldg(reinterpret_cast<const float4*>(bbase+(size_t)(k-nctx)*blk_row_stride));
+                reg[u]=v;
+            }
             slot += step4;
             if (slot >= ring_slots) slot -= ring_slots;
         }
     };
-    auto put_k = [&](const float4 (&reg)[8]) {
+    auto put_k = [&](const FetchReg (&reg)[8]) {
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const int i = tid + u * 128, t = i >> 5, d4 = i & 31;
-            const uint32_t p0 = f2bf16x2(reg[u].x, reg[u].y);
-            const uint32_t p1 = f2bf16x2(reg[u].z, reg[u].w);
-            *reinterpret_cast<uint2*>(&kv_s.K[t * AS16 + d4 * 4]) = make_uint2(p0, p1);
+            uint2 packed;
+            if constexpr (PackedRing) packed=reg[u];
+            else packed=make_uint2(f2bf16x2(reg[u].x,reg[u].y),f2bf16x2(reg[u].z,reg[u].w));
+            *reinterpret_cast<uint2*>(&kv_s.K[t * AS16 + d4 * 4]) = packed;
         }
     };
-    auto put_vt = [&](const float4 (&reg)[8]) {
+    auto put_vt = [&](const FetchReg (&reg)[8]) {
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const int i = tid + u * 128, t = i >> 5, d4 = i & 31;
             const int d0 = d4 * 4;
-            const __nv_bfloat16 b0 = __float2bfloat16_rn(reg[u].x);
-            const __nv_bfloat16 b1 = __float2bfloat16_rn(reg[u].y);
-            const __nv_bfloat16 b2 = __float2bfloat16_rn(reg[u].z);
-            const __nv_bfloat16 b3 = __float2bfloat16_rn(reg[u].w);
-            uint16_t u0, u1, u2, u3;
-            memcpy(&u0, &b0, 2); memcpy(&u1, &b1, 2); memcpy(&u2, &b2, 2); memcpy(&u3, &b3, 2);
+            uint16_t u0,u1,u2,u3;
+            if constexpr (PackedRing) {
+                u0=uint16_t(reg[u].x); u1=uint16_t(reg[u].x>>16);
+                u2=uint16_t(reg[u].y); u3=uint16_t(reg[u].y>>16);
+            } else {
+                u0=__bfloat16_as_ushort(__float2bfloat16_rn(reg[u].x));
+                u1=__bfloat16_as_ushort(__float2bfloat16_rn(reg[u].y));
+                u2=__bfloat16_as_ushort(__float2bfloat16_rn(reg[u].z));
+                u3=__bfloat16_as_ushort(__float2bfloat16_rn(reg[u].w));
+            }
             kv_s.VT[(d0 + 0) * VS16 + t] = u0;
             kv_s.VT[(d0 + 1) * VS16 + t] = u1;
             kv_s.VT[(d0 + 2) * VS16 + t] = u2;
@@ -758,8 +790,8 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
         }
     };
 
-    float4 kreg[8], vreg[8];
-    fetch(k_begin, kreg, kring, kblk);
+    FetchReg kreg[8],vreg[8];
+    fetch(k_begin,kreg,kring,kblk,false);
 
     for (int k0 = k_begin; k0 < k_end; k0 += 32) {
         __syncthreads();
@@ -768,7 +800,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
             const int k = k0 + tid;
             kvalid[tid] = (tag == nullptr || k >= nctx || k >= nkeys) ? 1 : (tag[(lo + k) % ring_slots] == (ep | (int64_t) (lo + k)) ? 1 : 0);
         }
-        fetch(k0, vreg, vring, vblk);
+        fetch(k0,vreg,vring,vblk,true);
         __syncthreads();
 
         // Stage 1: S = Q * K^T (32 x 32 over HD=128) via BF16 Tensor Cores (all 4 warps active!).
@@ -840,7 +872,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
 
         // Stage 3: Transpose-store V into kv_s.VT, prefetch next K, run O = O*corr + P * V via BF16 TC!
         put_vt(vreg);
-        if (k0 + 32 < k_end) fetch(k0 + 32, kreg, kring, kblk);
+        if (k0 + 32 < k_end) fetch(k0+32,kreg,kring,kblk,false);
         __syncthreads();
 
         const float cr0 = corr_s[q0 + g];
@@ -890,17 +922,20 @@ __device__ __forceinline__ void quant_block(float v, int blk, int col, int K, in
 #else
 #define STRATA_DF2_MERGE_BOUNDS __launch_bounds__(HD)
 #endif
-template<bool Prefix>
-__global__ void STRATA_DF2_MERGE_BOUNDS attn_merge_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd, int nh) {
+template<bool Prefix, bool SkipEmpty = false>
+__global__ void STRATA_DF2_MERGE_BOUNDS attn_merge_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd, int nh,
+                                                         const int32_t* anchor_pos,int window) {
     const int a = blockIdx.x;                      // qgrp * 32 + qi
     const int qgrp = Prefix ? (int) blockIdx.y : a >> 5;
     const int qi = Prefix ? a : a & 31, d = threadIdx.x, n_qgrp = nh >> 2;
     const size_t chunk_stride = (size_t) n_qgrp * 32 * 130;
     const float* const p0 = part + ((size_t) qgrp * 32 + qi) * 130;
+    const int live = SkipEmpty ? df2_live_attention_chunks(*anchor_pos,window) : kDf2MaxChunks;
     float mcs[kDf2MaxChunks];
     float M = -INFINITY;
 #pragma unroll
     for (int c = 0; c < kDf2MaxChunks; ++c) {
+        if constexpr (SkipEmpty) { if (c>=live) break; }
         const float mc = __ldg(p0 + (size_t) c * chunk_stride);
         mcs[c] = mc;
         M = fmaxf(M, mc);
@@ -908,6 +943,7 @@ __global__ void STRATA_DF2_MERGE_BOUNDS attn_merge_kernel(const float* __restric
     float L = 0.0f, o = 0.0f;
 #pragma unroll
     for (int c = 0; c < kDf2MaxChunks; ++c) {
+        if constexpr (SkipEmpty) { if (c>=live) break; }
         const float mc = mcs[c];
         if (mc == -INFINITY) continue;
         const float* p = p0 + (size_t) c * chunk_stride;

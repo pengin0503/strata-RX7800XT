@@ -125,6 +125,27 @@ struct alignas(8) PostNormResNextNormF16I8Args {
 };
 static_assert(sizeof(PostNormResNextNormF16I8Args) == 80);
 
+// Independent 56-byte ABI for the generic entry norm producer.
+struct alignas(8) EntryNormArgs {
+    uint64_t in, weight, f16, i8, scale;
+    int32_t M,H;
+    float eps;
+    uint32_t reserved{0};
+};
+static_assert(sizeof(EntryNormArgs)==56);
+
+struct alignas(8) F32HalfI8Args {
+    uint64_t in,out,scale;
+    int32_t M,K;
+};
+static_assert(sizeof(F32HalfI8Args)==32);
+
+struct alignas(8) SiluHalfI8Args {
+    uint64_t gate,up,out,scale;
+    int32_t M,K;
+};
+static_assert(sizeof(SiluHalfI8Args)==40);
+
 struct alignas(8) QuantizeF16ToI8Args {
     uint64_t d_x_f16;
     uint64_t d_q;
@@ -963,6 +984,19 @@ int main(int argc, char** argv) {
     }
     const auto n_attn = reg.load_file(drv, hsaco_dir + "/glimmer_attention_gfx1101.gfx1101.hsaco");
     const bool has_attn_hsaco = static_cast<bool>(n_attn);
+    const char* half_only_norm_flag=std::getenv("STRATA_KFD_POSTNORM_HALF_I8_ONLY");
+    const bool half_only_norm_requested=half_only_norm_flag&&std::strcmp(half_only_norm_flag,"1")==0;
+    const char* entry_norm_flag=std::getenv("STRATA_KFD_ENTRY_NORM");
+    const bool entry_norm_requested=entry_norm_flag&&std::strcmp(entry_norm_flag,"1")==0;
+    const char* f32_half_i8_flag=std::getenv("STRATA_KFD_F32_HALF_I8");
+    const bool f32_half_i8_requested=f32_half_i8_flag&&std::strcmp(f32_half_i8_flag,"1")==0;
+    const char* silu_half_i8_flag=std::getenv("STRATA_KFD_SILU_HALF_I8");
+    const bool silu_half_i8_requested=silu_half_i8_flag&&std::strcmp(silu_half_i8_flag,"1")==0;
+    bool has_native_norm=false;
+    if(half_only_norm_requested||entry_norm_requested||f32_half_i8_requested||silu_half_i8_requested) {
+        const auto n_norm=reg.load_file(drv,hsaco_dir+"/glimmer_native_norm_gfx1101.gfx1101.hsaco");
+        has_native_norm=static_cast<bool>(n_norm);
+    }
 
     // Resolve all required production Glimmer kernels (all verified 0-scratch & Wave32)
     const auto* k_embd_iq3s  = reg.find("24embd_iq3s_batched_kernel");
@@ -1069,6 +1103,24 @@ int main(int argc, char** argv) {
     const auto* k_rep_q8_0   = reg.find("29repack_q8_0_tile16_soa_kernel");
 
     const auto* k_post_f16_i8 = reg.find("55post_norm_res_next_norm_batched_f16_i8_vec4_1024_kernel");
+    const auto* k_post_half_only=half_only_norm_requested&&has_native_norm?reg.find("glimmer_postnorm_half_i8_only_kernel"):nullptr;
+    const auto valid_half_only_norm=[](const elf::ResolvedKernel* k,size_t size) {
+        return k&&k->wave32&&k->kernarg_size==size&&
+            !k->private_segment_fixed_size&&k->group_segment_fixed_size<=32768u;
+    };
+    const bool half_only_norm_ready=valid_half_only_norm(k_post_half_only,sizeof(PostNormResNextNormF16I8Args));
+    const auto* k_entry_norm_f16=entry_norm_requested&&has_native_norm?reg.find("glimmer_entry_norm_f16_kernel"):nullptr;
+    const auto* k_entry_norm_i8=entry_norm_requested&&has_native_norm?reg.find("glimmer_entry_norm_i8_kernel"):nullptr;
+    const bool entry_f16_ready=valid_half_only_norm(k_entry_norm_f16,sizeof(EntryNormArgs));
+    const bool entry_i8_ready=valid_half_only_norm(k_entry_norm_i8,sizeof(EntryNormArgs));
+    const auto* k_f32_half_i8=f32_half_i8_requested&&has_native_norm?reg.find("glimmer_f32_half_round_i8_kernel"):nullptr;
+    const bool f32_half_i8_ready=valid_half_only_norm(k_f32_half_i8,sizeof(F32HalfI8Args));
+    const auto* k_silu_half_i8=silu_half_i8_requested&&has_native_norm?reg.find("glimmer_silu_half_round_i8_kernel"):nullptr;
+    const bool silu_half_i8_ready=valid_half_only_norm(k_silu_half_i8,sizeof(SiluHalfI8Args));
+
+
+
+
     const auto* k_post_f16_i8_sk2 = reg.find("52post_norm_res_next_norm_batched_f16_i8_splitk_kernelILi2ELb1E");
     const auto* k_post_f16_i8_sk4 = reg.find("52post_norm_res_next_norm_batched_f16_i8_splitk_kernelILi4ELb1E");
     const auto* k_post_f16_sk1 = reg.find("52post_norm_res_next_norm_batched_f16_i8_splitk_kernelILi1ELb0E");
@@ -1081,6 +1133,9 @@ int main(int argc, char** argv) {
     };
 #ifdef STRATA_KFD_HAS_CUDA_SM86
     const auto* k_post_f16_i8_h1  = reg.find("59post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernelILi1ELb1E");
+    const auto* k_post_half_only_h=half_only_norm_requested&&has_native_norm?reg.find("glimmer_postnorm_half_i8_only_hetero_kernel"):nullptr;
+    const bool half_only_norm_h_ready=valid_half_only_norm(k_post_half_only_h,
+        sizeof(hetero::PostNormResNextNormF16I8HeteroArgs));
     const auto* k_post_f16_i8_h2  = reg.find("59post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernelILi2ELb1E");
     const auto* k_post_f16_i8_h4  = reg.find("59post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernelILi4ELb1E");
     const auto* k_post_f16_h1  = reg.find("59post_norm_res_next_norm_batched_f16_i8_splitk_hetero_kernelILi1ELb0E");
@@ -2620,6 +2675,34 @@ int main(int argc, char** argv) {
                 k.cold_q_va, k.cold_scale_va, v.cold_q_va, v.cold_scale_va,
                 d_attn_out->gpu_va, pos_va_top, tk, tv, masks, 0.08838834764831845f, 0u});
     };
+    // Only use the epilogue on a materialized F32 attention result and
+    // live packed consumer, with checked disjoint actual scratch extents.
+    const auto attn_f32_pack_plan=[&](int32_t m,bool compatible) {
+        return packed_epilogue_plan(f32_half_i8_ready&&compatible,m,Q,
+            {d_attn_out->gpu_va,d_attn_out->size},{},
+            {d_xi8->gpu_va,d_xi8->size},{d_xscale->gpu_va,d_xscale->size},false);
+    };
+    const auto emit_attn_f32_pack=[&](pm4::StaticIB& dst,int32_t m,
+        PackedEpiloguePlan plan,uint32_t& count) -> bool {
+        if(!HsacoRegistry::emit_kernel(dst,arena,drv,*k_f32_half_i8,plan.gx,plan.gy,1u,32u,4u,1u,
+            F32HalfI8Args{d_attn_out->gpu_va,plan.out,plan.scale,m,Q}))return false;
+        ++count;return true;
+    };
+    // A separate gate/up pair has already finished reading the old
+    // activation buffers at the calling PM4 barrier. Write packed down
+    // inputs to that now-idle storage, NEVER over the live FP32 gate/up
+    // tensors (the old two-kernel route recycles those after its first pass).
+    const auto silu_pack_plan=[&](int32_t m,bool compatible) {
+        return packed_epilogue_plan(silu_half_i8_ready&&compatible,m,I_amd,
+            {d_ffn_gate_va,layout.up},{d_ffn_up_va,layout.proj-layout.up},
+            {d_xi8->gpu_va,d_xi8->size},{d_xscale->gpu_va,d_xscale->size},true);
+    };
+    const auto emit_silu_packed=[&](pm4::StaticIB& dst,int32_t m,
+            PackedEpiloguePlan plan,uint32_t& count) -> bool {
+        if(!HsacoRegistry::emit_kernel(dst,arena,drv,*k_silu_half_i8,plan.gx,plan.gy,1u,32u,4u,1u,
+            SiluHalfI8Args{d_ffn_gate_va,d_ffn_up_va,plan.out,plan.scale,m,I_amd}))return false;
+        ++count;return true;
+    };
     // Gate/up writes are visible on entry. Store SiLU directly as FP16, then
     // recycle both FP32 buffers only after all SiLU readers have finished.
     const auto emit_separate_silu = [&](pm4::StaticIB& dst, int32_t m, FfnDownInputs down,
@@ -2665,6 +2748,24 @@ int main(int argc, char** argv) {
         }
         const strata::gfx1101::KernelBank<const elf::ResolvedKernel*> row_kernels{
             k_gemv_q4k, k_gemv_q5k, k_wmma_q6k, k_gemv_xxs, k_gemv_iq3s, nullptr};
+        // A declared wire type is insufficient: bind liveness to the actual
+        // selected shape/layout and projection kernel. Unknown remains live.
+        const auto row_projection_ready=[&](uint32_t qt,int32_t N) {
+            const auto plan=strata::gfx1101::row_projection(qt,
+                strata::gfx1101::WeightLayout::Tile16,N,H,rows);
+            return plan&&row_kernels.get(plan->slot);
+        };
+        const auto packed_projection_ready=[&](uint32_t qt,int32_t N) {
+            const auto plan=strata::gfx1101::row_projection(qt,
+                strata::gfx1101::WeightLayout::Tile16,N,H,rows);
+            return plan&&plan->family==strata::gfx1101::RowFamily::IQ3I8&&row_kernels.get(plan->slot);
+        };
+        bool half_norm_compatible=half_only_norm_ready&&H>0&&H<=8160&&H%32==0;
+#ifdef STRATA_KFD_HAS_CUDA_SM86
+        if(hetero_on)half_norm_compatible=half_only_norm_h_ready&&H>0&&H<=7904&&H%32==0;
+#endif
+        if(half_only_norm_requested&&!half_norm_compatible&&rows==1)
+            std::cerr<<"[WARN] Explicit half-round post-norm unavailable; retaining old output route\n";
         auto emit_row_proj = [&](uint64_t w_va, uint32_t qt, uint64_t x_f16_va, uint64_t x_i8_va, uint64_t x_sc_va,
                                 uint64_t y_f32_va, int32_t N, int32_t K) -> bool {
             using namespace strata::gfx1101;
@@ -2708,28 +2809,47 @@ int main(int argc, char** argv) {
         }
         ++dispatches;
         ib.emit_intra_chain_barrier();
-        // Layer 0 attn_norm + f32->f16 + f16->i8 (batched when PF64 kernel present)
-        if (rows > 1 && k_pf64_rmsnorm) {
-            if (!HsacoRegistry::emit_kernel(ib, arena, drv, *k_pf64_rmsnorm, 1u, rows, 1u, 256u, 1u, 1u,
-                    Pf64BatchedRmsNormArgs{d_x->gpu_va, layers[0].attn_norm, d_norm->gpu_va, m, H, eps_pre})) return 1;
+        // Entry consumers determine representation liveness, not a model-wide
+        // quantization label. Keep the old three-operation path on refusal.
+        const auto& first=layers[0];
+        const auto entry=entry_norm_output_plan(entry_norm_requested,entry_f16_ready,entry_i8_ready,
+            row_activation_demand(first.qt_q,first.qt_k,first.qt_v,first.qt_gate),
+            H>0&&H%32==0&&row_projection_ready(first.qt_q,Q)&&
+            row_projection_ready(first.qt_k,KV)&&row_projection_ready(first.qt_v,KV)&&
+            row_projection_ready(first.qt_gate,Q));
+        if(entry.fused){
+            if(!HsacoRegistry::emit_kernel(ib,arena,drv,
+                *(entry.write_i8?k_entry_norm_i8:k_entry_norm_f16),rows,1u,1u,256u,1u,1u,
+                EntryNormArgs{d_x->gpu_va,first.attn_norm,
+                    entry.write_f16?d_xf16->gpu_va:0ull,
+                    entry.write_i8?d_xi8->gpu_va:0ull,
+                    entry.write_i8?d_xscale->gpu_va:0ull,m,H,eps_pre}))return 1;
             ++dispatches;
-        } else {
-            for (uint32_t r = 0; r < rows; ++r) {
-                if (!HsacoRegistry::emit_kernel(ib, arena, drv, *k_rmsnorm, 1u, 1u, 1u, 256u, 1u, 1u,
-                        RmsNormArgs{d_x->gpu_va + r * H * 4, layers[0].attn_norm,
-                                    d_norm->gpu_va + r * H * 4, H, eps_pre})) return 1;
+            ib.emit_intra_chain_barrier();
+        }else{
+            // Layer 0 attn_norm + f32->f16 + f16->i8 (batched when PF64 kernel present)
+            if (rows > 1 && k_pf64_rmsnorm) {
+                if (!HsacoRegistry::emit_kernel(ib, arena, drv, *k_pf64_rmsnorm, 1u, rows, 1u, 256u, 1u, 1u,
+                        Pf64BatchedRmsNormArgs{d_x->gpu_va, layers[0].attn_norm, d_norm->gpu_va, m, H, eps_pre})) return 1;
+                ++dispatches;
+            } else {
+                for (uint32_t r = 0; r < rows; ++r) {
+                    if (!HsacoRegistry::emit_kernel(ib, arena, drv, *k_rmsnorm, 1u, 1u, 1u, 256u, 1u, 1u,
+                            RmsNormArgs{d_x->gpu_va + r * H * 4, layers[0].attn_norm,
+                                        d_norm->gpu_va + r * H * 4, H, eps_pre})) return 1;
+                }
+                dispatches += rows;
             }
-            dispatches += rows;
+            ib.emit_intra_chain_barrier();
+            if (!HsacoRegistry::emit_kernel(ib, arena, drv, *k_f32_to_f16, static_cast<uint32_t>(((m * H + 1) / 2 + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+                                             F32ToF16Args{d_norm->gpu_va, d_xf16->gpu_va, m * H})) return 1;
+            ++dispatches;
+            ib.emit_intra_chain_barrier();
+            if (!HsacoRegistry::emit_kernel(ib, arena, drv, *k_quant_i8, static_cast<uint32_t>(((H >> 5) + 3) / 4), rows, 1u, 32u, 4u, 1u,
+                                             QuantizeF16ToI8Args{d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, m, H})) return 1;
+            ++dispatches;
+            ib.emit_intra_chain_barrier();
         }
-        ib.emit_intra_chain_barrier();
-        if (!HsacoRegistry::emit_kernel(ib, arena, drv, *k_f32_to_f16, static_cast<uint32_t>(((m * H + 1) / 2 + 255) / 256), 1u, 1u, 256u, 1u, 1u,
-                                         F32ToF16Args{d_norm->gpu_va, d_xf16->gpu_va, m * H})) return 1;
-        ++dispatches;
-        ib.emit_intra_chain_barrier();
-        if (!HsacoRegistry::emit_kernel(ib, arena, drv, *k_quant_i8, static_cast<uint32_t>(((H >> 5) + 3) / 4), rows, 1u, 32u, 4u, 1u,
-                                         QuantizeF16ToI8Args{d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, m, H})) return 1;
-        ++dispatches;
-        ib.emit_intra_chain_barrier();
 
         int m1_tap_idx = 0;
         for (uint32_t l = 0; l < L; ++l) {
@@ -2861,33 +2981,45 @@ int main(int argc, char** argv) {
             }
             ib.emit_intra_chain_barrier();
 
-            // F16 (direct from combine or legacy cast) -> optional IQ3 quantize -> O projection.
-            if (!direct_packed && attn_output.separate_conversion) {
-                if (!HsacoRegistry::emit_kernel(
-                    ib, arena, drv, *k_f32_to_f16, static_cast<uint32_t>(((m * Q + 1) / 2 + 255) / 256), 1u, 1u, 256u, 1u, 1u,
-                    F32ToF16Args{d_attn_out->gpu_va, d_xf16->gpu_va, m * Q})) return 1;
-                ++dispatches;
+            const auto cast_pack=attn_f32_pack_plan(m,!direct_packed&&attn_output.separate_conversion&&
+                o_plan&&o_plan->family==strata::gfx1101::RowFamily::IQ3I8&&row_kernels.get(o_plan->slot));
+            if(cast_pack){
+                if(!emit_attn_f32_pack(ib,m,*cast_pack,dispatches))return 1;
                 ib.emit_intra_chain_barrier();
-            }
-            if (!direct_packed && (lv.qt_o == 18u || lv.qt_o == 21u)) {
-                if (!HsacoRegistry::emit_kernel(
-                    ib, arena, drv, *k_quant_i8, static_cast<uint32_t>(((Q >> 5) + 3) / 4), rows, 1u, 32u, 4u, 1u,
-                    QuantizeF16ToI8Args{d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, m, Q})) return 1;
-                ++dispatches;
-                ib.emit_intra_chain_barrier();
+            }else{
+                // F16 (direct from combine or legacy cast) -> optional IQ3 quantize -> O projection.
+                if (!direct_packed && attn_output.separate_conversion) {
+                    if (!HsacoRegistry::emit_kernel(
+                        ib, arena, drv, *k_f32_to_f16, static_cast<uint32_t>(((m * Q + 1) / 2 + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+                        F32ToF16Args{d_attn_out->gpu_va, d_xf16->gpu_va, m * Q})) return 1;
+                    ++dispatches;
+                    ib.emit_intra_chain_barrier();
+                }
+                if (!direct_packed && (lv.qt_o == 18u || lv.qt_o == 21u)) {
+                    if (!HsacoRegistry::emit_kernel(
+                        ib, arena, drv, *k_quant_i8, static_cast<uint32_t>(((Q >> 5) + 3) / 4), rows, 1u, 32u, 4u, 1u,
+                        QuantizeF16ToI8Args{d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, m, Q})) return 1;
+                    ++dispatches;
+                    ib.emit_intra_chain_barrier();
+                }
             }
             if (!emit_row_proj(lv.w_o, lv.qt_o, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_proj_out_va, H, Q)) return 1;
             ib.emit_intra_chain_barrier();
 
             // Fused Post-Attn Norm + Residual + FFN Norm + f16 + i8 + scale (1 kernel, skip unused f32 norm write!)
+            const bool half_only_ffn=row_postnorm_half_only(half_only_norm_requested,
+                half_norm_compatible&&packed_projection_ready(lv.qt_ffn_gate,I_amd)&&
+                    packed_projection_ready(lv.qt_ffn_up,I_amd),
+                false,row_activation_demand(lv.qt_ffn_gate,lv.qt_ffn_up));
+            const uint64_t ffn_norm_f16=half_only_ffn?0ull:d_xf16->gpu_va;
 #ifdef STRATA_KFD_HAS_CUDA_SM86
             if (hetero_on) {
                 if (!HsacoRegistry::emit_kernel(
-                    ib, arena, drv, *hetero_post_kernel(lv.ffn_uses_i8()),
+                    ib, arena, drv, *(half_only_ffn?k_post_half_only_h:hetero_post_kernel(lv.ffn_uses_i8())),
                     rows, 1u, 1u, 1024u, 1u, 1u,
                     hetero::PostNormResNextNormF16I8HeteroArgs{
                         d_x->gpu_va, d_proj_out_va, 0ull, 0ull, lv.post_attn_norm, lv.ffn_norm,
-                        0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
+                        0ull, ffn_norm_f16, d_xi8->gpu_va, d_xscale->gpu_va,
                         hetero_rt.x_i8_va(l), hetero_rt.x_sc_va(l),
                         m, H, eps_post, eps_pre})) return 1;
                 ++dispatches;
@@ -2897,10 +3029,10 @@ int main(int argc, char** argv) {
 #endif
             {
                 if (!HsacoRegistry::emit_kernel(
-                    ib, arena, drv, *post_kernel(lv.ffn_uses_i8()), rows, 1u, 1u, 1024u, 1u, 1u,
+                    ib, arena, drv, *(half_only_ffn?k_post_half_only:post_kernel(lv.ffn_uses_i8())), rows, 1u, 1u, 1024u, 1u, 1u,
                     PostNormResNextNormF16I8Args{
                         d_x->gpu_va, d_proj_out_va, lv.post_attn_norm, lv.ffn_norm,
-                        0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
+                        0ull, ffn_norm_f16, d_xi8->gpu_va, d_xscale->gpu_va,
                         m, H, eps_post, eps_pre})) return 1;
                 ++dispatches;
                 ib.emit_intra_chain_barrier();
@@ -2915,7 +3047,7 @@ int main(int argc, char** argv) {
             // Every fused CTA reads the full input. Earlier CTAs must not overwrite
             // it while later CTAs are still reading. Reuse the idle FP32 gate/up
             // temporaries for quantized output and scales, as in M=16.
-            const auto down = ffn_down_inputs(lv.qt_ffn_down, k_gu != nullptr,
+            auto down = ffn_down_inputs(lv.qt_ffn_down, k_gu != nullptr,
                                               d_xf16->gpu_va, d_ffn_gate_va, d_ffn_up_va);
             if (k_gu != nullptr) {
                 if (!HsacoRegistry::emit_kernel(
@@ -2928,7 +3060,14 @@ int main(int argc, char** argv) {
                 if (!emit_row_proj(lv.w_ffn_gate, lv.qt_ffn_gate, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_ffn_gate_va, I_amd, H)) return 1;
                 if (!emit_row_proj(lv.w_ffn_up, lv.qt_ffn_up, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_ffn_up_va, I_amd, H)) return 1;
                 ib.emit_intra_chain_barrier();
-                if (!emit_separate_silu(ib, m, down, dispatches)) return 1;
+                const auto dn_plan=strata::gfx1101::row_projection(lv.qt_ffn_down,
+                    strata::gfx1101::WeightLayout::Tile16,H,I_amd,rows);
+                const auto packed=silu_pack_plan(m,down.needs_quantize()&&dn_plan&&
+                    dn_plan->family==strata::gfx1101::RowFamily::IQ3I8&&row_kernels.get(dn_plan->slot));
+                if(packed){
+                    if(!emit_silu_packed(ib,m,*packed,dispatches))return 1;
+                    down=packed_silu_outputs(down,packed);
+                }else if (!emit_separate_silu(ib, m, down, dispatches)) return 1;
             }
             ib.emit_intra_chain_barrier();
 
@@ -2938,6 +3077,16 @@ int main(int argc, char** argv) {
 
             // Fused Post-FFN Norm + Residual + Next Layer Attn Norm (or Output Norm) + f16 + i8 + scale
             const uint64_t next_norm_va = (l + 1u < L) ? layers[l + 1u].attn_norm : out_norm_buf->gpu_va;
+            bool half_only_next=false;
+            if(l+1u<L) {
+                const auto& next=layers[l+1u];
+                half_only_next=row_postnorm_half_only(half_only_norm_requested,
+                    half_norm_compatible&&packed_projection_ready(next.qt_q,Q)&&
+                    packed_projection_ready(next.qt_gate,Q)&&packed_projection_ready(next.qt_k,KV)&&
+                    packed_projection_ready(next.qt_v,KV),false,
+                    row_activation_demand(next.qt_q,next.qt_gate,next.qt_k,next.qt_v));
+            }
+            const uint64_t next_norm_f16=half_only_next?0ull:d_xf16->gpu_va;
 #ifdef STRATA_KFD_HAS_CUDA_SM86
             if (hetero_on) {
                 hetero::emit_pm4_wait_ffn_out_ready(ib, hetero_rt.gtt_base_va(), l);
@@ -2954,12 +3103,12 @@ int main(int argc, char** argv) {
                     hetero::emit_pm4_signal_ffn_in_ready(ib, hetero_rt.gtt_base_va(), L);
                 } else {
                     if (!HsacoRegistry::emit_kernel(
-                        ib, arena, drv, *hetero_post_kernel(l + 1u < L && layers[l + 1u].attention_uses_i8()),
+                        ib, arena, drv, *(half_only_next?k_post_half_only_h:hetero_post_kernel(l + 1u < L && layers[l + 1u].attention_uses_i8())),
                         rows, 1u, 1u, 1024u, 1u, 1u,
                         hetero::PostNormResNextNormF16I8HeteroArgs{
                             d_x->gpu_va, d_proj_out_va, hetero_rt.y_f32_va(l), 0ull,
                             lv.post_ffw_norm, next_norm_va,
-                            0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
+                            0ull, next_norm_f16, d_xi8->gpu_va, d_xscale->gpu_va,
                             0ull, 0ull, m, H, eps_post, eps_pre})) return 1;
                     ++dispatches;
                     ib.emit_intra_chain_barrier();
@@ -2968,11 +3117,11 @@ int main(int argc, char** argv) {
 #endif
             {
                 if (!HsacoRegistry::emit_kernel(
-                    ib, arena, drv, *post_kernel(l + 1u < L && layers[l + 1u].attention_uses_i8()),
+                    ib, arena, drv, *(half_only_next?k_post_half_only:post_kernel(l + 1u < L && layers[l + 1u].attention_uses_i8())),
                     rows, 1u, 1u, 1024u, 1u, 1u,
                     PostNormResNextNormF16I8Args{
                         d_x->gpu_va, d_proj_out_va, lv.post_ffw_norm, next_norm_va,
-                        0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
+                        0ull, next_norm_f16, d_xi8->gpu_va, d_xscale->gpu_va,
                         m, H, eps_post, eps_pre})) return 1;
                 ++dispatches;
                 ib.emit_intra_chain_barrier();
@@ -3676,16 +3825,24 @@ int main(int argc, char** argv) {
                 if (cold && is_global) {
                     if (!emit_cold_attention(cur_ib, l, 16, tk, tv, masks_va)) return 1;
                     cur_ib.emit_intra_chain_barrier();
-                    if (!HsacoRegistry::emit_kernel(cur_ib, arena, drv, *k_f32_to_f16,
-                            (16 * Q + 511) / 512, 1, 1, 256, 1, 1,
-                            F32ToF16Args{d_attn_out->gpu_va, d_xf16->gpu_va, 16 * Q})) return 1;
-                    ++v16_kernels;
-                    if (packed) {
-                        cur_ib.emit_intra_chain_barrier();
-                        if (!HsacoRegistry::emit_kernel(cur_ib, arena, drv, *k_quant_i8,
-                                (Q + 127) / 128, 16, 1, 32, 4, 1,
-                                QuantizeF16ToI8Args{d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, 16, Q})) return 1;
+                    const auto packed_o=strata::gfx1101::verify_projection(lv.qt_o,
+                        strata::gfx1101::WeightLayout::Tile16,strata::gfx1101::InputPrecision::I8BlockScale,
+                        H,Q,16u,1u,verify_kernels);
+                    const auto cast=attn_f32_pack_plan(16,packed&&packed_o&&packed_o->kernel->wave32);
+                    if(cast){
+                        if(!emit_attn_f32_pack(cur_ib,16,*cast,v16_kernels))return 1;
+                    }else{
+                        if (!HsacoRegistry::emit_kernel(cur_ib, arena, drv, *k_f32_to_f16,
+                                (16 * Q + 511) / 512, 1, 1, 256, 1, 1,
+                                F32ToF16Args{d_attn_out->gpu_va, d_xf16->gpu_va, 16 * Q})) return 1;
                         ++v16_kernels;
+                        if (packed) {
+                            cur_ib.emit_intra_chain_barrier();
+                            if (!HsacoRegistry::emit_kernel(cur_ib, arena, drv, *k_quant_i8,
+                                    (Q + 127) / 128, 16, 1, 32, 4, 1,
+                                    QuantizeF16ToI8Args{d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, 16, Q})) return 1;
+                            ++v16_kernels;
+                        }
                     }
                 } else if (!HsacoRegistry::emit_kernel(cur_ib, arena, drv, *tree_attn, packed ? 32u : 16u, 16, 1, attn_threads, 1, 1,
                         TreeAttentionArgs{d_q_va, d_gate_va, lv.k_cache, lv.v_cache,
@@ -3815,7 +3972,14 @@ int main(int argc, char** argv) {
                 if (!emit_proj_m16(cur_ib, lv.w_ffn_gate, lv.qt_ffn_gate, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_ffn_gate_va, I_amd, H, verify_m)) return 1;
                 if (!emit_proj_m16(cur_ib, lv.w_ffn_up, lv.qt_ffn_up, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_ffn_up_va, I_amd, H, verify_m)) return 1;
                 cur_ib.emit_intra_chain_barrier();
-                if (!emit_separate_silu(cur_ib, verify_m, down, v16_kernels)) return 1;
+                const auto dn_plan=strata::gfx1101::verify_projection(lv.qt_ffn_down,
+                    strata::gfx1101::WeightLayout::Tile16,strata::gfx1101::InputPrecision::I8BlockScale,
+                    H,I_amd,verify_mu,1u,verify_kernels);
+                const auto packed=silu_pack_plan(verify_m,down.needs_quantize()&&dn_plan&&dn_plan->kernel->wave32);
+                if(packed){
+                    if(!emit_silu_packed(cur_ib,verify_m,*packed,v16_kernels))return 1;
+                    down=packed_silu_outputs(down,packed);
+                }else if (!emit_separate_silu(cur_ib, verify_m, down, v16_kernels)) return 1;
             }
         }
         cur_ib.emit_intra_chain_barrier();

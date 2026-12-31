@@ -222,15 +222,18 @@ void test_cu_source_wiring_and_invariants() {
             "engine/src/q4lite/q4_hc.cu",
             "swift_w7_kq_gr_callsite_bridge_gfx1101.hpp",
             "swift_w8_to_w11_unified_bridge_gfx1101.hpp",
-            "w7_gr_hc_bridge_eligible",
-            "kW11DeferredMoeHcQsa",
+            // The old eligibility queries were dead work and removed.
+            // Verify the actual Wave32 HC launch and fused up/mix instead.
+            "k_hc_nd_w32<<<",
+            "k_hc_up_mix_r_w32<4><<<",
         },
         {
             "engine/src/q4lite/q4_gemv.cu",
             "swift_w7_kq_gr_callsite_bridge_gfx1101.hpp",
             "swift_w8_to_w11_unified_bridge_gfx1101.hpp",
-            "should_split_gate_up_mmvq_w9",
-            "kW11Vec4MoeCombine",
+            // Actual fused and fallback paths, not unused bridge results.
+            "k_gemv2_swiglu_fwht128_s8<1, true><<<",
+            "k_fwht128_tile<<<",
         },
     };
 

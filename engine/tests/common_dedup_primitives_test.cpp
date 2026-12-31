@@ -6,6 +6,7 @@
 
 #include "strata/common/checked_io.hpp"
 #include "strata/common/gguf_wire.hpp"
+#include "strata/common/owned_string_map.hpp"
 #include "strata/common/pinned_extent_ring.hpp"
 #include "strata/common/radix_cache_core.hpp"
 #include "strata/common/cpu_simd_utils.hpp"
@@ -1080,6 +1081,29 @@ void test_gguf_wire() {
     using namespace strata::common;
 
     static_assert(kGgufMagic == 0x46554747U);
+    // Typed bulk cursor read: same signed images, offsets and EOF checks
+    // in memory, stdio and buffered stdio; no extra allocation.
+    {
+        const std::array<uint8_t,12> bytes{0xff,0xff,0xff,0xff,0,0,0,0x80,0x78,0x56,0x34,0x12};
+        const int32_t want[]={-1,INT32_MIN,0x12345678};
+        int32_t got[3]={0,0,0};
+        GgufCursor mem(bytes.data(),bytes.size());
+        assert(mem.read_le_integral_array(got,3) && mem.pos()==bytes.size());
+        assert(std::memcmp(got,want,sizeof(got))==0);
+        for(bool buffered:{false,true}) {
+            auto* f=std::tmpfile();assert(f);
+            assert(std::fwrite(bytes.data(),1,bytes.size(),f)==bytes.size()); std::rewind(f);
+            GgufCursor file(f,bytes.size());file.set_buffered_read(buffered);
+            int32_t first=0;assert(file.read_i32(first)&&first==want[0]);
+            assert(file.read_le_integral_array(got,2)&&got[0]==want[1]&&got[1]==want[2]);
+            std::fclose(f);
+        }
+        GgufCursor cut(bytes.data(),bytes.size()-1);
+        assert(!cut.read_le_integral_array(got,3)&&cut.pos()==0);
+        assert(!cut.read_le_integral_array<int32_t>(nullptr,1));
+        assert(!cut.read_le_integral_array(got,SIZE_MAX/sizeof(int32_t)+1));
+        assert(cut.read_le_integral_array<int32_t>(nullptr,0));
+    }
     static_assert(is_valid_gguf_value_type(0u));
     static_assert(is_valid_gguf_value_type(12u));
     static_assert(!is_valid_gguf_value_type(13u));
@@ -1758,6 +1782,35 @@ static void test_wave2_review_regressions() {
     }
 }
 
+
+void test_owned_string_map() {
+    using strata::common::OwnedStringMap;
+    using strata::common::find_string;
+    OwnedStringMap<int> m;
+    std::string input = "prefix.blk.012.mix.experts.weight.suffix";
+    const std::string expected = "blk.012.mix.experts.weight";
+    {
+        const auto key = std::string_view(input).substr(7, expected.size());
+        m.emplace(std::string(key), 17);
+        assert(find_string(m, key)->second == 17);
+        assert(find_string(m, key.substr(0, key.size()-1)) == m.end());
+    }
+    input.assign(input.size(), '#');
+    const std::string nul_key{"a\0b", 3};
+    m.emplace(nul_key, 42);
+    assert(find_string(m, std::string_view(nul_key))->second == 42);
+    assert(find_string(m, "a") == m.end());
+    assert(find_string(m, expected)->second == 17);
+    m.rehash(2048);
+    auto copy = m;
+    auto moved = std::move(copy);
+    const auto& frozen = moved;
+    assert(find_string(frozen, expected)->second == 17);
+    find_string(moved, expected)->second = 18;
+    assert(find_string(frozen, expected)->second == 18);
+    assert(find_string(m, expected)->second == 17);
+}
+
 }  // namespace
 
 int main() {
@@ -1773,10 +1826,11 @@ int main() {
     test_platform_recipe_and_device_math();
     test_fwht_primitives();
     test_gguf_wire();
+    test_owned_string_map();
     test_radix_cache_core();
     test_pinned_extent_ring();
     test_wave4_adversarial_edge_cases();
     test_wave2_review_regressions();
-    std::printf("common_dedup_primitives_test: 16/16 test suites PASSED\n");
+    std::printf("common_dedup_primitives_test: 17/17 test suites PASSED\n");
     return 0;
 }

@@ -105,6 +105,26 @@ class UnknownTensorCompatibility(unittest.TestCase):
             S.check_shards([p])
             self.assertEqual(p.read_bytes(), raw)
 
+    def test_unknown_type_still_needs_a_payload_byte(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/"future.gguf"
+            # Unknown geometry cannot claim a full extent, but the start
+            # must lie inside the file, even for a newly released type.
+            p.write_bytes(pad(header(1)+tensor(b"future",64,999,0),0))
+            self.assertFalse(S.whole_shard(p))
+            with self.assertRaises(SystemExit): S.check_shards([p])
+
+    def test_whole_shard_refuses_overlap_and_bad_quantized_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/"bad.gguf"
+            p.write_bytes(pad(header(2)+tensor(b"a",16,0,0)+tensor(b"b",8,0,32),128))
+            self.assertFalse(S.whole_shard(p))
+            # Total element count fits Q4_0, but each first-axis row does not.
+            entry=gstr(b"w")+struct.pack("<IQQIQ",2,16,2,2,0)
+            p.write_bytes(pad(header(1)+entry,18))
+            self.assertFalse(S.whole_shard(p))
+            with self.assertRaises(SystemExit): S.check_shards([p])
+
 
 class ReaderCompatibility(unittest.TestCase):
     setUp = MalformedHeader.setUp

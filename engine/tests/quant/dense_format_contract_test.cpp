@@ -5,6 +5,8 @@
 #include "strata/kernels/dense_q2_k_group.hpp"
 #include "strata/quant/dequant.hpp"
 #include "strata/quant/fp16.hpp"
+#include "gguf_wire_registry_generated.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -16,6 +18,16 @@ int main(int argc, char** argv) {
     auto check = [&](bool ok) { ++checks; if (!ok) {
         std::fprintf(stderr, "dense_format_contract failed at check %d\n", checks); std::exit(1);
     }};
+    // Every native CPU quant descriptor must agree with the generated
+    // Python/Rust/Desktop wire table. External-only geometries are not promoted.
+    for (int t=0;t<4096;++t) {
+        const auto* native=quant::type_info(t);
+        if (!native) continue;
+        const auto it=std::find_if(std::begin(strata::test::kGgufWireGeometry),std::end(strata::test::kGgufWireGeometry),
+                                   [t](auto r){return r.id==t;});
+        check(it!=std::end(strata::test::kGgufWireGeometry));
+        check(it->elements==native->blck && size_t(it->bytes)==native->bytes);
+    }
     int count = 0, trial = 0;
     for (int t = -8; t < 265; ++t) {
         const auto f = d::get(t);

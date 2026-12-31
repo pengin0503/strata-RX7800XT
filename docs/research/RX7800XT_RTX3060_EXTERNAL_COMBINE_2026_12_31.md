@@ -21,4 +21,9 @@
 | HIP CUDA PLE（RTX） | `STRATA_CUDA_SM86_PLE_COMPACT=1` | mixed resident/locked tailのみ、raw/F32品質、転送bytes・PF/Decode |
 | CUDA DFlash2 drafter（RTX） | `STRATA_CUDA_SM86_DF2_PACKET=1` | H2D 3→1・D2H 2→1、payload・selector・graph同等、短文/長文のround latency |
 
-Glimmer KFD系では上表の前4候補の単独A/Bで勝ったものを順次組み合わせ、`tools/kfd_unified_bench.py --compare-ab A.json B.json --require-matched-speed` で比較条件の一致を確認する。4候補すべてをONにしただけで性能が加算されるとはみなさない。HIP native/GGUF系ではMMVQ・PLEとCUDA drafterのうち、同じ実行経路に存在するものだけを同様に比較する。DFlash2 packetも他の高速化から独立に比較してから組み合わせる。FFNカーネルとPLEカーネルを違うモデル/バックエンドで測った速度は合算しない。測定の段階は既存board loop（smoke→短いA/B→full qualification）を使用し、フルビルド/本物のGPU速度は所有者の実機で確認する。
+Glimmer KFD系の単独フラグ比較に配置専用の `--require-matched-speed` を使わない（環境フラグ同一性を要求するため）。DFlash2 sorted merge は再ビルドしたKFDバイナリで、同じ全条件のA/B両方に `--observe-flag STRATA_GLIMMER_DF2_SORTED_MERGE` を追加してOFF=0／ON=1で計測し、下記で確認する。
+
+```sh
+python3 tools/kfd_unified_bench.py --compare-ab A.json B.json --require-flag-speed STRATA_GLIMMER_DF2_SORTED_MERGE
+```
+この比較は他の環境変数全部・バイナリ/HSACO/重み・実配置・フラグ・トークン/品質・投機ラウンド数に加え、成功したneural IB数が同一であること、ON側だけ実行採用されたことを要求する。起動時 active ログやCopyOnlyだけでは不可。PF_CU_TAIL、CUDA FUSE_Q45_M1、CP_ASYNC_MT1 は現在実行完了receipt未実装のためこのモードでは開始前に拒否し、実採用証拠を整備してから比較する。将来の1プロセス1行ログ契約は `[STRATA FLAG] <NAME> selected=<successful executions>`（成功グラフ再生を含む実行のみ、単なる構築は数えない）。個別の勝ち候補だけを後で組み合わせる。4候補すべてをONにしただけで性能が加算されるとはみなさない。HIP native/GGUF系ではMMVQ・PLEとCUDA drafterのうち、同じ実行経路に存在するものだけを同様に比較する。DFlash2 packetも他の高速化から独立に比較してから組み合わせる。FFNカーネルとPLEカーネルを違うモデル/バックエンドで測った速度は合算しない。測定の段階は既存board loop（smoke→短いA/B→full qualification）を使用し、フルビルド/本物のGPU速度は所有者の実機で確認する。

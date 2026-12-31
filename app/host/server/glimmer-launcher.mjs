@@ -2,6 +2,7 @@ import { backendEnvironment } from './rx7800xt/os-runtime-profile.mjs';
 import { discoverRx7800XtCard } from './rx7800xt/linux-rocm-telemetry.mjs';
 import { readFile } from 'node:fs/promises';
 import { swiftLaunch } from './swift-desktop.mjs';
+import { inspectGgufSet } from './local-models.mjs';
 /**
  * Managed local launcher for `strata-glimmer --serve` (Muse Glimmer 1.5-30B on RX 7800 XT).
  * Exposes start/stop/status/LoRA scale controls for the Strata Desktop App and registers
@@ -325,12 +326,30 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       if (!useModels) return data;
       if (!data.data?.some(m => m.id === config.alias)) return null;
       return { status: 'ok', backend: config.backend === 'swift' ? 'Swift' : 'llama-server', model: basename(config.modelPath),
-        model_path: config.modelPath, max_ctx: config.ctx, dflash2: config.dflash2, loras: [] };
+        model_path: config.modelPath, max_ctx: config.effectiveCtx ?? config.ctx,
+        ...(config.backend==='llama'?{requested_ctx:config.ctx,context_evidence:config.effectiveCtx===undefined?'requested-only':'server-reported'}:{}),
+        dflash2: config.dflash2, loras: [] };
     } catch {
       return null;
     } finally {
       clearTimeout(t);
     }
+  }
+
+  // llama-server exposes its actual slot context through GET /props.
+  // Older local binaries may not have this endpoint; retain the requested
+  // limit but mark it unverified rather than promoting a guessed context.
+  async function observeLlamaContext(config,signal) {
+    try {
+      const res=await fetch(baseUrlOf(config.port)+'/props',{
+        signal:AbortSignal.any([signal,AbortSignal.timeout(800)]),redirect:'error'
+      });
+      if(!res.ok){await res.body?.cancel?.().catch(()=>{});return;}
+      const props=await res.json();
+      if(props.model_alias!==undefined&&props.model_alias!==config.alias)return;
+      const actual=props.default_generation_settings?.n_ctx;
+      if(Number.isSafeInteger(actual)&&actual>0)config.effectiveCtx=Math.min(config.ctx,actual);
+    }catch{/* optional read-only receipt, no retry on every status poll */}
   }
 
   function ensureProviderRegistered(port, live, ctx) {
@@ -487,10 +506,18 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       }
     }
     if (opts.backend === 'llama') {
-      const modelPath = resolve(opts.modelPath || '');
-      if (!/\.gguf$/i.test(modelPath) || !statSync(modelPath).isFile()) throw new Error('Expected a GGUF file: ' + modelPath);
+      if(typeof opts.modelPath!=='string'||!opts.modelPath.trim())throw new Error('Choose a GGUF model file.');
+      const requestedPath=resolve(opts.modelPath);
+      // Even direct launch requests (without a picker preview) validate every
+      // shard before releasing a currently running model. The warm validated
+      // set cache makes this cheap; the external engine still owns admission.
+      const model=inspectGgufSet(requestedPath);
+      const modelPath=model.file;
       if (!executable(llamaBin)) throw new Error('llama-server missing at ' + llamaBin + '. Set STRATA_LLAMA_SERVER_BIN.');
-      const ctx = Number.isSafeInteger(opts.ctx) && opts.ctx > 0 ? opts.ctx : 4096;
+      const declared=model.m[model.arch+'.context_length'];
+      const limit=Number.isSafeInteger(declared)&&declared>0?declared:null;
+      const ctx = Number.isSafeInteger(opts.ctx) && opts.ctx > 0 ? opts.ctx : Math.min(4096,limit??4096);
+      if(limit!==null&&ctx>limit)throw new Error(`Requested context ${ctx} exceeds the model's declared context ${limit}.`);
       const port = Number.isInteger(opts.port) ? opts.port : 8089;
       const alias = 'strata-local-' + createHash('sha256').update(modelPath).digest('hex').slice(0, 20);
       const env = backendEnvironment(process.env);
@@ -672,6 +699,15 @@ export function createGlimmerLauncher({ rootDir, modelProviders, dataDir, llamaB
       const live = await probeLive(port);
       signal.throwIfAborted();
       if (child === proc && live?.status === 'ok') {
+        if(config.backend==='llama'){
+          await observeLlamaContext(config,signal);
+          signal.throwIfAborted();
+          if(child!==proc)throw new Error('Local model startup was superseded');
+          if(config.effectiveCtx!==undefined){
+            live.max_ctx=config.effectiveCtx;
+            live.context_evidence='server-reported';
+          }
+        }
         snapshots.set(proc, live);
         // Registration commits this launch. A late cancel must not unload
         // a model already made available to other chat windows.

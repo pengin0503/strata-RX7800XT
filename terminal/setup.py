@@ -4192,9 +4192,11 @@ def whole_shard(s: Path) -> bool:
     sys.path.insert(0, str(ROOT / "tools"))
     from gguf_reader import GGUFFile
     try:
-        g = GGUFFile(s)
-        return s.stat().st_size >= g.data_start + max((t.offset + (t.expected_bytes() or 0) for t in g.tensors),
-                                                     default=0)
+        # Only alignment and tensor-directory extents are used; don't decode
+        # hundreds of thousands of tokenizer strings just to check shard size.
+        g = GGUFFile(s,keep_metadata=lambda _: False)
+        need,_ = g.minimum_payload_extent()
+        return g.current_size() >= need
     except (OSError, ValueError, struct.error):
         return False
 
@@ -4787,19 +4789,15 @@ def check_shards(shards):
         if not s.exists():
             fail(f"missing {s}")
         try:
-            g = GGUFFile(s)
-        except (ValueError, struct.error) as e:
+            g = GGUFFile(s,keep_metadata=lambda _: False)
+            need, exact = g.minimum_payload_extent()
+            have = g.current_size()
+        except (ValueError, OSError, struct.error) as e:
             fail(f"{s.name} is not a whole GGUF shard ({e})", "delete it and run setup again")
-        need = g.data_start + max((t.offset + (t.expected_bytes() or 0) for t in g.tensors), default=0)
-        have = s.stat().st_size
-        if not g.tensors:
-            # #2346: a metadata-only shard (Unsloth's UD-Q5_K_XL 00001, 10,946,618 bytes) ends at its header: the
-            # alignment padding before an empty data section is not in the file, so data_start can be past its end
-            need = min(need, have)
         if have < need:
             fail(f"{s.name} is short: {have:,} of {need:,} bytes ({need - have:,} missing)",
                  "delete it and run setup again (or copy the whole file into --gguf-dir)")
-        if len(g.tensors) == 1 and have - need >= 64:       # (a few bytes may be the last tensor's alignment padding)
+        if exact and len(g.tensors) == 1 and have - need >= 64:       # (a few bytes may be the last tensor's alignment padding)
             # #657: a shard that holds one tensor (the PLE table) is exactly as long as that tensor; extra bytes are a
             # damaged or wrong file that the engine would refuse at start ("PLE table size mismatch")
             fail(f"{s.name} is longer than its tensor: {have:,} bytes, {need:,} expected ({have - need:,} extra)",

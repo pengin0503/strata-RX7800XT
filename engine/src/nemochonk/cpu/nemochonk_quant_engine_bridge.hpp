@@ -397,8 +397,7 @@ class QuantEngineBridgeRegistry {
   // Finds a contract by canonical codec ID or registered alias (e.g. "FP16" -> "F16",
   // "Q4_K_M" -> "Q4_K", "MXFP8" -> "MX8").
   const QuantEngineContract* find_contract(std::string_view codec_id) const {
-    const std::string key = resolve_canonical_name(codec_id);
-    auto it = contracts_.find(key);
+    auto it = strata::common::find_string(contracts_, resolve_canonical_view(codec_id));
     if (it == contracts_.end()) return nullptr;
     return &it->second;
   }
@@ -465,8 +464,7 @@ class QuantEngineBridgeRegistry {
 
   // Attaches a Strata `engine/src/quant/` `DotFn` pointer to a registered contract.
   bool bind_strata_dot_fn(std::string_view codec_id, StrataQuantDotFn fn) {
-    const std::string key = resolve_canonical_name(codec_id);
-    auto it = contracts_.find(key);
+    auto it = strata::common::find_string(contracts_, resolve_canonical_view(codec_id));
     if (it == contracts_.end() || fn == nullptr) return false;
     it->second.strata_dot_fn = fn;
     return true;
@@ -480,10 +478,7 @@ class QuantEngineBridgeRegistry {
   }
 
   std::string resolve_canonical_name(std::string_view codec_id) const {
-    std::string key(codec_id);
-    auto it = aliases_.find(key);
-    if (it != aliases_.end()) return it->second;
-    return key;
+    return std::string(resolve_canonical_view(codec_id));
   }
 
   bool has_executable_kernel(std::string_view codec_id) const {
@@ -515,6 +510,12 @@ class QuantEngineBridgeRegistry {
   ExpertDequantDotRegistry& dot_registry() noexcept { return dot_registry_; }
 
  private:
+  // Borrowed only for the immediate contract lookup; do not retain across registry mutation.
+  std::string_view resolve_canonical_view(std::string_view codec_id) const {
+    const auto it = strata::common::find_string(aliases_, codec_id);
+    return it != aliases_.end() ? std::string_view(it->second) : codec_id;
+  }
+
   void add_builtin(QuantEngineContract c) {
     const std::string key = c.codec_id;
     contracts_[key] = std::move(c);
@@ -683,8 +684,8 @@ class QuantEngineBridgeRegistry {
     aliases_["MXFP8"] = "MX8";
   }
 
-  std::unordered_map<std::string, QuantEngineContract> contracts_;
-  std::unordered_map<std::string, std::string> aliases_;
+  strata::common::OwnedStringMap<QuantEngineContract> contracts_;
+  strata::common::OwnedStringMap<std::string> aliases_;
   ExpertDequantDotRegistry dot_registry_;
 };
 

@@ -1,4 +1,5 @@
 #include "strata/core/batch_graph_key.hpp"
+#include "strata/core/token_graph_binding.hpp"
 
 #include <climits>
 #include <cstdlib>
@@ -23,6 +24,59 @@ void set_env_var(const char* name, const char* value) {
         setenv(name, value, 1);
     }
 #endif
+}
+
+int test_token_graph_binding() {
+    using namespace strata::core;
+    int graph = 1, other_graph = 2, table = 3, other_table = 4, parts = 5, other_parts = 6;
+    const ModelGeometry geometry{};
+    TokenGraphBinding empty;
+    CHECK(!empty.matches_runtime(&graph, 17, geometry));
+    TokenGraphBinding key{&graph, &table, &parts, 17, 19, 23, geometry, 7, true};
+    CHECK(key.matches_runtime(&graph, 17, geometry));
+    CHECK(key.matches_capture(&graph, 17, geometry, &table, 23, &parts, 19));
+    CHECK(!key.matches_runtime(&other_graph, 17, geometry));
+    CHECK(!key.matches_runtime(&graph, 18, geometry));
+    CHECK(!key.matches_capture(&graph, 17, geometry, &other_table, 23, &parts, 19));
+    CHECK(!key.matches_capture(&graph, 17, geometry, &table, 24, &parts, 19));
+    CHECK(!key.matches_capture(&graph, 17, geometry, &table, 23, &other_parts, 19));
+    CHECK(!key.matches_capture(&graph, 17, geometry, &table, 23, &parts, 20));
+    // Change each integral dimension separately, even if n_layers stays the same.
+    constexpr int64_t ModelGeometry::*integers[] = {
+        &ModelGeometry::n_embd, &ModelGeometry::n_layers, &ModelGeometry::qsa_interval, &ModelGeometry::n_vocab,
+        &ModelGeometry::ssm_state_size, &ModelGeometry::ssm_k_heads, &ModelGeometry::ssm_v_heads,
+        &ModelGeometry::ssm_d_conv, &ModelGeometry::ssm_conv_channels, &ModelGeometry::ssm_value_dim,
+        &ModelGeometry::n_head, &ModelGeometry::n_head_kv, &ModelGeometry::head_dim, &ModelGeometry::n_rot,
+        &ModelGeometry::idx_q_heads, &ModelGeometry::idx_key_dim, &ModelGeometry::idx_block,
+        &ModelGeometry::idx_top_k, &ModelGeometry::hc, &ModelGeometry::hc_lr,
+        &ModelGeometry::n_expert, &ModelGeometry::n_expert_used, &ModelGeometry::n_ff,
+        &ModelGeometry::n_ff_shexp, &ModelGeometry::n_mtp_layers, &ModelGeometry::n_ff_dense,
+        &ModelGeometry::sliding_window, &ModelGeometry::swa_pattern
+    };
+    for (auto member : integers) {
+        auto changed = geometry;
+        ++(changed.*member);
+        CHECK(!key.matches_runtime(&graph, 17, changed));
+    }
+    constexpr double ModelGeometry::*reals[] = {
+        &ModelGeometry::rms_eps, &ModelGeometry::rope_freq_base, &ModelGeometry::rope_freq_base_swa
+    };
+    for (auto member : reals) {
+        auto changed = geometry;
+        changed.*member += 1.0;
+        CHECK(!key.matches_runtime(&graph, 17, changed));
+    }
+    auto changed = geometry; changed.family = strata::ModelFamily::Hy4Flash;
+    CHECK(!key.matches_runtime(&graph, 17, changed));
+    changed = geometry; changed.has_post_norm = !changed.has_post_norm;
+    CHECK(!key.matches_runtime(&graph, 17, changed));
+    changed = geometry; changed.tied_embeddings = !changed.tied_embeddings;
+    CHECK(!key.matches_runtime(&graph, 17, changed));
+    TokenGraphBinding second{&other_graph, &other_table, &other_parts, 31, 37, 41, geometry, 99, false};
+    CHECK(key.flush_us == 7 && key.strict_fence && second.flush_us == 99 && !second.strict_fence);
+    second = {};
+    CHECK(!second.matches_runtime(&other_graph, 31, geometry) && key.matches_runtime(&graph, 17, geometry));
+    return 0;
 }
 
 int test_shape_graph_cache_r6_lane1() {
@@ -232,7 +286,7 @@ int main() {
     }
     CHECK(it == current.end());
 
-    if (test_shape_graph_cache_r6_lane1() != 0) {
+    if (test_token_graph_binding() != 0 || test_shape_graph_cache_r6_lane1() != 0) {
         return 1;
     }
     std::cout << "PASS: batch_graph_key_test (legacy BatchGraphKey + Roadmap #18 ShapeGraphLruCache)\n";

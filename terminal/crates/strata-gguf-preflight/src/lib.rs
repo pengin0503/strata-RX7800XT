@@ -156,8 +156,11 @@ fn ggml_type_geometry(type_id: u32) -> Option<(&'static str, u64, u64)> {
         28 => Some(("F64", 1, 8)),
         29 => Some(("IQ1_M", 256, 56)),
         30 => Some(("BF16", 1, 2)),
+        34 => Some(("TQ1_0", 256, 54)),
+        35 => Some(("TQ2_0", 256, 66)),
         39 => Some(("MXFP4", 32, 17)),
         40 => Some(("NVFP4", 64, 36)),
+        41 => Some(("Q1_0", 128, 18)),
         42 => Some(("Q2_0", 64, 18)),
         43 => Some(("F8_E4M3", 1, 1)),
         143 => Some(("PTQ1_0", 128, 28)),
@@ -475,6 +478,7 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
     let mut expert_tensor_types: BTreeMap<String, u64> = BTreeMap::new();
     let mut required_payload_bytes: u64 = 0;
     let mut extents: Vec<(u64, u64)> = Vec::with_capacity((tensors as usize).min(1024));
+    let mut tensor_names = std::collections::HashSet::new();
 
     for _ in 0..tensors {
         let name = reader.read_str_into(&mut name_buf, 256, "GGUF tensor name is invalid or too long")?;
@@ -482,6 +486,9 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
             return Err(PreflightError::new(
                 "GGUF tensor name is invalid or too long",
             ));
+        }
+        if !tensor_names.insert(name.to_owned()) {
+            return Err(PreflightError::new("GGUF tensor name is duplicated"));
         }
         let is_expert = name.contains("_exps") || name.contains(".experts.");
         let dimensions = reader.u32()?;
@@ -491,8 +498,12 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
             ));
         }
         let mut elements: u64 = 1;
-        for _ in 0..dimensions {
+        let mut first_dim = 0;
+        for axis in 0..dimensions {
             let size = reader.u64()?;
+            if axis == 0 {
+                first_dim = size;
+            }
             if size == 0 || size > 1_000_000_000 || elements > (i64::MAX as u64) / size {
                 return Err(PreflightError::new("GGUF tensor shape is invalid"));
             }
@@ -502,7 +513,7 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
         let offset = reader.u64()?;
         let (type_name, block_elems, block_bytes) = ggml_type_geometry(type_id)
             .ok_or_else(|| PreflightError::new("GGUF tensor has an unsupported encoding or shape"))?;
-        if elements % block_elems != 0 {
+        if first_dim % block_elems != 0 || elements % block_elems != 0 {
             return Err(PreflightError::new(
                 "GGUF tensor has an unsupported encoding or shape",
             ));
@@ -663,6 +674,19 @@ mod tests {
         let err = inspect_metadata(&p).unwrap_err();
         let _ = fs::remove_file(&p);
         assert_eq!(err.message, "GGUF tensor byte ranges overlap");
+    }
+
+    #[test]
+    fn rejects_flattened_block_and_duplicate_names() {
+        for (tag, data) in [
+            ("row", build_gguf(&[("a", &[16,2], 2, 0)], None, 18)),
+            ("duplicate", build_gguf(&[("a", &[8], 0, 0), ("a", &[8], 0, 32)], None, 64)),
+        ] {
+            let p=temp_path(tag);
+            File::create(&p).unwrap().write_all(&data).unwrap();
+            assert!(inspect_metadata(&p).is_err());
+            let _=fs::remove_file(&p);
+        }
     }
 
     #[test]

@@ -3,25 +3,26 @@ import { accessSync, closeSync, constants, mkdirSync, openSync, readSync, readdi
 import { createHash } from 'node:crypto';
 import { basename, dirname, extname, isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
-import { readGGUF } from './gguf.mjs';
+import { ggufStatIdentity, readGGUF } from './gguf.mjs';
+import { modelFileTypes as QUANTS } from './gguf-wire-registry.mjs';
 
 const STRATA_MAGIC = Buffer.from([0x53, 0x54, 0x52, 0x41, 0x54, 0x41, 0x00, 0x01]);
 export const STRATA_MIN_BYTES = 32;
 export const MIX_MIN_BYTES = 16;
 /** A name the person sees: printable characters only, no path separators, at most 160 characters. */
 export const cleanLabel = value => String(value ?? '').replace(/[\x00-\x1f\x7f\\/]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
-const QUANTS = { 0: 'F32', 1: 'F16', 2: 'Q4_0', 3: 'Q4_1', 7: 'Q8_0', 8: 'Q5_0', 9: 'Q5_1', 10: 'Q2_K', 11: 'Q3_K_S', 12: 'Q3_K_M', 13: 'Q3_K_L', 14: 'Q4_K_S', 15: 'Q4_K_M', 16: 'Q5_K_S', 17: 'Q5_K_M', 18: 'Q6_K', 19: 'IQ2_XXS', 20: 'IQ2_XS', 21: 'Q2_K_S', 22: 'IQ3_XS', 23: 'IQ3_XXS', 24: 'IQ1_S', 25: 'IQ4_NL', 26: 'IQ3_S', 27: 'IQ3_M', 28: 'IQ2_S', 29: 'IQ2_M', 30: 'IQ4_XS', 31: 'IQ1_M', 32: 'BF16', 36: 'TQ1_0', 37: 'TQ2_0', 38: 'MXFP4' };
 const clean = value => String(value ?? '').replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 160);
 const safeNonNeg = value => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0);
 
-function fullPath(input) {
+function fullPath(input, preserveGgufAlias = false) {
   if (typeof input !== 'string' || !input.trim() || input.includes('\0')) {
     throw new Error('Choose a model file or enter its full path.');
   }
   const path = input.trim().replace(/^~(?=$|[\\/])/, homedir());
   if (!isAbsolute(path)) throw new Error('Enter a full path.');
   try {
-    return realpathSync(path);
+    const real = realpathSync(path);
+    return preserveGgufAlias && /\.gguf$/i.test(path) ? path : real;
   } catch {
     throw new Error('This file or folder is unavailable. Check its location and permissions.');
   }
@@ -34,9 +35,16 @@ export function browseLocalModels(input) {
     .filter(e => !e.name.startsWith('.'))
     .map(e => {
       try {
-        const path = join(directory, e.name), s = statSync(path);
+        const path = join(directory,e.name);
+        const modelExt=['.gguf','.strata','.mix','.mix1'].includes(extname(e.name).toLowerCase());
+        // Dirent already tells us about ordinary folders and unrelated
+        // regular files. Stat only model candidates and ambiguous/symlink
+        // entries, retaining size/target checks for actual models.
+        if(e.isDirectory())return {name:e.name,path,kind:'folder'};
+        if(e.isFile()&&!modelExt)return null;
+        const s=statSync(path);
         if (s.isDirectory()) return { name: e.name, path, kind: 'folder' };
-        if (s.isFile() && ['.gguf', '.strata', '.mix', '.mix1'].includes(extname(e.name).toLowerCase())) {
+        if (s.isFile() && modelExt) {
           return { name: e.name, path, kind: 'model', bytes: s.size };
         }
       } catch {}
@@ -45,6 +53,45 @@ export function browseLocalModels(input) {
     .filter(Boolean)
     .sort((a, b) => (a.kind === 'folder' ? 0 : 1) - (b.kind === 'folder' ? 0 : 1) || a.name.localeCompare(b.name));
   return { directory, parent: dirname(directory) === directory ? null : dirname(directory), entries: entries.slice(0, 1000), truncated: entries.length > 1000 };
+}
+
+// Preview, add-reference, picker and native-launch may inspect the same
+// tokenizer/tensor directory more than once. Retain only the validated compact
+// summary, never tensor names or weights. Revalidate *every* alias and inode
+// with nanosecond stamps before using it; users can replace/retarget GGUFs.
+const ggufSetCache = new Map();
+const MAX_GGUF_SETS = 16, MAX_GGUF_SUMMARY_BYTES = 2 * 1024 ** 2;
+function currentGgufFile(file) {
+  try {
+    const alias = file.alias ?? file.path;
+    if (realpathSync(alias) !== file.path) return false;
+    const s = statSync(file.path,{bigint:true});
+    return s.isFile() && ggufStatIdentity(s) === file.identity;
+  } catch { return false; }
+}
+function copyGgufSummary(model) {
+  // The metadata reader publishes scalar values and bounded array counts only.
+  // Preserve the null prototype and isolate the few nested containers without
+  // a general-purpose structured-clone serialization of every tensor role.
+  const m=Object.create(null);
+  for(const [key,v] of Object.entries(model.m))m[key]=v&&typeof v==='object'?{...v,...(Array.isArray(v.values)?{values:v.values.slice()}: {})}:v;
+  const nativeRoles=new Map();
+  for(const [key,v] of model.nativeRoles)nativeRoles.set(key,{type:v.type,shape:v.shape.slice()});
+  return {...model,m,nativeRoles,files:model.files.map(f=>({...f})),names:model.names.slice(),tensorTypes:model.tensorTypes.slice()};
+}
+function getGgufSet(key) {
+  const cached = ggufSetCache.get(key);
+  if (!cached) return null;
+  if (!cached.files.every(currentGgufFile)) { ggufSetCache.delete(key); return null; }
+  ggufSetCache.delete(key); ggufSetCache.set(key,cached);
+  return copyGgufSummary(cached);
+}
+function putGgufSet(key,model) {
+  const rough = JSON.stringify(model.m).length*2 + model.nativeRoles.size*256 + model.files.length*512;
+  if (rough > MAX_GGUF_SUMMARY_BYTES) return model;
+  if(ggufSetCache.size>=MAX_GGUF_SETS&&!ggufSetCache.has(key))ggufSetCache.delete(ggufSetCache.keys().next().value);
+  ggufSetCache.set(key,copyGgufSummary(model));
+  return model;
 }
 
 // A launcher needs the actual shard set, independent of Strata memory estimation.
@@ -58,17 +105,22 @@ export function inspectGgufSet(file) {
   const split = basename(file).match(/^(.*)-(\d{5})-of-(\d{5})(\.gguf)$/i);
   const requested = file;
   const requestedShardDir = dirname(requested);
+  let firstAlias = requested;
   if (split) {
     const ordinal = Number(split[2]), count = Number(split[3]);
     if (ordinal < 1 || ordinal > count || count > 256) throw new Error('Invalid GGUF shard number.');
-    file = join(requestedShardDir, `${split[1]}-00001-of-${split[3]}${split[4]}`);
+    firstAlias = join(requestedShardDir, `${split[1]}-00001-of-${split[3]}${split[4]}`);
     try {
-      file = realpathSync(file);
+      file = realpathSync(firstAlias);
       if (!statSync(file).isFile()) throw new Error('not a file');
     } catch {
       throw new Error('The first shard is missing or invalid. Keep all model shards in the same folder.');
     }
+  } else {
+    file = realpathSync(firstAlias);
   }
+  const cached = getGgufSet(firstAlias);
+  if (cached) return cached;
   const selected = readGGUF(file, tensorNames);
   const m = selected.metadata;
   const declared = m['split.tensors.count'];
@@ -83,16 +135,17 @@ export function inspectGgufSet(file) {
   if (m['general.type'] && m['general.type'] !== 'model') throw new Error('This is an adapter or auxiliary file. Choose the full model GGUF.');
   const count = m['split.count'] ?? 1;
   if (!Number.isInteger(count) || count < 1 || count > 256) throw new Error('This split model has an unsupported number of shards.');
-  const shardDir = split ? requestedShardDir : dirname(file);
+  const shardDir = split ? requestedShardDir : dirname(firstAlias);
   const files = [], names = [], tensorTypes = new Set(), nativeRoles = new Map();
   const seenShards = new Set();
   let totalTensors = 0, parameters = 0;
   for (let i = 0; i < count; i++) {
-    const path = count === 1 ? file : join(shardDir, `${split[1]}-${String(i + 1).padStart(5, '0')}-of-${split[3]}${split[4]}`);
+    const path = count === 1 ? firstAlias : join(shardDir, `${split[1]}-${String(i + 1).padStart(5, '0')}-of-${split[3]}${split[4]}`);
     let info;
     let realShard;
     try {
       realShard = realpathSync(path);
+      if(i===0 && realShard!==file)throw new Error('GGUF changed during metadata inspection; try again.');
       if (seenShards.has(realShard)) {
         throw new Error('Duplicate shard target detected.');
       }
@@ -117,7 +170,7 @@ export function inspectGgufSet(file) {
     for (const type of info.tensorTypes) tensorTypes.add(type);
     for (const [name, role] of info.nativeRoles) nativeRoles.set(name,role);
     const shardBytes = safeNonNeg(info.size);
-    files.push({ path: realShard, bytes: shardBytes, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs });
+    files.push({ path: realShard, ...(path!==realShard?{alias:path}:{}), bytes: shardBytes, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs, identity:info.identity });
     names.push(basename(path));
     totalTensors += safeNonNeg(info.tensorCount);
     parameters += safeNonNeg(info.parameters);
@@ -125,14 +178,19 @@ export function inspectGgufSet(file) {
   if (totalTensors < 1 || (declared !== undefined && totalTensors !== declared)) {
     throw new Error('This model is missing tensors or model shards.');
   }
+  if (!files.every(currentGgufFile)) throw new Error('GGUF changed during metadata inspection; try again.');
   const bytes = files.reduce((sum, f) => sum + f.bytes, 0);
-  const name = clean(m['general.name']) || basename(file).replace(/-00001-of-\d{5}/, '').replace(/\.gguf$/i, '');
+  if(!Number.isSafeInteger(bytes)||!Number.isSafeInteger(parameters))throw new Error('The model size exceeds safe metadata limits.');
+  // A split loader discovers siblings from the entry name, not the target of
+  // a symlink. Keep the validated lexical first-shard path for launch.
+  const launchFile = split || extname(file).toLowerCase()!=='.gguf' ? firstAlias : file;
+  const name = clean(m['general.name']) || basename(launchFile).replace(/-00001-of-\d{5}/, '').replace(/\.gguf$/i, '');
   const quant = QUANTS[m['general.file_type']] ?? 'GGUF';
-  return { file, arch, m, version:selected.version, count, files, names, parameters, bytes, name, quant, tensorTypes:[...tensorTypes].sort((a,b)=>a-b), nativeRoles };
+  return putGgufSet(firstAlias,{ file:launchFile, arch, m, version:selected.version, count, files, names, parameters, bytes, name, quant, tensorTypes:[...tensorTypes].sort((a,b)=>a-b), nativeRoles });
 }
 
 export function inspectLocalModel(input) {
-  const filePath = fullPath(input);
+  const filePath = fullPath(input,true);
   if (/\.strata$/i.test(filePath)) return inspectStrataFile(filePath);
   if (/\.mix1?$/i.test(filePath)) return inspectMixFile(filePath);
   const { file, arch, m, count, files, names, parameters, bytes, name, quant } = inspectGgufSet(filePath);
@@ -146,14 +204,27 @@ export function inspectLocalModel(input) {
   const context = integer(`${arch}.context_length`, 1024, 100_000_000, 32768);
   const layers = integer(`${arch}.block_count`, 1, 4096, 1);
   const embedding = integer(`${arch}.embedding_length`, 1, 1_000_000, 1024);
-  const heads = integer(`${arch}.attention.head_count`, 1, 8192, 8);
-  const kvHeads = m[`${arch}.attention.head_count_kv`] ?? heads;
-  const keyLength = m[`${arch}.attention.key_length`] ?? Math.max(1, Math.floor(embedding / heads));
-  const valueLength = m[`${arch}.attention.value_length`] ?? keyLength;
-  const experts = m[`${arch}.expert_count`] ?? 0;
-  if (![kvHeads, keyLength, valueLength].every(n => Number.isInteger(n) && n >= 1 && n <= 1_000_000) || !Number.isInteger(experts) || experts < 0 || experts > 100_000) {
+  // Hybrid/sparse models may describe attention by layer. Scalar metadata
+  // still broadcasts as before; an explicit array must cover every layer.
+  // Zero KV heads represent a non-attention/recurrent layer, not a claim
+  // that its other state requires no memory.
+  const layerValues=(role,max,fallback)=>{
+    const key=`${arch}.attention.${role}`, value=m[key];
+    const values=value===undefined ? (Array.isArray(fallback)?fallback:Array(layers).fill(fallback))
+      : Number.isInteger(value) ? Array(layers).fill(value) : value?.values;
+    if(!Array.isArray(values)||values.length!==layers||!values.every(n=>Number.isInteger(n)&&n>=0&&n<=max))
+      throw new Error(`Missing or invalid ${key} metadata. This model cannot be configured safely.`);
+    return values;
+  };
+  const heads=layerValues('head_count',8192,8);
+  const kvHeads=layerValues('head_count_kv',1_000_000,heads);
+  const keyLength=layerValues('key_length',1_000_000,heads.map(h=>h?Math.max(1,Math.floor(embedding/h)):0));
+  const valueLength=layerValues('value_length',1_000_000,keyLength);
+  const experts=m[`${arch}.expert_count`]??0;
+  if (kvHeads.some((k,l)=>k>0&&(!heads[l]||!keyLength[l]||!valueLength[l])) || !Number.isInteger(experts) || experts<0 || experts>100_000)
     throw new Error('This model has invalid attention or expert metadata.');
-  }
+  const kvBytesPerToken=kvHeads.reduce((n,k,l)=>n+k*(keyLength[l]+valueLength[l]),0);
+  if(!Number.isSafeInteger(kvBytesPerToken))throw new Error('This model has an oversized KV layout.');
   const id = `local-${createHash('sha256').update(file).digest('hex').slice(0, 24)}`;
   const gb = bytes / 1024 ** 3;
   const local = { path: file, files, architecture: arch, hasChatTemplate: !!m['tokenizer.chat_template'], contextLength: context, shards: count, metadataSignature: createHash('sha256').update(JSON.stringify(m)).digest('hex') };
@@ -163,7 +234,7 @@ export function inspectLocalModel(input) {
     blurb: 'Local model. Engine compatibility is checked when loading.', role: 'option', tier: 'local',
     ramClass: { minGb: gb + 2, maxGb: gb + 6, label: 'From GGUF metadata' }, diskGb: gb, downloadGb: 0,
     contextMax: Math.min(context, 1048576), layerCount: layers, experts,
-    kvKbPerToken: layers * kvHeads * (keyLength + valueLength) / 1024,
+    kvKbPerToken: kvBytesPerToken / 1024,
     hasDraft: false, kvModes: ['INT8', 'FP16'], tags: ['local'], source: { repo: 'local', file: basename(file), bytes }, local,
   };
   return {
@@ -172,6 +243,7 @@ export function inspectLocalModel(input) {
     warnings: [
       ...(hasTokenizer ? [] : ['No embedded tokenizer metadata was declared; the engine will look for a companion tokenizer if needed.']),
       ...(local.hasChatTemplate ? [] : ['No chat template was declared. Response formatting depends on the engine.']),
+      ...(kvHeads.some(h=>h===0)?['KV estimate covers attention layers only; recurrent state and other runtime memory are not measured.']:[]),
       'Memory is estimated from metadata; engine support and actual allocation are checked when loading.',
     ],
   };
@@ -274,6 +346,7 @@ export function createLocalModels(dataDir) {
     ready: v => Array.isArray(v?.local?.files) && v.local.files.length > 0 && v.local.files.every(f => {
       try {
         if (!isSafeAbsolutePath(f?.path)) return false;
+        if (typeof f.identity==='string') return currentGgufFile(f);
         const s = statSync(f.path);
         return s.isFile() && s.size === f.bytes && s.mtimeMs === f.mtimeMs && s.ctimeMs === f.ctimeMs;
       } catch {

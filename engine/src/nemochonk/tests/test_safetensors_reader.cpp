@@ -87,6 +87,30 @@ void write_safetensors_file(const std::filesystem::path& p,
   write_file_bytes(p, out);
 }
 
+void test_bf16_in_place_widen_all_values() {
+  ScopedTempDir tmp("nemochonk_bf16_in_place");
+  const auto path=tmp.path()/"all.safetensors";
+  constexpr uint32_t count=65536+7; // exercise every BF16 bit image and uneven tail
+  std::vector<uint8_t> payload;
+  for(uint32_t i=0;i<count;++i)append_le_u16(payload,uint16_t(i));
+  const auto json="{\"tensor\":{\"dtype\":\"BF16\",\"shape\":["+
+      std::to_string(count)+"],\"data_offsets\":[0,"+std::to_string(payload.size())+"]}}";
+  write_safetensors_file(path,json,payload);
+  SafetensorsShardReader shard;
+  std::string err; CHECK(shard.open(path.string(),&err));
+  std::vector<float> out;
+  CHECK(shard.read_bf16_as_f32("tensor",out,&err));
+  CHECK(out.size()==count);
+  for(size_t i=0;i<out.size();++i) {
+    uint32_t bits=0;std::memcpy(&bits,&out[i],4);
+    CHECK(bits==(uint32_t(uint16_t(i))<<16));
+  }
+  // A reused vector must clear on short read from the same open descriptor.
+  std::error_code ec;
+  std::filesystem::resize_file(path,std::filesystem::file_size(path)-1,ec);
+  if(!ec) CHECK(!shard.read_bf16_as_f32("tensor",out,&err) && out.empty());
+}
+
 void test_multi_shard_valid_loading_and_qscale_guard() {
   ScopedTempDir tmp("nemochonk_test_safetensors_valid");
 
@@ -498,6 +522,7 @@ void test_corrupted_index_and_bad_qscale_ratio() {
 } // namespace
 
 int main() {
+  test_bf16_in_place_widen_all_values();
   test_multi_shard_valid_loading_and_qscale_guard();
   test_corrupted_and_out_of_bounds_shards();
   test_corrupted_index_and_bad_qscale_ratio();

@@ -272,6 +272,7 @@ if(STRATA_BUILD_OFFLINE_HSACO)
     "${_glimmer_dir}/hip/glimmer_mckp_q3k_iq3s_gfx1101.hip"
     "${_glimmer_dir}/hip/glimmer_e2e_gfx1101.hip"
     "${_glimmer_dir}/hip/glimmer_dflash2_gfx1101.hip"
+    "${_glimmer_dir}/hip/glimmer_native_norm_gfx1101.hip"
   )
   set(_hsaco_outputs "")
   foreach(_src IN LISTS _hip_sources)
@@ -310,5 +311,6 @@ if(STRATA_BUILD_OFFLINE_HSACO)
     VERBATIM
   )
   add_custom_target(glimmer_attention_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_attention_gfx1101.gfx1101.hsaco")
+  add_custom_target(glimmer_native_norm_gfx1101_hsaco DEPENDS "${_hsaco_dir}/glimmer_native_norm_gfx1101.gfx1101.hsaco")
   add_custom_target(glimmer_hsaco_offline ALL DEPENDS ${_hsaco_outputs} "${_meta_hdr}")
 endif()

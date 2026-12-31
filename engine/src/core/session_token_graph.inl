@@ -118,6 +118,18 @@ inline uint64_t token_graph_state_signature(const SessionState& s, const float* 
             h1 = token_graph_fold64(h1, reinterpret_cast<uintptr_t>(q.v_q4));
             h0 = token_graph_fold64(h0, reinterpret_cast<uintptr_t>(q.page_table));
             h1 = token_graph_fold64(h1, reinterpret_cast<uintptr_t>(q.idx_pooled));
+            // These buffers are baked into graph arguments independently of
+            // the arena address (e.g. shared RoPE or replacement host staging).
+            h0 = token_graph_fold64(h0, reinterpret_cast<uintptr_t>(q.idx_tail));
+            h1 = token_graph_fold64(h1, reinterpret_cast<uintptr_t>(q.idx_dead));
+            h0 = token_graph_fold64(h0, reinterpret_cast<uintptr_t>(q.idx_block_pos));
+            h1 = token_graph_fold64(h1, reinterpret_cast<uintptr_t>(q.cos_tab));
+            h0 = token_graph_fold64(h0, reinterpret_cast<uintptr_t>(q.sin_tab));
+            h1 = token_graph_fold64(h1, reinterpret_cast<uintptr_t>(q.step));
+            h0 = token_graph_fold64(h0, reinterpret_cast<uintptr_t>(q.attention_status));
+            h1 = token_graph_fold64(h1, reinterpret_cast<uintptr_t>(q.pos_dev));
+            h0 = token_graph_fold64(h0, reinterpret_cast<uintptr_t>(q.host_step));
+            h1 = token_graph_fold64(h1, reinterpret_cast<uintptr_t>(q.host_pos));
             h0 = token_graph_fold64(h0, static_cast<uint64_t>(q.max_cells));
             h1 = token_graph_fold64(h1, static_cast<uint64_t>(q.n_pages));
             h0 = token_graph_fold64(h0, static_cast<uint64_t>(q.n_slots));
@@ -156,15 +168,31 @@ inline uint64_t token_graph_hits_signature(const TokenHits* hits) noexcept {
     return token_graph_finalize64(h0 ^ token_graph_fold64(h1, 0x94d049bb133111ebULL));
 }
 
-struct TokenGraphMetaEntry {
-    const TokenGraph* tg = nullptr;
-    cudaGraphExec_t exec = nullptr;
-    uint64_t state_sig = 0u;
-    const void* parts_dev = nullptr;
-    uint64_t hits_sig = 0u;
-    int flush_us = 2000;
-    bool strict_fence = false;
-};
+inline uint64_t token_graph_weights_signature(const WeightTable& weights) noexcept {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (const auto& [name, w] : weights.all()) {
+        for (const unsigned char c : name) h = token_graph_fold64(h, c);
+        h = token_graph_fold64(h, 0xffu);  // name boundary
+        const uint64_t values[] = {
+            reinterpret_cast<uintptr_t>(w.data), w.bytes, uint64_t(w.ne0), uint64_t(w.ne1), uint64_t(w.ne2),
+            uint64_t(w.elements), uint64_t(w.kind), uint64_t(w.code_bits), uint64_t(w.code_bias),
+            uint64_t(w.group_elems), uint64_t(w.codebook_iq4nl), uint64_t(w.has_offset), w.codes_bytes,
+            w.scales_bytes, w.offset_bytes, uint64_t(w.act_kind),
+            reinterpret_cast<uintptr_t>(w.native_data), reinterpret_cast<uintptr_t>(w.native_q8_1),
+            uint64_t(w.native_type), w.native_bytes, reinterpret_cast<uintptr_t>(w.hc_q8),
+            reinterpret_cast<uintptr_t>(w.hc_up_exact_q8), reinterpret_cast<uintptr_t>(w.hc_down_exact_q8),
+            uint64_t(w.resident), uint64_t(w.hc_fp16), reinterpret_cast<uintptr_t>(w.q8_scale)
+        };
+        for (const auto v : values) h = token_graph_fold64(h, v);
+    }
+    return token_graph_finalize64(h);
+}
+
+inline bool token_graph_full_session(const ModelGeometry& g, const SessionState& s) noexcept {
+    const int64_t n = g.n_qsa_layers();
+    return g.n_layers > 0 && n > 0 && s.qsa_states && s.qsa_ord0 == 0 && s.qsa_alloc == n &&
+           s.layer_lo == 0 && s.layer_hi == g.n_layers;
+}
 
 struct TokenGraphStatsSnapshot {
     uint64_t captures = 0u;
@@ -176,31 +204,8 @@ struct TokenGraphStatsSnapshot {
 };
 
 struct TokenGraphMetaStore {
-    std::atomic_flag lock = ATOMIC_FLAG_INIT;
-    std::vector<TokenGraphMetaEntry> entries;
-    std::atomic<uint64_t> captures{0u};
-    std::atomic<uint64_t> recaptures{0u};
-    std::atomic<uint64_t> reuses{0u};
-    std::atomic<uint64_t> replays{0u};
-    std::atomic<uint64_t> invalidations{0u};
-    std::atomic<uint64_t> hip_blocked{0u};
-
-    void acquire() noexcept {
-        while (lock.test_and_set(std::memory_order_acquire)) {
-            STRATA_SPIN_PAUSE();
-        }
-    }
-    void release() noexcept {
-        lock.clear(std::memory_order_release);
-    }
-
-    struct Guard {
-        TokenGraphMetaStore& s;
-        explicit Guard(TokenGraphMetaStore& store) noexcept : s(store) { s.acquire(); }
-        ~Guard() { s.release(); }
-        Guard(const Guard&) = delete;
-        Guard& operator=(const Guard&) = delete;
-    };
+    std::atomic<uint64_t> captures{0u}, recaptures{0u}, reuses{0u}, replays{0u},
+                          invalidations{0u}, hip_blocked{0u};
 
     void note_capture(bool is_recapture) noexcept {
         captures.fetch_add(1u, std::memory_order_relaxed);
@@ -224,90 +229,7 @@ struct TokenGraphMetaStore {
         };
     }
 
-    void record(const TokenGraph* tg, uint64_t sig, const void* parts_dev, const TokenHits* hits) {
-        const uint64_t hsig = token_graph_hits_signature(hits);
-        const cudaGraphExec_t ex = tg ? tg->exec : nullptr;
-        const int flush_us = token_graph_flush_us_env();
-        const bool strict_fence = token_graph_strict_fence_env();
-        Guard g(*this);
-        for (auto& e : entries) {
-            if (e.tg == tg) {
-                e.exec = ex;
-                e.state_sig = sig;
-                e.parts_dev = parts_dev;
-                e.hits_sig = hsig;
-                e.flush_us = flush_us;
-                e.strict_fence = strict_fence;
-                return;
-            }
-        }
-        entries.push_back(TokenGraphMetaEntry{tg, ex, sig, parts_dev, hsig, flush_us, strict_fence});
-    }
 
-    bool matches_capture(const TokenGraph* tg, uint64_t sig, const void* parts_dev, const TokenHits* hits) noexcept {
-        const uint64_t hsig = token_graph_hits_signature(hits);
-        const cudaGraphExec_t ex = tg ? tg->exec : nullptr;
-        Guard g(*this);
-        for (const auto& e : entries) {
-            if (e.tg == tg) {
-                return (e.exec == ex && e.state_sig == sig &&
-                        e.parts_dev == parts_dev && e.hits_sig == hsig);
-            }
-        }
-        return false;
-    }
-
-    struct RuntimeEnvCache {
-        const TokenGraph* tg = nullptr;
-        int flush_us = 2000;
-        bool strict_fence = false;
-    };
-
-    static RuntimeEnvCache& tls_runtime_env() noexcept {
-        thread_local RuntimeEnvCache cache{};
-        return cache;
-    }
-
-    bool matches_runtime(const TokenGraph* tg, uint64_t sig) noexcept {
-        const cudaGraphExec_t ex = tg ? tg->exec : nullptr;
-        auto& cache = tls_runtime_env();
-        {
-            Guard g(*this);
-            for (const auto& e : entries) {
-                if (e.tg == tg) {
-                    if (e.exec == ex && e.state_sig == sig) {
-                        cache.tg = tg;
-                        cache.flush_us = e.flush_us;
-                        cache.strict_fence = e.strict_fence;
-                        return true;
-                    }
-                    return false;
-                }
-            }
-        }
-        // Legacy caller that populated TokenGraph externally
-        cache.tg = tg;
-        cache.flush_us = token_graph_flush_us_env();
-        cache.strict_fence = token_graph_strict_fence_env();
-        return true;
-    }
-
-    void last_runtime_env(int& out_flush_us, bool& out_strict_fence) const noexcept {
-        const auto& cache = tls_runtime_env();
-        out_flush_us = cache.flush_us;
-        out_strict_fence = cache.strict_fence;
-    }
-
-    void erase(const TokenGraph* tg) noexcept {
-        Guard g(*this);
-        for (size_t i = 0; i < entries.size(); ++i) {
-            if (entries[i].tg == tg) {
-                entries[i] = entries.back();
-                entries.pop_back();
-                break;
-            }
-        }
-    }
 };
 
 inline TokenGraphMetaStore& token_graph_meta_store() {
@@ -563,25 +485,8 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         err = "session_capture_token: the doorbell has no flag";
         return false;
     }
-    const uint64_t cur_sig = token_graph_state_signature(s, y_miss_host);
-    bool was_recapture = false;
-    if (tg.captured) {
-        // Reuse existing captured graph only if all baked-in state/residency/parts pointers match;
-        // otherwise safely invalidate and recapture so stale pointers are never replayed.
-        if (tg.n_layers == g.n_layers && tg.y_src == y_miss_host && tg.parts_bytes == parts_bytes &&
-            token_graph_meta_store().matches_capture(&tg, cur_sig, parts_dev, hits)) {
-            token_graph_meta_store().note_reuse();
-            return true;
-        }
-        was_recapture = true;
-        token_graph_meta_store().note_invalidation();
-        token_graph_free(tg);
-    }
-    // This graph records every layer, not a pipeline stage. session_init
-    // allocates by global ordinal, but only the owned states are initialized.
-    const int64_t nqsa = g.qsa_interval > 0 ? g.n_qsa_layers() : 0;
-    if (g.n_layers <= 0 || nqsa <= 0 || !s.qsa_states || s.qsa_ord0 != 0 || s.qsa_alloc != nqsa ||
-        s.layer_lo != 0 || s.layer_hi != g.n_layers) {
+    // Check the carve before any state-pointer traversal.
+    if (!token_graph_full_session(g, s)) {
         err = "session_capture_token: invalid model or QSA state";
         return false;
     }
@@ -589,6 +494,23 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         err = "session_capture_token: parts buffers are required";
         return false;
     }
+    const uint64_t cur_sig = token_graph_state_signature(s, y_miss_host);
+    const uint64_t weights_sig = token_graph_weights_signature(tables);
+    const uint64_t hits_sig = token_graph_hits_signature(hits);
+    bool was_recapture = false;
+    if (tg.captured) {
+        // Reuse existing captured graph only if all baked-in state/residency/parts pointers match;
+        // otherwise safely invalidate and recapture so stale pointers are never replayed.
+        if (tg.n_layers == g.n_layers && tg.y_src == y_miss_host && tg.parts_bytes == parts_bytes &&
+            tg.binding.matches_capture(tg.exec, cur_sig, g, &tables, weights_sig, parts_dev, hits_sig)) {
+            token_graph_meta_store().note_reuse();
+            return true;
+        }
+        was_recapture = true;
+        token_graph_meta_store().note_invalidation();
+        token_graph_free(tg);
+    }
+    const int64_t nqsa = g.n_qsa_layers();
     float* y_dev = nullptr;
     if (cudaHostGetDevicePointer((void**) &y_dev, const_cast<float*>(y_miss_host), 0) != cudaSuccess || !y_dev) {
         err = "session_capture_token: the parts staging is not mapped pinned memory";
@@ -661,26 +583,33 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         token_graph_set_err_cuda(err, "session_capture_token: end capture: ", ce);
         return false;
     }
+    if (!graph) { err = "session_capture_token: end capture returned null graph"; return false; }
     const cudaError_t ie = cudaGraphInstantiate(&tg.exec, graph, 0);
     cudaGraphDestroy(graph);
-    if (ie != cudaSuccess) {
-        token_graph_set_err_cuda(err, "session_capture_token: instantiate: ", ie);
+    if (ie != cudaSuccess || !tg.exec) {
+        if (tg.exec) { (void) cudaGraphExecDestroy(tg.exec); tg.exec = nullptr; }
+        if (ie != cudaSuccess) token_graph_set_err_cuda(err, "session_capture_token: instantiate: ", ie);
+        else err = "session_capture_token: instantiate returned null executable";
         return false;
     }
 #if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP) || (defined(CUDART_VERSION) && CUDART_VERSION >= 11010)
     // Pre-upload the instantiated token graph (mapped to hipGraphUpload on ROCm) before releasing
     // the capture stream so the first replay avoids lazy device-side upload stalls.
-    if (cudaGraphUpload(tg.exec, cs) != cudaSuccess || cudaStreamSynchronize(cs) != cudaSuccess) {
+    if (cudaGraphUpload(tg.exec, cs) != cudaSuccess) {
         (void) cudaGetLastError();
+    } else if (const auto sync = cudaStreamSynchronize(cs); sync != cudaSuccess) {
+        token_graph_set_err_cuda(err, "session_capture_token: upload synchronize: ", sync);
+        token_graph_free(tg);
+        return false;
     }
 #endif
     tg.captured = true;
     tg.n_layers = g.n_layers;
     tg.y_src = y_miss_host;
     tg.parts_bytes = parts_bytes;
-    auto& meta = token_graph_meta_store();
-    meta.record(&tg, cur_sig, parts_dev, hits);
-    meta.note_capture(was_recapture);
+    tg.binding = {tg.exec, &tables, parts_dev, cur_sig, hits_sig, weights_sig, g,
+                  token_graph_flush_us_env(), token_graph_strict_fence_env()};
+    token_graph_meta_store().note_capture(was_recapture);
     return true;
 }
 
@@ -693,17 +622,18 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
         err = "session_run_token: the doorbell is not initialized";
         return false;
     }
-    const uint64_t cur_sig = token_graph_state_signature(s, y_miss_host);
     auto& meta = token_graph_meta_store();
-    if (!meta.matches_runtime(&tg, cur_sig)) {
+    if (!token_graph_full_session(g, s) ||
+        !tg.binding.matches_runtime(tg.exec, token_graph_state_signature(s, y_miss_host), g)) {
         meta.note_invalidation();
         token_graph_free(tg);
         err.assign("session_run_token: state/KV pointer signature changed; invalidated graph for recapture or eager fallback");
         return false;
     }
-    int flush_us = 2000;
-    bool strict_fence = false;
-    meta.last_runtime_env(flush_us, strict_fence);
+    // Capture owner stores its own settings; no global spinlock, scan,
+    // allocation or thread-local side table on the token replay path.
+    const int flush_us = tg.binding.flush_us;
+    const bool strict_fence = tg.binding.strict_fence;
 #if !defined(__x86_64__) && !defined(_M_X64)
     (void) strict_fence;
 #endif
@@ -789,7 +719,6 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
 }
 
 void token_graph_free(TokenGraph& tg) {
-    token_graph_meta_store().erase(&tg);
     if (tg.exec) cudaGraphExecDestroy(tg.exec);
     tg = TokenGraph{};
 }

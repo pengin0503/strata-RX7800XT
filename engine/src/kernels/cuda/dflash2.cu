@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "dflash2.cu requires Wave32 (gfx1101)");
@@ -431,8 +432,9 @@ __global__ void __launch_bounds__(HD) norm_rope_qk_kernel(const float* __restric
     out[idx] = df2_norm_rope_elem(in[idx], gamma[d], table, r, d, eps, red, y);
 }
 
+template<bool PackedRing = false>
 __global__ void __launch_bounds__(HD) kv_ring_kernel(const float* __restrict__ kin, const float* __restrict__ vin, const float* __restrict__ gk, const int32_t* __restrict__ pos,
-                               const float* __restrict__ table, float* __restrict__ kring, float* __restrict__ vring, int slots, int heads, float eps,
+                               const float* __restrict__ table, void* __restrict__ kring, void* __restrict__ vring, int slots, int heads, float eps,
                                int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr) {
     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     __shared__ __align__(16) float red[4];
@@ -441,9 +443,19 @@ __global__ void __launch_bounds__(HD) kv_ring_kernel(const float* __restrict__ k
     const float rot = df2_norm_rope_elem(kin[in_idx], gk[d], table, r, d, eps, red, y);
     int slot = (int) (pos[r] % slots);
     if (slot < 0) slot += slots;
-    const size_t at = ((size_t) h * slots + slot) * HD + d;
-    kring[at] = rot;
-    vring[at] = vin[in_idx];
+    const size_t at = df2_ring_element(h,slot,slots,HD,d);
+#if !defined(__HIPCC__)
+    if constexpr (PackedRing) {
+        // K used cvt.bf16x2, V used scalar cvt.bf16 in the old TC reader.
+        const auto k_pair=__floats2bfloat162_rn(rot,rot);
+        static_cast<uint16_t*>(kring)[at]=__bfloat16_as_ushort(__low2bfloat16(k_pair));
+        static_cast<uint16_t*>(vring)[at]=__bfloat16_as_ushort(__float2bfloat16_rn(vin[in_idx]));
+    } else
+#endif
+    {
+        static_cast<float*>(kring)[at] = rot;
+        static_cast<float*>(vring)[at] = vin[in_idx];
+    }
     if (tag != nullptr && epoch_ptr != nullptr && h == 0 && d == 0) {
         tag[slot] = ((int64_t) *epoch_ptr << 32) | (int64_t) (uint32_t) pos[r];
     }
@@ -504,7 +516,7 @@ __global__ void __launch_bounds__(256) q4_tile_kernel(const uint8_t* __restrict_
 }
 
 // ---- top-16
-constexpr int TK_CHUNK_MAX = 4096;
+constexpr int TK_CHUNK_MAX = kDf2TopBlockSpan;
 __device__ __forceinline__ bool better(float va, int ia, float vb, int ib) { return va > vb || (va == vb && ia < ib); }
 
 template<bool LaneWinners>
@@ -621,8 +633,10 @@ __global__ void __launch_bounds__(64) topk_merge_sorted_sm86_kernel(
     const int32_t* ids = cidx + base;
     Df2RunHead head{};
     head.load(scores, ids, kDf2TopK);
-    __shared__ float warp_v[2];
-    __shared__ int warp_i[2], warp_run[2], winner;
+    __shared__ __align__(16) float warp_v[2];
+    __shared__ __align__(16) int warp_i[2];
+    __shared__ __align__(16) int warp_run[2];
+    __shared__ int winner;
     for (int k=0; k<kDf2TopK; ++k) {
         float v = head.value.score;
         int ix = head.value.index;
@@ -762,44 +776,96 @@ void df2_rope_table(const int32_t* pos, int rows, float theta, float* table, voi
     check("rope_table");
 }
 
-void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+static void df2_attention_impl(const float* q, const void* kring, const void* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch,
-                   int nh, int nkv, bool causal, int live_queries) {
+                   int nh, int nkv, bool causal, int live_queries, bool skip_empty, bool general_tc, bool packed_ring) {
     // This controls only queries and merge output. Keep all key tiles,
     // including masked V lanes; zero*Inf must not change to zero*zero.
     const bool prefix = causal && live_queries > 0 && live_queries < kDf2Rows;
     const int n_qgrp = nh >> 2;
-    if (nh <= 0 || (nh & 3) != 0 || n_qgrp <= 0 || nkv <= 0 || n_qgrp < nkv || (n_qgrp % nkv) != 0 ||
+    if (!df2_tc_group_geometry(nh,nkv) ||
         ring_slots <= 0 || window <= 0 || (tag != nullptr && epoch == nullptr) ||
-        !q || !kring || !vring || !kblk || !vblk || !anchor_pos || !part || !xq || !xd) return;
+        !q || !kring || !vring || !kblk || !vblk || !anchor_pos || !part || !xq || !xd) {
+        if (packed_ring) throw std::invalid_argument("df2_attention_sm86_bf16: invalid ring geometry");
+        return;
+    }
+    const auto* krf=static_cast<const float*>(kring);
+    const auto* vrf=static_cast<const float*>(vring);
     const int attn_variant = g_attn_variant.load(std::memory_order_relaxed);
 #if defined(__HIP_PLATFORM_AMD__)
     if (attn_variant == 0 && df2_attn_wmma_enabled()) {
         const dim3 grid(n_qgrp, kDf2MaxChunks);
         if (prefix && live_queries <= 4)
-            attn_part_wmma_gfx11_kernel<true><<<grid, 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, tag, epoch, nh, nkv, causal);
+            attn_part_wmma_gfx11_kernel<true><<<grid, 128, 0, (cudaStream_t) stream>>>(q, krf, vrf, kblk, vblk, anchor_pos, ring_slots, window, part, tag, epoch, nh, nkv, causal);
         else
-            attn_part_wmma_gfx11_kernel<false><<<grid, 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, tag, epoch, nh, nkv, causal);
+            attn_part_wmma_gfx11_kernel<false><<<grid, 128, 0, (cudaStream_t) stream>>>(q, krf, vrf, kblk, vblk, anchor_pos, ring_slots, window, part, tag, epoch, nh, nkv, causal);
         check("attn_part_wmma_gfx11");
     } else
 #elif !defined(__HIPCC__)
     const bool tc_env_ok = df2_env_attn_tc_ok();
     const Df2DevicePropsEntry* props = tc_env_ok ? df2_current_device_props() : nullptr;
-    if (props != nullptr && props->cc_major >= 8 && nh == 32 && nkv == 8) {
-        attn_part_tc_kernel<<<dim3(kDf2Kv, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, attn_variant, tag, epoch, causal);
+    if (props != nullptr && props->cc_major >= 8 && ((nh == 32 && nkv == 8) || general_tc)) {
+        const dim3 grid(n_qgrp,kDf2MaxChunks);
+        const bool generic = nh!=32 || nkv!=8;
+#define DF2_TC_LAUNCH(G,E,P) attn_part_tc_kernel<G,E,P><<<grid,128,0,(cudaStream_t)stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, attn_variant, tag, epoch, causal, nh, nkv)
+#define DF2_TC_SELECT(P) do { \
+        if (generic) { \
+            if (skip_empty) DF2_TC_LAUNCH(true,true,P); \
+            else DF2_TC_LAUNCH(true,false,P); \
+        } else { \
+            if (skip_empty) DF2_TC_LAUNCH(false,true,P); \
+            else DF2_TC_LAUNCH(false,false,P); \
+        } \
+    } while(false)
+        if (packed_ring) DF2_TC_SELECT(true);
+        else DF2_TC_SELECT(false);
+#undef DF2_TC_SELECT
+#undef DF2_TC_LAUNCH
         check("attn_part_tc");
     } else
 #endif
     {
-        attn_part_kernel<<<dim3(n_qgrp, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, attn_variant, tag, epoch, nh, nkv, causal);
+        if (packed_ring) throw std::runtime_error("df2_attention_sm86_bf16: required Tensor Core route unavailable");
+#if !defined(__HIPCC__)
+        if (skip_empty)
+            attn_part_kernel<true><<<dim3(n_qgrp,kDf2MaxChunks),128,0,(cudaStream_t)stream>>>(q,krf,vrf,kblk,vblk,anchor_pos,ring_slots,window,part,attn_variant,tag,epoch,nh,nkv,causal);
+        else
+#endif
+            attn_part_kernel<false><<<dim3(n_qgrp, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, krf, vrf, kblk, vblk, anchor_pos, ring_slots, window, part, attn_variant, tag, epoch, nh, nkv, causal);
         check("attn_part");
     }
+#if !defined(__HIPCC__)
+    if (skip_empty) {
+        if (prefix)
+            attn_merge_kernel<true,true><<<dim3(live_queries*kDf2Gqa,n_qgrp),HD,0,(cudaStream_t)stream>>>(part,static_cast<int8_t*>(xq),xd,nh,anchor_pos,window);
+        else
+            attn_merge_kernel<false,true><<<n_qgrp*32,HD,0,(cudaStream_t)stream>>>(part,static_cast<int8_t*>(xq),xd,nh,anchor_pos,window);
+    } else
+#endif
     if (prefix)
-        attn_merge_kernel<true><<<dim3(live_queries * kDf2Gqa, n_qgrp), HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd, nh);
+        attn_merge_kernel<true,false><<<dim3(live_queries * kDf2Gqa, n_qgrp), HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd, nh,anchor_pos,window);
     else
-        attn_merge_kernel<false><<<n_qgrp * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd, nh);
+        attn_merge_kernel<false,false><<<n_qgrp * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd, nh,anchor_pos,window);
     check("attn_merge");
 }
+
+void df2_attention(const float* q,const float* kring,const float* vring,const float* kblk,const float* vblk,const int32_t* anchor_pos,
+                   int ring_slots,int window,float* part,void* xq,float* xd,void* stream,const int64_t* tag,const int32_t* epoch,
+                   int nh,int nkv,bool causal,int live_queries) {
+    df2_attention_impl(q,kring,vring,kblk,vblk,anchor_pos,ring_slots,window,part,xq,xd,stream,tag,epoch,nh,nkv,causal,live_queries,false,false,false);
+}
+#if !defined(__HIPCC__)
+void df2_attention_sm86(const float* q,const float* kring,const float* vring,const float* kblk,const float* vblk,const int32_t* anchor_pos,
+                   int ring_slots,int window,float* part,void* xq,float* xd,void* stream,const int64_t* tag,const int32_t* epoch,
+                   int nh,int nkv,bool causal,int live_queries,bool skip_empty,bool general_tc) {
+    df2_attention_impl(q,kring,vring,kblk,vblk,anchor_pos,ring_slots,window,part,xq,xd,stream,tag,epoch,nh,nkv,causal,live_queries,skip_empty,general_tc,false);
+ }
+void df2_attention_sm86_bf16(const float* q,const uint16_t* kring,const uint16_t* vring,const float* kblk,const float* vblk,const int32_t* anchor_pos,
+                   int ring_slots,int window,float* part,void* xq,float* xd,void* stream,const int64_t* tag,const int32_t* epoch,
+                   int nh,int nkv,bool causal,int live_queries,bool skip_empty,bool general_tc) {
+    df2_attention_impl(q,kring,vring,kblk,vblk,anchor_pos,ring_slots,window,part,xq,xd,stream,tag,epoch,nh,nkv,causal,live_queries,skip_empty,general_tc,true);
+}
+#endif
 
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
                         float eps, void* xq, float* xd, void* stream, int begin_row) {
@@ -845,9 +911,19 @@ void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const flo
 void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, float* kring, float* vring, int slots, int rows,
                  int heads, float eps, void* stream, int64_t* tag, const int32_t* epoch) {
     if (rows <= 0 || heads <= 0 || slots <= 0 || (tag != nullptr && epoch == nullptr) || !kin || !vin || !gk || !pos || !table || !kring || !vring) return;
-    kv_ring_kernel<<<dim3((unsigned) rows, (unsigned) heads), HD, 0, (cudaStream_t) stream>>>(kin, vin, gk, pos, table, kring, vring, slots, heads, eps, tag, epoch);
+    kv_ring_kernel<false><<<dim3((unsigned) rows, (unsigned) heads), HD, 0, (cudaStream_t) stream>>>(kin, vin, gk, pos, table, kring, vring, slots, heads, eps, tag, epoch);
     check("kv_ring");
 }
+
+#if !defined(__HIPCC__)
+void df2_kv_ring_sm86_bf16(const float* kin,const float* vin,const float* gk,const int32_t* pos,const float* table,
+                 uint16_t* kring,uint16_t* vring,int slots,int rows,int heads,float eps,void* stream,int64_t* tag,const int32_t* epoch) {
+    if (rows<=0 || heads<=0 || slots<=0 || (tag && !epoch) || !kin || !vin || !gk || !pos || !table || !kring || !vring)
+        throw std::invalid_argument("df2_kv_ring_sm86_bf16: invalid ring geometry");
+    kv_ring_kernel<true><<<dim3((unsigned)rows,(unsigned)heads),HD,0,(cudaStream_t)stream>>>(kin,vin,gk,pos,table,kring,vring,slots,heads,eps,tag,epoch);
+    check("kv_ring_sm86_bf16");
+}
+#endif
 
 void df2_rope_inv(float theta, double* inv, void* stream) {
     if (!inv) return;

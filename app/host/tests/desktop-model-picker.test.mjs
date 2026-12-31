@@ -2,7 +2,7 @@ import { chmodSync } from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { ggufFixture, nativeGgufFixture } from './helpers/local-gguf.mjs';
 import { desktopModels, previewDesktopModel } from '../server/desktop-model-picker.mjs';
@@ -50,6 +50,24 @@ test('one row per complete set, keep unknown architectures, exclude auxiliaries 
   assert.equal((await previewDesktopModel(dir, noImport)).choices.length, 2);
 });
 
+test('distinct split sets sharing a first shard remain separate while identical aliases dedupe',t=>{
+ const {dir}=files(t), a=join(dir,'head'),b=join(dir,'weights-b'),c=join(dir,'weights-c');
+ ggufFixture(a,{splitNo:0,splitCount:2,tensorName:'head.weight'});
+ ggufFixture(b,{splitNo:1,splitCount:2,tensorName:'b.weight'});
+ ggufFixture(c,{splitNo:1,splitCount:2,tensorName:'c.weight'});
+ const items=[];
+ for(const [name,last] of [['one',b],['two',c],['duplicate',b]]){
+  const sub=join(dir,name);mkdirSync(sub);
+  for(const [i,target] of [[1,a],[2,last]]){
+   const path=join(sub,`x-0000${i}-of-00002.gguf`);
+   symlinkSync(target,path);items.push({kind:'model',path});
+  }
+ }
+ assert.equal(desktopModels(items).length,2);
+ // A paginated/filtered listing may contain only one alias from each set.
+ assert.equal(desktopModels(items.filter((_,i)=>i%2===0)).length,2);
+});
+
 test('non-GGUF inputs keep their native preparation path', async t => {
   const { dir } = files(t);
   const path = join(dir, 'fresh.mix');
@@ -72,6 +90,7 @@ const get = flag => args[args.indexOf(flag)+1];
 if (get('--model') !== ${JSON.stringify(modelPath)} || get('--host') !== '127.0.0.1' ||
     args.includes('--dflash-model') || get('--ctx-size') !== '512') process.exit(3);
 require('node:http').createServer((req,res) => {
+  if(req.url === '/props') return res.end(JSON.stringify({model_alias:get('--alias'),default_generation_settings:{n_ctx:384}}));
   if(req.url !== '/v1/models') return res.writeHead(404).end();
   res.end(JSON.stringify({data:[{id:get('--alias')}]}));
 }).listen(+get('--port'),get('--host'));
@@ -82,8 +101,16 @@ require('node:http').createServer((req,res) => {
   const live = await launcher.start(config);
   assert.equal(live.live.backend, 'llama-server');
   assert.equal(live.activeConfig.modelPath, modelPath);
-  assert.equal(modelProviders.resolve(live.chatSelection).model.contextMax, 512);
+  assert.equal(modelProviders.resolve(live.chatSelection).model.contextMax, 384);
+  assert.equal(live.live.context_evidence,'server-reported');
+  assert.equal(live.live.requested_ctx,512);
+  assert.equal((await launcher.status()).live.max_ctx,384);
   await assert.rejects(launcher.start({ ...config, modelPath: join(dir, 'missing.gguf') }));
+  const damaged=join(dir,'damaged.gguf');writeFileSync(damaged,'not a GGUF');
+  await assert.rejects(launcher.start({ ...config, modelPath: damaged }),/GGUF/);
+  await assert.rejects(launcher.start({ ...config, ctx:1024 }),/context/i);
+  const split=add('orphan-00001-of-00002.gguf','newarch',{splitCount:2,splitNo:0});
+  await assert.rejects(launcher.start({ ...config, modelPath:split }),/shard/);
   assert.equal((await launcher.status()).managedPid, live.managedPid);
   assert.equal((await launcher.stop()).running, false);
   writeFileSync(bin, '#!/bin/sh\necho missing-tensor >&2\nexit 1\n');

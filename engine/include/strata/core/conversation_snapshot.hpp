@@ -94,6 +94,7 @@ void conversation_park_join();
 /// goes; launch moves the stage into the host buffers on a background thread (4 MiB pieces through two pinned
 /// buffers), so the next prompt starts at once.  conversation_park_join (above) waits for it.
 /// begin: false when it is off (the saves then copy as before); `need` is the K/V bytes the saves will copy.
+bool conversation_park_async_enabled();
 bool conversation_park_async_begin(size_t need);
 /// The recorded copies start (the device copies into the stage have landed when it returns); false: a copy failed.
 bool conversation_park_async_launch(std::shared_future<int>& completion, std::string& error);

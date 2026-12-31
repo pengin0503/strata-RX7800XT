@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strata/common/owned_string_map.hpp"
 #include "nemochonk_checkpoint_loader.hpp"
 #include "nemochonk_config.hpp"
 #include "nemochonk_safetensors_reader.hpp"
@@ -626,7 +627,7 @@ struct ConsolidatedIndexPlan {
   std::string mtp_linear_shard;
 
   // Tensor -> shard filename for tensors retained in the active load plan
-  std::unordered_map<std::string, std::string> active_weight_map;
+  strata::common::OwnedStringMap<std::string> active_weight_map;
   // Sorted list of skipped Pixtral vision tensors (populated when no_vision=true)
   std::vector<std::string> skipped_vision_tensors;
   // Sorted unique shard filenames required by active tensors
@@ -638,13 +639,13 @@ struct ConsolidatedIndexPlan {
   std::vector<std::string> warnings;
 
   std::optional<std::string> resolve_shard(std::string_view tensor_name) const {
-    const auto it = active_weight_map.find(std::string(tensor_name));
+    const auto it = strata::common::find_string(active_weight_map, tensor_name);
     if (it == active_weight_map.end()) return std::nullopt;
     return it->second;
   }
 
   bool has_active_tensor(std::string_view tensor_name) const {
-    return active_weight_map.find(std::string(tensor_name)) != active_weight_map.end();
+    return strata::common::find_string(active_weight_map, tensor_name) != active_weight_map.end();
   }
 };
 

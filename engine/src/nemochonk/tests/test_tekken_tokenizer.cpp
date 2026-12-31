@@ -50,6 +50,36 @@ void test_fast_bpe_boundary_cases() {
   CHECK(tok.encode("aa")==a);
 }
 
+void test_dense_and_sparse_vocab_storage() {
+  const char alphabet[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  for(unsigned slots:{256U,4096U}) {
+    std::string json="{\"config\":{\"default_num_special_tokens\":1000,\"default_vocab_size\":"+
+        std::to_string(1000+slots)+"},\"vocab\":[";
+    // At these densities the same dictionary selects direct indexed and
+    // sparse map routes respectively; fallback fills all absent byte ranks.
+    for(unsigned i=0;i<192;++i) {
+      if(i) json+=",";
+      const char b64[]={alphabet[i>>2],alphabet[(i&3)<<4],'=','='};
+      json+="{\"rank\":"+std::to_string(i)+",\"token_bytes\":\""+std::string(b64,4)+"\"}";
+    }
+    json+="]}";
+    TekkenTokenizer tok;
+    std::string err; CHECK(tok.load_from_json(json,&err));
+    CHECK(tok.loaded_vocab_entries()==256);
+    std::string all;for(unsigned i=0;i<256;++i)all.push_back(char(i));
+    auto ids=tok.encode(all,false,false,false);
+    CHECK(ids.size()==256 && tok.decode(ids)==all);
+    CHECK(tok.decode({1000+slots,UINT32_MAX}).empty());
+    auto copy=tok;
+    tok.init_synthetic();
+    CHECK(tok.loaded_vocab_entries()==256 && copy.decode(ids)==all);
+    tok=std::move(copy);
+    CHECK(tok.decode(ids)==all);
+    CHECK(!tok.load_from_json("{bad",&err));
+    CHECK(tok.decode(ids)==all);
+  }
+}
+
 void test_synthetic_init_and_special_tokens() {
   TekkenTokenizer tok;
   CHECK(tok.is_initialized());
@@ -339,6 +369,7 @@ void test_v15_chat_template_formatting() {
 
 int main() {
   test_fast_bpe_boundary_cases();
+  test_dense_and_sparse_vocab_storage();
   test_synthetic_init_and_special_tokens();
   TekkenTokenizer synthetic_tok;
   test_roundtrip_utf8_japanese_emoji_and_binary(synthetic_tok);

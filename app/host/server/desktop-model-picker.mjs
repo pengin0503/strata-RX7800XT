@@ -1,22 +1,25 @@
 import { glimmerProfileMismatch } from './gguf-native-profile.mjs';
 import { isSwiftTrunk } from './swift-desktop.mjs';
 import { readdirSync, realpathSync, statSync } from 'node:fs';
-import { basename, extname, join } from 'node:path';
+import { basename, dirname, extname, join } from 'node:path';
 import { inspectGgufSet } from './local-models.mjs';
 
-function describe(input, inspected) {
+const splitName = input => basename(input).match(/^(.*)-\d{5}-of-(\d{5})(\.gguf)$/i);
+function describe(input, path = realpathSync(input), receipt = {}) {
   const inputExt = extname(input).toLowerCase();
-  const path = realpathSync(input);
   const ext = inputExt === '.gguf' ? '.gguf' : extname(path).toLowerCase();
   if (ext !== '.gguf') {
     if (!['.mix', '.mix1', '.strata'].includes(ext)) return null;
     const stat = statSync(path);
     if (!stat.isFile() || !stat.size) return null;
+    receipt.key=JSON.stringify([path]);
     return { path, name: basename(path), sizeBytes: stat.size, engine: 'native', quant: ext.slice(1).toUpperCase(), shards: 1 };
   }
   const model = inspectGgufSet(/-\d{5}-of-\d{5}\.gguf$/i.test(input) ? input : extname(path).toLowerCase() === '.gguf' ? path : input); // preserve split symlink names
   const { file, arch, bytes, count, quant, files, tensorTypes } = model;
-  if (inspected) for (const shard of files) inspected.add(shard.path);
+  // Dedupe complete ordered backing sets, not the first shard. Distinct
+  // quantized variants can share one metadata/weight shard via symlinks.
+  receipt.key=JSON.stringify(files.map(shard=>shard.path));
   const archNorm = String(arch ?? '').toLowerCase();
   const isGlimmerArch = archNorm === 'muse-glimmer' || archNorm === 'muse_glimmer' || archNorm === 'museglimmer';
   const isSwift = isSwiftTrunk(model);
@@ -41,23 +44,30 @@ export function desktopModels(items) {
   const rank = e => ({ glimmer: 0, swift: 1, native: 2, llama: 3 }[e] ?? 4);
   for (const item of items) {
     if (item.kind !== 'model') continue;
-    let realPath = item.path;
-    try { realPath = realpathSync(item.path); } catch { /* handled in describe */ }
-    if (inspected.has(realPath) || models.has(realPath)) continue;
+    // A split's lexical sibling group is the inspection unit, even when
+    // listing pagination shows a single shard or sets share a canonical file.
+    const split=splitName(item.path);
+    const group=split?join(dirname(item.path),`${split[1]}-00001-of-${split[2]}${split[3]}`):null;
+    if(group&&inspected.has(group))continue;
+    let realPath;
+    try { realPath=realpathSync(item.path); } catch { if(group)inspected.add(group);continue; }
+    const candidate=group??realPath;
+    if(inspected.has(candidate))continue;
+    inspected.add(candidate);
     try {
-      const model = describe(item.path, inspected);
-      if (model) models.set(model.path, model);
-      else inspected.add(realPath);
+      const receipt={};
+      const model=describe(item.path,realPath,receipt);
+      if(model&&!models.has(receipt.key))models.set(receipt.key,model);
     } catch {
-      // Memoize failed candidates so duplicate entries are not re-inspected.
-      inspected.add(realPath);
+      // Refused candidates are memoized by group, never by a shared shard.
     }
   }
   return [...models.values()].sort((a, b) => rank(a.engine) - rank(b.engine) || a.name.localeCompare(b.name));
 }
 
 export async function previewDesktopModel(path, nativePreview) {
-  if (statSync(path).isDirectory()) {
+  let stat=statSync(path);
+  if (stat.isDirectory()) {
     const items = readdirSync(path, { withFileTypes: true })
       .filter(d => (d.isFile() || d.isSymbolicLink()) && !/(?:^|[-_. ])(?:ple|mtp|dflash2?|mmproj|lora|drafter)(?:[-_. ]|$)/i.test(d.name))
       .map(d => ({ kind: 'model', path: join(path, d.name) }));
@@ -67,9 +77,10 @@ export async function previewDesktopModel(path, nativePreview) {
       const localModel = choices[0];
       if (localModel.architecture) return { path: localModel.path, localModel };
       path = localModel.path;
+      stat=statSync(path);
     }
   }
-  if (/\.gguf$/i.test(path) && statSync(path).size) {
+  if (/\.gguf$/i.test(path) && stat.size) {
     const localModel = describe(path);
     return { path: localModel.path, localModel };
   }

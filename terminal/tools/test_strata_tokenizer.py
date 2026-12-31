@@ -665,6 +665,74 @@ class ByteCache(unittest.TestCase):
             self.assertEqual(list(pool.map(decode, texts)), texts)
 
 
+class LongPromptReuse(unittest.TestCase):
+    def test_plain_lines_and_edits_match_fresh_encode(self):
+        for specials in ([], ["<msg>"]):
+            tk = byte_tokenizer(specials)
+            enc = ST.PromptEncoder(tk)
+            prefix = ("<msg>" if specials else "") + "def f(x): # 日本語 12345678\r\nreturn x + 1\n" * 400
+            enc.encode(prefix + "old")
+            for tail in ("new", "   spaces", "\ncontinued", "<msg>ok"):
+                text = prefix + tail
+                expected = tk.encode(text, True)
+                self.assertEqual(enc.count(text), len(expected))
+                self.assertEqual(enc.encode(text), expected)
+                self.assertGreater(enc.last_reused, len(prefix) - 1024)
+
+    def test_japanese_line_starts_allow_prefix_reuse(self):
+        tk = byte_tokenizer([])
+        enc = ST.PromptEncoder(tk)
+        prefix = "日本語の長い会話を再利用します。\n" * 400
+        enc.encode(prefix + "前")
+        self.assertEqual(enc.encode(prefix + "次"), tk.encode(prefix + "次"))
+        self.assertGreater(enc.last_reused, len(prefix) - 1024)
+
+    def test_multiline_literal_disables_plain_marks(self):
+        tk = byte_tokenizer(["end\nstart"])
+        self.assertEqual(tk.encode_marked("a\nb\n" * 500, True)[1], [])
+
+    def test_simultaneous_large_requests_share_cold_encode(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        tk = byte_tokenizer([])
+        enc = ST.PromptEncoder(tk)
+        text = "hello world\n" * 1000
+        original = tk.encode_marked
+        started, release = threading.Event(), threading.Event()
+        calls = []
+        def slow(*args, **kw):
+            calls.append(1)
+            started.set()
+            self.assertTrue(release.wait(5))
+            return original(*args, **kw)
+        tk.encode_marked = slow
+        with ThreadPoolExecutor(2) as pool:
+            one = pool.submit(enc.encode, text)
+            self.assertTrue(started.wait(5))
+            checked = threading.Event()
+            source = enc._source
+            def checking(*args, **kw):
+                result = source(*args, **kw)
+                checked.set()
+                return result
+            enc._source = checking
+            two = pool.submit(enc.encode, text)
+            self.assertTrue(checked.wait(5))
+            release.set()
+            self.assertEqual(one.result(), two.result())
+        self.assertEqual(len(calls), 1)
+
+    def test_hf_explicit_ignore_merges_overrides_default(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "tokenizer.json"
+            for pre, enabled in (("qwen4", False), ("qwen35", True)):
+                model = dict(type="BPE", vocab={"a": 0, "b": 1, "ab": 2}, merges=[], ignore_merges=enabled)
+                path.write_text(json.dumps({"model": model}))
+                tk = ST.Tokenizer.from_hf(path, pre=pre)
+                self.assertEqual(tk.encode("ab"), [2] if enabled else [0, 1])
+
+
 if __name__ == "__main__":
     unittest.main()
 

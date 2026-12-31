@@ -235,7 +235,8 @@ def pre_tokenizer_kind(pre) -> str | None:
 
 class Tokenizer:
     def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None,
-                 pre: str = "qwen35", special_ids: dict[str, int] | None = None):
+                 pre: str = "qwen35", special_ids: dict[str, int] | None = None,
+                 ignore_merges: bool | None = None):
         self.tokens = tokens
         self.pre = pre
         self._swift_digits: dict[str, int] | None = None
@@ -243,7 +244,9 @@ class Tokenizer:
         self._swift_digit_table: bytes | None = None
         # Qwen4-35B-A3B's "qwen4" pre-tokenizer is qwen35's split rule with ignore_merges on, as llama.cpp reads it
         # (src/llama-vocab.cpp: pre_type = QWEN35; ignore_merges = true).
-        self.ignore_merges = pre in O200K_PRES or pre == "qwen4"
+        if ignore_merges is not None and not isinstance(ignore_merges, bool):
+            raise ValueError("BPE ignore_merges must be a boolean")
+        self.ignore_merges = (pre in O200K_PRES or pre == "qwen4") if ignore_merges is None else ignore_merges
         kind = pre_tokenizer_kind(pre)
         if kind is None:
             # Not a fallback: another model's pre-tokenizer splits text differently, so encoding with the qwen35 rule would
@@ -330,6 +333,7 @@ class Tokenizer:
         self._bytes_cache: dict[int, bytes] = {}
         # How far a special-token match can look ahead of where it starts (PromptEncoder's margin).
         self.max_special_len = max((len(t) for t in self.special_tokens), default=1)
+        self._has_nl_special = any("\n" in t for t in self.special_tokens)
 
     def enable_swift_decimal(self) -> bool:
         """Enable only for a tokenizer that came from the pinned Swift GGUF family."""
@@ -446,7 +450,8 @@ class Tokenizer:
                     sp["tokenizer.ggml.eos_token_id"] = int(ids[eos])
             except (OSError, json.JSONDecodeError, ValueError, TypeError, KeyError):
                 pass
-        return cls([str(x) for x in tokens], merges, [types.get(i, 1) for i in range(n)], pre, sp)
+        return cls([str(x) for x in tokens], merges, [types.get(i, 1) for i in range(n)], pre, sp,
+                   ignore_merges=m.get("ignore_merges"))
 
     # -------------------------------------------------------------- the algorithm
     def _bpe(self, word: str) -> list[str]:
@@ -618,7 +623,8 @@ class Tokenizer:
         # Small pieces still consult the same validation and cache.
         return len(self._piece_ids_miss(piece))
 
-    def _encode_plain(self, text: str, out: list[int] | None = None) -> list[int]:
+    def _encode_plain(self, text: str, out: list[int] | None = None,
+                      marks: list | None = None, base: int = 0) -> list[int]:
         # Special-delimited runs append directly; never make a full temporary ID list.
         if out is None:
             out = []
@@ -640,7 +646,18 @@ class Tokenizer:
         miss = self._piece_ids_miss
         grouped = self._swift_grouped(text) if digits is not None else False
         table = self._swift_digit_table
+        mark_lines = marks is not None and not self._has_nl_special and len(text) >= 1024
+        offset, next_mark = 0, 0
         for piece in self._pieces_for(text, grouped):
+            if mark_lines:
+                # A complete newline piece cannot absorb the following non-space
+                # character. Keep that lookahead in the reuse margin. Count grouped
+                # Swift digits too, even though they bypass the usual BPE path below.
+                if (offset >= next_mark and offset and text[offset - 1] == "\n"
+                        and piece and (piece[0].isascii() or piece[0].isalpha()) and not piece[0].isspace()):
+                    marks.append((base + offset, len(out)))
+                    next_mark = offset + 512
+                offset += len(piece)
             if grouped and len(piece) > 1 and piece.isascii() and piece.isdecimal():
                 out_extend(piece.encode("ascii").translate(table) if table is not None and len(piece) >= 8
                            else map(digits.__getitem__, piece))
@@ -697,11 +714,11 @@ class Tokenizer:
         normally - which is why a near-miss like `<|im_star` still costs ordinary tokens.  A match that starts
         inside one of the `plain` (start, end) spans is left to the text around it (#537).
 
-        `marks`, when given, receives (end of the match in `text`, ids so far) for every match: the points where
+        `marks`, when given, receives (end of the match in `text`, ids so far) for matches and safe line boundaries: the points where
         the encoding of a longer text with the same beginning can resume (PromptEncoder).
         """
         if pat is None:
-            return self._encode_plain(text)
+            return self._encode_plain(text, marks=marks)
         digits = self._swift_digits
         if (digits is not None and len(text) >= _SWIFT_DECIMAL_MIN
                 and (pat is self._always_re or pat is self._special_re)
@@ -710,7 +727,7 @@ class Tokenizer:
             return list(text.encode("ascii").translate(table) if table is not None
                         else map(digits.__getitem__, text))
         if self._skip_special_search(text, pat, plain):
-            return self._encode_plain(text)
+            return self._encode_plain(text, marks=marks)
         out: list[int] = []
         pos = 0
         # Matches arrive in text order. For reusable span sequences, consume each
@@ -733,13 +750,13 @@ class Tokenizer:
             elif plain and any(a <= start < b for a, b in plain):
                 continue
             if start > pos:
-                self._encode_plain(text[pos:start], out)
+                self._encode_plain(text[pos:start], out, marks, pos)
             out.append(self.special_tokens[m.group(0)])
             pos = m.end()
             if marks is not None:
                 marks.append((pos, len(out)))
         if pos < len(text):
-            self._encode_plain(text[pos:], out)
+            self._encode_plain(text[pos:], out, marks, pos)
         return out
 
     def encode(self, text: str, parse_special: bool = False, plain=()) -> list[int]:
@@ -918,6 +935,7 @@ class PromptEncoder:
         # (text, plain spans, ids, mark ends, mark counts)
         self.entries: list[tuple[str, tuple, list[int], list[int], list[int]]] = []
         self.lock = threading.Lock()
+        self._cold_lock = threading.Lock()
         self.last_reused = 0                            # characters taken from an earlier prompt (for tests)
 
     def _source(self, text, plain, promote=False):
@@ -935,7 +953,7 @@ class PromptEncoder:
                         if any(item is e for item in self.entries):
                             self.entries = [e] + [item for item in self.entries if item is not e]
                 return True, e, -1, len(text), len(e[2]), ()
-        margin = max(0, self.tok.max_special_len - 1)
+        margin = max(1, self.tok.max_special_len - 1)
         src, cut_k = None, -1
         best = -1
         for e in entries:
@@ -954,7 +972,16 @@ class PromptEncoder:
 
     def encode(self, text: str, plain=(), store: bool = True) -> list[int]:
         plain = tuple(sorted(map(tuple, plain))) if plain else ()
-        exact, src, cut_k, c, n, rest = self._source(text, plain, promote=store)
+        source = self._source(text, plain, promote=store)
+        if store and len(text) - source[3] > 8192:
+            # Only long cache misses wait. Re-check after another request may have
+            # populated the prefix. Never hold the entries lock during tokenization.
+            with self._cold_lock:
+                return self._encode_with(text, plain, store, self._source(text, plain, promote=True))
+        return self._encode_with(text, plain, store, source)
+
+    def _encode_with(self, text, plain, store, source):
+        exact, src, cut_k, c, n, rest = source
         if exact:
             self.last_reused = c
             return list(src[2])

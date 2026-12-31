@@ -9,6 +9,8 @@
 | Muse Glimmer 1.5 30B（1-GPU IQ3_S / 2-GPU Q4_K_M） | [KFD 1-GPU ビルド・比較](docs/KFD_RX7800XT.md) · [2-GPU `--gpu2` リレー](docs/KFD_2GPU_RELAY.md) |
 | Qwen4-35B-A3B Swift IQ3_XXS（28 GB 2-GPU 実機検証済） | [Swift GGUF と追加ファイルの準備](docs/SWIFT_Q4LITE_AB.md)・[実測と再現手順](docs/SWIFT_LONG_AB.md)・[2026-12-29 実測](docs/NEXT_ACTION.md#current-records) |
 
+[本家 v0.2.48 からの移植機能と使い方](docs/STRATA_V0248_RX.md) · 分割 GGUF の準備、API の初回ロード、長文の再利用
+
 ## 対応環境
 
 | 項目 | 検証した構成 |

@@ -6,12 +6,12 @@
 
 | 状態 | ID | 作業 | 完了条件 | 根拠・入口 |
 | --- | --- | --- | --- | --- |
-| NOW | EXEC-PLAN | 既存の FFN＋LM 配置を起点に、演算の意味・形状・量子化レイアウト・利用可能な KFD/CUDA カーネルを一つの実行計画に束ねる。まず1演算を計画から実行まで通す。 | 基準経路と出力が一致し、実際に使った演算・デバイス・代替理由が記録される。モデル名では拒否しない。 | [R20実装と残件](research/RX7800XT_RTX3060_COMMON_R20_ARCHITECTURE_2027_01_01.md) |
+| NOW | EXEC-PLAN | FFN の物理実行計画と M1 完了レシートは R22 で配線済み。次は Q/K/V/O・LM の演算意味、形状、物理配置、KFD/CUDA 実行能力を既存の IB/Graph に結ぶ。 | 基準経路と出力が一致し、実際に使った演算・デバイス・代替理由が記録される。モデル名では拒否しない。 | [R22実装と残件](research/RX7800XT_RTX3060_EXECUTION_PLAN_R22_2027_01_01.md) |
 | NEXT | MEMORY | EXEC-PLAN に AMD・CUDA・RAM の共有重み、KV、pinned relay、一時領域の所有者と寿命を結び、prefill/decode 別の費用を算出する。 | 実容量と方向別 Gen3×4 転送を計上し、重複計上・不要な重み複製・暗黙のSSD退避なし。既存の合法な配置を保持。 | [現行の配置判断](../engine/src/kfd_native/strata_glimmer_kfd.cpp) |
 | NEXT | ROUND-YIELD | 投機デコードの提案・検証・確定を1K出力区間ごとに分解し、同条件の対照で取りこぼした候補を特定。受理傾向に適応する分岐幅または検証幅を既定OFFで1手法配線する。 | 短文と長い思考を同じ終了条件で比較。確定tok/s、ms/round、品質と追加検証費用が揃わなければ採用しない。 | [計測器](../tools/kfd_unified_bench.py) |
 | NEXT | DAY0 | 未知のGGUFをテンソルの役割・物理形式と実行能力で既存高速演算に結び、足りない演算だけ追加する。 | 認識、実行可能、初回正答、実測高速を分ける。既存形式と新規形式の小型fixtureで経路と結果を検証。 | [既存の共通化設計](superpowers/specs/2026-12-31-generic-local-intake.md) |
 | NEXT | REVIEW | 各変更を敵対的にレビュー。出力不一致、寿命・容量の二重計上、古い経路への暗黙フォールバック、計測分母のすり替えを反例で試す。 | 境界条件で失敗する対照と修正後の一致を示し、既定OFF/ON両経路と実機未確認部分を記録する。 | [実験手順](ARCHITECTURE_EXPERIMENT_PROTOCOL.md) |
-| BOARD | BOARD-AB | W7/W5の実機一致、統合配置OFF/ON、4E/4F相当の長文生成を別々のA/Bで確認する。 | 同じ出力終端・物理GPU・モデルで精度、メモリ、転送、確定tok/sを記録。品質ゲート通過前に既定ONにしない。 | [短い実機検証ループ](../tools/rx7800xt_fast_board_loop.py) |
+| BOARD | BOARD-AB | W7/W5の実機一致、統合配置OFF/ON、4E/4F相当の長文生成を別々のA/Bで確認する。R22のFFN実行レシートも照合。 | 同じ出力終端・物理GPU・モデルで精度、メモリ、転送、確定tok/sを記録。品質ゲート通過前に既定ONにしない。 | [短い実機検証ループ](../tools/rx7800xt_fast_board_loop.py) |
 
 ## Current Records
 
@@ -21,6 +21,7 @@
 | HOST | R20-MIX | FFN＋LMの共同配置は実装済み。81条件で総当たりと一致し、9条件で推定コスト改善。 | 新しい順位付けは既定OFF。2GPU実測ではない。 | [実装・検証範囲](research/RX7800XT_RTX3060_COMMON_R20_ARCHITECTURE_2027_01_01.md) |
 | HOST | R20-DAY0 | GGUFの架空の上限撤廃、実構造判定、uint64 seed・GPU識別・デコードラウンド計測を反映。 | 未知モデルの推論成功を示すものではない。Nano 95Bの重み取得・実機計測は不要な再試行をしない。 | [R20の検証記録](research/RX7800XT_RTX3060_COMMON_R20_ARCHITECTURE_2027_01_01.md) |
 | HOST | R21-ENGINE | 137件の推論エンジン改善（KFD・CUDA・共通量子化・Nano・投機生成・Inkling CPU・混合配置）。 | GPU速度は未確認、新規GPU高速化は既定OFF。実機で各候補を比較し、品質・実測性能で採否判断する。EXEC-PLANの完了とは別。 | [R21実装と検証範囲](research/RX7800XT_RTX3060_ENGINE_R21_2027_01_01.md) |
+| HOST | R22-EXEC | FFN の所有者・物理スライス・活性化需要と KFD 行投影 ABI を実行経路に結合。AVX2 リレー転置も配線。 | 実機での出力一致・速度は未確認。CPUの数値/バイト一致、M1完了レシートの配線のみ。 | [R22](research/RX7800XT_RTX3060_EXECUTION_PLAN_R22_2027_01_01.md) |
 | MEASURED | SWIFT-4EF | Swift HIP＋CUDAの長文4E/4Fは17.83/17.30 ms/round、確定3.24/2.19 tok/round、181.72/126.49 tok/s。 | 終端条件が異なり直接の回帰証明ではない。NanoやネイティブKFDの速度に一般化しない。 | [実測台帳](RX7800XT_MEASURED_LEDGER.md) |
 
 ## References

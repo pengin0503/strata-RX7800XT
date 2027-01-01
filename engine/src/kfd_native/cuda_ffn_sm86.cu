@@ -17,6 +17,7 @@
 
 #include "cuda_ffn_sm86.hpp"
 #include "cuda_ffn_relay.hpp"
+#include "ffn_execution_plan.hpp"
 #include "hetero_execution_cost.hpp"
 #include "../glimmer/glimmer_q6k_bytes.hpp"
 
@@ -2876,11 +2877,10 @@ struct CudaFfnEngine::Impl {
         }
     };
     struct LayerDev {
-        uint32_t qt_gate{0}, qt_up{0}, qt_down{0};
+        ffn_plan::LocalFfn plan{};
         uint8_t* d_gate{nullptr};
         uint8_t* d_up{nullptr};
         uint8_t* d_down{nullptr};
-        uint64_t bytes_gate{0}, bytes_up{0}, bytes_down{0};
         bool     uploaded{false};
         ReplayGraph graph[2]; // primary requested rows, optional M=1
 
@@ -2995,15 +2995,15 @@ struct CudaFfnEngine::Impl {
         const uint32_t gy = static_cast<uint32_t>((M + 16 * MT - 1) / (16 * MT));
         float* dy = d_y_f32[slot];
         uint16_t* dy16 = out_f16 ? d_y_f16[slot] : nullptr;
-        if (lv.qt_down == kGgmlIq3Xxs) {
+        if (lv.plan.down.wire == kGgmlIq3Xxs) {
             const dim3 grid(static_cast<uint32_t>(H / 32), gy);
             ffn_down_mma_iq3_xor_kernel<kGgmlIq3Xxs, MT><<<grid, 128, 0, st>>>(
                 lv.d_down, d_h_i8, d_h_sc, dy, dy16, M, H, I_nv);
-        } else if (lv.qt_down == kGgmlIq3S) {
+        } else if (lv.plan.down.wire == kGgmlIq3S) {
             const dim3 grid(static_cast<uint32_t>(H / 32), gy);
             ffn_down_mma_iq3_xor_kernel<kGgmlIq3S, MT><<<grid, 128, 0, st>>>(
                 lv.d_down, d_h_i8, d_h_sc, dy, dy16, M, H, I_nv);
-        } else if (lv.qt_down == kGgmlQ4K) {
+        } else if (lv.plan.down.wire == kGgmlQ4K) {
             const dim3 grid(static_cast<uint32_t>(H / 32), gy);
             if constexpr (MT == 1) {
                 receipt.note_cp(true,cp_async_mt1);
@@ -3015,7 +3015,7 @@ struct CudaFfnEngine::Impl {
             }
             ffn_down_mma_q45k_xor_kernel<false, MT><<<grid, 128, 0, st>>>(
                 lv.d_down, d_h_f16, dy, dy16, M, H, I_nv);
-        } else if (lv.qt_down == kGgmlQ5K) {
+        } else if (lv.plan.down.wire == kGgmlQ5K) {
             const dim3 grid(static_cast<uint32_t>(H / 32), gy);
             if constexpr (MT == 1) {
                 receipt.note_cp(true,cp_async_mt1);
@@ -3027,16 +3027,16 @@ struct CudaFfnEngine::Impl {
             }
             ffn_down_mma_q45k_xor_kernel<true, MT><<<grid, 128, 0, st>>>(
                 lv.d_down, d_h_f16, dy, dy16, M, H, I_nv);
-        } else if(ampere_block32_type(lv.qt_down)) {
+        } else if(ampere_block32_type(lv.plan.down.wire)) {
             const dim3 grid(static_cast<uint32_t>(H/32),gy);
             if constexpr(MT==1) {
                 receipt.note_cp(true,cp_async_mt1);
                 if(cp_async_mt1) {
-                    launch_block32_mma<MT,true>(lv.qt_down,lv.d_down,d_h_f16,dy,dy16,M,H,I_nv,grid,st);
+                    launch_block32_mma<MT,true>(lv.plan.down.wire,lv.d_down,d_h_f16,dy,dy16,M,H,I_nv,grid,st);
                     return;
                 }
             }
-            launch_block32_mma<MT>(lv.qt_down,lv.d_down,d_h_f16,dy,dy16,M,H,I_nv,grid,st);
+            launch_block32_mma<MT>(lv.plan.down.wire,lv.d_down,d_h_f16,dy,dy16,M,H,I_nv,grid,st);
         } else {
             const dim3 grid(static_cast<uint32_t>(H / 32), gy);
             if constexpr (MT == 1) {
@@ -3057,20 +3057,20 @@ struct CudaFfnEngine::Impl {
         const int32_t gx = H / 32;
         float* dy = d_y_f32[slot];
         if (M == 1) {
-            if (lv.qt_down == kGgmlIq3Xxs) {
+            if (lv.plan.down.wire == kGgmlIq3Xxs) {
                 ffn_down_m1_iq3_kernel<kGgmlIq3Xxs><<<gx, 128, 0, st>>>(
                     lv.d_down, d_h_i8, d_h_sc, dy, H, I_nv);
-            } else if (lv.qt_down == kGgmlIq3S) {
+            } else if (lv.plan.down.wire == kGgmlIq3S) {
                 ffn_down_m1_iq3_kernel<kGgmlIq3S><<<gx, 128, 0, st>>>(
                     lv.d_down, d_h_i8, d_h_sc, dy, H, I_nv);
-            } else if (lv.qt_down == kGgmlQ4K) {
+            } else if (lv.plan.down.wire == kGgmlQ4K) {
                 ffn_down_m1_q45k_kernel<false><<<gx, 128, 0, st>>>(
                     lv.d_down, d_h_f16, dy, H, I_nv);
-            } else if (lv.qt_down == kGgmlQ5K) {
+            } else if (lv.plan.down.wire == kGgmlQ5K) {
                 ffn_down_m1_q45k_kernel<true><<<gx, 128, 0, st>>>(
                     lv.d_down, d_h_f16, dy, H, I_nv);
-            } else if(ampere_block32_type(lv.qt_down)) {
-                launch_block32_m1(lv.qt_down,lv.d_down,d_h_f16,dy,H,I_nv,st);
+            } else if(ampere_block32_type(lv.plan.down.wire)) {
+                launch_block32_m1(lv.plan.down.wire,lv.d_down,d_h_f16,dy,H,I_nv,st);
             } else {
                 ffn_down_m1_q6k_kernel<<<gx, 128, 0, st>>>(
                     lv.d_down, d_h_f16, dy, H, I_nv);
@@ -3098,13 +3098,13 @@ struct CudaFfnEngine::Impl {
         const dim3 grid(gx, gy);
         const int8_t* xi8 = d_x_i8[slot];
         const float*  xsc = device_scales(slot, M);
-        if (lv.qt_gate == kGgmlIq3Xxs && lv.qt_up == kGgmlIq3Xxs) {
+        if (lv.plan.gate.wire == kGgmlIq3Xxs && lv.plan.up.wire == kGgmlIq3Xxs) {
             ffn_gu_silu_mma_iq3_xor_kernel<kGgmlIq3Xxs, kGgmlIq3Xxs, MT,RowScales><<<grid, 128, 0, st>>>(
                 lv.d_gate, lv.d_up, xi8, xsc, h_f16_out, h_i8_out, h_sc_out, M, I_nv, H);
-        } else if (lv.qt_gate == kGgmlIq3Xxs && lv.qt_up == kGgmlIq3S) {
+        } else if (lv.plan.gate.wire == kGgmlIq3Xxs && lv.plan.up.wire == kGgmlIq3S) {
             ffn_gu_silu_mma_iq3_xor_kernel<kGgmlIq3Xxs, kGgmlIq3S, MT,RowScales><<<grid, 128, 0, st>>>(
                 lv.d_gate, lv.d_up, xi8, xsc, h_f16_out, h_i8_out, h_sc_out, M, I_nv, H);
-        } else if (lv.qt_gate == kGgmlIq3S && lv.qt_up == kGgmlIq3Xxs) {
+        } else if (lv.plan.gate.wire == kGgmlIq3S && lv.plan.up.wire == kGgmlIq3Xxs) {
             ffn_gu_silu_mma_iq3_xor_kernel<kGgmlIq3S, kGgmlIq3Xxs, MT,RowScales><<<grid, 128, 0, st>>>(
                 lv.d_gate, lv.d_up, xi8, xsc, h_f16_out, h_i8_out, h_sc_out, M, I_nv, H);
         } else {
@@ -3133,9 +3133,9 @@ struct CudaFfnEngine::Impl {
             ffn_gu_silu_mma_q45k_xor_kernel<G, U, MT><<<grid, 128, 0, st>>>(
                 lv.d_gate, lv.d_up, xf16, h_f16_out, h_i8_out, h_sc_out, M, I_nv, H);
         };
-        if (lv.qt_gate == kGgmlQ4K && lv.qt_up == kGgmlQ4K) launch(std::false_type{}, std::false_type{});
-        else if (lv.qt_gate == kGgmlQ5K && lv.qt_up == kGgmlQ5K) launch(std::true_type{}, std::true_type{});
-        else if (lv.qt_gate == kGgmlQ4K && lv.qt_up == kGgmlQ5K) launch(std::false_type{}, std::true_type{});
+        if (lv.plan.gate.wire == kGgmlQ4K && lv.plan.up.wire == kGgmlQ4K) launch(std::false_type{}, std::false_type{});
+        else if (lv.plan.gate.wire == kGgmlQ5K && lv.plan.up.wire == kGgmlQ5K) launch(std::true_type{}, std::true_type{});
+        else if (lv.plan.gate.wire == kGgmlQ4K && lv.plan.up.wire == kGgmlQ5K) launch(std::false_type{}, std::true_type{});
         else launch(std::true_type{}, std::false_type{});
     }
 
@@ -3181,27 +3181,24 @@ struct CudaFfnEngine::Impl {
                    AmpereExecutionReceipt& receipt, bool row_major = false) {
         const bool use_tail48=ampere_m_tiles(M,tail48)==3;
         receipt.note_tail(M>=33 && M<=48,use_tail48);
-        receipt.note_mixed(ampere_fuse_mixed_m1(true,M,lv.qt_gate,lv.qt_up),fuse_mixed_m1);
-        receipt.note_q6(ampere_fuse_q6_gu(true,lv.qt_gate,lv.qt_up),fuse_q6_gu);
-        const bool need_f16 = ffn_quant::format(lv.qt_down).uses_fp16();
-        const bool need_i8  = !need_f16;
+        receipt.note_mixed(ampere_fuse_mixed_m1(true,M,lv.plan.gate.wire,lv.plan.up.wire),fuse_mixed_m1);
+        receipt.note_q6(ampere_fuse_q6_gu(true,lv.plan.gate.wire,lv.plan.up.wire),fuse_q6_gu);
+        const bool need_f16 = lv.plan.down_input.f16;
+        const bool need_i8  = lv.plan.down_input.packed;
         uint16_t* h_f16_out = need_f16 ? d_h_f16 : nullptr;
         int8_t*   h_i8_out  = need_i8  ? d_h_i8  : nullptr;
         float*    h_sc_out  = need_i8  ? d_h_sc  : nullptr;
 
-        const auto gate = ffn_quant::format(lv.qt_gate);
-        const auto up = ffn_quant::format(lv.qt_up);
-
-        if (gate.uses_i8() && up.uses_i8()) {
+        if (lv.plan.gu.packed && !lv.plan.gu.f16) {
             if (M == 1) {
                 const uint32_t gx = static_cast<uint32_t>((I_nv + 31) / 32);
-                if (lv.qt_gate == kGgmlIq3Xxs && lv.qt_up == kGgmlIq3Xxs) {
+                if (lv.plan.gate.wire == kGgmlIq3Xxs && lv.plan.up.wire == kGgmlIq3Xxs) {
                     ffn_gu_silu_m1_iq3_kernel<kGgmlIq3Xxs, kGgmlIq3Xxs><<<gx, 128, 0, st>>>(
                         lv.d_gate, lv.d_up, d_x_i8[slot], device_scales(slot, M), h_f16_out, h_i8_out, h_sc_out, I_nv, H);
-                } else if (lv.qt_gate == kGgmlIq3Xxs && lv.qt_up == kGgmlIq3S) {
+                } else if (lv.plan.gate.wire == kGgmlIq3Xxs && lv.plan.up.wire == kGgmlIq3S) {
                     ffn_gu_silu_m1_iq3_kernel<kGgmlIq3Xxs, kGgmlIq3S><<<gx, 128, 0, st>>>(
                         lv.d_gate, lv.d_up, d_x_i8[slot], device_scales(slot, M), h_f16_out, h_i8_out, h_sc_out, I_nv, H);
-                } else if (lv.qt_gate == kGgmlIq3S && lv.qt_up == kGgmlIq3Xxs) {
+                } else if (lv.plan.gate.wire == kGgmlIq3S && lv.plan.up.wire == kGgmlIq3Xxs) {
                     ffn_gu_silu_m1_iq3_kernel<kGgmlIq3S, kGgmlIq3Xxs><<<gx, 128, 0, st>>>(
                         lv.d_gate, lv.d_up, d_x_i8[slot], device_scales(slot, M), h_f16_out, h_i8_out, h_sc_out, I_nv, H);
                 } else {
@@ -3235,10 +3232,10 @@ struct CudaFfnEngine::Impl {
                     d_x_i8[slot], scales, d_x_f16[slot], M, H);
             }
         }
-        const bool block32_pair=ampere_block32_pair(lv.qt_gate,lv.qt_up);
-        receipt.note_block32_m1(ampere_block32_m1_share_eligible(M,lv.qt_gate,lv.qt_up),block32_m1_share);
-        receipt.note_block32_mma(ampere_block32_mma_share_eligible(M,lv.qt_gate,lv.qt_up),block32_mma_share);
-        if(block32_pair || ampere_fuse_q6_gu(fuse_q6_gu,lv.qt_gate,lv.qt_up)) {
+        const bool block32_pair=ampere_block32_pair(lv.plan.gate.wire,lv.plan.up.wire);
+        receipt.note_block32_m1(ampere_block32_m1_share_eligible(M,lv.plan.gate.wire,lv.plan.up.wire),block32_m1_share);
+        receipt.note_block32_mma(ampere_block32_mma_share_eligible(M,lv.plan.gate.wire,lv.plan.up.wire),block32_mma_share);
+        if(block32_pair || ampere_fuse_q6_gu(fuse_q6_gu,lv.plan.gate.wire,lv.plan.up.wire)) {
             const uint32_t gx=static_cast<uint32_t>((I_nv+31)/32);
             auto run=[&](auto gate_q,auto up_q) {
                 constexpr uint32_t G=decltype(gate_q)::value,U=decltype(up_q)::value;
@@ -3273,30 +3270,30 @@ struct CudaFfnEngine::Impl {
             using Q5=std::integral_constant<uint32_t,kGgmlQ5K>;
             using Q6=std::integral_constant<uint32_t,kGgmlQ6K>;
             if(block32_pair) {
-                (void)visit_block32(lv.qt_gate,[&](auto g) {
-                    (void)visit_block32(lv.qt_up,[&](auto u){run(g,u);});
+                (void)visit_block32(lv.plan.gate.wire,[&](auto g) {
+                    (void)visit_block32(lv.plan.up.wire,[&](auto u){run(g,u);});
                 });
-            } else if(lv.qt_gate==kGgmlQ6K) {
-                if(lv.qt_up==kGgmlQ6K)run(Q6{},Q6{});
-                else if(lv.qt_up==kGgmlQ4K)run(Q6{},Q4{});
+            } else if(lv.plan.gate.wire==kGgmlQ6K) {
+                if(lv.plan.up.wire==kGgmlQ6K)run(Q6{},Q6{});
+                else if(lv.plan.up.wire==kGgmlQ4K)run(Q6{},Q4{});
                 else run(Q6{},Q5{});
-            } else if(lv.qt_gate==kGgmlQ4K)run(Q4{},Q6{});
+            } else if(lv.plan.gate.wire==kGgmlQ4K)run(Q4{},Q6{});
             else run(Q5{},Q6{});
             return;
         }
-        if (!ampere_needs_generic_gu(fuse_mixed_m1,M,lv.qt_gate,lv.qt_up)) {
-            if (M == 1 && lv.qt_gate == kGgmlQ4K && lv.qt_up == kGgmlQ4K) {
+        if (!ampere_needs_generic_gu(fuse_mixed_m1,M,lv.plan.gate.wire,lv.plan.up.wire)) {
+            if (M == 1 && lv.plan.gate.wire == kGgmlQ4K && lv.plan.up.wire == kGgmlQ4K) {
                 const uint32_t gx = static_cast<uint32_t>((I_nv + 31) / 32);
                 ffn_gu_silu_m1_q4k_kernel<false, false><<<gx, 128, 0, st>>>(
                     lv.d_gate, lv.d_up, d_x_f16[slot], h_f16_out, h_i8_out, h_sc_out, I_nv, H);
                 return;
             }
-            if (ampere_fuse_mixed_m1(fuse_mixed_m1, M, lv.qt_gate, lv.qt_up)) {
+            if (ampere_fuse_mixed_m1(fuse_mixed_m1, M, lv.plan.gate.wire, lv.plan.up.wire)) {
                 const uint32_t gx = static_cast<uint32_t>((I_nv + 31) / 32);
-                if (lv.qt_gate == kGgmlQ5K && lv.qt_up == kGgmlQ5K)
+                if (lv.plan.gate.wire == kGgmlQ5K && lv.plan.up.wire == kGgmlQ5K)
                     ffn_gu_silu_m1_q4k_kernel<true, true><<<gx, 128, 0, st>>>(
                         lv.d_gate, lv.d_up, d_x_f16[slot], h_f16_out, h_i8_out, h_sc_out, I_nv, H);
-                else if (lv.qt_gate == kGgmlQ5K)
+                else if (lv.plan.gate.wire == kGgmlQ5K)
                     ffn_gu_silu_m1_q4k_kernel<true, false><<<gx, 128, 0, st>>>(
                         lv.d_gate, lv.d_up, d_x_f16[slot], h_f16_out, h_i8_out, h_sc_out, I_nv, H);
                 else
@@ -3331,8 +3328,8 @@ struct CudaFfnEngine::Impl {
                 launch_proj_mt<4>(w, qt, y, M, slot, st, receipt,row_major);
             }
         };
-        launch_proj(lv.d_gate, lv.qt_gate, d_g_f32);
-        launch_proj(lv.d_up, lv.qt_up, d_u_f32);
+        launch_proj(lv.d_gate, lv.plan.gate.wire, d_g_f32);
+        launch_proj(lv.d_up, lv.plan.up.wire, d_u_f32);
         silu_mul_quant_generic_kernel<<<dim3(static_cast<uint32_t>(I_nv / 32), static_cast<uint32_t>(M)), 32, 0, st>>>(
             d_g_f32, d_u_f32, h_f16_out, h_i8_out, h_sc_out, M, I_nv);
     }
@@ -3365,7 +3362,7 @@ struct CudaFfnEngine::Impl {
 
     I8ReplayShape replay_shape(const LayerDev& lv,int32_t rows) const noexcept {
         return {rows,rows>1 && use_fp16_d2h,
-                I8RelayChunk::keep_rows_for(lv.qt_gate,lv.qt_up,native_row_scales&&rows>1)};
+                RelayScalePolicy{lv.plan.gu,native_row_scales}.keep_rows(rows)};
     }
     cudaError_t capture_i8(const LayerDev& lv, ReplayGraph& target, int32_t rows) {
         const auto shape=replay_shape(lv,rows);
@@ -3722,20 +3719,17 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
         if (err) *err = "Unsupported GGML quant type for RTX 3060 FFN";
         return false;
     }
-    const uint64_t exp_g = ffn_quant::matrix_bytes(desc.qt_gate, d.I_nv, d.H);
-    const uint64_t exp_u = ffn_quant::matrix_bytes(desc.qt_up, d.I_nv, d.H);
-    const uint64_t exp_d = ffn_quant::matrix_bytes(desc.qt_down, d.H, d.I_nv);
-    if (!exp_g || !exp_u || !exp_d || desc.bytes_gate != exp_g || desc.bytes_up != exp_u || desc.bytes_down != exp_d ||
+    const auto plan=ffn_plan::local_ffn(desc.qt_gate,desc.qt_up,desc.qt_down,d.H,d.I_nv,ffn_plan::Owner::Cuda);
+    if (!plan || desc.bytes_gate != plan->gate.bytes || desc.bytes_up != plan->up.bytes || desc.bytes_down != plan->down.bytes ||
         !desc.raw_gate || !desc.raw_up || !desc.raw_down ||
-        !weight_upload_span_valid(d.I_nv,exp_g/d.I_nv,0) ||
-        !weight_upload_span_valid(d.I_nv,exp_u/d.I_nv,0) ||
-        !weight_upload_span_valid(d.H,exp_d/d.H,desc.down_stride)) {
+        !weight_upload_span_valid(plan->gate.n,plan->gate.row_bytes,0) ||
+        !weight_upload_span_valid(plan->up.n,plan->up.row_bytes,0) ||
+        !weight_upload_span_valid(plan->down.n,plan->down.row_bytes,desc.down_stride)) {
         if (err) *err = "Layer slice byte size mismatch";
         return false;
     }
 
-    if (std::max({desc.bytes_gate / d.I_nv, desc.bytes_up / d.I_nv,
-                  desc.bytes_down / d.H}) > Impl::kUploadSlotBytes / 8) {
+    if (std::max({plan->gate.row_bytes,plan->up.row_bytes,plan->down.row_bytes}) > Impl::kUploadSlotBytes / 8) {
         if (err) *err = "FFN row group exceeds tiled upload capacity";
         return false;
     }
@@ -3743,7 +3737,7 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
         ampere_needs_generic_gu(d.fuse_mixed_m1,1,desc.qt_gate,desc.qt_up,d.fuse_q6_gu);
     const hetero::CudaFfnIntermediateLayout layout{static_cast<uint32_t>(d.max_batch),
                                                   static_cast<uint32_t>(d.I_nv)};
-    if(!ffn_upload_resident_fits(d.vram_used,exp_g,exp_u,exp_d,allocate_gu?2*layout.gu_bytes():0)) {
+    if(!ffn_upload_resident_fits(d.vram_used,plan->bytes,0,0,allocate_gu?2*layout.gu_bytes():0)) {
         if(err)*err="CUDA FFN cumulative resident bytes overflow";
         return false;
     }
@@ -3871,19 +3865,19 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
         return true;
     };
 
-    lv.qt_gate = desc.qt_gate; lv.bytes_gate = desc.bytes_gate;
-    lv.qt_up   = desc.qt_up;   lv.bytes_up   = desc.bytes_up;
-    lv.qt_down = desc.qt_down; lv.bytes_down = desc.bytes_down;
-
-    if(!upload_and_repack(desc.raw_gate,desc.bytes_gate,desc.qt_gate,d.I_nv,d.H,lv.d_gate)||
-       !upload_and_repack(desc.raw_up,desc.bytes_up,desc.qt_up,d.I_nv,d.H,lv.d_up)||
-       !upload_and_repack(desc.raw_down,desc.bytes_down,desc.qt_down,d.H,d.I_nv,lv.d_down,desc.down_stride))
+    const auto upload_projection=[&](const ffn_plan::Projection& p,const uint8_t* raw,uint8_t*& dst,uint64_t stride=0) {
+        return upload_and_repack(raw,p.bytes,p.wire,static_cast<int32_t>(p.n),static_cast<int32_t>(p.k),dst,stride);
+    };
+    if(!upload_projection(plan->gate,desc.raw_gate,lv.d_gate)||
+       !upload_projection(plan->up,desc.raw_up,lv.d_up)||
+       !upload_projection(plan->down,desc.raw_down,lv.d_down,desc.down_stride))
         return rollback();
     if(d.layer_upload_pipe) {
         ce=cudaStreamSynchronize(d.stream_comp);
         if(ce!=cudaSuccess){if(err)*err=cuda_err_str(ce,"FFN layer repack sync");return rollback();}
         d.repack_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-layer_t0).count();
     }
+    lv.plan = *plan;
     lv.uploaded = true;
     return true;
 }
@@ -4209,14 +4203,15 @@ bool CudaFfnEngine::run_layer_i8_batched(uint32_t layer_idx, int32_t M,
     const auto tw0 = std::chrono::steady_clock::now();
     if (stats) *stats = {};
 
+    const RelayScalePolicy scale_policy{lv.plan.gu,d.native_row_scales};
     const hetero::CudaRelayChunkPlan chunks(M,d.max_batch,d.preserve_legacy_tail);
     if(!chunks.valid())return false;
     // A single chunk needs no cross-stream events or double buffering.
     if (chunks.count()==1) {
         const I8RelayChunk chunk{M, d.H};
-        const bool keep_rows = chunk.stage(d.h_x_i8[0], host_x_i8, host_x_sc, M, 0, sc_row_major,
-                                           lv.qt_gate,lv.qt_up,d.native_row_scales);
-        receipt.note_row(I8RelayChunk::row_native_eligible(chunk.rows,sc_row_major,lv.qt_gate,lv.qt_up),keep_rows);
+        const bool keep_rows = chunk.stage_bound(d.h_x_i8[0], host_x_i8, host_x_sc, M, 0, sc_row_major,
+                                           scale_policy.keep_rows(chunk.rows));
+        receipt.note_row(scale_policy.eligible(chunk.rows,sc_row_major),keep_rows);
         const auto secondary_shape=d.replay_shape(lv,1);
         const bool direct=launch==Launch::Direct,profile=stats!=nullptr;
         const auto chosen=I8ReplayShape::select(lv.graph[0].shape,lv.graph[0].exec!=nullptr,
@@ -4281,9 +4276,9 @@ bool CudaFfnEngine::run_layer_i8_batched(uint32_t layer_idx, int32_t M,
         receipt.note_early_input(reuse.reuse,reuse.early);
 
         const I8RelayChunk chunk{mc, d.H};
-        const bool keep_rows = chunk.stage(d.h_x_i8[s], host_x_i8, host_x_sc, M, m0, sc_row_major,
-                                           lv.qt_gate,lv.qt_up,d.native_row_scales);
-        receipt.note_row(I8RelayChunk::row_native_eligible(chunk.rows,sc_row_major,lv.qt_gate,lv.qt_up),keep_rows);
+        const bool keep_rows = chunk.stage_bound(d.h_x_i8[s], host_x_i8, host_x_sc, M, m0, sc_row_major,
+                                           scale_policy.keep_rows(chunk.rows));
+        receipt.note_row(scale_policy.eligible(chunk.rows,sc_row_major),keep_rows);
         const size_t y_b = chunk.elements() * y_elem_bytes;
 
         // Only live rows are transferred, including the short final chunk.
@@ -4356,7 +4351,7 @@ bool CudaFfnEngine::run_layer_f16(uint32_t layer_idx, int32_t M,
     const int32_t nchunks=chunks.count();
     ExecutionAttempt attempt(d.execution_fault);
     auto gu=[&](int slot,int32_t mc) {
-        const bool need_x_i8=ffn_quant::format(lv.qt_gate).uses_i8()||ffn_quant::format(lv.qt_up).uses_i8();
+        const bool need_x_i8=lv.plan.gu.packed;
         if(need_x_i8) {
             quantize_f16_to_i8_sm86_kernel<<<dim3(static_cast<uint32_t>((nb32+3)/4),static_cast<uint32_t>(mc)),
                 dim3(32,4),0,d.stream_comp>>>(d.d_x_f16[slot],d.d_x_i8[slot],d.device_scales(slot,mc),mc,d.H);

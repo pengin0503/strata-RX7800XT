@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cuda_ffn_sm86.hpp"
+#include "ffn_execution_plan.hpp"
 #include "ampere_ffn_experiments.hpp"
 #include "hetero_execution_cost.hpp"
 
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <limits>
 #include <xmmintrin.h>
+#include <immintrin.h>
 
 namespace strata::kfd::cuda_ffn {
 
@@ -185,6 +187,93 @@ struct I8ReplayShape {
     }
 };
 
+// Pure bitwise scale transpose; the legacy SSE order stays the default
+// for small/irregular matrices. Large planes benefit from contiguous
+// destination-column writes, rather than cycling through cache lines.
+inline void transpose_relay_scales_sse(float* out,const float* src,int rows,int blocks) noexcept {
+    int r=0;
+    for(;r+4<=rows;r+=4) {
+        int b=0;
+        for(;b+4<=blocks;b+=4) {
+            const float* p=src+size_t(r)*blocks+b;
+            __m128 a=_mm_loadu_ps(p),c=_mm_loadu_ps(p+blocks);
+            __m128 d=_mm_loadu_ps(p+2*blocks),e=_mm_loadu_ps(p+3*blocks);
+            _MM_TRANSPOSE4_PS(a,c,d,e);
+            float* q=out+size_t(b)*rows+r;
+            _mm_storeu_ps(q,a);_mm_storeu_ps(q+rows,c);
+            _mm_storeu_ps(q+2*rows,d);_mm_storeu_ps(q+3*rows,e);
+        }
+        for(;b<blocks;++b)for(int j=0;j<4;++j)
+            std::memcpy(out+size_t(b)*rows+r+j,src+size_t(r+j)*blocks+b,sizeof(float));
+    }
+    for(;r<rows;++r)for(int b=0;b<blocks;++b)
+        std::memcpy(out+size_t(b)*rows+r,src+size_t(r)*blocks+b,sizeof(float));
+}
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+__attribute__((target("avx2")))
+inline void transpose_relay_scales_avx2(float* out,const float* src,int rows,int blocks) noexcept {
+    int b=0;
+    for(;b+8<=blocks;b+=8) {
+        int r=0;
+        for(;r+8<=rows;r+=8) {
+            const float* p=src+size_t(r)*blocks+b;
+            __m256 a0=_mm256_loadu_ps(p),a1=_mm256_loadu_ps(p+blocks);
+            __m256 a2=_mm256_loadu_ps(p+2*blocks),a3=_mm256_loadu_ps(p+3*blocks);
+            __m256 a4=_mm256_loadu_ps(p+4*blocks),a5=_mm256_loadu_ps(p+5*blocks);
+            __m256 a6=_mm256_loadu_ps(p+6*blocks),a7=_mm256_loadu_ps(p+7*blocks);
+            auto t0=_mm256_unpacklo_ps(a0,a1),t1=_mm256_unpackhi_ps(a0,a1);
+            auto t2=_mm256_unpacklo_ps(a2,a3),t3=_mm256_unpackhi_ps(a2,a3);
+            auto t4=_mm256_unpacklo_ps(a4,a5),t5=_mm256_unpackhi_ps(a4,a5);
+            auto t6=_mm256_unpacklo_ps(a6,a7),t7=_mm256_unpackhi_ps(a6,a7);
+            auto s0=_mm256_shuffle_ps(t0,t2,0x44),s1=_mm256_shuffle_ps(t0,t2,0xee);
+            auto s2=_mm256_shuffle_ps(t1,t3,0x44),s3=_mm256_shuffle_ps(t1,t3,0xee);
+            auto s4=_mm256_shuffle_ps(t4,t6,0x44),s5=_mm256_shuffle_ps(t4,t6,0xee);
+            auto s6=_mm256_shuffle_ps(t5,t7,0x44),s7=_mm256_shuffle_ps(t5,t7,0xee);
+            float* q=out+size_t(b)*rows+r;
+            _mm256_storeu_ps(q,_mm256_permute2f128_ps(s0,s4,0x20));
+            _mm256_storeu_ps(q+rows,_mm256_permute2f128_ps(s1,s5,0x20));
+            _mm256_storeu_ps(q+2*rows,_mm256_permute2f128_ps(s2,s6,0x20));
+            _mm256_storeu_ps(q+3*rows,_mm256_permute2f128_ps(s3,s7,0x20));
+            _mm256_storeu_ps(q+4*rows,_mm256_permute2f128_ps(s0,s4,0x31));
+            _mm256_storeu_ps(q+5*rows,_mm256_permute2f128_ps(s1,s5,0x31));
+            _mm256_storeu_ps(q+6*rows,_mm256_permute2f128_ps(s2,s6,0x31));
+            _mm256_storeu_ps(q+7*rows,_mm256_permute2f128_ps(s3,s7,0x31));
+        }
+        // Exact short tails, including odd speculative/live row counts.
+        for(;r<rows;++r)for(int j=0;j<8;++j)
+            std::memcpy(out+size_t(b+j)*rows+r,src+size_t(r)*blocks+b+j,sizeof(float));
+    }
+    for(;b<blocks;++b)for(int r=0;r<rows;++r)
+        std::memcpy(out+size_t(b)*rows+r,src+size_t(r)*blocks+b,sizeof(float));
+}
+#endif
+inline void transpose_relay_scales(float* out,const float* src,int rows,int blocks) noexcept {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    static const bool avx2=__builtin_cpu_supports("avx2");
+    // Avoid the AVX2 path for cases where the paired host trials did
+    // not show consistent improvement (mid-sized or narrow tall planes).
+    const bool wide_tile=rows>=64&&blocks>=128;
+    const bool short_tile=rows==8||rows==16;
+    if((wide_tile||short_tile)&&!(rows&7)&&!(blocks&7)&&blocks>=8&&avx2) {
+        transpose_relay_scales_avx2(out,src,rows,blocks);return;
+    }
+#endif
+    transpose_relay_scales_sse(out,src,rows,blocks);
+}
+
+// The runtime already bound each layer's actual consumers when it
+// uploaded its weights. Do not re-decode their wire IDs for every relay
+// chunk or capture. Unknown wire pairs still use the legacy checked path.
+struct RelayScalePolicy {
+    ffn_plan::ActivationDemand gu{};
+    bool native_rows{};
+    [[nodiscard]] constexpr bool keep_rows(int32_t rows) const noexcept {
+        return (gu.f16&&!gu.packed)||(native_rows&&rows>1&&gu.packed);
+    }
+    [[nodiscard]] constexpr bool eligible(int32_t rows,bool input_row_major) const noexcept {
+        return rows>1&&input_row_major&&gu.packed;
+    }
+};
 // One pinned H2D payload per chunk. H is a multiple of 256, so the scale
 // array following the live rows stays aligned even for a one-row tail.
 struct I8RelayChunk {
@@ -210,6 +299,11 @@ struct I8RelayChunk {
     [[nodiscard]] bool stage(int8_t* dst, const int8_t* x, const float* sc,
                              int32_t total_rows, int32_t first, bool row_major,
                              uint32_t gate, uint32_t up, bool native_rows=false) const noexcept {
+        return stage_bound(dst,x,sc,total_rows,first,row_major,
+            keep_rows_for(gate,up,native_rows&&rows>1));
+    }
+    [[nodiscard]] bool stage_bound(int8_t* dst,const int8_t* x,const float* sc,
+        int32_t total_rows,int32_t first,bool row_major,bool keep_rows) const noexcept {
         const int blocks = width >> 5;
         const size_t scale_bytes = (elements() >> 5) * sizeof(float);
         std::memcpy(dst, x + static_cast<size_t>(first) * width, elements());
@@ -225,30 +319,11 @@ struct I8RelayChunk {
             return false;
         }
         sc += static_cast<size_t>(first) * blocks;
-        const bool keep_rows = keep_rows_for(gate,up,native_rows && rows>1);
         if (keep_rows || rows == 1) {
             std::memcpy(out, sc, scale_bytes);
             return keep_rows;
         }
-        // Four adjacent rows per store. Width / 32 is a multiple of eight.
-        int r = 0;
-        for (; r + 4 <= rows; r += 4) {
-            for (int b = 0; b < blocks; b += 4) {
-                const float* p = sc + r * blocks + b;
-                __m128 a = _mm_loadu_ps(p);
-                __m128 c = _mm_loadu_ps(p + blocks);
-                __m128 d = _mm_loadu_ps(p + 2 * blocks);
-                __m128 e = _mm_loadu_ps(p + 3 * blocks);
-                _MM_TRANSPOSE4_PS(a, c, d, e);
-                float* q = out + b * rows + r;
-                _mm_storeu_ps(q, a);
-                _mm_storeu_ps(q + rows, c);
-                _mm_storeu_ps(q + 2 * rows, d);
-                _mm_storeu_ps(q + 3 * rows, e);
-            }
-        }
-        for (; r < rows; ++r)
-            for (int b = 0; b < blocks; ++b) out[b * rows + r] = sc[r * blocks + b];
+        transpose_relay_scales(out,sc,rows,blocks);
         return false;
     }
 };

@@ -44,6 +44,44 @@ static int legacy_pf(unsigned t,unsigned m,int n,bool base,bool narrow,bool wide
  }
  return base?1:0;
 }
+static void test_bound_row_args() {
+    constexpr KernelBank<int> bank{1,2,3,4,5,6,7,8,9};
+    constexpr KernelBank<int> direct{0,0,0,0,0,16,17,18,19};
+    constexpr NativeBlock32Caps caps{true,true,true,true};
+    for(uint32_t wire:{2u,3u,8u,12u,13u,14u,18u,20u,21u})
+        for(uint32_t m:{1u,8u,16u,32u,64u}) {
+            const auto p=bind_row_projection(wire,WeightLayout::Tile16,4096,6656,m,caps,bank,direct,true,0x1000,0x2000,0x5000);
+            const auto oracle=row_projection(wire,WeightLayout::Tile16,4096,6656,m,caps);
+            assert(p&&oracle);
+            const bool use_direct=m==1&&is_block32(oracle->slot);
+            assert(p->kernel==(use_direct?direct.get(oracle->slot):bank.get(oracle->slot)));
+            assert(p->route==(use_direct?RowRoute::DirectBlock32M1:RowRoute::Baseline));
+            assert(p->dispatch.gx==oracle->gx&&p->dispatch.gy==oracle->gy&&p->dispatch.threads==oracle->threads);
+            int calls=0;
+            const auto emit=[&](const auto& a) {
+                ++calls;
+                using A=std::decay_t<decltype(a)>;
+                assert(a.N==4096&&a.K==6656);
+                if constexpr(std::is_same_v<A,GemvTile16Iq3I8Args>) {
+                    assert(oracle->family==RowFamily::IQ3I8&&a.W0==0x1000&&a.W1==0&&a.Xq==0x3000&&a.Xs==0x4000&&a.Y0==0x5000&&a.Y1==0);
+                }else {
+                    assert(a.d_w==0x1000&&a.d_x_f16==0x2000&&a.d_y_f32==0x5000);
+                    if constexpr(std::is_same_v<A,GemmWmmaTile16Args>)assert(a.M==int32_t(m)&&oracle->family==RowFamily::Q6Wmma);
+                    else if constexpr(std::is_same_v<A,GemmWmmaQ4kArgs>)assert(a.M==int32_t(m)&&a.output_mult==1&&a.softcap==0&&oracle->family==RowFamily::Block32Wmma);
+                    else assert(a.output_mult==1&&a.softcap==0&&oracle->family==RowFamily::KQuantF16);
+                }
+                return true;
+            };
+            assert(emit_row_arguments(*p,0x1000,0x2000,0x3000,0x4000,0x5000,emit)&&calls==1);
+            assert(!emit_row_arguments(*p,0,0x2000,0x3000,0x4000,0x5000,emit)&&calls==1);
+            const bool iq=p->dispatch.family==RowFamily::IQ3I8;
+            assert(!emit_row_arguments(*p,0x1000,iq?0x2000:0,iq?0:0x3000,0x4000,0x5000,emit)&&calls==1);
+        }
+    assert(!bind_row_projection(8,WeightLayout::Tile16,4096,6656,1,caps,KernelBank<int>{},direct,true,0x1000,0x2000,0x5000));
+    const auto unaligned=bind_row_projection(8,WeightLayout::Tile16,4096,6656,1,caps,bank,direct,true,0x1001,0x2000,0x5000);
+    assert(unaligned&&unaligned->route==RowRoute::Baseline&&unaligned->kernel==6);
+    assert(!bind_row_projection(8,WeightLayout::RawGguf,4096,6656,1,caps,bank,direct,true,0x1000,0x2000,0x5000));
+}
 static void test_wmma() {
  unsigned pf_cases=0,verify_cases=0;
  for(unsigned t:{12u,13u,14u,18u,21u}) for(unsigned m:{64u,128u,256u,384u,512u})
@@ -698,6 +736,7 @@ int main() {
  test_completed_projection_receipt();
  test_external_mmvq_rows();
  test_rdna_cu_tail();
+ test_bound_row_args();
  test_wmma();
  test_wmma_wire_args();
  constexpr KernelBank<int> handles{1,2,3,4,5,6};

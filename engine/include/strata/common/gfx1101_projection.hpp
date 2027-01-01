@@ -90,6 +90,31 @@ template<class T> [[nodiscard]] constexpr T select_block32_direct_m1(
         return direct;
     return baseline;
 }
+// A concrete executable row binding includes the resolved kernel and
+// exact ABI family, not just a shape that *might* be supported. The same
+// binding drives representation liveness and the PM4 emitter.
+enum class RowRoute : uint8_t { Baseline, DirectBlock32M1 };
+template<class T> struct BoundRowProjection {
+    RowProjection dispatch;
+    T kernel;
+    int32_t m,n,k;
+    RowRoute route;
+};
+template<class T>
+[[nodiscard]] constexpr std::optional<BoundRowProjection<T>> bind_row_projection(
+    uint32_t wire,WeightLayout layout,int32_t n,int32_t k,uint32_t m,NativeBlock32Caps caps,
+    const KernelBank<T>& bank,const KernelBank<T>& direct_bank={},bool request_direct=false,
+    uint64_t weights=0,uint64_t f16=0,uint64_t out=0) noexcept {
+    const auto p=row_projection(wire,layout,n,k,m,caps);
+    if(!p)return {};
+    const auto baseline=bank.get(p->slot);
+    if(!baseline)return {};
+    const auto selected=select_block32_direct_m1(*p,m,request_direct,baseline,
+        direct_bank.get(p->slot),weights,f16,out);
+    return BoundRowProjection<T>{*p,selected,static_cast<int32_t>(m),n,k,
+        selected!=baseline?RowRoute::DirectBlock32M1:RowRoute::Baseline};
+}
+
 // GGUF stores the contracting dimension first; transposed tensors with the
 // same element count are not compatible. Repack input is not yet Tile16.
 [[nodiscard]] constexpr bool repack_for_row(uint32_t wire, std::span<const uint64_t> dims,
@@ -244,6 +269,28 @@ struct alignas(8) GemmWmmaQ4kArgs {
 };
 static_assert(sizeof(WmmaIq3xxsI8Args)==56 && sizeof(WmmaIq3sI8Args)==48 &&
               sizeof(GemmWmmaTile16Args)==40 && sizeof(GemmWmmaQ4kArgs)==48);
+struct alignas(8) GemvTile16Iq3I8Args {
+    uint64_t W0,W1,Xq,Xs,Y0,Y1;
+    int32_t N,K;
+};
+struct alignas(8) GemvTile16KQuantArgs {
+    uint64_t d_w,d_x_f16,d_y_f32;
+    int32_t N,K;
+    float output_mult,softcap;
+};
+static_assert(sizeof(GemvTile16Iq3I8Args)==56 && sizeof(GemvTile16KQuantArgs)==40);
+template<class T,class Emit>
+bool emit_row_arguments(const BoundRowProjection<T>& p,uint64_t w,uint64_t f16,uint64_t i8,
+    uint64_t scales,uint64_t y,Emit&& emit) {
+    if(!p.kernel||!w||!y)return false;
+    switch(p.dispatch.family) {
+    case RowFamily::KQuantF16: return f16&&emit(GemvTile16KQuantArgs{w,f16,y,p.n,p.k,1.f,0.f});
+    case RowFamily::Q6Wmma: return f16&&emit(GemmWmmaTile16Args{w,f16,y,p.m,p.n,p.k});
+    case RowFamily::Block32Wmma: return f16&&emit(GemmWmmaQ4kArgs{w,f16,y,p.m,p.n,p.k,1.f,0.f});
+    case RowFamily::IQ3I8: return i8&&scales&&emit(GemvTile16Iq3I8Args{w,0,i8,scales,y,0,p.n,p.k});
+    default:return false;
+    }
+}
 // The callback can emit a PM4 command or inspect the exact arguments in a
 // hardware-free fixture. All addresses are from the adapter's bound buffers.
 template<class T, class Emit>

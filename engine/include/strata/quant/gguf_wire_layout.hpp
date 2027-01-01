@@ -89,14 +89,21 @@ inline constexpr auto kGgufWireById = [] {
     return index;
 }();
 
-inline constexpr const GgufWireLayout* gguf_wire_layout(uint32_t id) noexcept {
+// Index queries also serve constexpr consumers that need coordinates
+// without forming/comparing instrumented global pointers (GCC ASan).
+inline constexpr size_t gguf_wire_index(uint32_t id) noexcept {
     if (id < kGgufWireById.size()) {
         const auto i = kGgufWireById[id];
-        return i == 255 ? nullptr : &kGgufWireLayouts[i];
+        return i == 255 ? kGgufWireLayoutCount : static_cast<size_t>(i);
     }
-    // Keep the small common-ID index without losing future high-numbered IDs.
-    for (const auto& r : kGgufWireLayouts) if (r.id == id) return &r;
-    return nullptr;
+    // The compact common-ID lookup does not limit future high IDs.
+    for (size_t i=0;i<kGgufWireLayoutCount;++i)
+        if(kGgufWireLayouts[i].id==id)return i;
+    return kGgufWireLayoutCount;
+}
+inline constexpr const GgufWireLayout* gguf_wire_layout(uint32_t id) noexcept {
+    const auto i=gguf_wire_index(id);
+    return i==kGgufWireLayoutCount?nullptr:&kGgufWireLayouts[i];
 }
 inline constexpr const GgufWireLayout* gguf_wire_layout(std::string_view name) noexcept {
     for (const auto& r : kGgufWireLayouts) if (r.name == name) return &r;

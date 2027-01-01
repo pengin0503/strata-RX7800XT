@@ -25,10 +25,12 @@ inline constexpr const char* ggml_type_name(uint32_t id) {
 // supported IDs. Raw inspection of other physical formats uses the explicit
 // quant::gguf_wire_layout query instead of changing this contract.
 inline constexpr bool block_geometry(uint32_t id, int& elems, int& bytes) {
-    const auto* r = artifact_gguf_geometry_admitted(id) ? quant::gguf_wire_layout(id) : nullptr;
-    if (!r) return false;
-    elems = static_cast<int>(r->elements);
-    bytes = static_cast<int>(r->bytes);
+    if(!artifact_gguf_geometry_admitted(id))return false;
+    const auto i=quant::gguf_wire_index(id);
+    if(i==quant::kGgufWireLayoutCount)return false;
+    const auto& r=quant::kGgufWireLayouts[i];
+    elems=static_cast<int>(r.elements);
+    bytes=static_cast<int>(r.bytes);
     return true;
 }
 

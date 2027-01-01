@@ -65,6 +65,23 @@ class SettingsRegister(unittest.TestCase):
         bad = [e["name"] for e in self.entries if e.get("status") == "retired" and not e.get("retired_in")]
         self.assertEqual(bad, [], "retired entries need retired_in: " + ", ".join(bad))
 
+    def test_migrated_handoff_citations_are_real_and_not_live_priorities(self):
+        from functools import lru_cache
+        @lru_cache(maxsize=None)
+        def lines(rel):
+            return (sr.ROOT / rel).read_text(encoding="utf-8").splitlines()
+        for entry in self.entries:
+            for mention in entry.get("doc_mentions", []):
+                rel, line = mention.rsplit(":", 1)
+                self.assertNotIn(rel, sr.HANDOFF_PAGES)
+                if rel.startswith("docs/NEXT_ACTION_ARCHIVE_"):
+                    source = lines(rel)
+                    self.assertLessEqual(int(line), len(source))
+                    self.assertIn(entry["name"], sr.NAME_RE.findall(source[int(line) - 1]))
+        page = (sr.ROOT / sr.SETTINGS_PAGE).read_text(encoding="utf-8")
+        for rel in sr.HANDOFF_PAGES:
+            self.assertNotIn("(" + rel.split("/")[-1] + ")", page)
+
     def test_scan_sees_the_known_shapes(self):
         # guards the scanner itself: a plain getenv, a helper, and an off-switch
         self.assertIn("STRATA_HIPBLASLT_TUNING", self.engine)

@@ -214,12 +214,15 @@ def detect_os_profile(simulate_os: str = "auto", drm_root: Path = Path("/sys/cla
 
     host_os = platform.system() or sys.platform
     if simulate_os != "auto":
-        return OS_PROFILES[simulate_os].to_dict(simulated=True, host_os=host_os)
+        return {**OS_PROFILES[simulate_os].to_dict(simulated=True, host_os=host_os),
+                "profile_source": "historical Windows simulation" if simulate_os == "win11" else "explicit simulation"}
 
     if os.name == "nt" or sys.platform.startswith("win"):
         profile_key = "win11"
+        source = "historical comparison only; not active target"
     else:
         drm_headless = _detect_linux_rx7800xt_headless(drm_root)
+        source = "observed RX display connection" if drm_headless is not None else "unverified fallback from host display environment"
         if drm_headless is True:
             profile_key = "linux-headless"
         elif drm_headless is False:
@@ -232,7 +235,7 @@ def detect_os_profile(simulate_os: str = "auto", drm_root: Path = Path("/sys/cla
             )
             profile_key = "linux-display" if has_display else "linux-headless"
 
-    return OS_PROFILES[profile_key].to_dict(simulated=False, host_os=host_os)
+    return {**OS_PROFILES[profile_key].to_dict(simulated=False, host_os=host_os), "profile_source": source}
 
 
 def _run_cmd(
@@ -710,9 +713,6 @@ def render_compact_markdown(pack: dict[str, Any]) -> str:
     git = pack["git"]
     probes = pack["linux_probes"]
     next_actions = pack["next_actions"]
-    dead_ends = pack["dead_ends"]
-    skills = pack["skills"]
-
     lines: list[str] = [
         "# Strata Cold-Start Context Pack (`agy`)",
         f"- **Generated**: `{pack['generated_at']}` | **Git**: `{git['branch']}` @ `{git['head_sha']}` (dirty: {git['dirty_count']})",
@@ -720,7 +720,7 @@ def render_compact_markdown(pack: dict[str, Any]) -> str:
         "## OS Profile",
         f"- **Profile**: `{os_prof['profile_id']}` ({os_prof['platform']}, {os_prof['driver_stack']})",
         f"- **VRAM Cap**: `{os_prof['env_safe_cap']}` ({os_prof['safe_cap_gib']}) | **HIP Graph**: `{os_prof['env_hip_graph']}`",
-        f"- **Rule**: {_truncate(os_prof['safety_notes'][0], 110) if os_prof.get('safety_notes') else ''}",
+        f"- **Source**: {os_prof['profile_source']}; not proof that GPUs are present or measured.",
     ]
 
     if probes.get("active"):
@@ -744,9 +744,7 @@ def render_compact_markdown(pack: dict[str, Any]) -> str:
             f"- **Linux Live Probes**: ROCm=`{rocm_status}` | `/mnt/win-k-models`={mount_status} | 0-SSD Swap={swap_status}"
         )
 
-    lines.extend(["", "## Hard Invariants"])
-    for inv in pack["invariants"]:
-        lines.append(f"- **{inv['key']}**: {_truncate(inv['rule'], 150)}")
+    lines.extend(["", "## Hard Invariants", "Read AGENTS.md (RX 7800 XT + RTX 3060, authoritative); do not use this host profile as project policy."])
 
     _append_bullet_section(
         lines, "Current Records", next_actions.get("current_records", []),
@@ -800,6 +798,7 @@ def render_handoff_markdown(pack: dict[str, Any]) -> str:
             "## OS Profile",
             f"- **Profile ID**: `{os_prof['profile_id']}` (simulated: `{os_prof['simulated']}`)",
             f"- **Platform**: {os_prof['platform']} ({os_prof['driver_stack']})",
+            f"- **Source**: {os_prof['profile_source']}; not board evidence.",
             f"- **Safe VRAM Cap**: `{os_prof['env_safe_cap']}` ({os_prof['safe_cap_gib']})",
             f"- **HIP Graph Policy**: `{os_prof['env_hip_graph']}`",
         ]

@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from urllib.parse import unquote
 
 REL = "docs/NEXT_ACTION.md"
 ARCHIVE = "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md"
@@ -103,28 +104,36 @@ def read_source(root, rel, staged):
 
 def validate(data, root, staged=False, *, fragments=False):
     rows = parse(data)
-    anchor_sets = {}
+    anchor_sets, checked = {}, set()
     card_targets = {LINK.fullmatch(r[4]).group(1) for sec in (QUEUE, RECORDS) for r in rows[sec]}
     for target in set(LINK.findall(data.decode("utf-8"))):
-        path = target.split("#", 1)[0]
+        path = unquote(target.split("#", 1)[0])
         if not path or path.startswith("/") or ":" in path:
             raise ValueError(f"expected a repository-relative source: {target}")
-        dest = (root / "docs" / path).resolve().relative_to(root.resolve())
-        if staged:
-            ok = subprocess.run(["git","cat-file","-e",":"+dest.as_posix()],cwd=root,
-                                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode == 0
-        else:
-            ok = (root / dest).is_file()
-        if not ok:
-            raise ValueError(f"missing source: {target}")
-        if "#" in target and (fragments is True or (fragments == "cards" and target in card_targets)):
-            if __package__:
-                from . import check_links
+        dest = Path(os.path.normpath(root / "docs" / path)).relative_to(root)
+        if dest not in checked:
+            if staged:
+                result = subprocess.run(["git", "cat-file", "-t", ":" + dest.as_posix()],
+                                        cwd=root, capture_output=True)
+                ok = result.returncode == 0 and result.stdout.strip() == b"blob"
             else:
-                import check_links
+                ok = (root / dest).is_file() and (root / dest).resolve().is_relative_to(root.resolve())
+            if not ok:
+                raise ValueError(f"missing source: {target}")
+            checked.add(dest)
+        if "#" in target and (fragments is True or (fragments == "cards" and target in card_targets)):
+            fragment = unquote(target.partition("#")[2])
             if dest not in anchor_sets:
-                anchor_sets[dest] = check_links.anchors_text(read_source(root, dest.as_posix(), staged).decode("utf-8"))
-            if target.partition("#")[2] not in anchor_sets[dest]:
+                if __package__:
+                    from . import check_links
+                else:
+                    import check_links
+                content = (data if dest.as_posix() == REL else read_source(root, dest.as_posix(), staged)).decode("utf-8")
+                anchor_sets[dest] = (check_links.anchors_text(content), len(content.splitlines()))
+            anchors, line_count = anchor_sets[dest]
+            line = re.fullmatch(r"L([1-9]\d*)(?:-L([1-9]\d*))?", fragment)
+            valid_line = line and (1 <= int(line[1]) <= int(line[2] or line[1]) <= line_count)
+            if fragment not in anchors and not valid_line:
                 raise ValueError(f"missing anchor: {target}")
     return rows
 
@@ -139,10 +148,10 @@ def receipt_line(row):
     return f"- {state} | {work} | {outcome} | {source.replace('](', '](../../', 1)}\n".encode()
 
 
-def existing_receipt(root, key, staged):
+def existing_receipt(root, key, staged, revision=None):
     path = receipt_path(key)
-    if staged:
-        res = subprocess.run(["git", "show", ":" + path], cwd=root, capture_output=True)
+    if staged or revision:
+        res = subprocess.run(["git", "show", (revision or "") + ":" + path], cwd=root, capture_output=True)
         return res.stdout if res.returncode == 0 else b""
     file = root / path
     return file.read_bytes() if file.exists() else b""
@@ -163,7 +172,7 @@ def audit_receipts(root, rev, staged):
             raise ValueError(f"closed task receipts are append-only: {rel}")
 
 
-def check_receipts(root, before, after, staged, plan=None):
+def check_receipts(root, before, after, staged, plan=None, *, revision=None):
     """Require durable evidence before a completed card ages out. Writers can plan missing rows."""
     planned = {} if plan is None else plan
     for row in (() if before is None else before[RECORDS]):
@@ -172,41 +181,89 @@ def check_receipts(root, before, after, staged, plan=None):
             continue
         data = planned.get(key)
         if data is None:
-            data = existing_receipt(root, key, staged)
+            data = existing_receipt(root, key, staged, revision)
         line = receipt_line(row)
         if line not in data.splitlines(keepends=True):
             if plan is None:
                 raise ValueError(f"{key}: save the closure receipt first (use --apply)")
             planned[key] = (data or f"# {key} closure evidence (not a queue)\n\n".encode()) + line
     for _, key, _, gate, _ in after[QUEUE]:
-        if (key in planned or existing_receipt(root, key, staged)) and not gate.startswith("REOPEN: "):
+        if (key in planned or existing_receipt(root, key, staged, revision)) and not gate.startswith("REOPEN: "):
             raise ValueError(f"{key} already has a closure receipt; explain the changed condition with REOPEN:")
 
 
+def latest_change_parent(root, rel):
+    """First-parent transition even after unrelated commits (e.g. direct GitHub editing).
+
+    No network, checkout or full history scan. Shallow snapshots cannot establish
+    predecessor evidence; report that distinction while still validating structure.
+    """
+    out = subprocess.run(["git", "log", "--first-parent", "-1", "--format=%H %P", "HEAD", "--", rel],
+                         cwd=root, capture_output=True, check=True).stdout.split()
+    if not out:
+        return None
+    if len(out) == 1:
+        shallow = subprocess.run(["git", "rev-parse", "--is-shallow-repository"], cwd=root,
+                                 capture_output=True, check=True).stdout.strip() == b"true"
+        if shallow:
+            print(f"Note: previous committed {rel} transition unavailable in shallow checkout; local structure checked.", file=sys.stderr)
+        return None
+    return out[1].decode()
+
+
 def validate_live(data, root, *, staged=False, fragments=False, base_rev=None, plan=None):
-    """Offline author/read gate. Compare the small source blob, not status of the whole repo."""
+    """Offline author/read gate; check active and last committed transitions, never replay the ledger."""
+    root = root.resolve()
     rows = validate(data, root, staged, fragments=fragments or "cards")
     rev = base_rev or ("HEAD" if staged or (root / ".git").exists() else None)
-    before = None
     if rev:
         if rev != "HEAD" and not re.fullmatch(r"[0-9a-fA-F]{7,64}", rev):
             raise ValueError("expected a commit SHA")
         old = subprocess.run(["git", "show", f"{rev}:{REL}"], cwd=root, capture_output=True)
         if old.returncode:
             raise ValueError(f"cannot read previous queue from {rev}")
-        if old.stdout != data:
-            if digest(old.stdout) == ARCHIVE_SHA:
+
+        def compare(previous, current, current_rows, *, revision=None, planned=None):
+            if previous == current:
+                return
+            if digest(previous) == ARCHIVE_SHA:
                 if digest(read_source(root, ARCHIVE, staged)) != ARCHIVE_SHA:
                     raise ValueError("pre-migration runbook was not archived byte-for-byte")
             else:
-                transition(old.stdout, data)
-                before = parse(old.stdout)
+                transition(previous, current)
+                check_receipts(root, parse(previous), current_rows, staged, planned, revision=revision)
+
+        repaired_committed = False
+        if not base_rev:
+            # A push via an API does not invoke local hooks. Audit the last
+            # committed transition separately; a subsequent valid local closure
+            # may age out a card that the older parent still had active.
+            receipt_parent = latest_change_parent(root, RECEIPTS)
+            if receipt_parent:
+                audit_receipts(root, receipt_parent, staged)
+            parent = latest_change_parent(root, REL)
+            if parent:
+                prior = subprocess.run(["git", "show", f"{parent}:{REL}"], cwd=root, capture_output=True)
+                if prior.returncode == 0:
+                    try:
+                        compare(prior.stdout, old.stdout, parse(old.stdout), revision="HEAD")
+                    except ValueError as exc:
+                        if old.stdout == data:
+                            raise ValueError(f"invalid committed handoff transition: {exc}") from exc
+                        # A directly committed bad handoff can be repaired locally.
+                        compare(prior.stdout, data, rows, planned=plan)
+                        repaired_committed = True
+        if not repaired_committed:
+            compare(old.stdout, data, rows, planned=plan)
         audit_receipts(root, rev, staged)
-    check_receipts(root, before, rows, staged, plan)
+    else:
+        print("Note: no Git predecessor available; structure and present evidence checked.", file=sys.stderr)
+    check_receipts(root, None, rows, staged, plan)
     linked_archive = ARCHIVE.split("/")[-1].encode() in data
-    tracked_archive = (fragments and rev and subprocess.run(
-        ["git","cat-file","-e",f"{rev}:{ARCHIVE}"], cwd=root, capture_output=True).returncode == 0)
-    if fragments and (linked_archive or tracked_archive):
+    available_archive = (root / ARCHIVE).exists() if not staged else False
+    tracked_archive = rev and subprocess.run(
+        ["git", "cat-file", "-e", f"{rev}:{ARCHIVE}"], cwd=root, capture_output=True).returncode == 0
+    if linked_archive or available_archive or tracked_archive:
         if not linked_archive:
             raise ValueError("link the preserved runbook in References")
         if digest(read_source(root, ARCHIVE, staged)) != ARCHIVE_SHA:
@@ -222,14 +279,14 @@ def view(row):
 def replace(root, candidate, expected):
     """Same-dir rename; serialize cooperating writers and reject stale base snapshots."""
     path = root / REL
-    lock = path.with_name(path.name + ".lock")
-    try:
-        fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        raise ValueError(f"another update holds {lock.name}; inspect before recovering")
-    os.close(fd)
+    import fcntl  # Linux; lock lifetime follows the open descriptor, including process death.
+    fd = os.open(path.parent, os.O_RDONLY)
     tmp = None
     try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("another handoff update is in progress; reread before retrying")
         previous = path.read_bytes()
         if digest(previous) != expected:
             raise ValueError("stale handoff: reread current state and reconcile before replacement")
@@ -257,7 +314,7 @@ def replace(root, candidate, expected):
     finally:
         if tmp:
             Path(tmp).unlink(missing_ok=True)
-        lock.unlink()
+        os.close(fd)
 
 
 def main(argv=None):

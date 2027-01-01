@@ -1,6 +1,6 @@
 # Next Action
 
-[AGENTS.md](../AGENTS.md) が不変条件、このページが唯一の現行キュー。上から最初の NOW を進める。BOARD は実機専用、記録と履歴は再投入しない。
+[AGENTS.md](../AGENTS.md) が不変条件、このページが唯一の現行キュー。NOW を進める（WAIT は解除条件を待つ）。BOARD は実機専用、記録と履歴は再投入しない。
 
 ## Next Action Queue
 

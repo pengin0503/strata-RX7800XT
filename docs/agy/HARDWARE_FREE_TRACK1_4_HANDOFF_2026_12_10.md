@@ -1,5 +1,7 @@
 # Hardware-Free Track 1–4 Handoff Runbook (`agy` / Neon SSOT)
 
+> Historical dated design / transfer record. Current project policy and task selection: AGENTS.md and docs/NEXT_ACTION.md. The old manifest/preferences below are not active rules.
+
 - **Date:** 2026-12-10
 - **Target Repo:** `pengin0503/strata-RX7800XT` (`rx7800xt-opt`)
 - **Hardware Baseline:** AMD Radeon RX 7800 XT 16 GiB (`gfx1101`, 60 CUs / 30 WGPs, Wave32, L2 4 MiB, MALL 64 MiB, 624 GB/s ceiling, proven-stable **1050 mV undervolt**) + Ryzen 7 9700X (8C/16T single CCD Zen 5, `-march=znver5`) + 32 GB DDR5-5600 + Ubuntu 24.04.5 LTS / ROCm 10.2 (`amdrocm10.2-gfx1101`).

@@ -38,6 +38,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 REGISTER = ROOT / "terminal" / "data" / "settings-register.json"
 SETTINGS_PAGE = "docs/SETTINGS.md"
+# Mutable priorities/snapshots are not stable documentation of environment flags.
+HANDOFF_PAGES = {"docs/NEXT_ACTION.md", "docs/AGY_LAST_HANDOFF.md"}
 
 ENGINE_DIRS = ("engine/src", "engine/include", "engine/metal/src", "engine/sycl/src", "terminal/tools/image/sdcpp_native")
 LAUNCH_PATHS = ("strata_control", "strata_cli", "terminal/setup.py", "app/host/server", "serve")
@@ -590,7 +592,7 @@ def scan_docs(names):
     out = collections.defaultdict(list)
     for p in _files(DOC_PATHS, (".md",)):
         rel = _rel(p)
-        if rel == SETTINGS_PAGE:   # the generated page lists the names itself; it is not a source of documentation
+        if rel == SETTINGS_PAGE or rel in HANDOFF_PAGES:  # generated/mutable pages are not documentation sources
             continue
         for i, l in enumerate(_read_lines(p)):
             if "STRATA_" not in l:
@@ -671,7 +673,7 @@ def _doc_links(e, limit=3):
     seen, out = set(), []
     for m in e["doc_mentions"]:
         f = m.rsplit(":", 1)[0]
-        if f in seen or f.startswith(("docs/work", "docs/paper")):
+        if f in seen or f in HANDOFF_PAGES or f.startswith(("docs/work", "docs/paper")):
             continue
         seen.add(f)
         out.append(f"[{os.path.basename(f)}]({os.path.relpath(f, 'docs').replace(os.sep, '/') if f.startswith('docs/') else '../' + f})")

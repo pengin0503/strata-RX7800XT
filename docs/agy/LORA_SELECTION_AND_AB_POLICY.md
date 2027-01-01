@@ -1,5 +1,7 @@
 # `mix-s` Adapter Policy: `OS-Software` Integrated LoRA Primary & Control Vector Fallback
 
+> Historical dated design / transfer record. Current project policy and task selection: AGENTS.md and docs/NEXT_ACTION.md. The old manifest/preferences below are not active rules.
+
 - **Date**: 2026-12-10
 - **Base Model**: `MistVVK/Qwen4-35B-A3B-MIX1` (`Qwen4-35B-A3B-mix-s.mix`, `12.437 GiB` VRAM — stock aligned `Qwen/Qwen4-35B-A3B` weights) + `Q5_1` PLE (`14.31 GiB` RAM, strict 0-SSD)
 - **Related Docs**: `docs/agy/EXISTING_JA_LORA_AB_EVAL_SPEC.md` (`M9`), `docs/agy/USER_OPERATING_PREFERENCES.json`

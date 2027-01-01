@@ -290,27 +290,21 @@ run_check_only() {
 }
 
 run_print_prompt() {
+  # Never emit a runnable stale prompt when the local queue is invalid.
+  python3 "${REPO_DIR}/tools/next_action.py" --repo "${REPO_DIR}" >/dev/null
   cat <<EOF
-${REPO_DIR} の最新の rx7800xt-opt で AGENTS.md と docs/NEXT_ACTION.md を確認し、NOW の作業を完了条件まで進めてください。/session-resume は同じ入口です。実機専用の行は実機がある場合だけ進めてください。
+${REPO_DIR} の最新の rx7800xt-opt で AGENTS.md と docs/NEXT_ACTION.md を確認し、NOW を完了条件まで進めてください（WAIT は解除条件を待つ）。/session-resume は同じ入口、BOARD は実機がある場合だけです。
 EOF
-  python3 "${REPO_DIR}/tools/next_action.py" --repo "${REPO_DIR}"
 }
 
 build_pointer_block() {
   cat <<EOF
 ${POINTER_START}
-## Strata (RX 7800 XT / gfx1101) — Ubuntu 24.04.5 LTS Local Repo Pointer
+## Strata Local Repo Pointer
 
 - **Local Repository**: \`${REPO_DIR}\`
-- **Primary Entrypoint**: Read \`${REPO_DIR}/AGENTS.md\` and run \`/session-resume\` or read \`docs/NEXT_ACTION.md\` on a fresh session; only its live NOW is authoritative.
-- **Rules**:
-  - \`${REPO_DIR}/.agents/rules/dual-os-invariants.md\`
-  - \`${REPO_DIR}/.agents/rules/gfx1101-kernels.md\`
-- **Skills**: \`${REPO_DIR}/.agents/skills/\`
-- **Hard Linux Invariants**:
-  - ROCm 10.2 via \`apt\` (\`amdrocm10.2-gfx1101\`) only — **never** use \`amdgpu-install\`.
-  - Mount Windows \`K:\Models\` strictly read-only at \`/mnt/win-k-models\` (\`tools/MOUNT-WIN-K-MODELS-RO-LINUX.sh\`).
-  - Strict 0-SSD invariant: \`vm.swappiness=0\` and active swap \`0\`.
+- **Primary Entrypoint**: Read \`${REPO_DIR}/AGENTS.md\` and \`${REPO_DIR}/docs/NEXT_ACTION.md\` (or \`/session-resume\`). NOW is the task, WAIT is not executable.
+- Hardware rules: \`${REPO_DIR}/.agents/rules/dual-os-invariants.md\` (only when relevant; current policy is AGENTS.md).
 ${POINTER_END}
 EOF
 }

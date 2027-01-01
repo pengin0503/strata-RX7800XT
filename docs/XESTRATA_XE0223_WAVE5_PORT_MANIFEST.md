@@ -1,5 +1,7 @@
 # `MistVVK/XeStrata` (`xe0.2.23-3`) → `strata-RX7800XT` Wave 5 移植マニフェスト
 
+> Historical dated design / transfer record. Current project policy and task selection: AGENTS.md and docs/NEXT_ACTION.md. The old manifest/preferences below are not active rules.
+
 - **上流ソース**: `MistVVK/XeStrata` タグ `xe0.2.23-3`（HEAD `4fab388cd5e079c6ccffe350fe75d619b9bd83bd`）
 - **主要アンカーコミット**: `e188886`, `2d2ab03`, `97ec779`, `7c483f4` ほか `xe0.2.23-3` 系列のハードウェア非依存 C++/Python コンポーネント
 - **ターゲット環境**: AMD Radeon RX 7800 XT（`gfx1101`, RDNA 3, 16 GiB VRAM, 60 CU）+ Ryzen 7 9700X + 32 GB DDR5-5600（Ubuntu 24.04.5 LTS + apt ROCm 10.2 / Windows 11 WDDM Dual-OS）

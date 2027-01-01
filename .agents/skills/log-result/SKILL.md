@@ -1,6 +1,6 @@
 ---
 name: log-result
-description: Record every measured Strata RX 7800 XT (gfx1101) + RTX 3060 (sm_86) 2-GPU benchmark win, neutral result, regression, or dead end on Ubuntu 24.04.5 LTS (Linux-only), refresh zero-history handoff state, run hardware-free CI, and push safely.
+description: Record every measured Strata RX 7800 XT (gfx1101) + RTX 3060 (sm_86) 2-GPU benchmark win, neutral result, regression, or dead end on Ubuntu 24.04.5 LTS (Linux-only), advance the canonical handoff and publish after focused verification.
 ---
 
 # Log Measured Result (Ubuntu 24.04.5 LTS: RX 7800 XT + RTX 3060 2-GPU)
@@ -31,7 +31,7 @@ Record all of the following fields concisely:
 
 ### 2. Advance the canonical queue
 
-Read `AGENTS.md` and the existing `docs/NEXT_ACTION.md`. Replace the matching ID, not the whole queue from memory: record the outcome, evidence and remaining board-only work; promote the next executable row. Use `python3 tools/next_action.py --apply CANDIDATE --expect BASE_SHA256` with the digest from `python3 tools/next_action.py`. It validates before replacing and refuses a stale base. Every previously active ID stays in the queue or moves once to HOST/MEASURED/DONE with evidence. Superseded/discarded work closes as DONE with its reason, not a silent removal. When a record ages out, --apply writes its append-only evidence in `docs/history/next-action/<ID>.md` before replacing the live page. Stage that receipt with the queue. Cold starts look up only queued IDs and changed receipts; these historical files do not feed the active prompt. Use the original ID for the same experiment, not a new spelling. To reopen a recorded ID, prefix the gate with `REOPEN: ` and explain the changed condition.
+Read `AGENTS.md` and the existing `docs/NEXT_ACTION.md`. Replace the matching ID, not the whole queue from memory: record the outcome, evidence and remaining board-only work; promote the next executable row (or WAIT with a real unblock condition when no executable work remains). Use `python3 tools/next_action.py --apply CANDIDATE --expect BASE_SHA256` with the digest from `python3 tools/next_action.py`. It validates before replacing and refuses a stale base. Every previously active ID stays in the queue or moves once to HOST/MEASURED/DONE with evidence. Superseded/discarded work closes as DONE with its reason, not a silent removal. When a record ages out, --apply writes its append-only evidence in `docs/history/next-action/<ID>.md` before replacing the live page. Stage that receipt with the queue. Validate the same proposed tree and base when publishing via API (no hook runs there). Cold starts look up only queued IDs and changed receipts; these historical files do not feed the active prompt. The latest available committed transition is also checked after an API push; no fetch or waiting for CI. A shallow/source-only checkout reports when the predecessor is unavailable. Use the original ID for the same experiment, not a new spelling. To reopen a recorded ID, prefix the gate with `REOPEN: ` and explain the changed condition.
 
 ### 3. Verify and publish
 

@@ -108,6 +108,82 @@ class Contract(unittest.TestCase):
             receipt.write_text("# wiped\n")
             with self.assertRaisesRegex(ValueError, "append-only"): na.validate_live((root / na.REL).read_bytes(),root)
 
+    def test_direct_committed_removal_stays_visible_after_unrelated_commit(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); make(root)
+            def git(*args):
+                return subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=t@example.test", *args],
+                                      cwd=root, check=True, capture_output=True)
+            git("init", "-q"); git("add", "."); git("commit", "-qm", "base")
+            page = root / na.REL
+            removed = "\n".join(x for x in BASE.split("\n") if not x.startswith("| NOW |"))
+            removed = removed.replace("| NEXT | YIELD", "| NOW | YIELD")
+            page.write_text(removed)
+            git("add", na.REL); git("commit", "--no-verify", "-qm", "direct edit")
+            (root / "unrelated.txt").write_text("change")
+            git("add", "unrelated.txt"); git("commit", "-qm", "unrelated")
+            cli = [sys.executable, str(ROOT / "tools/agy_context_pack.py"), "--repo", str(root), "--compact"]
+            invalid = subprocess.run(cli, capture_output=True, text=True)
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertIn("PLAN", invalid.stderr)
+            self.assertEqual(invalid.stdout, "")
+            # A deliberate restoration from the prior valid page repairs it.
+            page.write_text(BASE)
+            self.assertEqual(subprocess.run(cli, capture_output=True).returncode, 0)
+            git("add", na.REL); git("commit", "-qm", "restore")
+            # No Git fetch on depth=1/source snapshots. The missing transition is explicit.
+            shallow = root / "shallow"
+            git("clone", "--depth=1", root.as_uri(), str(shallow))
+            check = subprocess.run([sys.executable, str(ROOT / "tools/next_action.py"), "--repo", str(shallow)],
+                                   capture_output=True, text=True)
+            self.assertEqual(check.returncode, 0, check.stderr)
+            self.assertIn("shallow checkout", check.stderr)
+            self.assertIn("[NOW] PLAN", check.stdout)
+
+    def test_aged_record_after_committed_closure_and_interrupted_writer(self):
+        import fcntl
+        import os
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); make(root)
+            def git(*args):
+                return subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=t@example.test", *args],
+                                      cwd=root, check=True, capture_output=True)
+            git("init", "-q"); git("add", "."); git("commit", "-qm", "base")
+            now = next(x for x in BASE.splitlines() if x.startswith("| NOW"))
+            changed = BASE.replace(now + "\n", "").replace("| NEXT | YIELD", "| NOW | YIELD")
+            closed = changed.replace("| HOST | FIX", now.replace("| NOW |", "| DONE |") + "\n| HOST | FIX")
+            page = root / na.REL
+            na.replace(root, closed.encode(), na.digest(BASE.encode()))
+            git("add", na.REL); git("commit", "-qm", "close")
+            aged = closed.replace(now.replace("| NOW |", "| DONE |") + "\n", "").encode()
+            fd = os.open(page.parent, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(ValueError, "in progress"):
+                    na.replace(root, aged, na.digest(closed.encode()))
+            finally:
+                os.close(fd)
+            # Same as a killed writer: descriptor closes, no stale sentinel blocks progress.
+            na.replace(root, aged, na.digest(closed.encode()))
+            self.assertTrue((root / na.receipt_path("PLAN")).is_file())
+            self.assertEqual(na.validate_live(aged, root)[na.QUEUE][0][1], "YIELD")
+            git("add", "."); git("commit", "-qm", "age out")
+            receipt = root / na.receipt_path("PLAN")
+            receipt.write_text("# wiped\n"); git("add", str(receipt)); git("commit", "-qm", "direct wipe")
+            with self.assertRaisesRegex(ValueError, "append-only"):
+                na.validate_live(aged, root)
+
+    def test_current_link_can_reference_valid_source_line_and_encoded_heading(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); make(root)
+            source = root / "docs/source.md"
+            source.write_text("# 証明\nsecond line\n")
+            for frag in ("L1-L2", "%E8%A8%BC%E6%98%8E"):
+                na.validate(BASE.replace("#proof", "#" + frag).encode(), root, fragments=True)
+            for frag in ("L3", "L2-L1", "absent"):
+                with self.assertRaisesRegex(ValueError, "missing anchor"):
+                    na.validate(BASE.replace("#proof", "#" + frag).encode(), root, fragments=True)
+
     def test_migration_kept_the_runbook_exactly(self):
         archive=ROOT/na.ARCHIVE
         self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(),

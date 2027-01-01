@@ -7736,8 +7736,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1934",
-    "docs/NEXT_ACTION.md:740",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:790",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2212",
     "docs/research/CITRON_AND_STRATA_0234_PORT.md:25"
    ],
    "first_commit": "b40cdaf822",
@@ -8288,9 +8288,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1985",
-    "docs/NEXT_ACTION.md:717",
-    "docs/NEXT_ACTION.md:732"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:767",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:782",
+    "docs/RX7800XT_MEASURED_LEDGER.md:31",
+    "docs/RX7800XT_MEASURED_LEDGER.md:129",
+    "docs/RX7800XT_MEASURED_LEDGER.md:266",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2263"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -8331,8 +8334,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1985",
-    "docs/NEXT_ACTION.md:717"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:767",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2263"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -8555,8 +8558,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1933",
-    "docs/NEXT_ACTION.md:739",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:789",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2211",
     "docs/research/CITRON_AND_STRATA_0234_PORT.md:8",
     "docs/research/CITRON_AND_STRATA_0234_PORT.md:10"
    ],
@@ -10262,48 +10265,49 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MIX1_OPT_LOG.md:19",
-    "docs/MIX1_WAVE8_10_DESIGN.md:9",
-    "docs/MIX1_WAVE8_10_DESIGN.md:175",
-    "docs/MIX_MULTI_LORA.md:255",
-    "docs/MIX_MULTI_LORA.md:411",
-    "docs/MIX_MULTI_LORA.md:434",
-    "docs/MIX_MULTI_LORA.md:496",
-    "docs/MIX_MULTI_LORA.md:942",
-    "docs/RX7800XT_MEASURED_LEDGER.md:246",
-    "docs/RX7800XT_MEASURED_LEDGER.md:271",
-    "docs/RX7800XT_MEASURED_LEDGER.md:471",
-    "docs/RX7800XT_MEASURED_LEDGER.md:533",
-    "docs/RX7800XT_MEASURED_LEDGER.md:580",
-    "docs/RX7800XT_MEASURED_LEDGER.md:657",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1151",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1485",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1538",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1570",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:186",
+    "docs/XESTRATA_XE0223_WAVE5_PORT_MANIFEST.md:24",
+    "docs/XESTRATA_XE0223_WAVE5_PORT_MANIFEST.md:43",
+    "docs/XESTRATA_XE0223_PORT_MANIFEST.md:20",
+    "docs/WIN11_TO_LINUX_TOOL_MATRIX.md:36",
     "docs/RX7800XT_WORLD_BEST_OPTIMIZATION_BLUEPRINT.md:8",
     "docs/RX7800XT_WORLD_BEST_OPTIMIZATION_BLUEPRINT.md:48",
     "docs/RX7800XT_WORLD_BEST_OPTIMIZATION_BLUEPRINT.md:124",
     "docs/RX7800XT_WORLD_BEST_OPTIMIZATION_BLUEPRINT.md:166",
     "docs/RX7800XT_WORLD_BEST_OPTIMIZATION_BLUEPRINT.md:367",
     "docs/RX7800XT_WORLD_BEST_OPTIMIZATION_BLUEPRINT.md:425",
-    "docs/WIN11_TO_LINUX_TOOL_MATRIX.md:36",
-    "docs/XESTRATA_XE0223_PORT_MANIFEST.md:19",
-    "docs/XESTRATA_XE0223_PORT_MANIFEST.md:38",
-    "docs/XESTRATA_XE0223_WAVE5_PORT_MANIFEST.md:22",
-    "docs/XESTRATA_XE0223_WAVE5_PORT_MANIFEST.md:39",
-    "docs/RX7800XT_MASTER_INDEX.md:40",
+    "docs/RX7800XT_MEASURED_LEDGER.md:252",
+    "docs/RX7800XT_MEASURED_LEDGER.md:524",
+    "docs/RX7800XT_MEASURED_LEDGER.md:549",
+    "docs/RX7800XT_MEASURED_LEDGER.md:749",
+    "docs/RX7800XT_MEASURED_LEDGER.md:811",
+    "docs/RX7800XT_MEASURED_LEDGER.md:858",
+    "docs/RX7800XT_MEASURED_LEDGER.md:935",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1429",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1763",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1816",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1848",
+    "docs/MIX_MULTI_LORA.md:255",
+    "docs/MIX_MULTI_LORA.md:411",
+    "docs/MIX_MULTI_LORA.md:434",
+    "docs/MIX_MULTI_LORA.md:496",
+    "docs/MIX_MULTI_LORA.md:942",
+    "docs/MIX1_WAVE8_10_DESIGN.md:9",
+    "docs/MIX1_WAVE8_10_DESIGN.md:175",
+    "docs/MIX1_OPT_LOG.md:19",
     "docs/KFD_RX7800XT.md:156",
-    "docs/NEXT_ACTION.md:136",
-    "docs/agy/HARDWARE_FREE_TRACK1_4_HANDOFF_2026_12_10.md:11",
-    "docs/bench-results/kfd-affine-history-20261225/README.md:25",
-    "docs/bench-results/kfd-desktop-prefill-20261227/README.md:64",
-    "docs/bench-results/kfd-history-vocabulary-20261225/README.md:65",
-    "docs/bench-results/kfd-split-attention-20261224/README.md:48",
-    "docs/research/RX7800XT_HETERO_2GPU_28GB_ARCHITECTURE_DESIGN_2026_12_27.md:194",
-    "docs/research/RX7800XT_KFD_NATIVE_VERIFY25_DRAFT3_TREE_DESIGN_2026_12_24.md:7",
-    "docs/research/RX7800XT_ROTG4_COOP_AND_LMHEAD_2GPU_DESIGN_2026_12_28.md:179",
     "docs/research/phase-c-wave8-11-review-and-candidates-2026-12-10.md:5",
-    "AGENTS.md:31"
+    "docs/research/RX7800XT_ROTG4_COOP_AND_LMHEAD_2GPU_DESIGN_2026_12_28.md:179",
+    "docs/research/RX7800XT_KFD_NATIVE_VERIFY25_DRAFT3_TREE_DESIGN_2026_12_24.md:7",
+    "docs/research/RX7800XT_HETERO_2GPU_28GB_ARCHITECTURE_DESIGN_2026_12_27.md:194",
+    "docs/research/MEDIA_MODELS_DESIGN_2026_12_30.md:127",
+    "docs/research/MEDIA_MODELS_DESIGN_2026_12_30.md:258",
+    "docs/bench-results/kfd-split-attention-20261224/README.md:48",
+    "docs/bench-results/kfd-history-vocabulary-20261225/README.md:65",
+    "docs/bench-results/kfd-desktop-prefill-20261227/README.md:64",
+    "docs/bench-results/kfd-affine-history-20261225/README.md:25",
+    "docs/agy/HARDWARE_FREE_TRACK1_4_HANDOFF_2026_12_10.md:13",
+    "AGENTS.md:37"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -12101,13 +12105,13 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1003",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1128",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1549",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1806",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1825",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:878",
     "docs/RX7800XT_WORLD_BEST_OPTIMIZATION_BLUEPRINT.md:17",
-    "docs/NEXT_ACTION.md:828"
+    "docs/RX7800XT_MEASURED_LEDGER.md:1281",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1406",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1827",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2084",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2103"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -12231,9 +12235,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1772",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1825",
-    "docs/NEXT_ACTION.md:843"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:893",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2050",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2103"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -13379,9 +13383,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1801",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1825",
-    "docs/NEXT_ACTION.md:826"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:876",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2079",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2103"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -13767,8 +13771,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:2011",
-    "docs/NEXT_ACTION.md:725"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:775",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2289"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -14062,11 +14066,13 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1208",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1806",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1808",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1825",
-    "docs/NEXT_ACTION.md:828",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:878",
+    "docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md:32",
+    "docs/RX7800XT_MEASURED_LEDGER.md:178",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1486",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2084",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2086",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2103",
     "docs/benchmarks/gfx1101-shared-h2d-linux.md:399"
    ],
    "first_commit": "b40cdaf822",
@@ -15016,9 +15022,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AGY_LAST_HANDOFF.md:62",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1856",
-    "docs/NEXT_ACTION.md:810"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:860",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2134"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -17176,16 +17181,16 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:251",
-    "docs/RX7800XT_MEASURED_LEDGER.md:271",
-    "docs/RX7800XT_MEASURED_LEDGER.md:473",
-    "docs/RX7800XT_MEASURED_LEDGER.md:487",
-    "docs/RX7800XT_MEASURED_LEDGER.md:531",
-    "docs/RX7800XT_MEASURED_LEDGER.md:579",
-    "docs/RX7800XT_MEASURED_LEDGER.md:630",
-    "docs/RX7800XT_MEASURED_LEDGER.md:643",
-    "docs/RX7800XT_MEASURED_LEDGER.md:661",
-    "docs/NEXT_ACTION.md:340"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:390",
+    "docs/RX7800XT_MEASURED_LEDGER.md:529",
+    "docs/RX7800XT_MEASURED_LEDGER.md:549",
+    "docs/RX7800XT_MEASURED_LEDGER.md:751",
+    "docs/RX7800XT_MEASURED_LEDGER.md:765",
+    "docs/RX7800XT_MEASURED_LEDGER.md:809",
+    "docs/RX7800XT_MEASURED_LEDGER.md:857",
+    "docs/RX7800XT_MEASURED_LEDGER.md:908",
+    "docs/RX7800XT_MEASURED_LEDGER.md:921",
+    "docs/RX7800XT_MEASURED_LEDGER.md:939"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -17398,9 +17403,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:474",
-    "docs/RX7800XT_MEASURED_LEDGER.md:521",
-    "docs/NEXT_ACTION.md:324"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:374",
+    "docs/RX7800XT_MEASURED_LEDGER.md:752",
+    "docs/RX7800XT_MEASURED_LEDGER.md:799"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -17435,10 +17440,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/NEXT_ACTION.md:478",
-    "docs/NEXT_ACTION.md:508",
-    "docs/NEXT_ACTION.md:509",
-    "docs/NEXT_ACTION.md:510"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:528",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:558",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:559",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:560"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -17447,7 +17452,7 @@
    "last_date": "2026-12-29",
    "status": "opt-in",
    "owner": "glimmer/glimmer_e2e_runner.cpp",
-   "note": "[auto] documented for users (docs/NEXT_ACTION.md:478), 3 more",
+   "note": "[auto] documented for users (docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:528), 3 more",
    "retire_after": "",
    "retired_in": ""
   },
@@ -17588,8 +17593,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/NEXT_ACTION.md:479",
-    "docs/NEXT_ACTION.md:510",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:529",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:560",
     "docs/research/RX7800XT_GLIMMER_IQ3_I8_WMMA_2026_12_21.md:135"
    ],
    "first_commit": "b40cdaf822",
@@ -17599,7 +17604,7 @@
    "last_date": "2026-12-29",
    "status": "opt-in",
    "owner": "glimmer/glimmer_e2e_runner.cpp",
-   "note": "[auto] documented for users (docs/NEXT_ACTION.md:479), 2 more",
+   "note": "[auto] documented for users (docs/research/RX7800XT_GLIMMER_IQ3_I8_WMMA_2026_12_21.md:135), 2 more",
    "retire_after": "",
    "retired_in": ""
   },
@@ -17946,12 +17951,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/NEXT_ACTION.md:482",
-    "docs/NEXT_ACTION.md:517",
-    "docs/NEXT_ACTION.md:518",
-    "docs/NEXT_ACTION.md:541",
-    "docs/NEXT_ACTION.md:575",
-    "docs/NEXT_ACTION.md:576"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:532",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:567",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:568",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:591",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:625",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:626"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -17960,7 +17965,7 @@
    "last_date": "2026-12-29",
    "status": "opt-in",
    "owner": "glimmer/glimmer_e2e_runner.cpp",
-   "note": "[auto] documented for users (docs/NEXT_ACTION.md:482), 5 more",
+   "note": "[auto] documented for users (docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:532), 5 more",
    "retire_after": "",
    "retired_in": ""
   },
@@ -18114,11 +18119,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:251",
-    "docs/RX7800XT_MEASURED_LEDGER.md:271",
-    "docs/RX7800XT_MEASURED_LEDGER.md:474",
-    "docs/RX7800XT_MEASURED_LEDGER.md:487",
-    "docs/NEXT_ACTION.md:316",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:366",
+    "docs/RX7800XT_MEASURED_LEDGER.md:529",
+    "docs/RX7800XT_MEASURED_LEDGER.md:549",
+    "docs/RX7800XT_MEASURED_LEDGER.md:752",
+    "docs/RX7800XT_MEASURED_LEDGER.md:765",
     "docs/research/RX7800XT_WMMA_PREFILL_ATTENTION_2026_12_23.md:19"
    ],
    "first_commit": "b40cdaf822",
@@ -18154,8 +18159,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:740",
-    "docs/NEXT_ACTION.md:407",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:457",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1018",
     "docs/research/RX7800XT_GSQ_RCO_IQ3XXS_E2E_2026_12_22.md:80"
    ],
    "first_commit": "b40cdaf822",
@@ -18231,10 +18236,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:341",
-    "docs/NEXT_ACTION.md:289",
-    "docs/NEXT_ACTION.md:387",
-    "docs/NEXT_ACTION.md:407",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:339",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:437",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:457",
+    "docs/RX7800XT_MEASURED_LEDGER.md:619",
     "docs/research/RX7800XT_GSQ_RCO_IQ3XXS_E2E_2026_12_22.md:52",
     "docs/research/RX7800XT_GSQ_RCO_IQ3XXS_E2E_2026_12_22.md:75"
    ],
@@ -18339,9 +18344,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:532",
-    "docs/NEXT_ACTION.md:283",
-    "docs/NEXT_ACTION.md:328"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:333",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:378",
+    "docs/RX7800XT_MEASURED_LEDGER.md:810"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -18376,15 +18381,15 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:251",
-    "docs/RX7800XT_MEASURED_LEDGER.md:392",
-    "docs/RX7800XT_MEASURED_LEDGER.md:442",
-    "docs/RX7800XT_MEASURED_LEDGER.md:446",
-    "docs/RX7800XT_MEASURED_LEDGER.md:458",
-    "docs/RX7800XT_MEASURED_LEDGER.md:479",
-    "docs/RX7800XT_MEASURED_LEDGER.md:482",
-    "docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md:66",
-    "docs/NEXT_ACTION.md:310"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:360",
+    "docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md:100",
+    "docs/RX7800XT_MEASURED_LEDGER.md:529",
+    "docs/RX7800XT_MEASURED_LEDGER.md:670",
+    "docs/RX7800XT_MEASURED_LEDGER.md:720",
+    "docs/RX7800XT_MEASURED_LEDGER.md:724",
+    "docs/RX7800XT_MEASURED_LEDGER.md:736",
+    "docs/RX7800XT_MEASURED_LEDGER.md:757",
+    "docs/RX7800XT_MEASURED_LEDGER.md:760"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -18426,7 +18431,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/NEXT_ACTION.md:480"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:530"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -18435,7 +18440,7 @@
    "last_date": "2026-12-29",
    "status": "opt-in",
    "owner": "glimmer/glimmer_e2e_runner.cpp",
-   "note": "[auto] documented for users (docs/NEXT_ACTION.md:480)",
+   "note": "[auto] documented for users (docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:530)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -18468,9 +18473,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/NEXT_ACTION.md:480",
-    "docs/NEXT_ACTION.md:513",
-    "docs/NEXT_ACTION.md:514",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:530",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:563",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:564",
     "docs/research/RX7800XT_GLIMMER_IQ3_I8_WMMA_2026_12_21.md:130"
    ],
    "first_commit": "b40cdaf822",
@@ -18480,7 +18485,7 @@
    "last_date": "2026-12-29",
    "status": "opt-in",
    "owner": "glimmer/glimmer_e2e_runner.cpp",
-   "note": "[auto] documented for users (docs/NEXT_ACTION.md:480), 3 more",
+   "note": "[auto] documented for users (docs/research/RX7800XT_GLIMMER_IQ3_I8_WMMA_2026_12_21.md:130), 3 more",
    "retire_after": "",
    "retired_in": ""
   },
@@ -18588,11 +18593,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/NEXT_ACTION.md:480",
-    "docs/NEXT_ACTION.md:532",
-    "docs/NEXT_ACTION.md:594",
-    "docs/NEXT_ACTION.md:623",
-    "docs/NEXT_ACTION.md:624"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:530",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:582",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:644",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:673",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:674"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -18601,7 +18606,7 @@
    "last_date": "2026-12-29",
    "status": "opt-in",
    "owner": "glimmer/glimmer_e2e_runner.cpp",
-   "note": "[auto] documented for users (docs/NEXT_ACTION.md:480), 4 more",
+   "note": "[auto] documented for users (docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:530), 4 more",
    "retire_after": "",
    "retired_in": ""
   },
@@ -18667,9 +18672,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/NEXT_ACTION.md:537",
-    "docs/NEXT_ACTION.md:567",
-    "docs/NEXT_ACTION.md:568"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:587",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:617",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:618"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -18678,7 +18683,7 @@
    "last_date": "2026-12-29",
    "status": "opt-in",
    "owner": "glimmer/glimmer_e2e_runner.cpp",
-   "note": "[auto] documented for users (docs/NEXT_ACTION.md:537), 2 more",
+   "note": "[auto] documented for users (docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:587), 2 more",
    "retire_after": "",
    "retired_in": ""
   },
@@ -18770,13 +18775,13 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:392",
-    "docs/RX7800XT_MEASURED_LEDGER.md:419",
-    "docs/RX7800XT_MEASURED_LEDGER.md:450",
-    "docs/RX7800XT_MEASURED_LEDGER.md:532",
-    "docs/RX7800XT_MEASURED_LEDGER.md:584",
-    "docs/NEXT_ACTION.md:304",
-    "docs/NEXT_ACTION.md:328"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:354",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:378",
+    "docs/RX7800XT_MEASURED_LEDGER.md:670",
+    "docs/RX7800XT_MEASURED_LEDGER.md:697",
+    "docs/RX7800XT_MEASURED_LEDGER.md:728",
+    "docs/RX7800XT_MEASURED_LEDGER.md:810",
+    "docs/RX7800XT_MEASURED_LEDGER.md:862"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -18820,10 +18825,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/NEXT_ACTION.md:478",
-    "docs/NEXT_ACTION.md:508",
-    "docs/NEXT_ACTION.md:509",
-    "docs/NEXT_ACTION.md:510"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:528",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:558",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:559",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:560"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -18832,7 +18837,7 @@
    "last_date": "2026-12-29",
    "status": "opt-in",
    "owner": "glimmer/glimmer_e2e_runner.cpp",
-   "note": "[auto] documented for users (docs/NEXT_ACTION.md:478), 3 more",
+   "note": "[auto] documented for users (docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:528), 3 more",
    "retire_after": "",
    "retired_in": ""
   },
@@ -18865,9 +18870,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/NEXT_ACTION.md:543",
-    "docs/NEXT_ACTION.md:579",
-    "docs/NEXT_ACTION.md:580",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:593",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:629",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:630",
     "docs/research/RX7800XT_GLIMMER_IQ3_I8_WMMA_2026_12_21.md:112"
    ],
    "first_commit": "b40cdaf822",
@@ -18877,7 +18882,7 @@
    "last_date": "2026-12-29",
    "status": "opt-in",
    "owner": "glimmer/glimmer_e2e_runner.cpp",
-   "note": "[auto] documented for users (docs/NEXT_ACTION.md:543), 3 more",
+   "note": "[auto] documented for users (docs/research/RX7800XT_GLIMMER_IQ3_I8_WMMA_2026_12_21.md:112), 3 more",
    "retire_after": "",
    "retired_in": ""
   },
@@ -19054,9 +19059,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/NEXT_ACTION.md:482",
-    "docs/NEXT_ACTION.md:517",
-    "docs/NEXT_ACTION.md:518"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:532",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:567",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:568"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -19065,7 +19070,7 @@
    "last_date": "2026-12-29",
    "status": "opt-in",
    "owner": "glimmer/glimmer_e2e_runner.cpp",
-   "note": "[auto] documented for users (docs/NEXT_ACTION.md:482), 2 more",
+   "note": "[auto] documented for users (docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:532), 2 more",
    "retire_after": "",
    "retired_in": ""
   },
@@ -19132,8 +19137,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:249",
-    "docs/NEXT_ACTION.md:261"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:311",
+    "docs/RX7800XT_MEASURED_LEDGER.md:527"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -19201,16 +19206,16 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:251",
-    "docs/RX7800XT_MEASURED_LEDGER.md:271",
-    "docs/RX7800XT_MEASURED_LEDGER.md:473",
-    "docs/RX7800XT_MEASURED_LEDGER.md:487",
-    "docs/RX7800XT_MEASURED_LEDGER.md:531",
-    "docs/RX7800XT_MEASURED_LEDGER.md:579",
-    "docs/RX7800XT_MEASURED_LEDGER.md:632",
-    "docs/RX7800XT_MEASURED_LEDGER.md:637",
-    "docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md:83",
-    "docs/NEXT_ACTION.md:334"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:384",
+    "docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md:117",
+    "docs/RX7800XT_MEASURED_LEDGER.md:529",
+    "docs/RX7800XT_MEASURED_LEDGER.md:549",
+    "docs/RX7800XT_MEASURED_LEDGER.md:751",
+    "docs/RX7800XT_MEASURED_LEDGER.md:765",
+    "docs/RX7800XT_MEASURED_LEDGER.md:809",
+    "docs/RX7800XT_MEASURED_LEDGER.md:857",
+    "docs/RX7800XT_MEASURED_LEDGER.md:910",
+    "docs/RX7800XT_MEASURED_LEDGER.md:915"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -19418,11 +19423,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/NEXT_ACTION.md:532",
-    "docs/NEXT_ACTION.md:596",
-    "docs/NEXT_ACTION.md:597",
-    "docs/NEXT_ACTION.md:627",
-    "docs/NEXT_ACTION.md:628"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:582",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:646",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:647",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:677",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:678"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -19431,7 +19436,7 @@
    "last_date": "2026-12-29",
    "status": "opt-in",
    "owner": "glimmer/glimmer_e2e_runner.cpp",
-   "note": "[auto] documented for users (docs/NEXT_ACTION.md:532), 4 more",
+   "note": "[auto] documented for users (docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:582), 4 more",
    "retire_after": "",
    "retired_in": ""
   },
@@ -19601,10 +19606,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:251",
-    "docs/RX7800XT_MEASURED_LEDGER.md:396",
-    "docs/RX7800XT_MEASURED_LEDGER.md:403",
-    "docs/NEXT_ACTION.md:295"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:345",
+    "docs/RX7800XT_MEASURED_LEDGER.md:529",
+    "docs/RX7800XT_MEASURED_LEDGER.md:674",
+    "docs/RX7800XT_MEASURED_LEDGER.md:681"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -19797,10 +19802,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:251",
-    "docs/RX7800XT_MEASURED_LEDGER.md:396",
-    "docs/RX7800XT_MEASURED_LEDGER.md:403",
-    "docs/NEXT_ACTION.md:295"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:345",
+    "docs/RX7800XT_MEASURED_LEDGER.md:529",
+    "docs/RX7800XT_MEASURED_LEDGER.md:674",
+    "docs/RX7800XT_MEASURED_LEDGER.md:681"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -19868,10 +19873,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/NEXT_ACTION.md:532",
-    "docs/NEXT_ACTION.md:601",
-    "docs/NEXT_ACTION.md:631",
-    "docs/NEXT_ACTION.md:632"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:582",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:651",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:681",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:682"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -19880,7 +19885,7 @@
    "last_date": "2026-12-29",
    "status": "opt-in",
    "owner": "glimmer/hip",
-   "note": "[auto] documented for users (docs/NEXT_ACTION.md:532), 3 more",
+   "note": "[auto] documented for users (docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:582), 3 more",
    "retire_after": "",
    "retired_in": ""
   },
@@ -19906,12 +19911,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/NEXT_ACTION.md:532",
-    "docs/NEXT_ACTION.md:583",
-    "docs/NEXT_ACTION.md:584",
-    "docs/NEXT_ACTION.md:601",
-    "docs/NEXT_ACTION.md:635",
-    "docs/NEXT_ACTION.md:636"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:582",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:633",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:634",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:651",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:685",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:686"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -19920,7 +19925,7 @@
    "last_date": "2026-12-29",
    "status": "opt-in",
    "owner": "glimmer/hip",
-   "note": "[auto] documented for users (docs/NEXT_ACTION.md:532), 5 more",
+   "note": "[auto] documented for users (docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:582), 5 more",
    "retire_after": "",
    "retired_in": ""
   },
@@ -19946,8 +19951,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:341",
-    "docs/NEXT_ACTION.md:289"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:339",
+    "docs/RX7800XT_MEASURED_LEDGER.md:619"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -20040,11 +20045,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:474",
-    "docs/RX7800XT_MEASURED_LEDGER.md:507",
-    "docs/RX7800XT_MEASURED_LEDGER.md:532",
-    "docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md:67",
-    "docs/NEXT_ACTION.md:322"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:372",
+    "docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md:101",
+    "docs/RX7800XT_MEASURED_LEDGER.md:752",
+    "docs/RX7800XT_MEASURED_LEDGER.md:785",
+    "docs/RX7800XT_MEASURED_LEDGER.md:810"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -20084,10 +20089,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:683",
-    "docs/RX7800XT_MEASURED_LEDGER.md:723",
-    "docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md:113",
-    "docs/NEXT_ACTION.md:391"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:441",
+    "docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md:147",
+    "docs/RX7800XT_MEASURED_LEDGER.md:961",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1001"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -20122,8 +20127,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:705",
-    "docs/NEXT_ACTION.md:370"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:420",
+    "docs/RX7800XT_MEASURED_LEDGER.md:983"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -20158,11 +20163,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:516",
-    "docs/RX7800XT_MEASURED_LEDGER.md:536",
-    "docs/RX7800XT_MEASURED_LEDGER.md:541",
-    "docs/NEXT_ACTION.md:318",
-    "docs/NEXT_ACTION.md:323"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:368",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:373",
+    "docs/RX7800XT_MEASURED_LEDGER.md:794",
+    "docs/RX7800XT_MEASURED_LEDGER.md:814",
+    "docs/RX7800XT_MEASURED_LEDGER.md:819"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -20235,12 +20240,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:251",
-    "docs/RX7800XT_MEASURED_LEDGER.md:271",
-    "docs/RX7800XT_MEASURED_LEDGER.md:474",
-    "docs/RX7800XT_MEASURED_LEDGER.md:487",
-    "docs/NEXT_ACTION.md:316",
-    "docs/NEXT_ACTION.md:318",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:366",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:368",
+    "docs/RX7800XT_MEASURED_LEDGER.md:529",
+    "docs/RX7800XT_MEASURED_LEDGER.md:549",
+    "docs/RX7800XT_MEASURED_LEDGER.md:752",
+    "docs/RX7800XT_MEASURED_LEDGER.md:765",
     "docs/research/RX7800XT_WMMA_PREFILL_ATTENTION_2026_12_23.md:18"
    ],
    "first_commit": "b40cdaf822",
@@ -20535,11 +20540,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/NEXT_ACTION.md:521",
-    "docs/NEXT_ACTION.md:522",
-    "docs/NEXT_ACTION.md:539",
-    "docs/NEXT_ACTION.md:571",
-    "docs/NEXT_ACTION.md:572",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:571",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:572",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:589",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:621",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:622",
     "docs/research/RX7800XT_W23_FULL_SPECTRUM_DESIGN_2026_12_23.md:39"
    ],
    "first_commit": "b40cdaf822",
@@ -20549,7 +20554,7 @@
    "last_date": "2026-12-29",
    "status": "opt-in",
    "owner": "glimmer/glimmer_e2e_runner.cpp",
-   "note": "[auto] documented for users (docs/NEXT_ACTION.md:521), 5 more",
+   "note": "[auto] documented for users (docs/research/RX7800XT_W23_FULL_SPECTRUM_DESIGN_2026_12_23.md:39), 5 more",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20922,8 +20927,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1945",
-    "docs/NEXT_ACTION.md:743"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:793",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2223"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -20989,9 +20994,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1803",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1825",
-    "docs/NEXT_ACTION.md:827"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:877",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2081",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2103"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -21188,8 +21193,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1944",
-    "docs/NEXT_ACTION.md:743"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:793",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2222"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -21294,8 +21299,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AGY_LAST_HANDOFF.md:62",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1856"
+    "docs/RX7800XT_MEASURED_LEDGER.md:2134"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -21304,7 +21308,7 @@
    "last_date": "2026-12-29",
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "[auto] documented for users (docs/AGY_LAST_HANDOFF.md:62), 1 more",
+   "note": "[auto] documented for users (docs/RX7800XT_MEASURED_LEDGER.md:2134)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -22377,9 +22381,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1992",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1994",
-    "docs/NEXT_ACTION.md:721"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:771",
+    "docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md:26",
+    "docs/RX7800XT_MEASURED_LEDGER.md:128",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2270",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2272"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -22414,9 +22420,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1806",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1825",
-    "docs/NEXT_ACTION.md:828"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:878",
+    "docs/RX7800XT_MEASURED_LEDGER.md:128",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2084",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2103"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -22902,11 +22909,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AGY_LAST_HANDOFF.md:60",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1819",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1854",
-    "docs/NEXT_ACTION.md:810",
-    "docs/NEXT_ACTION.md:833"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:860",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:883",
+    "docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md:24",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2097",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2132"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -22915,7 +22922,7 @@
    "last_date": "2026-12-29",
    "status": "opt-in",
    "owner": "core/verify_record.inl",
-   "note": "[auto] documented for users (docs/AGY_LAST_HANDOFF.md:60), 4 more",
+   "note": "[auto] documented for users (docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md:24), 4 more",
    "retire_after": "",
    "retired_in": ""
   },
@@ -22941,10 +22948,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1838",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1866",
-    "docs/NEXT_ACTION.md:791",
-    "docs/NEXT_ACTION.md:809"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:841",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:859",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2116",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2144"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -23730,11 +23737,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1780",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1798",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1825",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1851",
-    "docs/NEXT_ACTION.md:843"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:893",
+    "docs/RX7800XT_MEASURED_LEDGER.md:129",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2058",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2076",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2103",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2129"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -23844,9 +23852,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AGY_LAST_HANDOFF.md:62",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1856",
-    "docs/NEXT_ACTION.md:810"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:860",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2134"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -23855,7 +23862,7 @@
    "last_date": "2026-12-29",
    "status": "opt-in",
    "owner": "core/native_head.cpp",
-   "note": "[auto] documented for users (docs/AGY_LAST_HANDOFF.md:62), 2 more",
+   "note": "[auto] documented for users (docs/RX7800XT_MEASURED_LEDGER.md:2134), 1 more",
    "retire_after": "",
    "retired_in": ""
   },
@@ -24845,41 +24852,33 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AGY_LAST_HANDOFF.md:22",
-    "docs/AGY_LAST_HANDOFF.md:24",
-    "docs/AGY_LINUX_COLDSTART_PLAYBOOK.md:48",
-    "docs/AGY_LINUX_COLDSTART_PLAYBOOK.md:58",
-    "docs/AGY_LINUX_COLDSTART_PLAYBOOK.md:60",
-    "docs/AGY_LINUX_COLDSTART_PLAYBOOK.md:64",
-    "docs/AGY_LINUX_COLDSTART_PLAYBOOK.md:92",
-    "docs/AGY_LINUX_ROCM102_VERIFICATION_RUNBOOK.md:219",
-    "docs/PR19_10LANE_OVERHAUL.md:7",
-    "docs/PR19_10LANE_OVERHAUL.md:55",
-    "docs/RX7800XT_MEASURED_LEDGER.md:855",
-    "docs/RX7800XT_MEASURED_LEDGER.md:920",
-    "docs/RX7800XT_MEASURED_LEDGER.md:945",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1129",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1485",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1584",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1825",
-    "docs/RX7800XT_WAVE3_OPERATIONS_GUIDE.md:5",
-    "docs/RX7800XT_WAVE3_OPERATIONS_GUIDE.md:27",
-    "docs/RX7800XT_WORLD_BEST_OPTIMIZATION_BLUEPRINT.md:8",
-    "docs/RX7800XT_WORLD_BEST_OPTIMIZATION_BLUEPRINT.md:226",
-    "docs/RX7800XT_WORLD_BEST_OPTIMIZATION_BLUEPRINT.md:367",
-    "docs/SESSION11_MASTER_RUNBOOK_JA.md:45",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:1083",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:1098",
     "docs/WIN11_ROCM_RX7800XT_RUNBOOK.md:35",
     "docs/WIN11_ROCM_RX7800XT_RUNBOOK.md:271",
     "docs/WIN11_ROCM_RX7800XT_RUNBOOK.md:283",
     "docs/WIN11_ROCM_RX7800XT_RUNBOOK.md:406",
-    "docs/RX7800XT_MASTER_INDEX.md:43",
-    "docs/NEXT_ACTION.md:1033",
-    "docs/NEXT_ACTION.md:1048",
-    "docs/research/STRATA_UNIFIED_CLI_DESKTOP_INFERENCE_DESIGN_2026_12_28.md:26",
+    "docs/SESSION11_MASTER_RUNBOOK_JA.md:45",
+    "docs/RX7800XT_WORLD_BEST_OPTIMIZATION_BLUEPRINT.md:8",
+    "docs/RX7800XT_WORLD_BEST_OPTIMIZATION_BLUEPRINT.md:226",
+    "docs/RX7800XT_WORLD_BEST_OPTIMIZATION_BLUEPRINT.md:367",
+    "docs/RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md:85",
+    "docs/RX7800XT_WAVE5_AUTO_PIPELINE_GUIDE.md:98",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1133",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1198",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1223",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1407",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1763",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1862",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2103",
+    "docs/PR19_10LANE_OVERHAUL.md:7",
+    "docs/PR19_10LANE_OVERHAUL.md:55",
+    "docs/AGY_LINUX_ROCM102_VERIFICATION_RUNBOOK.md:219",
     "docs/research/rx7800xt-linux-rocm-vs-win11-migration-2026-12-09.md:19",
     "docs/research/rx7800xt-linux-rocm-vs-win11-migration-2026-12-09.md:40",
     "docs/research/rx7800xt-linux-rocm-vs-win11-migration-2026-12-09.md:41",
-    "docs/research/rx7800xt-linux-rocm-vs-win11-migration-2026-12-09.md:199"
+    "docs/research/rx7800xt-linux-rocm-vs-win11-migration-2026-12-09.md:199",
+    "docs/research/STRATA_UNIFIED_CLI_DESKTOP_INFERENCE_DESIGN_2026_12_28.md:26"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -24888,7 +24887,7 @@
    "last_date": "2026-12-29",
    "status": "opt-in",
    "owner": "core/dflash2.cpp",
-   "note": "[auto] documented for users (docs/AGY_LAST_HANDOFF.md:22), 34 more",
+   "note": "[auto] documented for users (docs/WIN11_ROCM_RX7800XT_RUNBOOK.md:35), 26 more",
    "retire_after": "",
    "retired_in": ""
   },
@@ -25752,61 +25751,55 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AGY_LAST_HANDOFF.md:21",
-    "docs/AGY_LINUX_COLDSTART_PLAYBOOK.md:32",
-    "docs/AGY_LINUX_COLDSTART_PLAYBOOK.md:47",
-    "docs/AGY_LINUX_COLDSTART_PLAYBOOK.md:64",
-    "docs/AGY_LINUX_COLDSTART_PLAYBOOK.md:92",
-    "docs/AGY_LINUX_ROCM102_VERIFICATION_RUNBOOK.md:219",
-    "docs/ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md:83",
-    "docs/KFD_2GPU_RELAY.md:114",
-    "docs/MIX1_OPT_LOG.md:12",
-    "docs/MIX1_OPT_LOG.md:40",
-    "docs/MIX1_OPT_LOG.md:70",
-    "docs/MIX1_WAVE8_10_DESIGN.md:6",
-    "docs/MIX_MULTI_LORA.md:257",
-    "docs/MIX_MULTI_LORA.md:499",
-    "docs/MIX_MULTI_LORA.md:525",
-    "docs/QWEN4_AGENT_CLIENTS_GUIDE.md:205",
-    "docs/RX7800XT_MEASURED_LEDGER.md:472",
-    "docs/RX7800XT_MEASURED_LEDGER.md:530",
-    "docs/RX7800XT_MEASURED_LEDGER.md:578",
-    "docs/RX7800XT_MEASURED_LEDGER.md:656",
-    "docs/RX7800XT_MEASURED_LEDGER.md:810",
-    "docs/RX7800XT_MEASURED_LEDGER.md:855",
-    "docs/RX7800XT_MEASURED_LEDGER.md:920",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1022",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1049",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1051",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1128",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1152",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1199",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1485",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1767",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1795",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1825",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1831",
-    "docs/RX7800XT_WAVE3_OPERATIONS_GUIDE.md:14",
-    "docs/SESSION11_MASTER_RUNBOOK_JA.md:45",
-    "docs/STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md:44",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:1083",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:1098",
     "docs/WIN11_ROCM_RX7800XT_RUNBOOK.md:36",
     "docs/WIN11_ROCM_RX7800XT_RUNBOOK.md:273",
     "docs/WIN11_ROCM_RX7800XT_RUNBOOK.md:287",
     "docs/WIN11_ROCM_RX7800XT_RUNBOOK.md:407",
+    "docs/STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md:44",
+    "docs/SESSION11_MASTER_RUNBOOK_JA.md:45",
+    "docs/RX7800XT_MEASURED_LEDGER.md:750",
+    "docs/RX7800XT_MEASURED_LEDGER.md:808",
+    "docs/RX7800XT_MEASURED_LEDGER.md:856",
+    "docs/RX7800XT_MEASURED_LEDGER.md:934",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1088",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1133",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1198",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1300",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1327",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1329",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1406",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1430",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1477",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1763",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2045",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2073",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2103",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2109",
+    "docs/QWEN4_AGENT_CLIENTS_GUIDE.md:205",
+    "docs/MIX_MULTI_LORA.md:257",
+    "docs/MIX_MULTI_LORA.md:499",
+    "docs/MIX_MULTI_LORA.md:525",
+    "docs/MIX1_WAVE8_10_DESIGN.md:6",
+    "docs/MIX1_OPT_LOG.md:12",
+    "docs/MIX1_OPT_LOG.md:40",
+    "docs/MIX1_OPT_LOG.md:70",
     "docs/KFD_RX7800XT.md:22",
     "docs/KFD_RX7800XT.md:157",
     "docs/KFD_RX7800XT.md:197",
-    "docs/NEXT_ACTION.md:1033",
-    "docs/NEXT_ACTION.md:1048",
-    "docs/bench-results/kfd-affine-history-20261225/README.md:26",
-    "docs/bench-results/kfd-desktop-prefill-20261227/README.md:63",
-    "docs/bench-results/kfd-split-attention-20261224/README.md:49",
-    "docs/benchmarks/gfx1101-shared-h2d-linux.md:40",
-    "docs/r24/LANE_10_R24_GPU_MCU_MASTER_SUMMARY.md:5",
-    "docs/research/R21_L10_CUMULATIVE_LEDGER.md:4",
-    "docs/research/RX7800XT_OPTIMIZATION_INDEX.md:7",
+    "docs/KFD_2GPU_RELAY.md:116",
+    "docs/ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md:83",
+    "docs/AGY_LINUX_ROCM102_VERIFICATION_RUNBOOK.md:219",
     "docs/research/phase-c-wave8-11-review-and-candidates-2026-12-10.md:11",
-    "AGENTS.md:19"
+    "docs/research/RX7800XT_OPTIMIZATION_INDEX.md:7",
+    "docs/research/R21_L10_CUMULATIVE_LEDGER.md:4",
+    "docs/r24/LANE_10_R24_GPU_MCU_MASTER_SUMMARY.md:5",
+    "docs/benchmarks/gfx1101-shared-h2d-linux.md:40",
+    "docs/bench-results/kfd-split-attention-20261224/README.md:49",
+    "docs/bench-results/kfd-desktop-prefill-20261227/README.md:63",
+    "docs/bench-results/kfd-affine-history-20261225/README.md:26",
+    "AGENTS.md:24"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -25815,7 +25808,7 @@
    "last_date": "2026-12-29",
    "status": "opt-in",
    "owner": "core/arch_defaults.cpp",
-   "note": "[auto] documented for users (docs/AGY_LAST_HANDOFF.md:21), 54 more",
+   "note": "[auto] documented for users (docs/WIN11_ROCM_RX7800XT_RUNBOOK.md:36), 48 more",
    "retire_after": "",
    "retired_in": ""
   },
@@ -42880,7 +42873,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/NEXT_ACTION.md:16"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:46",
+    "docs/research/STRATA_KFD_FLAG_AUDIT_WAVE24_2026_12_30.md:63",
+    "docs/research/STRATA_KFD_FLAG_AUDIT_WAVE23_2026_12_30.md:31",
+    "docs/research/STRATA_KFD_FLAG_AUDIT_2026_12_30.md:51"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -42889,7 +42885,7 @@
    "last_date": "2026-12-29",
    "status": "opt-in",
    "owner": "kfd_native/strata_glimmer_kfd.cpp",
-   "note": "[auto] documented for users (docs/NEXT_ACTION.md:16)",
+   "note": "[auto] documented for users (docs/research/STRATA_KFD_FLAG_AUDIT_WAVE24_2026_12_30.md:63), 3 more",
    "retire_after": "",
    "retired_in": ""
   },
@@ -43084,9 +43080,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1952",
-    "docs/NEXT_ACTION.md:745",
-    "docs/NEXT_ACTION.md:757"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:795",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:807",
+    "docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md:30",
+    "docs/RX7800XT_MEASURED_LEDGER.md:135",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2230"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -44190,62 +44188,59 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AGY_LAST_HANDOFF.md:35",
-    "docs/ARCHIVE_AGY_LEGACY_BRIEFS.md:79",
-    "docs/DESKTOP_APP_RX7800XT_QUICKSTART_JA.md:17",
-    "docs/DESKTOP_APP_RX7800XT_QUICKSTART_JA.md:56",
-    "docs/DESKTOP_APP_RX7800XT_QUICKSTART_JA.md:68",
-    "docs/DESKTOP_APP_RX7800XT_QUICKSTART_JA.md:91",
-    "docs/DESKTOP_APP_RX7800XT_QUICKSTART_JA.md:105",
-    "docs/KV_DISK_RX7800XT_GUIDE_JA.md:47",
-    "docs/KV_DISK_RX7800XT_GUIDE_JA.md:62",
-    "docs/KV_DISK_RX7800XT_GUIDE_JA.md:70",
-    "docs/KV_DISK_RX7800XT_GUIDE_JA.md:87",
-    "docs/MIX1_OPT_LOG.md:19",
-    "docs/MIX1_OPT_LOG.md:40",
-    "docs/MIX1_OPT_LOG.md:88",
-    "docs/MIX1_WAVE8_10_DESIGN.md:10",
-    "docs/MIX1_WAVE8_10_DESIGN.md:73",
-    "docs/MIX1_WAVE8_10_DESIGN.md:175",
+    "docs/ZERO_CLI_DESKTOP_GUIDE_JA.md:79",
+    "docs/XESTRATA_XE0223_WAVE5_PORT_MANIFEST.md:49",
+    "docs/STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md:45",
+    "docs/SESSION11_WAVE_S11P42_S11P59_SUMMARY_JA.md:15",
+    "docs/SESSION11_WAVE_S11P42_S11P59_SUMMARY_JA.md:103",
+    "docs/SESSION11_MASTER_RUNBOOK_JA.md:25",
+    "docs/SESSION11_MASTER_RUNBOOK_JA.md:189",
+    "docs/SESSION11_MASTER_RUNBOOK_JA.md:250",
+    "docs/RX7800XT_WORLD_BEST_OPTIMIZATION_BLUEPRINT.md:16",
+    "docs/RX7800XT_WORLD_BEST_OPTIMIZATION_BLUEPRINT.md:48",
+    "docs/RX7800XT_WORLD_BEST_OPTIMIZATION_BLUEPRINT.md:140",
+    "docs/RX7800XT_MEASURED_LEDGER.md:750",
+    "docs/RX7800XT_MEASURED_LEDGER.md:808",
+    "docs/RX7800XT_MEASURED_LEDGER.md:856",
+    "docs/RX7800XT_MEASURED_LEDGER.md:934",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1406",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1430",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1763",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1816",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1848",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2103",
+    "docs/QWEN4_35B_RX7800XT_16GB_RECIPE.md:18",
+    "docs/QWEN4_35B_RX7800XT_16GB_RECIPE.md:29",
+    "docs/QWEN4_35B_RX7800XT_16GB_RECIPE.md:39",
     "docs/MIX_MULTI_LORA.md:256",
     "docs/MIX_MULTI_LORA.md:434",
     "docs/MIX_MULTI_LORA.md:498",
     "docs/MIX_MULTI_LORA.md:942",
-    "docs/QWEN4_35B_RX7800XT_16GB_RECIPE.md:18",
-    "docs/QWEN4_35B_RX7800XT_16GB_RECIPE.md:29",
-    "docs/QWEN4_35B_RX7800XT_16GB_RECIPE.md:39",
-    "docs/RX7800XT_MEASURED_LEDGER.md:472",
-    "docs/RX7800XT_MEASURED_LEDGER.md:530",
-    "docs/RX7800XT_MEASURED_LEDGER.md:578",
-    "docs/RX7800XT_MEASURED_LEDGER.md:656",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1128",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1152",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1485",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1538",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1570",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1825",
-    "docs/RX7800XT_WORLD_BEST_OPTIMIZATION_BLUEPRINT.md:16",
-    "docs/RX7800XT_WORLD_BEST_OPTIMIZATION_BLUEPRINT.md:48",
-    "docs/RX7800XT_WORLD_BEST_OPTIMIZATION_BLUEPRINT.md:140",
-    "docs/SESSION11_MASTER_RUNBOOK_JA.md:25",
-    "docs/SESSION11_MASTER_RUNBOOK_JA.md:189",
-    "docs/SESSION11_MASTER_RUNBOOK_JA.md:250",
-    "docs/SESSION11_WAVE_S11P42_S11P59_SUMMARY_JA.md:15",
-    "docs/SESSION11_WAVE_S11P42_S11P59_SUMMARY_JA.md:103",
-    "docs/STRATA_ZERO_CONFIG_AUTOTUNER_SPEC.md:45",
-    "docs/XESTRATA_XE0223_PORT_MANIFEST.md:43",
-    "docs/XESTRATA_XE0223_WAVE5_PORT_MANIFEST.md:44",
-    "docs/ZERO_CLI_DESKTOP_GUIDE_JA.md:77",
-    "docs/RX7800XT_MASTER_INDEX.md:41",
-    "docs/agy/HARDWARE_FREE_TRACK1_4_HANDOFF_2026_12_10.md:11",
-    "docs/agy/HARDWARE_FREE_TRACK1_4_HANDOFF_2026_12_10.md:26",
-    "docs/agy/HARDWARE_FREE_TRACK1_4_HANDOFF_2026_12_10.md:98",
-    "docs/agy/HARDWARE_FREE_TRACK1_4_HANDOFF_2026_12_10.md:104",
-    "docs/bench-results/kfd-affine-history-20261225/README.md:26",
-    "docs/bench-results/kfd-split-attention-20261224/README.md:49",
-    "docs/research/STRATA_UNIFIED_CLI_DESKTOP_INFERENCE_DESIGN_2026_12_28.md:26",
+    "docs/MIX1_WAVE8_10_DESIGN.md:10",
+    "docs/MIX1_WAVE8_10_DESIGN.md:73",
+    "docs/MIX1_WAVE8_10_DESIGN.md:175",
+    "docs/MIX1_OPT_LOG.md:19",
+    "docs/MIX1_OPT_LOG.md:40",
+    "docs/MIX1_OPT_LOG.md:88",
+    "docs/KV_DISK_RX7800XT_GUIDE_JA.md:47",
+    "docs/KV_DISK_RX7800XT_GUIDE_JA.md:62",
+    "docs/KV_DISK_RX7800XT_GUIDE_JA.md:70",
+    "docs/KV_DISK_RX7800XT_GUIDE_JA.md:87",
+    "docs/DESKTOP_APP_RX7800XT_QUICKSTART_JA.md:17",
+    "docs/DESKTOP_APP_RX7800XT_QUICKSTART_JA.md:81",
+    "docs/DESKTOP_APP_RX7800XT_QUICKSTART_JA.md:93",
+    "docs/DESKTOP_APP_RX7800XT_QUICKSTART_JA.md:116",
+    "docs/DESKTOP_APP_RX7800XT_QUICKSTART_JA.md:130",
+    "docs/ARCHIVE_AGY_LEGACY_BRIEFS.md:79",
     "docs/research/phase-c-wave8-11-review-and-candidates-2026-12-10.md:5",
-    "docs/research/strata_v0230_v0231_engine_port/README.md:58"
+    "docs/research/STRATA_UNIFIED_CLI_DESKTOP_INFERENCE_DESIGN_2026_12_28.md:26",
+    "docs/research/strata_v0230_v0231_engine_port/README.md:58",
+    "docs/bench-results/kfd-split-attention-20261224/README.md:49",
+    "docs/bench-results/kfd-affine-history-20261225/README.md:26",
+    "docs/agy/HARDWARE_FREE_TRACK1_4_HANDOFF_2026_12_10.md:13",
+    "docs/agy/HARDWARE_FREE_TRACK1_4_HANDOFF_2026_12_10.md:28",
+    "docs/agy/HARDWARE_FREE_TRACK1_4_HANDOFF_2026_12_10.md:100",
+    "docs/agy/HARDWARE_FREE_TRACK1_4_HANDOFF_2026_12_10.md:106"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -44254,7 +44249,7 @@
    "last_date": "2026-12-29",
    "status": "opt-in",
    "owner": "core/arch_defaults.cpp",
-   "note": "[auto] documented for users (docs/AGY_LAST_HANDOFF.md:35), 55 more",
+   "note": "[auto] documented for users (docs/ZERO_CLI_DESKTOP_GUIDE_JA.md:79), 52 more",
    "retire_after": "",
    "retired_in": ""
   },
@@ -51673,10 +51668,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MIX1_OPT_LOG.md:138",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1121",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1221",
-    "docs/NEXT_ACTION.md:1026"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:1076",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1399",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1499",
+    "docs/MIX1_OPT_LOG.md:138"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -51711,9 +51706,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1170",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1171",
-    "docs/NEXT_ACTION.md:1024"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:1074",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1448",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1449"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -51814,12 +51809,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MIX1_OPT_LOG.md:41",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1097",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1099",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1163",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1221",
-    "docs/NEXT_ACTION.md:1026"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:1076",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1375",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1377",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1441",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1499",
+    "docs/MIX1_OPT_LOG.md:41"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -51998,9 +51993,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1180",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1229",
-    "docs/NEXT_ACTION.md:1027"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:1077",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1458",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1507"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -53295,9 +53290,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AGY_LAST_HANDOFF.md:61",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1855",
-    "docs/NEXT_ACTION.md:810"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:860",
+    "docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md:27",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2133"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -53306,7 +53301,7 @@
    "last_date": "2026-12-29",
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "[auto] documented for users (docs/AGY_LAST_HANDOFF.md:61), 2 more",
+   "note": "[auto] documented for users (docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md:27), 2 more",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53969,9 +53964,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1773",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1825",
-    "docs/NEXT_ACTION.md:843"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:893",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2051",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2103"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -54199,9 +54194,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MIX1_OPT_LOG.md:85",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1084",
-    "docs/NEXT_ACTION.md:1133"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:1183",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1362",
+    "docs/MIX1_OPT_LOG.md:85"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -55591,11 +55586,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1549",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1825",
-    "docs/NEXT_ACTION.md:1131",
-    "docs/research/quarter_dot_2026_12_14/README.md:11",
-    "docs/research/swift_deep_state_2026_12_14/README.md:59"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:1181",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1827",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2103",
+    "docs/research/swift_deep_state_2026_12_14/README.md:59",
+    "docs/research/quarter_dot_2026_12_14/README.md:11"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -59456,8 +59451,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1900",
-    "docs/NEXT_ACTION.md:769"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:819",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2178"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -60521,8 +60516,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:2033",
-    "docs/NEXT_ACTION.md:691"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:741",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2311"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -60578,8 +60573,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1891",
-    "docs/NEXT_ACTION.md:766"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:816",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2169"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -62063,8 +62058,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1635",
-    "docs/NEXT_ACTION.md:885"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:935",
+    "docs/RX7800XT_MEASURED_LEDGER.md:60",
+    "docs/RX7800XT_MEASURED_LEDGER.md:86",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1913"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -62850,8 +62847,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/NEXT_ACTION.md:768",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1897"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:818",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2175"
    ],
    "first_commit": "77565403cd",
    "first_date": "2026-12-29",
@@ -62886,8 +62883,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/NEXT_ACTION.md:692",
-    "docs/RX7800XT_MEASURED_LEDGER.md:2034"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:742",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2312"
    ],
    "first_commit": "77565403cd",
    "first_date": "2026-12-29",
@@ -62957,9 +62954,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1615",
-    "docs/RX7800XT_MEASURED_LEDGER.md:2048",
-    "docs/NEXT_ACTION.md:701"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:751",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1893",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2326"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -63425,9 +63422,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1605",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1648",
-    "docs/NEXT_ACTION.md:892"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:942",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1883",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1926"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -68525,10 +68522,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AGY_LAST_HANDOFF.md:62",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1303",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1856",
-    "docs/NEXT_ACTION.md:810",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:860",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1581",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2134",
     "docs/research/CITRON_AND_STRATA_0234_PORT.md:10"
    ],
    "first_commit": "b40cdaf822",
@@ -68538,7 +68534,7 @@
    "last_date": "2026-12-29",
    "status": "opt-in",
    "owner": "core/verify.cpp",
-   "note": "[auto] documented for users (docs/AGY_LAST_HANDOFF.md:62), 4 more",
+   "note": "[auto] documented for users (docs/RX7800XT_MEASURED_LEDGER.md:1581), 3 more",
    "retire_after": "",
    "retired_in": ""
   },
@@ -68808,7 +68804,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/NEXT_ACTION.md:1137"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:1187"
    ],
    "first_commit": "77565403cd",
    "first_date": "2026-12-29",
@@ -68967,9 +68963,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1366",
-    "docs/RX7800XT_MEASURED_LEDGER.md:2011",
-    "docs/NEXT_ACTION.md:725"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:775",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1644",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2289"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -77018,9 +77014,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:725",
     "docs/TELEMETRY_METRICS_MAP.md:126",
-    "docs/TELEMETRY_METRICS_MAP.md:139",
-    "docs/NEXT_ACTION.md:675"
+    "docs/TELEMETRY_METRICS_MAP.md:139"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -77757,8 +77753,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1779",
-    "docs/NEXT_ACTION.md:843"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:893",
+    "docs/RX7800XT_MEASURED_LEDGER.md:128",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2057"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -77913,10 +77910,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1462",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1763",
-    "docs/NEXT_ACTION.md:1003",
-    "docs/NEXT_ACTION.md:1005"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:1053",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:1055",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1740",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2041"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -79294,11 +79291,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1462",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1763",
-    "docs/NEXT_ACTION.md:1003",
-    "docs/NEXT_ACTION.md:1004",
-    "docs/NEXT_ACTION.md:1009"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:1053",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:1054",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:1059",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1740",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2041"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -79333,10 +79330,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1462",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1763",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1767",
-    "docs/NEXT_ACTION.md:991"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:1041",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1740",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2041",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2045"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -79726,17 +79723,17 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:1076",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1376",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1460",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1499",
     "docs/MIX1_OPT_LOG.md:41",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1098",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1182",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1221",
-    "docs/NEXT_ACTION.md:1026",
-    "docs/research/qwen4-wave2-results.md:30",
-    "docs/research/qwen4-wave5-results.md:6",
-    "docs/research/qwen4-wave6-results.md:10",
-    "docs/research/qwen4-wave7-results.md:10",
+    "docs/research/qwen4-wave9-results.md:16",
     "docs/research/qwen4-wave8-results.md:10",
-    "docs/research/qwen4-wave9-results.md:16"
+    "docs/research/qwen4-wave7-results.md:10",
+    "docs/research/qwen4-wave6-results.md:10",
+    "docs/research/qwen4-wave5-results.md:6",
+    "docs/research/qwen4-wave2-results.md:30"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -81827,9 +81824,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1992",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1993",
-    "docs/NEXT_ACTION.md:721"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:771",
+    "docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md:25",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2270",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2271"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -82706,8 +82704,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1943",
-    "docs/NEXT_ACTION.md:743"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:793",
+    "docs/RX7800XT_MEASURED_LEDGER.md:171",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2221"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -87908,9 +87907,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:318",
-    "docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md:78",
-    "docs/NEXT_ACTION.md:283"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:333",
+    "docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md:112",
+    "docs/RX7800XT_MEASURED_LEDGER.md:596"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",
@@ -92868,9 +92867,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1935",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1957",
-    "docs/NEXT_ACTION.md:741",
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:791",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2213",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2235",
     "docs/research/SWIFT_SESSION7_BOARD_GATE.md:59"
    ],
    "first_commit": "b40cdaf822",
@@ -99222,13 +99221,14 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/RX7800XT_MEASURED_LEDGER.md:1477",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1538",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1544",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1585",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1612",
-    "docs/RX7800XT_MEASURED_LEDGER.md:1825",
-    "docs/NEXT_ACTION.md:991"
+    "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:1041",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1755",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1816",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1822",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1863",
+    "docs/RX7800XT_MEASURED_LEDGER.md:1890",
+    "docs/RX7800XT_MEASURED_LEDGER.md:2103",
+    "docs/research/RX7800XT_STRATA_V0247_PORTS_2026_12_31.md:17"
    ],
    "first_commit": "b40cdaf822",
    "first_date": "2026-12-29",

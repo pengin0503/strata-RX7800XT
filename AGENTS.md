@@ -26,9 +26,9 @@ Stock RX 7800 XT (`gfx1101`, 60 CUs, Wave32, LDS <= 32,768 B, 64 MiB MALL, 16 GB
 
 ## Cold start and workflow
 
-1. Read this file and [the live queue](docs/NEXT_ACTION.md). Start its NOW row; BOARD needs the owner’s hardware. No chat, full CI, archive, or other document is required to choose.
-2. `python3 tools/next_action.py` prints the validated first row and base digest offline; `python3 tools/agy_context_pack.py --compact` adds optional host context. Read linked evidence only for the selected row.
-3. Replace rows by ID, never append a session log. Save measurements in the [ledger](docs/RX7800XT_MEASURED_LEDGER.md) under the [experiment protocol][protocol]. Keep completion gates, board waits, and evidence distinct. For concurrent edits use `python3 tools/next_action.py --apply CANDIDATE --expect BASE_SHA256`; check before publishing.
+1. Read this file and [the live queue](docs/NEXT_ACTION.md). Start NOW; WAIT is an unblock condition, not work. BOARD needs the owner’s hardware. No chat, full CI, archive, or other document is required to choose.
+2. Before executing NOW, run `python3 tools/next_action.py` (offline first row and base digest; repair errors, never guess); `python3 tools/agy_context_pack.py --compact` adds optional host context. Read linked evidence only for the selected row.
+3. Replace rows by ID, never append a session log. Save measurements in the [ledger](docs/RX7800XT_MEASURED_LEDGER.md) under the [experiment protocol][protocol]. Keep completion gates, board waits, and evidence distinct. For concurrent edits use `python3 tools/next_action.py --apply CANDIDATE --expect BASE_SHA256`; check before publishing (including API edits).
 
 ## Hard invariants
 
@@ -46,10 +46,10 @@ Stock RX 7800 XT (`gfx1101`, 60 CUs, Wave32, LDS <= 32,768 B, 64 MiB MALL, 16 GB
 [os]: .agents/rules/dual-os-invariants.md
 [kernels]: .agents/rules/gfx1101-kernels.md
 
-- **OpenCode (`ds`) discipline**: See [docs/OPENCODE_DS_GUIDE.md](docs/OPENCODE_DS_GUIDE.md) (auto-loaded by `opencode.json`).
+- OpenCode loads the same two sources. Optional [GPU review guide](docs/OPENCODE_DS_GUIDE.md).
 
 ## Context SSOT maintenance (anti-drift)
 
 - Keep mutable hardware/OS/gate specs in `AGENTS.md`; link from skills, rules and guides.
 - Whenever hardware, OS, VRAM caps, or policy change: update `AGENTS.md` first, add obsolete terms to `banned` in `tools/check_context_ssot.py`, and run `python3 tools/check_context_ssot.py`.
-- Enforced automatically via GitHub Actions (`.github/workflows/context-ssot.yml`), `tools/test_rx7800xt_invariants.py`, and optional local pre-commit hook (`bash tools/install_context_hooks.sh`).
+- Local checks and optional pre-commit (`bash tools/install_context_hooks.sh`) are primary; GitHub Actions backs them up.

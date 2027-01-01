@@ -73,8 +73,8 @@ def check_thin_pointers(errors: list[str]) -> None:
             errors.append(f"Missing root agent entrypoint pointer: {name}")
             continue
         txt = p.read_text(encoding="utf-8")
-        if "AGENTS.md" not in txt:
-            errors.append(f"{name} must point to AGENTS.md as authoritative SSOT")
+        if "AGENTS.md" not in txt or "docs/NEXT_ACTION.md" not in txt:
+            errors.append(f"{name} must point to AGENTS.md and docs/NEXT_ACTION.md")
         if "RTX 3060" not in txt or "sm_86" not in txt:
             errors.append(f"{name} must mention active RTX 3060 (sm_86) 2-GPU topology")
 
@@ -83,18 +83,41 @@ def check_thin_pointers(errors: list[str]) -> None:
         try:
             data = json.loads(oc.read_text(encoding="utf-8"))
             instr = data.get("instructions", [])
-            if "AGENTS.md" not in instr:
-                errors.append("opencode.json 'instructions' must include 'AGENTS.md'")
+            if instr != ["AGENTS.md", "docs/NEXT_ACTION.md"]:
+                errors.append("opencode.json must auto-load only the two canonical entrypoints")
         except json.JSONDecodeError as exc:
             errors.append(f"opencode.json invalid JSON: {exc}")
+
+
+def check_retired_entrypoints(errors: list[str]) -> None:
+    # These were real competing boot sources, not a ban on historical design files.
+    for rel in ("docs/rx7800xt_agent_manifest.json", "docs/agy/LIVE_STATE_SNAPSHOT.json",
+                "docs/agy/USER_OPERATING_PREFERENCES.json", "docs/agy/PHASE_C_EXECUTION_GRAPH.json",
+                "docs/agy/SUBAGENT_SWARM_TEMPLATES.json", "docs/agy/AB_GATE_AND_FAILURE_TRIAGE.json"):
+        try:
+            pointer = json.loads((ROOT / rel).read_text(encoding="utf-8"))
+            if (set(pointer) != {"status", "active_sources", "original_snapshot", "note"}
+                    or pointer["status"] != "historical-pointer"
+                    or pointer["active_sources"] != ["AGENTS.md", "docs/NEXT_ACTION.md"]
+                    or not re.fullmatch(r"https://github.com/pengin0503/strata-RX7800XT/blob/[0-9a-f]{40}/" + re.escape(rel), pointer["original_snapshot"])):
+                errors.append(f"{rel}: retired entrypoint must remain a historical pointer")
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            errors.append(f"{rel}: invalid historical pointer ({exc})")
 
 
 def check_no_stray_progress(errors: list[str]) -> None:
     for stray in ("repo/PROGRESS.md", "repo/repo/PROGRESS.md"):
         if (ROOT / stray).exists():
             errors.append(f"Stray duplicate progress log must not exist: {stray}")
+    # Avoid recursively traversing ignored build/dependency trees at commit time.
+    listed = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
+                             "*AGENTS.md", "*PROGRESS.md"], cwd=ROOT, capture_output=True)
+    found_paths = ([ROOT / p.decode() for p in listed.stdout.split(b"\0") if p] if listed.returncode == 0
+                   else [p for name in ("AGENTS.md", "PROGRESS.md") for p in ROOT.rglob(name)])
     for dup_name in ("AGENTS.md", "PROGRESS.md"):
-        for found in ROOT.rglob(dup_name):
+        for found in found_paths:
+            if found.name != dup_name:
+                continue
             rel = found.relative_to(ROOT)
             if rel.as_posix() == dup_name:
                 continue
@@ -207,6 +230,7 @@ def main() -> int:
     errors: list[str] = []
     check_agents_ssot(errors)
     check_thin_pointers(errors)
+    check_retired_entrypoints(errors)
     check_no_stray_progress(errors)
     check_active_rules_and_skills(errors)
     check_relative_links(errors)

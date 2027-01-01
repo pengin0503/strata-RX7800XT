@@ -354,7 +354,30 @@ struct GlimmerGgufSummary {
     } else if (key == GgufKeys::kAttnSlidingWindow) {
       if (!read_u32_or_u64(out.parsed_config.swa_window)) return false;
     } else if (key == GgufKeys::kAttnSlidingPattern) {
-      if (!read_u32_or_u64(out.parsed_config.global_period)) return false;
+      if (vtype == strata::common::GgufValueType::Array) {
+        uint32_t elem_type = 0U;
+        uint64_t count = 0ULL;
+        if (!cursor.read_array_header(elem_type, count, &err)) return false;
+        if (elem_type != static_cast<uint32_t>(strata::common::GgufValueType::Bool)) {
+          err = "invalid element type for GGUF key: " + key;
+          return false;
+        }
+        if (count > cursor.remaining()) {
+          err = "GGUF bool array exceeds remaining file bytes for key: " + key;
+          return false;
+        }
+        std::vector<uint8_t> pattern;
+        pattern.reserve(static_cast<size_t>(count));
+        for (uint64_t i = 0ULL; i < count; ++i) {
+          bool value = false;
+          if (!cursor.read_bool(value, &err)) return false;
+          pattern.push_back(value ? 1U : 0U);
+        }
+        out.parsed_config.has_swa_pattern = true;
+        out.parsed_config.swa_pattern = std::move(pattern);
+      } else if (!read_u32_or_u64(out.parsed_config.global_period)) {
+        return false;
+      }
     } else if (key == GgufKeys::kAttnRmsEps) {
       if (vtype != strata::common::GgufValueType::Float32) {err="invalid GGUF field type: "+key;return false;}
       if (!read_finite_f32(out.parsed_config.pre_norm_eps, key)) return false;

@@ -568,6 +568,22 @@ class SyntheticGgufBuilder {
                                   {}, val});
   }
 
+  void add_kv_bool_array(std::string key, const std::vector<uint8_t>& values) {
+    kv_entries_.push_back(KvEntry{std::move(key), strata::common::GgufValueType::Array,
+        static_cast<uint32_t>(strata::common::GgufValueType::Bool),
+        static_cast<uint64_t>(values.size()), values});
+  }
+
+  void add_kv_u32_array(std::string key, const std::vector<uint32_t>& values) {
+    std::vector<uint8_t> bytes(values.size() * sizeof(uint32_t));
+    if (!values.empty()) {
+      std::memcpy(bytes.data(), values.data(), bytes.size());
+    }
+    kv_entries_.push_back(KvEntry{std::move(key), strata::common::GgufValueType::Array,
+        static_cast<uint32_t>(strata::common::GgufValueType::Uint32),
+        static_cast<uint64_t>(values.size()), std::move(bytes)});
+  }
+
   void add_tensor(std::string name,
                   mckp::GgmlType ggml_type,
                   std::vector<uint64_t> dims,
@@ -608,6 +624,10 @@ class SyntheticGgufBuilder {
         push_str(kv.str_val);
       } else if (kv.type == strata::common::GgufValueType::Uint32) {
         push_u32(kv.u32_val);
+      } else if (kv.type == strata::common::GgufValueType::Array) {
+        push_u32(kv.array_elem_type);
+        push_u64(kv.array_count);
+        out.insert(out.end(), kv.array_bytes.begin(), kv.array_bytes.end());
       }
     }
 
@@ -655,6 +675,16 @@ class SyntheticGgufBuilder {
     strata::common::GgufValueType type;
     std::string str_val;
     uint32_t u32_val = 0U;
+    uint32_t array_elem_type = 0U;
+    uint64_t array_count = 0U;
+    std::vector<uint8_t> array_bytes;
+    KvEntry() = default;
+    KvEntry(std::string k, strata::common::GgufValueType t, std::string s, uint32_t u)
+        : key(std::move(k)), type(t), str_val(std::move(s)), u32_val(u) {}
+    KvEntry(std::string k, strata::common::GgufValueType t, uint32_t et,
+            uint64_t cnt, std::vector<uint8_t> bytes)
+        : key(std::move(k)), type(t), array_elem_type(et), array_count(cnt),
+          array_bytes(std::move(bytes)) {}
   };
   struct TensorEntry {
     std::string name;

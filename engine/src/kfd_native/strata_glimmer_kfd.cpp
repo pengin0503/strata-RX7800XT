@@ -1379,6 +1379,13 @@ int main(int argc, char** argv) {
         std::cerr << "[FAIL] load_from_mapped: " << err << "\n";
         return 1;
     }
+    {
+        std::string layout_err;
+        if (!wmap.summary.parsed_config.matches_fixed_layer_layout(&layout_err)) {
+            std::cerr << "[FAIL] fixed layer layout mismatch: " << layout_err << "\n";
+            return 1;
+        }
+    }
 
     tokenizer::GlimmerBpeTokenizer tok;
     const bool llama4_split = wmap.summary.tokenizer_pre == "llama4";

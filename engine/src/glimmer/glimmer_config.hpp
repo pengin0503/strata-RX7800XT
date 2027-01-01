@@ -6,6 +6,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #if defined(__has_include)
 #if __has_include("strata/common/model_recipe.hpp")
@@ -104,6 +105,11 @@ struct GlimmerConfig {
   uint32_t max_context = kMaxContext;
   uint32_t swa_window = kSwaWindow;
   uint32_t global_period = kGlobalPeriod;
+  // Optional per-layer sliding-window pattern from the GGUF Bool array form
+  // (1 = SWA, 0 = global). Kept distinct from global_period so a file whose
+  // compact mask is not the fixed 4-layer layout is not silently rounded.
+  bool has_swa_pattern = false;
+  std::vector<uint8_t> swa_pattern;
   float rope_theta_local = kRopeThetaLocal;
   float pre_norm_eps = kPreNormEps;
   float post_norm_eps = kPostNormEps;
@@ -122,6 +128,55 @@ struct GlimmerConfig {
   [[nodiscard]] static constexpr uint32_t compact_layer_index(uint32_t layer_idx) noexcept {
     return is_global_layer(layer_idx) ? (layer_idx / kGlobalPeriod)
                                       : (layer_idx - (layer_idx / kGlobalPeriod));
+  }
+
+  // Resolve a layer from the retained file pattern when present, otherwise
+  // from the integer period (or its omitted-key default).
+  [[nodiscard]] bool layer_is_global(uint32_t layer_idx) const noexcept {
+    if (has_swa_pattern) {
+      return layer_idx < swa_pattern.size() && swa_pattern[layer_idx] == 0U;
+    }
+    return global_period > 0U &&
+           (layer_idx % global_period) == (global_period - 1U);
+  }
+
+  [[nodiscard]] uint32_t global_layer_count() const noexcept {
+    uint32_t count = 0U;
+    for (uint32_t l = 0U; l < num_layers; ++l) {
+      if (layer_is_global(l)) ++count;
+    }
+    return count;
+  }
+
+  // Execution-plan check for the fixed 52-layer / period-4 graph. File
+  // recognition accepts any consistent pattern; only this handoff rejects a
+  // layout the fixed graph cannot represent.
+  [[nodiscard]] bool matches_fixed_layer_layout(std::string* err = nullptr) const {
+    if (num_layers != kNumLayers) {
+      if (err) *err = "layer count does not match the fixed graph";
+      return false;
+    }
+    if (has_swa_pattern) {
+      if (swa_pattern.size() != num_layers) {
+        if (err) *err = "sliding_window_pattern length does not match block_count";
+        return false;
+      }
+      for (uint32_t l = 0U; l < num_layers; ++l) {
+        if ((swa_pattern[l] == 0U) != is_global_layer(l)) {
+          if (err) {
+            *err = "sliding_window_pattern differs from fixed layer layout at layer " +
+                   std::to_string(l);
+          }
+          return false;
+        }
+      }
+      return true;
+    }
+    if (global_period != kGlobalPeriod) {
+      if (err) *err = "global_period does not match the fixed graph";
+      return false;
+    }
+    return true;
   }
 
   [[nodiscard]] bool validate(std::string* err = nullptr) const {
@@ -144,6 +199,18 @@ struct GlimmerConfig {
     if (global_period == 0) {
       if (err) *err = "global_period must be positive";
       return false;
+    }
+    if (has_swa_pattern) {
+      if (swa_pattern.size() != num_layers) {
+        if (err) *err = "sliding_window_pattern length must equal block_count";
+        return false;
+      }
+      for (uint8_t v : swa_pattern) {
+        if (v > 1U) {
+          if (err) *err = "sliding_window_pattern values must be 0 or 1";
+          return false;
+        }
+      }
     }
     if (vocab_size == 0U) {
       if (err) *err = "vocab_size must be positive";

@@ -14247,6 +14247,7 @@ int main() {
   test_phase3_lora_q8_0_rank_and_cvec_projection();
   test_phase3_json_security_and_zen5_offload();
   test_glimmer_loader_integrity_r11();
+  test_glimmer_swa_pattern_bool_array();
   test_phase4_weight_loader_and_synthetic_gguf();
   test_phase4_runtime_engine_ar_dflash2_and_stops();
   test_phase4_posix_http_server_and_sse();

@@ -135,6 +135,104 @@ class QuickSearch(unittest.TestCase):
                 self.assertIsNone(search.vector(baseline,baseline,kfd.matched_placement_screen))
         self.assertEqual(search.vector(baseline,baseline,lambda a,b:yes),[2,2,2,2])
 
+class BoardTime(unittest.TestCase):
+    @staticmethod
+    def compare(a,b):
+        vals=[v/w for v,w in zip(b["speed"],a["speed"])]
+        return {"comparable":True,"rates":{
+            s:{stage:{"candidate_over_baseline":vals[i*2+j]}
+               for j,stage in enumerate(("prefill","decode"))}
+            for i,s in enumerate(("fixed","chat"))}}
+
+    def test_adaptive_whole_rounds_save_loads_without_losing_tradeoffs(self):
+        speeds={"off":[1]*4,"22":[1.3]*4,"24":[0.8]*4,"26":[1.4,0.9,1.4,0.9]}
+        calls=[]
+        def launch(cmd, timeout):
+            name=cmd[cmd.index("--gpu2")+1]
+            if name=="cuda":name=cmd[cmd.index("--ffn-split-nv")+1]
+            calls.append(name)
+            path=Path(cmd[cmd.index("--output")+1])
+            path.write_text(json.dumps(dict(scope="short-placement-screen",speed=speeds[name],
+                gpu2="off" if name=="off" else "cuda",ffn_split_nv=0 if name=="off" else int(name),
+                gpu2_plans={"batch":f"cuda {name}/78 FP16"})))
+            return 0
+        with tempfile.TemporaryDirectory() as d:
+            out=Path(d)/"run"
+            rc=search.run_search(["bench"],out,list(speeds),4,10,self.compare,launch,
+                                 screen_rounds=2,domination_margin=0.05)
+            self.assertEqual(rc,0)
+            self.assertEqual(len(calls),14)
+            doc=json.loads((out/"summary.json").read_text())
+            self.assertEqual(set(doc["deferred"]),{"24"})
+            self.assertEqual(doc["deferred"]["24"]["observations"],2)
+            self.assertEqual(set(doc["ratios"]),{"off","22","26"})
+            self.assertEqual(set(doc["pareto"]),{"22","26"})
+            self.assertFalse(doc["release_gate_eligible"])
+
+    def test_dominance_requires_all_axes_and_disjoint_observed_ranges(self):
+        rows={"off":[[1,1],[1,1]],"unstable":[[.7,.7],[1.2,1.2]],
+              "poor":[[.8,.8],[.85,.85]],"tradeoff":[[2,.5],[2,.5]]}
+        decisions=search.deferred_by_dominance(rows,.05,protected={"off"})
+        self.assertEqual(set(decisions),{"poor"})
+        self.assertEqual(decisions["poor"]["observations"],2)
+
+    def test_campaign_checks_every_model_shard_before_gpu(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            a=root/"m-00001-of-00002.gguf"; b=root/"m-00002-of-00002.gguf"
+            a.touch(); b.touch()
+            with patch.object(kfd,"read_pswp",return_value={"pswpin":0,"pswpout":0}), \
+                 patch.object(kfd.placement,"zero_swap_used",return_value=True):
+                state=search.CampaignBoundary(["bench","--model",str(a)])
+                b.write_bytes(b"changed")
+                with self.assertRaisesRegex(ValueError,"artifact changed"):
+                    state.check()
+
+    def test_timed_out_campaign_delivers_interrupt_to_detached_gpu_child_owner(self):
+        import os, signal, subprocess, sys
+        # The outer runner owns a Python process, which (like the actual KFD
+        # runner) owns a different session for the GPU executable.
+        code="""import os, signal, subprocess, sys
+p=subprocess.Popen([sys.executable,"-c","import time; time.sleep(60)"],start_new_session=True)
+try:
+    open(sys.argv[1],"w").write(str(p.pid))
+    p.wait()
+except KeyboardInterrupt:
+    os.killpg(p.pid,signal.SIGKILL)
+    p.wait()
+    sys.exit(130)
+"""
+        with tempfile.TemporaryDirectory() as d:
+            pidfile=Path(d)/"pid"
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    search._run([sys.executable,"-c",code,str(pidfile)],0.6)
+                pid=int(pidfile.read_text())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid,0)
+            finally:
+                if pidfile.is_file():
+                    pid=int(pidfile.read_text())
+                    try:os.killpg(pid,signal.SIGKILL)
+                    except ProcessLookupError:pass
+
+    def test_offline_prepare_warms_exact_artifact_cache_without_gpu(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            model=root/"model.gguf"; model.write_bytes(b"mock weights")
+            draft=root/"draft.gguf"; draft.write_bytes(b"mock draft")
+            exe=root/"bin"; exe.write_bytes(b"mock binary"); exe.chmod(0o700)
+            hsaco=root/"hsaco"; hsaco.mkdir(); (hsaco/"a.hsaco").write_bytes(b"module")
+            cache=root/"digests.sqlite"
+            with patch.object(kfd,"DEFAULT_CACHE",cache),patch.object(kfd,"resolve_card",side_effect=AssertionError("GPU access")):
+                first=kfd.prepare_artifacts(exe,hsaco,model,draft)
+                second=kfd.prepare_artifacts(exe,hsaco,model,draft)
+                self.assertEqual(first["hashes"],second["hashes"])
+                self.assertFalse(first["artifacts"][model].cache_hit)
+                self.assertTrue(second["artifacts"][model].cache_hit)
+                with self.assertRaisesRegex(ValueError,"TARGET SHA-256 MISMATCH"):
+                    kfd.prepare_artifacts(exe,hsaco,model,draft,expected_model="0"*64)
+
 
 if __name__ == "__main__":
     unittest.main()

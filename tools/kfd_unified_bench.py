@@ -111,6 +111,42 @@ def resolve_expected_sha256(path: pathlib.Path, requested: str, default_iq3_sha:
     raise ValueError("expected SHA-256 must be auto, pinned, or 64 hexadecimal characters")
 
 
+def prepare_artifacts(binary, hsaco_dir, model, draft, *, expected_model="auto",
+                      expected_draft="auto", probe_dir=None, use_cache=True):
+    """Validate/hash immutable inputs without opening a GPU. Used by both
+    offline preparation and real measurements; the latter revalidates identity.
+    """
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError(f"missing executable: {binary}")
+    exp_model = resolve_expected_sha256(model, expected_model, EXPECTED_TARGET_SHA256, "iq3_s")
+    exp_draft = resolve_expected_sha256(draft, expected_draft, EXPECTED_DRAFT_SHA256, "int4-q4_k")
+    model_paths = gguf_artifact_paths(model)
+    draft_paths = gguf_artifact_paths(draft)
+    hsaco_paths = tuple(sorted(hsaco_dir.glob("*.hsaco")))
+    probe_paths = tuple(sorted(probe_dir.glob("*.hsaco"))) if probe_dir else ()
+    if not hsaco_paths or (probe_dir and not probe_paths):
+        raise ValueError("missing HSACO artifact set")
+    probe_artifacts = ((probe_dir / "runner", *probe_paths) if probe_dir else ())
+    paths = tuple(dict.fromkeys((*model_paths, *draft_paths, binary, *hsaco_paths, *probe_artifacts)))
+    artifacts = dict(zip(paths, fingerprint_many(paths, cache_path=DEFAULT_CACHE if use_cache else None)))
+    group_model = group_from_verified_parts((p, artifacts[p]) for p in model_paths)
+    group_draft = group_from_verified_parts((p, artifacts[p]) for p in draft_paths)
+    if exp_model and group_model.sha256 != exp_model:
+        raise ValueError(f"TARGET SHA-256 MISMATCH: {group_model.sha256} != {exp_model}")
+    if exp_draft and group_draft.sha256 != exp_draft:
+        raise ValueError(f"DRAFT SHA-256 MISMATCH: {group_draft.sha256} != {exp_draft}")
+    hashes = {"model": group_model.sha256, "draft_model": group_draft.sha256,
+              "binary": artifacts[binary].sha256,
+              "hsaco": {p.name: artifacts[p].sha256 for p in hsaco_paths}}
+    manifests = {"model":group_model.manifest(), "draft_model":group_draft.manifest()}
+    if (not all(fp.still_current(path) for path, fp in artifacts.items())
+            or tuple(sorted(hsaco_dir.glob("*.hsaco"))) != hsaco_paths
+            or (probe_dir and tuple(sorted(probe_dir.glob("*.hsaco"))) != probe_paths)):
+        raise ValueError("artifact set changed during preparation")
+    return dict(hashes=hashes, artifacts=artifacts, artifact_manifests=manifests,
+                probe_paths=probe_paths, model_paths=model_paths, draft_paths=draft_paths)
+
+
 def read_pswp() -> dict[str, int]:
     out: dict[str, int] = {}
     seen = set()
@@ -2012,37 +2048,18 @@ def main() -> int:
                 and args.model.is_file() and args.draft_model.is_file()
                 and any(args.hsaco_dir.glob("*.hsaco"))):
             ap.error("missing executable, model, draft or HSACO input")
-    use_sha_cache = not args.no_sha_cache
     try:
-        exp_model_sha = resolve_expected_sha256(args.model, args.expected_model_sha256, EXPECTED_TARGET_SHA256, "iq3_s")
-        exp_draft_sha = resolve_expected_sha256(args.draft_model, args.expected_draft_sha256, EXPECTED_DRAFT_SHA256, "int4-q4_k")
-        model_paths = gguf_artifact_paths(args.model)
-        draft_paths = gguf_artifact_paths(args.draft_model)
-        hsaco_paths = tuple(sorted(args.hsaco_dir.glob("*.hsaco")))
-        probe_paths = tuple(sorted(args.probe_dir.glob("*.hsaco"))) if args.probe_dir else ()
-        if not hsaco_paths or (args.probe_dir and not probe_paths):
-            raise ValueError("missing HSACO artifact set")
-        probe_artifacts = ((args.probe_dir/"runner",*probe_paths) if args.probe_dir else ())
-        # Cheap preflight of every member before the multi-GB model hash.
-        paths = tuple(dict.fromkeys((*model_paths,*draft_paths,args.binary,*hsaco_paths,*probe_artifacts)))
-        artifacts = dict(zip(paths,fingerprint_many(paths,cache_path=DEFAULT_CACHE if use_sha_cache else None)))
-        group_model = group_from_verified_parts((p,artifacts[p]) for p in model_paths)
-        group_draft = group_from_verified_parts((p,artifacts[p]) for p in draft_paths)
+        prepared = prepare_artifacts(args.binary, args.hsaco_dir, args.model, args.draft_model,
+                                     expected_model=args.expected_model_sha256,
+                                     expected_draft=args.expected_draft_sha256,
+                                     probe_dir=args.probe_dir, use_cache=not args.no_sha_cache)
     except (OSError,ValueError) as exc:
         ap.error(f"artifact fingerprint: {exc}")
-    model_sha,draft_sha=group_model.sha256,group_draft.sha256
-    if exp_model_sha and model_sha != exp_model_sha:
-        raise SystemExit(f"TARGET SHA-256 MISMATCH: {model_sha} != {exp_model_sha}")
-    if exp_draft_sha and draft_sha != exp_draft_sha:
-        raise SystemExit(f"DRAFT SHA-256 MISMATCH: {draft_sha} != {exp_draft_sha}")
-
-    hashes = {
-        "model": model_sha,
-        "draft_model": draft_sha,
-        "binary": artifacts[args.binary].sha256,
-        "hsaco": {p.name: artifacts[p].sha256 for p in hsaco_paths},
-    }
-    artifact_manifests = {"model":group_model.manifest(),"draft_model":group_draft.manifest()}
+    artifacts = prepared["artifacts"]
+    hashes = prepared["hashes"]
+    model_sha, draft_sha = hashes["model"], hashes["draft_model"]
+    artifact_manifests = prepared["artifact_manifests"]
+    probe_paths = prepared["probe_paths"]
     digest_schema = {k:"sha256" if len(v)==1 else "strata-gguf-shards-v1" for k,v in artifact_manifests.items()}
 
     quality_probe=None
@@ -2322,4 +2339,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # Direct supervisor cancellation must reach run_with_telemetry's cleanup
+    # instead of terminating this owner while its GPU session is still alive.
+    from kfd_quick_search import interrupt_on_term
+    signal.signal(signal.SIGTERM, interrupt_on_term)
     raise SystemExit(main())

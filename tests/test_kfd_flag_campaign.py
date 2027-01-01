@@ -52,6 +52,47 @@ class Campaign(unittest.TestCase):
             self.assertIn(flags[1],doc["skipped"])
             self.assertFalse(doc["release_gate_eligible"])
 
+    def test_two_fresh_rounds_defer_eight_of_ten_flags(self):
+        self.check_adaptive_campaign(2,31)
+
+    def test_all_dominated_stops_without_fake_winner(self):
+        self.check_adaptive_campaign(0,22)
+
+    def check_adaptive_campaign(self, survivors, expected_calls):
+        flags=list(f.FLAGS)
+        calls=[]
+        def launch(cmd,timeout,env):
+            active=next((n for n in flags if env.get(n)=="1"),None)
+            calls.append(active)
+            path=Path(cmd[cmd.index("--output")+1])
+            trials={}
+            for n in flags:
+                method,count=("completed-neural-ib","neural") if n==f.SORTED else (
+                    "completed-eligible-prefill-projections" if n==f.PF_TAIL else
+                    "completed-eligible-cuda-executions","eligible")
+                if n==f.PF_TAIL: count="eligible"
+                trials[n]=dict(name=n,requested=int(n==active),other_env_sha256="a"*64,
+                    observed_processes={"batch":{"selected":int(n==active),"method":method,count:1}})
+            path.write_text(json.dumps(dict(scope="short-placement-screen",observed_flags=flags,
+                    flag_trials=trials,active_trial=active,fixed=[{"spec_rounds":1}])))
+            return 0
+        def compare(a,b,name):
+            ratio=1.2 if name in flags[:survivors] else .8
+            return dict(comparable=True,rates={s:{t:dict(candidate_over_baseline=ratio)
+                        for t in ("prefill","decode")} for s in ("fixed","chat")})
+        with tempfile.TemporaryDirectory() as d:
+            out=Path(d)/"out"
+            rc=search.run_flag_search(["bench"],out,flags,5,60,compare,
+                lambda a,b:{"comparable":True},launch,parent_env={},screen_rounds=2)
+            self.assertEqual(rc,0)
+            doc=json.loads((out/"summary.json").read_text())
+            self.assertEqual(len(calls),expected_calls)
+            self.assertEqual(doc["shared_upper_bound"],55)
+            self.assertEqual(doc["candidate_loads_deferred"],(10-survivors)*3)
+            self.assertEqual(set(doc["deferred"]),set(flags[survivors:]))
+            self.assertEqual(set(doc["ratios"]),set(flags[:survivors]))
+            self.assertFalse(doc["release_gate_eligible"])
+
     def test_corrupt_off_receipt_cannot_trigger_candidate_load(self):
         flags=[f.SORTED]
         calls=[]

@@ -749,6 +749,11 @@ class SubprocessRunner(BaseRunner):
                 stdout = out_tail or ""
                 stderr = (err_tail or "") + f"\n[fast_board_loop] process timed out after {self._timeout_s}s"
                 returncode = 124
+        except BaseException:
+            # A descendant may still hold the GPU or a pipe after the leader
+            # exited; cancellation must kill the owned group regardless.
+            kill_owned_group()
+            raise
         finally:
             try:
                 if proc.poll() is None:
@@ -1472,6 +1477,38 @@ def run_board_loop(
                 telemetry_interval_s=cfg.telemetry_interval_s,
             )
 
+    # Each completed observation survives Ctrl-C, a subsequent timeout or
+    # process loss. Keep it diagnostic: partial rows never constitute an A/B
+    # pair, qualification, or permission to reuse timings in a new campaign.
+    progress_path=None
+    def progress(event, **payload):
+        if progress_path is None:
+            return
+        with progress_path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(dict(event=event,release_gate_eligible=False,**payload))+"\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    if not cfg.dry_run:
+        fd, filename = tempfile.mkstemp(prefix="board-progress-",suffix=".jsonl",dir=out_dir)
+        os.close(fd)
+        progress_path=Path(filename)
+        progress("started", mock_runner=cfg.mock_runner, mode=cfg.mode, provenance=provenance)
+
+    def record_step(**kwargs):
+        result=runner.run_step(**kwargs)
+        # Avoid copying the full generated token array and logs on every arm.
+        compact={key:getattr(result,key) for key in (
+            "label","arm","returncode","wall_s","cold_load_warmup_s",
+            "warm_steady_tok_s","warm_steady_ms","prefill_tok_s","decode_tok_s",
+            "token_hash","tokens_generated","peak_vram_mib","has_nan_or_inf",
+            "vram_spill","command","kld","needle_passed","needle_total")}
+        compact.update(token_count=len(result.tokens),swap_delta_in=result.swap_delta_in,
+                       swap_delta_out=result.swap_delta_out,swap_evidence_valid=result.swap_evidence_valid,
+                       stderr_tail=result.stderr[-4096:],stdout_tail=result.stdout[-4096:])
+        progress("observation",result=compact,timed=kwargs["is_timed"])
+        return result
+
     # Phase timing & stage accumulators
     load_warmup_s = 0.0
     smoke_s = 0.0
@@ -1527,7 +1564,7 @@ def run_board_loop(
         changed = changed_artifact()
         if changed:
             raise PreflightError(changed)
-        smoke_result = runner.run_step(
+        smoke_result = record_step(
             label="smoke",
             arm="smoke",
             cmd=smoke_cmd,
@@ -1571,7 +1608,7 @@ def run_board_loop(
                     early_stop_reason = changed_artifact()
                     if early_stop_reason:
                         break
-                    res = runner.run_step(
+                    res = record_step(
                         label=label,
                         arm=arm,
                         cmd=cmd,
@@ -1622,21 +1659,21 @@ def run_board_loop(
         # Full Qualification Checklist (--mode qualify ONLY)
         # --------------------------------------------------------------
         if early_stop_reason is None and cfg.mode == "qualify":
-            kld_res = runner.run_step(
+            kld_res = record_step(
                 label="qualify_kld",
                 arm="qualify_kld",
                 cmd=_build_arm_cmd(cfg, cfg.cand_flags, ["--kld-check"]),
                 env=cand_env,
                 is_timed=True,
             )
-            needle_res = runner.run_step(
+            needle_res = record_step(
                 label="qualify_needle_32k",
                 arm="qualify_needle_32k",
                 cmd=_build_arm_cmd(cfg, cfg.cand_flags, ["--needle-32k"]),
                 env=cand_env,
                 is_timed=True,
             )
-            long_res = runner.run_step(
+            long_res = record_step(
                 label="qualify_long_ctx",
                 arm="qualify_long_ctx",
                 cmd=_build_arm_cmd(cfg, cfg.cand_flags, ["--long-ctx"]),
@@ -1707,7 +1744,7 @@ def run_board_loop(
         if early_stop_reason is None and cfg.profile_stage:
             t_prof0 = time.monotonic()
             prof_cmd = list(cfg.profiler_cmd) + _build_arm_cmd(cfg, cfg.cand_flags)
-            profile_result = runner.run_step(
+            profile_result = record_step(
                 label="profile",
                 arm="profile",
                 cmd=prof_cmd,
@@ -1842,9 +1879,12 @@ def run_board_loop(
     report["timings"]["report_s"] = round(time.monotonic() - t_rep0, 4)
     report["timings"]["total_s"] = round(time.monotonic() - loop_start_mono, 4)
     report["artifacts"] = {"json": str(json_path), "markdown": str(md_path)}
+    if progress_path is not None:
+        report["artifacts"]["progress"]=str(progress_path)
 
     json_path.write_text(json.dumps(report, indent=2, sort_keys=False) + "\n", encoding="utf-8")
     md_path.write_text(render_markdown_report(report), encoding="utf-8")
+    progress("finished",status=status,early_stop_reason=early_stop_reason,report=str(json_path))
     return report
 
 
@@ -2086,4 +2126,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    from kfd_quick_search import interrupt_on_term
+    signal.signal(signal.SIGTERM, interrupt_on_term)
     raise SystemExit(main())

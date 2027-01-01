@@ -65,7 +65,7 @@ def splits(text):
 class CampaignBoundary:
     """Cheap per-arm identity checks, never re-read model payloads."""
     def __init__(self, common):
-        from artifact_fingerprint import stat_identity
+        from artifact_fingerprint import gguf_artifact_paths, stat_identity
         self._stat_identity=stat_identity
         self.files={}
         self.hsaco_dir=None
@@ -73,7 +73,8 @@ class CampaignBoundary:
         for i,arg in enumerate(common[:-1]):
             if arg in file_flags:
                 path=Path(common[i+1])
-                self.files[path]=self.identity(path)
+                for part in gguf_artifact_paths(path) if arg in {"--model","--draft-model"} else (path,):
+                    self.files[part]=self.identity(part)
             elif arg=="--hsaco-dir":
                 self.hsaco_dir=Path(common[i+1])
         self.hsaco=self.modules()
@@ -129,6 +130,40 @@ def pareto(rows):
         for other, w in rows)]
 
 
+def deferred_by_dominance(rows, margin, *, protected=()):
+    """Screen only: defer a candidate if another's observed worst case exceeds
+    its observed best case on EVERY axis. Not a statistical confidence claim.
+    All observations must come from equal numbers of fresh matched rounds.
+    """
+    bounds={}
+    for name, trials in rows.items():
+        if (len(trials)<2 or not trials[0] or
+                any(len(t)!=len(trials[0]) or not all(math.isfinite(v) and v>0 for v in t)
+                    for t in trials)):
+            continue
+        bounds[name]=(len(trials),[min(x) for x in zip(*trials)],
+                      [max(x) for x in zip(*trials)])
+    decisions={}
+    for name,(n,_,best) in bounds.items():
+        if name in protected:
+            continue
+        for other,(m,worst,_) in bounds.items():
+            if (other!=name and n==m and len(worst)==len(best)
+                    and all(a>b*(1+margin) for a,b in zip(worst,best))):
+                decisions[name]=dict(dominated_by=other,observations=n,
+                    candidate_best=best,reference_worst=worst,margin=margin,
+                    status="deferred_screen_only")
+                break
+    return decisions
+
+
+def validate_screen(rounds,screen_rounds,margin):
+    if screen_rounds and not 2<=screen_rounds<rounds:
+        raise ValueError("adaptive screening needs at least two fresh rounds and a remaining round")
+    if not math.isfinite(margin) or margin<=0:
+        raise ValueError("domination margin must be finite and positive")
+
+
 def _run(cmd, timeout, env=None):
     # Kill the entire benchmark process group if the model load stalls or the
     # operator stops. A leftover GPU child would bias every subsequent arm.
@@ -136,7 +171,10 @@ def _run(cmd, timeout, env=None):
     try:
         return p.wait(timeout=timeout)
     except (subprocess.TimeoutExpired, KeyboardInterrupt):
-        for sig in (signal.SIGTERM, signal.SIGKILL):
+        # The Python benchmark starts the GPU process in its own session.
+        # SIGINT unwinds its try/finally and kills that separately owned group;
+        # plain SIGTERM previously left it running after the campaign stopped.
+        for sig in (signal.SIGINT, signal.SIGKILL):
             try:
                 os.killpg(p.pid, sig)
             except ProcessLookupError:
@@ -151,8 +189,10 @@ def _run(cmd, timeout, env=None):
         raise
 
 
-def run_search(common, output, candidates, rounds, timeout, compare, launch=_run):
+def run_search(common, output, candidates, rounds, timeout, compare, launch=_run, *,
+               screen_rounds=0, domination_margin=0.05):
     """Collect all arms in-place. No previous artifacts can be silently reused."""
+    validate_screen(rounds,screen_rounds,domination_margin)
     output.mkdir(parents=True, exist_ok=False)
     rows = []
     trial_reports = {}
@@ -160,7 +200,8 @@ def run_search(common, output, candidates, rounds, timeout, compare, launch=_run
     summary = dict(scope="short-placement-screen", release_gate_eligible=False, complete=False,
                    axes=[list(x) for x in AXES] + [[f"long_{i}",stage]
                        for i in range(common.count("--long-prompt-file")) for stage in ("prefill","decode")],
-                   trials=rows, pareto=[], ratios={})
+                   trials=rows, pareto=[], ratios={}, deferred={},
+                   planned_loads=len(candidates)*rounds)
     def save():
         p = output/"summary.tmp"
         p.write_text(json.dumps(summary, indent=2)+"\n")
@@ -172,8 +213,9 @@ def run_search(common, output, candidates, rounds, timeout, compare, launch=_run
         summary["failure"]=str(exc)
         save()
         return 1
+    active=list(candidates)
     for n in range(rounds):
-        order = candidates if n % 2 == 0 else list(reversed(candidates))
+        order = active if n % 2 == 0 else list(reversed(active))
         for name in order:
             path = output/f"round-{n+1}-{name}.json"
             flags = ["--gpu2", name] if name in ("off","auto") else ["--gpu2","cuda","--ffn-split-nv",name]
@@ -205,7 +247,7 @@ def run_search(common, output, candidates, rounds, timeout, compare, launch=_run
                     raise ValueError(f"arm {name}: requested split not observed")
                 trial_reports[n,name] = report
                 if (n,base) in trial_reports:
-                    for measured in candidates:
+                    for measured in active:
                         if (n,measured) in trial_reports and len(vector(
                                 trial_reports[n,base],trial_reports[n,measured],compare) or [])!=len(summary["axes"]):
                             raise ValueError(f"arm {measured}: unmatched workload/quality; stopped search")
@@ -214,8 +256,14 @@ def run_search(common, output, candidates, rounds, timeout, compare, launch=_run
                 save()
                 return 1
             save()
+        if screen_rounds and n+1==screen_rounds:
+            observed={name:[vector(trial_reports[r,base],trial_reports[r,name],compare)
+                            for r in range(n+1)] for name in active}
+            summary["deferred"]=deferred_by_dominance(observed,domination_margin,protected={base})
+            active=[name for name in active if name not in summary["deferred"]]
+            save()
     eligible = []
-    for name in candidates:
+    for name in active:
         vals = [vector(trial_reports[n,base], trial_reports[n,name], compare) for n in range(rounds)]
         if all(v is not None and len(v)==len(summary["axes"]) for v in vals):
             med = [statistics.median(x) for x in zip(*vals)]
@@ -226,15 +274,18 @@ def run_search(common, output, candidates, rounds, timeout, compare, launch=_run
             summary.setdefault("unpaired",[]).append(name)
     summary["pareto"] = pareto(eligible)
     summary["baseline"] = base
-    summary["complete"] = len(eligible)==len(candidates)
+    summary["complete"] = len(eligible)==len(active)
+    summary["loads_deferred"] = len(summary["deferred"])*(rounds-screen_rounds)
     save()
     return 0 if summary["complete"] else 1
 
 
-def run_flag_search(common,output,flags,rounds,timeout,compare,compare_self,launch=_run,parent_env=None):
+def run_flag_search(common,output,flags,rounds,timeout,compare,compare_self,launch=_run,parent_env=None, *,
+                    screen_rounds=0, domination_margin=0.05):
     """Shared *fresh* OFF baseline per round; never reuse timings across campaigns."""
     from kfd_flag_screen import baseline_opportunity
     from kfd_unified_bench import RUN_SUITES
+    validate_screen(rounds,screen_rounds,domination_margin)
     output.mkdir(parents=True,exist_ok=False)
     env=dict(os.environ if parent_env is None else parent_env)
     env.update({f:"0" for f in flags})
@@ -242,7 +293,7 @@ def run_flag_search(common,output,flags,rounds,timeout,compare,compare_self,laun
     axes=[list(x) for x in AXES] + [[f"long_{i}",stage]
              for i in range(common.count("--long-prompt-file")) for stage in ("prefill","decode")]
     summary=dict(scope="shared-baseline-single-flag-screen",release_gate_eligible=False,complete=False,
-                 axes=axes,trials=[],ratios={},pareto=[],skipped={},model_load_attempts=0,
+                 axes=axes,trials=[],ratios={},pareto=[],skipped={},deferred={},model_load_attempts=0,
                  independent_pair_loads=2*len(flags)*rounds,shared_upper_bound=(len(flags)+1)*rounds)
     values={f:[] for f in flags}
     def save():
@@ -276,7 +327,7 @@ def run_flag_search(common,output,flags,rounds,timeout,compare,compare_self,laun
                 raise ValueError("baseline rejected; further board time stopped")
             order=flags if n%2==0 else list(reversed(flags))
             for name in order:
-                if name in summary["skipped"]:continue
+                if name in summary["skipped"] or name in summary["deferred"]:continue
                 if not baseline_opportunity(base,name,RUN_SUITES):
                     summary["skipped"][name]=f"round {n+1}: no completed eligible OFF opportunities; candidate not loaded"
                     save()
@@ -302,19 +353,27 @@ def run_flag_search(common,output,flags,rounds,timeout,compare,compare_self,laun
                     raise ValueError(f"{name}: comparison was not matched")
                 values[name].append(v)
                 save()
-            if not any(f not in summary["skipped"] for f in flags):break
+            if screen_rounds and n+1==screen_rounds:
+                observed={name:rows for name,rows in values.items()
+                          if name not in summary["skipped"] and len(rows)==n+1}
+                observed["baseline"]=[[1.0]*len(axes) for _ in range(n+1)]
+                summary["deferred"]=deferred_by_dominance(observed,domination_margin,protected={"baseline"})
+                save()
+            if not any(f not in summary["skipped"] and f not in summary["deferred"] for f in flags):break
         eligible=[]
         for name in flags:
             rows=values[name]
-            if name not in summary["skipped"] and len(rows)==rounds:
+            if name not in summary["skipped"] and name not in summary["deferred"] and len(rows)==rounds:
                 med=[statistics.median(x) for x in zip(*rows)]
                 summary["ratios"][name]=dict(medians=med,minima=[min(x) for x in zip(*rows)],
                                              maxima=[max(x) for x in zip(*rows)])
                 eligible.append((name,med))
         summary["pareto"]=pareto(eligible)
-        summary["complete"]=bool(eligible)
+        summary["complete"]=bool(eligible) or bool(summary["deferred"]) and all(
+            name in summary["skipped"] or name in summary["deferred"] for name in flags)
+        summary["candidate_loads_deferred"]=len(summary["deferred"])*(rounds-screen_rounds)
         save()
-        return 0 if eligible else 1
+        return 0 if summary["complete"] else 1
     except (OSError,ValueError,KeyError,TypeError,subprocess.TimeoutExpired,KeyboardInterrupt) as exc:
         summary["failure"]=str(exc) or "interrupted"
         save()
@@ -344,7 +403,13 @@ def main(argv=None):
     p.add_argument("--expected-model-sha256",default="auto",help="Actual digest (auto), historical pinned recipe (pinned), or explicit SHA-256")
     p.add_argument("--expected-draft-sha256",default="auto")
     p.add_argument("--variant",choices=("default","prefill1","prefill16","prefill32","prefill64","prefill128","prefill256","prefill512"),default="default")
-    p.add_argument("--plan",action="store_true",help="show exact work, no files or GPU runs")
+    modes=p.add_mutually_exclusive_group()
+    modes.add_argument("--plan",action="store_true",help="show upper-bound work, no GPU runs")
+    modes.add_argument("--prepare",action="store_true",help="validate and warm exact input digests, no GPU or timing evidence")
+    p.add_argument("--screen-rounds",type=int,default=0,
+                   help="optional fresh paired rounds before deferring dominated candidates (0 tests all)")
+    p.add_argument("--domination-margin",type=float,default=0.05,
+                   help="required all-axis separation of observed ranges (fraction, screening only)")
     a=p.parse_args(argv)
     try:
         if a.flags:
@@ -361,6 +426,7 @@ def main(argv=None):
             if a.gpu2 is not None or a.ffn_split_nv:
                 raise ValueError("fixed GPU placement applies only to --flags")
             candidates=splits(a.splits or "off,auto")
+        validate_screen(a.rounds,a.screen_rounds,a.domination_margin)
         long_cases(a.long_prompt_file,a.long_max_new)  # validate cheap inputs before starting any board work
     except (OSError,ValueError) as exc:
         p.error(str(exc))
@@ -385,13 +451,34 @@ def main(argv=None):
         print(json.dumps(dict(common=common,candidates=candidates,rounds=a.rounds,
                               model_loads=loads, max_prompt_runs=((8 if a.include_wrap else 7)+len(a.long_prompt_file))*loads,
                               independent_pair_loads=2*len(candidates)*a.rounds if a.flags else None,
-                              timeout_per_arm_s=a.timeout,release_gate_eligible=False),indent=2))
+                              timeout_per_arm_s=a.timeout,screen_rounds=a.screen_rounds,
+                              domination_margin=a.domination_margin,release_gate_eligible=False),indent=2))
+        return 0
+    if a.prepare:
+        from kfd_unified_bench import prepare_artifacts, load_prompt_suites, load_stable_json
+        try:
+            load_prompt_suites(a.depth_json,data=load_stable_json(a.depth_json))
+            prepared=prepare_artifacts(a.binary,a.hsaco_dir,a.model,a.draft_model,
+                    expected_model=a.expected_model_sha256,expected_draft=a.expected_draft_sha256)
+        except (OSError,ValueError,TypeError,KeyError,IndexError,ImportError) as exc:
+            p.error(f"offline preparation: {exc}")
+        print(json.dumps(dict(scope="offline-input-preparation",gpu_executed=False,
+                              release_gate_eligible=False,hashes=prepared["hashes"],
+                              cache_hits=sum(fp.cache_hit for fp in prepared["artifacts"].values()),
+                              artifact_count=len(prepared["artifacts"])),indent=2))
         return 0
     if a.flags:
         return run_flag_search(common,a.output_dir,candidates,a.rounds,a.timeout,
-                               matched_flag_screen,matched_placement_screen)
-    return run_search(common,a.output_dir,candidates,a.rounds,a.timeout,matched_placement_screen)
+                               matched_flag_screen,matched_placement_screen,screen_rounds=a.screen_rounds,
+                               domination_margin=a.domination_margin)
+    return run_search(common,a.output_dir,candidates,a.rounds,a.timeout,matched_placement_screen,
+                      screen_rounds=a.screen_rounds,domination_margin=a.domination_margin)
+
+
+def interrupt_on_term(signum, frame):
+    raise KeyboardInterrupt
 
 
 if __name__=="__main__":
+    signal.signal(signal.SIGTERM, interrupt_on_term)
     raise SystemExit(main())

@@ -159,6 +159,38 @@ class BoardContract(unittest.TestCase):
             self.assertEqual([a["label"] for a in r["ab_attempts"]], ["A1","B1"])
             self.assertIn("fixture failure", r["ab_attempts"][-1]["stderr_tail"])
 
+    def test_interrupted_board_run_preserves_completed_observations(self):
+        import json
+        class InterruptedB(board.MockRunner):
+            def run_step(self, **kw):
+                if kw["arm"]=="B":
+                    raise KeyboardInterrupt
+                return super().run_step(**kw)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(KeyboardInterrupt):
+                run_mock_board(board.LoopConfig(mock_runner=True, out_dir=tmp),
+                               runner=InterruptedB())
+            journals=list(Path(tmp).glob("board-progress-*.jsonl"))
+            self.assertEqual(len(journals),1)
+            rows=[json.loads(line) for line in journals[0].read_text().splitlines()]
+            self.assertEqual(rows[0]["event"],"started")
+            self.assertTrue(rows[0]["mock_runner"])
+            self.assertEqual([r["result"]["label"] for r in rows[1:]],["smoke","A1"])
+            self.assertTrue(all(not r["release_gate_eligible"] for r in rows))
+            self.assertFalse((Path(tmp)/"fast_board_loop_report.json").exists())
+
+    def test_completed_board_report_points_to_its_own_journal(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg=board.LoopConfig(mock_runner=True,out_dir=tmp,rounds=1)
+            a=run_mock_board(cfg)
+            b=run_mock_board(cfg)
+            self.assertNotEqual(a["artifacts"]["progress"],b["artifacts"]["progress"])
+            rows=[json.loads(line) for line in Path(a["artifacts"]["progress"]).read_text().splitlines()]
+            self.assertEqual(rows[-1]["event"],"finished")
+            self.assertEqual(rows[-1]["status"],a["status"])
+            self.assertFalse(rows[-1]["release_gate_eligible"])
+
     def test_profile_failure_not_reported_as_success(self):
         class FailedProfiler(board.MockRunner):
             def run_step(self, **kw):

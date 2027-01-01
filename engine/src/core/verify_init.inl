@@ -272,6 +272,8 @@ Verifier::~Verifier() {
     release_vec(prof_h_);
     release_vec(tap_req_);
     release_vec(tap_layers_);
+    release_vec(tap_runs_);
+    tap_count_ = 0;
     release_vec(tap_slot_);
     release_vec(tap_split_host_);
     release_vec(bal_p_);
@@ -285,137 +287,129 @@ Verifier::~Verifier() {
 }
 
 int Verifier::tap_total() const {
-    int n = 0;
-    if (g_ == nullptr) return 0;
-    for (int l : tap_req_) if (l >= 0 && l < g_->n_layers - 1) ++n;
-    return n;
+    return static_cast<int>(tap_count_);
 }
 
 bool Verifier::tapping_chain() const {
     if (g_ == nullptr || tap_req_.empty()) return false;
-    int have = 0;
+    size_t have = 0;
     for (const Verifier* v = this; v != nullptr; v = v->next_) {
-        have += (int) v->tap_layers_.size();
+        if (v != this && (v->tap_req_ != tap_req_ || v->tap_block_input_ != tap_block_input_)) return false;
+        have += v->tap_layers_.size();
         if (v->tap_layers_.size() > 0 && !v->tap_on_) return false;
         if (v->le_ >= g_->n_layers) break;
     }
-    return have == tap_total();
+    return have == tap_count_ && have != 0;
 }
 
 bool Verifier::gather_taps_host(float* dst, int row0, int rows, std::string& err) {
-    if (rows <= 0) return true;
-    if (dst == nullptr || g_ == nullptr || row0 < 0) {
-        err = "verify: invalid tap host gather arguments";
-        return false;
-    }
-    const int64_t N = g_->n_embd;
-    const int nt_all = tap_total();
-    if (nt_all <= 0 || N <= 0) return true;
-    for (Verifier* v = this; v != nullptr; v = v->next_) {
-        if (!v->tap_layers_.empty() && v->tap_on_) {
-            const int64_t nv = (int64_t) v->tap_layers_.size();
-            if (nv <= 0) {
-                if (v->le_ >= g_->n_layers) break;
-                continue;
-            }
-            const OnDevice on_stage(v->device_);
-            if (v->tap_cs_ == nullptr &&
-                (cudaStreamCreateWithFlags(&v->tap_cs_, cudaStreamNonBlocking) != cudaSuccess ||
-                 cudaEventCreateWithFlags(&v->tap_ev_, cudaEventDisableTiming) != cudaSuccess)) {
-                (void) cudaGetLastError();
-                if (v->tap_cs_ != nullptr) { cudaStreamDestroy(v->tap_cs_); v->tap_cs_ = nullptr; }
-                err = "verify: the tap gather stream could not be created";
-                return false;
-            }
-            if (v->tap_dev_ == nullptr || row0 > v->max_t_ || rows > v->max_t_ - row0 ||
-                (size_t) nv > (std::numeric_limits<size_t>::max)() / ((size_t) N * sizeof(float)) ||
-                (size_t) rows > (std::numeric_limits<size_t>::max)() / ((size_t) nv * (size_t) N * sizeof(float))) {
-                err = "verify: tap gather host bounds/overflow";
-                return false;
-            }
-            int slot0 = 0;
-            for (int l : tap_req_) if (l >= 0 && l < g_->n_layers - 1 && l < v->lb_) ++slot0;
-            if (nv == nt_all && slot0 == 0) {
-                const size_t total_bytes = (size_t) rows * (size_t) (nv * N) * sizeof(float);
-                const cudaError_t ce = cudaMemcpyAsync(dst, v->tap_dev_ + (size_t) row0 * (size_t) (nv * N),
-                                                       total_bytes, cudaMemcpyDeviceToHost, v->tap_cs_);
-                if (ce != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: the tap gather to the host: ") + cudaGetErrorString(ce); return false; }
-            } else {
-                const size_t row_bytes = (size_t) (nv * N) * sizeof(float);
-                for (int r = 0; r < rows; ++r) {
-                    const cudaError_t ce = cudaMemcpyAsync(dst + ((size_t) r * (size_t) nt_all + (size_t) slot0) * (size_t) N,
-                                                           v->tap_dev_ + (size_t) (row0 + r) * (size_t) (nv * N), row_bytes,
-                                                           cudaMemcpyDeviceToHost, v->tap_cs_);
-                    if (ce != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: the tap gather to the host: ") + cudaGetErrorString(ce); return false; }
-                }
-            }
-            if (verify_init_sync_stream(v->tap_cs_) != cudaSuccess) { err = "verify: the tap gather to the host did not finish"; return false; }
-        }
-        if (v->le_ >= g_->n_layers) break;
-    }
-    return true;
+    return copy_tap_chain(dst, 0, true, row0, rows, 0, nullptr, err);
 }
 
 bool Verifier::gather_taps(float* landing, int landing_device, int row0, int rows, int dst_row0, cudaStream_t wait_stream, std::string& err) {
-    if (rows <= 0) return true;
-    if (landing == nullptr || g_ == nullptr || row0 < 0 || dst_row0 < 0) {
-        err = "verify: invalid tap gather arguments";
-        return false;
+    return copy_tap_chain(landing, landing_device, false, row0, rows, dst_row0, wait_stream, err);
+}
+
+bool Verifier::copy_tap_chain(float* landing, int dst_device, bool host, int row0,
+                              int rows, int dst_row0, cudaStream_t consumer, std::string& err) {
+    if (rows == 0) return true;
+    if (!landing || !g_ || row0 < 0 || dst_row0 < 0 || rows < 0) {
+        err = "verify: invalid tap gather arguments"; return false;
     }
-    const int64_t N = g_->n_embd;
-    const int nt_all = tap_total();
-    if (nt_all <= 0 || N <= 0) return true;
-    for (Verifier* v = this; v != nullptr; v = v->next_) {
-        if (!v->tap_layers_.empty() && v->tap_on_) {
-            const int64_t nv = (int64_t) v->tap_layers_.size();
-            if (nv <= 0) {
-                if (v->le_ >= g_->n_layers) break;
-                continue;
+    if (tap_count_ == 0) return true;
+    const auto n = static_cast<size_t>(g_->n_embd);
+    if (!tap_plan::rows_fit(size_t(dst_row0) + size_t(rows), tap_count_, n)) {
+        err = "verify: tap destination span overflow"; return false;
+    }
+
+    // Once any async copy is submitted, every failure path must retire the
+    // prefix before a caller can release/reuse its landing or pinned buffer.
+    auto drain = [&](Verifier* stop) {
+        bool ok = true;
+        for (Verifier* v = this; v; v = v->next_) {
+            if (!v->tap_runs_.empty() && v->tap_cs_) {
+                const OnDevice on(v->device_);
+                const auto e = cudaStreamSynchronize(v->tap_cs_);
+                if (e != cudaSuccess) { (void)cudaGetLastError(); ok = false; }
             }
-            const OnDevice on_stage(v->device_);
-            if (v->tap_cs_ == nullptr &&
-                (cudaStreamCreateWithFlags(&v->tap_cs_, cudaStreamNonBlocking) != cudaSuccess ||
-                 cudaEventCreateWithFlags(&v->tap_ev_, cudaEventDisableTiming) != cudaSuccess)) {
-                (void) cudaGetLastError();
-                if (v->tap_cs_ != nullptr) { cudaStreamDestroy(v->tap_cs_); v->tap_cs_ = nullptr; }
-                err = "verify: the tap gather stream could not be created";
-                return false;
-            }
-            // this stage's first tap among all of them: the requested layers below its first layer
-            if (v->tap_dev_ == nullptr || row0 > v->max_t_ || rows > v->max_t_ - row0 ||
-                dst_row0 > (std::numeric_limits<int>::max)() - rows ||
-                (size_t) nv > (std::numeric_limits<size_t>::max)() / ((size_t) N * sizeof(float)) ||
-                (size_t) rows > (std::numeric_limits<size_t>::max)() / ((size_t) nv * (size_t) N * sizeof(float))) {
-                err = "verify: tap gather bounds/overflow";
-                return false;
-            }
-            int slot0 = 0;
-            for (int l : tap_req_) if (l >= 0 && l < g_->n_layers - 1 && l < v->lb_) ++slot0;
-            if (nv == nt_all && slot0 == 0) {
-                const float* src = v->tap_dev_ + (size_t) row0 * (size_t) (nv * N);
-                float* dst = landing + (size_t) dst_row0 * (size_t) (nt_all * N);
-                const size_t total_bytes = (size_t) rows * (size_t) (nv * N) * sizeof(float);
-                const cudaError_t ce = v->device_ == landing_device
-                    ? cudaMemcpyAsync(dst, src, total_bytes, cudaMemcpyDeviceToDevice, v->tap_cs_)
-                    : cudaMemcpyPeerAsync(dst, landing_device, src, v->device_, total_bytes, v->tap_cs_);
-                if (ce != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: the tap gather copy: ") + cudaGetErrorString(ce); return false; }
-            } else {
-                const size_t row_bytes = (size_t) (nv * N) * sizeof(float);
-                for (int r = 0; r < rows; ++r) {
-                    const float* src = v->tap_dev_ + (size_t) (row0 + r) * (size_t) (nv * N);
-                    float* dst = landing + ((size_t) (dst_row0 + r) * (size_t) nt_all + (size_t) slot0) * (size_t) N;
-                    const cudaError_t ce = v->device_ == landing_device
-                        ? cudaMemcpyAsync(dst, src, row_bytes, cudaMemcpyDeviceToDevice, v->tap_cs_)
-                        : cudaMemcpyPeerAsync(dst, landing_device, src, v->device_, row_bytes, v->tap_cs_);
-                    if (ce != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: the tap gather copy: ") + cudaGetErrorString(ce); return false; }
+            if (v == stop || v->le_ >= g_->n_layers) break;
+        }
+        return ok;
+    };
+    // Validate all producers before modifying the destination. A disabled
+    // stage must not publish holes as a complete vector of activations.
+    size_t covered = 0;
+    for (Verifier* v = this; v; v = v->next_) {
+        const size_t nt = v->tap_layers_.size();
+        if (v != this && (v->tap_req_ != tap_req_ || v->tap_block_input_ != tap_block_input_ ||
+                          !v->g_ || size_t(v->g_->n_embd) != n)) {
+            err = "verify: tap gather producers disagree on layout"; return false;
+        }
+        if (nt && (!v->tap_on_ || !v->tap_dev_ || v->tap_count_ != tap_count_ ||
+                   v->tap_runs_.empty() || row0 > v->last_t_ || rows > v->last_t_ - row0 ||
+                   !tap_plan::rows_fit(size_t(row0) + size_t(rows), nt, n))) {
+            err = "verify: incomplete tap producer or invalid live row range"; return false;
+        }
+        covered += nt;
+        if (v->le_ >= g_->n_layers) break;
+    }
+    if (covered != tap_count_) { err = "verify: incomplete tap chain"; return false; }
+    const auto dst_pitch = n * tap_count_;
+    static const bool batched = ::strata::platform::env_bool("STRATA_VERIFY_TAP_2D", false);
+    for (Verifier* v = this; v; v = v->next_) {
+        if (!v->tap_runs_.empty()) {
+            const OnDevice on(v->device_);
+            auto failure = [&](const char* where, cudaError_t e) {
+                (void)cudaGetLastError(); (void)drain(v);
+                err = std::string("verify: tap ") + where + ": " + cudaGetErrorString(e); return false;
+            };
+            cudaError_t e = cudaSuccess;
+            if (!v->tap_cs_ && (e = cudaStreamCreateWithFlags(&v->tap_cs_, cudaStreamNonBlocking)) != cudaSuccess)
+                return failure("stream", e);
+            if (!host && !v->tap_ev_ && (e = cudaEventCreateWithFlags(&v->tap_ev_, cudaEventDisableTiming)) != cudaSuccess)
+                return failure("event creation", e);
+            const auto src_pitch = n * v->tap_layers_.size();
+            const auto kind = host ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice;
+            for (auto run : v->tap_runs_) {
+                const auto* src = v->tap_dev_ + size_t(row0) * src_pitch + run.src * n;
+                auto* dst = landing + size_t(dst_row0) * dst_pitch + run.dst * n;
+                size_t bytes = run.count * n * sizeof(float);
+                int copies = rows;
+                if (batched && run.count == tap_count_) { bytes *= size_t(rows); copies = 1; }
+                if (batched && copies > 1 && (host || dst_device == v->device_)) {
+                    e = cudaMemcpy2DAsync(dst, dst_pitch * sizeof(float), src, src_pitch * sizeof(float),
+                                          bytes, size_t(rows), kind, v->tap_cs_);
+                    if (e == cudaSuccess) continue;
+                    // An unsupported pitch is not a model rejection. Other
+                    // runtime errors may be asynchronous and cannot be retried.
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+                    if (e != hipErrorInvalidPitchValue) return failure("pitched copy", e);
+#else
+                    if (e != cudaErrorInvalidPitchValue) return failure("pitched copy", e);
+#endif
+                    (void)cudaGetLastError();
+                }
+                for (int r = 0; r < copies; ++r) {
+                    auto* d = dst + size_t(r) * dst_pitch;
+                    const auto* x = src + size_t(r) * src_pitch;
+                    e = host || dst_device == v->device_
+                        ? cudaMemcpyAsync(d, x, bytes, kind, v->tap_cs_)
+                        : cudaMemcpyPeerAsync(d, dst_device, x, v->device_, bytes, v->tap_cs_);
+                    if (e != cudaSuccess) return failure("copy", e);
                 }
             }
-            if (cudaEventRecord(v->tap_ev_, v->tap_cs_) != cudaSuccess) { (void) cudaGetLastError(); err = "verify: the tap gather event"; return false; }
-            const OnDevice on_dst(landing_device);
-            if (cudaStreamWaitEvent(wait_stream, v->tap_ev_, 0) != cudaSuccess) { (void) cudaGetLastError(); err = "verify: the drafter stream cannot wait on a stage's taps"; return false; }
+            if (host && !batched) {
+                if ((e = cudaStreamSynchronize(v->tap_cs_)) != cudaSuccess) return failure("host gather", e);
+            } else if (!host) {
+                if ((e = cudaEventRecord(v->tap_ev_, v->tap_cs_)) != cudaSuccess) return failure("event", e);
+                const OnDevice on_dst(dst_device);
+                if ((e = cudaStreamWaitEvent(consumer, v->tap_ev_, 0)) != cudaSuccess) return failure("consumer wait", e);
+            }
         }
         if (v->le_ >= g_->n_layers) break;
     }
+    // All stage streams are now submitted; don't serialize independent D2H copies.
+    if (host && batched && !drain(nullptr)) { err = "verify: tap host gather did not finish"; return false; }
     return true;
 }
 
@@ -449,7 +443,8 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
     if (!bias.empty() && bias.size() != (size_t) n_vocab_) {
         err = "logit_bias vocabulary size mismatch"; return false;
     }
-    if (bias != logit_bias_host_ && !bias.empty()) {
+    if (!bias.empty() && (bias.size() != logit_bias_host_.size() ||
+                          std::memcmp(bias.data(), logit_bias_host_.data(), bias.size() * sizeof(float)) != 0)) {
         const size_t bytes = bias.size() * sizeof(float);
         if (!logit_bias_device_ && cudaMalloc((void**) &logit_bias_device_, bytes) != cudaSuccess) {
             (void) cudaGetLastError();
@@ -465,7 +460,7 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
         if (ce != cudaSuccess) {
             (void) cudaGetLastError();
             logit_bias_host_.clear();
-            logit_bias_host_.shrink_to_fit();
+            sampling_.logit_bias = nullptr;  // no stale or partially updated bias after a failed upload
             err = "cannot upload logit_bias"; return false;
         }
     } else if (bias.empty()) {
@@ -513,6 +508,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const float* tp = nullptr;
         if (!strata::metal_engine::window_taps(metal_, tap_req_, &tp, err)) return false;
         tap_layers_ = tap_req_;
+        tap_count_ = tap_plan::total(tap_req_, tap_plan::Style::Output, g.n_layers);
+        tap_runs_ = tap_plan::gather_runs(tap_req_, tap_plan::Style::Output, 0, -1, g.n_layers);
         tap_dev_ = const_cast<float*>(tp);
         tap_on_ = true;
     }
@@ -705,8 +702,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     if (tap_path != nullptr || !tap_req_.empty()) {
         tap_layers_.clear();
+        const auto style = tap_block_input_ ? tap_plan::Style::BlockInput : tap_plan::Style::Output;
+        tap_count_ = tap_plan::total(tap_req_, style, g.n_layers);
+        tap_runs_ = tap_plan::gather_runs(tap_req_, style, lb_, le_, g.n_layers);
         if (tap_path == nullptr) {
-            const auto style = tap_block_input_ ? tap_plan::Style::BlockInput : tap_plan::Style::Output;
             tap_layers_ = tap_plan::stage_layers(tap_req_, style, lb_, le_, g.n_layers);
         } else {
             verify_init_parse_tap_layers(std::getenv("STRATA_TAP_LAYERS"), (int) g.n_layers - 1, tap_layers_);
@@ -716,6 +715,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         tap_slot_.assign((size_t) g.n_layers, -1);
         for (size_t i = 0; i < tap_layers_.size(); ++i) tap_slot_[(size_t) tap_layers_[i]] = (int) i;
         const size_t nt = tap_layers_.size();
+        if (nt != 0 && (!tap_plan::rows_fit(T, nt, N) ||
+            (tap_path != nullptr && !tap_plan::rows_fit(1, HC, N)))) {
+            err = "verify: DFlash2 tap allocation size overflow"; return false;
+        }
         if (nt == 0 && tap_path == nullptr) {
             // a stage that holds none of the tapped layers: nothing to keep, nothing captured
         } else
@@ -745,6 +748,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         bool hdr_ok = std::fwrite(hdr, sizeof hdr, 1, tap_file_) == 1;
         for (int l : tap_req_) { const int32_t v = l; if (std::fwrite(&v, sizeof v, 1, tap_file_) != 1) hdr_ok = false; }
         if (!hdr_ok) { std::fclose(tap_file_); tap_file_ = nullptr; err = "verify: failed writing STRATA_TAP_FILE header"; return false; }
+        if (!tap_plan::rows_fit(T, nt_all, N)) { err = "verify: split host tap size overflow"; return false; }
         tap_split_host_.assign((size_t) T * nt_all * (size_t) N, 0.0f);
         tap_split_ = true;
         std::fprintf(stderr, "strata: STRATA_TAP_FILE %s: %zu taps of %lld floats per row (layer split: gathered from every stage)\n", tap_split_path, nt_all, (long long) N);

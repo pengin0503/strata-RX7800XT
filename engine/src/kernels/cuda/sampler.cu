@@ -10,6 +10,7 @@
 //   - `sampler_kernel` (`STRATA_OLD_SAMPLER=1`, 0.1.20 reference).
 // All Wave32 reductions use `kWarpFullMask`, gfx1101 `__launch_bounds__`, and NaN/Inf guards (dKLD=0).
 #include "strata/kernels/sampler.hpp"
+#include <type_traits>
 #if defined(STRATA_USE_HIP)
 #include "strata/kernels/greedy_split.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -195,7 +196,7 @@ __device__ __forceinline__ double gumbel_exp(uint64_t seed, uint64_t counter, ui
 
 __device__ __forceinline__ const int* penalty_window_row(const int* history, int history_len, int t, int plen,
                                                          int& hlen) {
-    const int* hrow = history ? history + (size_t) t * history_len : nullptr;
+    const int* hrow = (history && history_len > 0 && plen > 0) ? history + (size_t) t * history_len : nullptr;
     hlen = 0;
     if (hrow) {
         hlen = plen < history_len ? plen : history_len;
@@ -205,16 +206,18 @@ __device__ __forceinline__ const int* penalty_window_row(const int* history, int
     return hrow;
 }
 
+template<bool Folded = false>
 __device__ __forceinline__ bool init_vocab_penalty_bitmap(unsigned int* penal_bits, int n_vocab,
                                                           const int* hrow, int hlen) {
-    const int bits_words = (n_vocab + 31) / 32;
+    const int bits_words = Folded ? int(kFoldedPenaltyWords) : (n_vocab - 1) / 32 + 1;
     const bool use_bits = hrow != nullptr && hlen > 0 && bits_words > 0;
     if (use_bits) {
         for (int w = threadIdx.x; w < bits_words; w += blockDim.x) penal_bits[w] = 0u;
         STRATA_HIP_LDS_BARRIER();
-        for (int i = threadIdx.x; i < hlen; i += blockDim.x) {
+        for (int64_t i = threadIdx.x; i < hlen; i += blockDim.x) {
             if (hrow[i] >= 0 && hrow[i] < n_vocab) {
-                atomicOr(&penal_bits[hrow[i] >> 5], 1u << (hrow[i] & 31));
+                const auto v = unsigned(hrow[i]);
+                atomicOr(&penal_bits[Folded ? folded_penalty_word(v) : (v >> 5)], 1u << (v & 31));
             }
         }
         STRATA_HIP_LDS_BARRIER();
@@ -487,7 +490,7 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
     }
 }
 
-template <bool UsePrevBound>
+template <bool UsePrevBound, bool Folded = false>
 __device__ __forceinline__ void sampler_one_block_impl(const float* __restrict__ logits, int n_vocab, int t,
                                                        const int* __restrict__ history, int history_len,
                                                        const SamplerParams& p, int* __restrict__ out) {
@@ -496,9 +499,10 @@ __device__ __forceinline__ void sampler_one_block_impl(const float* __restrict__
     int hlen = 0;
     const int* hrow = penalty_window_row(history, history_len, t, p.penalty_last_n, hlen);
     extern __shared__ __align__(16) unsigned int penal_bits[];
-    const bool use_bits = init_vocab_penalty_bitmap(penal_bits, n_vocab, hrow, hlen);
+    const bool use_bits = init_vocab_penalty_bitmap<Folded>(penal_bits, n_vocab, hrow, hlen);
 
-    const int k = sampled_k(p.top_k, n_vocab);
+    const bool greedy = Folded && (p.greedy || !(p.temperature > 0.0f) || !isfinite(p.temperature));
+    const int k = greedy ? 1 : sampled_k(p.top_k, n_vocab);
     __shared__ __align__(16) int sel_ids[kSelMax];
     __shared__ __align__(16) float sel_logit[kSelMax];
     __shared__ __align__(16) double ex[kSelMax];
@@ -506,7 +510,7 @@ __device__ __forceinline__ void sampler_one_block_impl(const float* __restrict__
     __shared__ __align__(16) int si[32];
     float prev_v = pos_inf_f32();
     int prev_i = -1;
-    const bool vec4_ok = UsePrevBound && p.logit_bias == nullptr && ((uintptr_t) l & 15u) == 0u && n_vocab >= 4;
+    const bool vec4_ok = !Folded && UsePrevBound && p.logit_bias == nullptr && ((uintptr_t) l & 15u) == 0u && n_vocab >= 4;
     const float4* l4 = vec4_ok ? reinterpret_cast<const float4*>(l) : nullptr;
     const int n4 = n_vocab >> 2;
     for (int i = 0; i < k; ++i) {
@@ -537,9 +541,10 @@ __device__ __forceinline__ void sampler_one_block_impl(const float* __restrict__
                     if ((s < prev_v || (s == prev_v && v > prev_i)) && s > bv) { bv = s; best = v; }
                 }
             } else {
-                for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
+                for (std::conditional_t<Folded, int64_t, int> vi = threadIdx.x; vi < n_vocab; vi += blockDim.x) {
+                    const int v = int(vi);
                     const float raw = p.logit_bias ? l[v] + p.logit_bias[v] : l[v];
-                    const float s = apply_penalties(raw, bitmap_hit_count(use_bits, penal_bits, hrow, hlen, v, p.penalty_freq), p);
+                    const float s = apply_penalties(raw, (Folded ? folded_hit_count(penal_bits, hrow, hlen, v, p.penalty_freq) : bitmap_hit_count(use_bits, penal_bits, hrow, hlen, v, p.penalty_freq)), p);
                     if ((s < prev_v || (s == prev_v && v > prev_i)) && s > bv) { bv = s; best = v; }
                 }
             }
@@ -564,6 +569,7 @@ __device__ __forceinline__ void sampler_one_block_impl(const float* __restrict__
         }
     }
     if ((threadIdx.x >> 5) != 0) return;
+    if (greedy) { if (threadIdx.x == 0) out[t] = sel_ids[0]; return; }
     sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
 }
 
@@ -582,6 +588,14 @@ __global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(1024, 1)
 sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history,
                          int history_len, const SamplerParams p, int* __restrict__ out) {
     sampler_one_block_impl<true>(logits, n_vocab, blockIdx.x, history, history_len, p, out);
+}
+
+// Correct fallback when the full-vocabulary history bitmap does not fit
+// the selected CTA's shared memory or a dynamic-memory opt-in is refused.
+__global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(256, 1)
+sampler_folded_history_kernel(const float* logits, int nv, const int* history, int stride,
+                              const SamplerParams p, int* out) {
+    sampler_one_block_impl<true, true>(logits, nv, blockIdx.x, history, stride, p, out);
 }
 
 // ---- SPLIT top_k constants ----
@@ -898,22 +912,24 @@ coupled_stage_kernel(const SamplerParams* __restrict__ mp, const int* __restrict
 __global__ void STRATA_SAMPLER_LAUNCH_BOUNDS(1024, 1)
 coupled_penalize_kernel(float* __restrict__ logits, int nv, const int* __restrict__ id_to_sub,
                         int id_vocab, const SamplerParams* __restrict__ dp, const int* __restrict__ ring,
-                        int cap, int j) {
+                        int cap, int j, int tile) {
     const SamplerParams p = *dp;
     const int h = strata::core::coupled_hist_len(p.penalty_last_n, cap);
     if (h <= 0) return;
     const int* hrow = ring + strata::core::coupled_hist_start(cap, j, h);
     extern __shared__ __align__(16) unsigned int seen[];
-    const int words = (nv + 31) / 32;
+    const int base = int(blockIdx.x) * tile;
+    const int width = min(nv - base, tile);
+    const int words = (width - 1) / 32 + 1;
     for (int w = threadIdx.x; w < words; w += blockDim.x) seen[w] = 0u;
     STRATA_HIP_LDS_BARRIER();
     for (int i = threadIdx.x; i < h; i += blockDim.x) {
         const int v = hrow[i];
         if (v < 0 || v >= id_vocab) continue;
         const int s = id_to_sub != nullptr ? id_to_sub[v] : v;
-        if (s < 0 || s >= nv) continue;
+        if (s < base || s - base >= width) continue;
         const unsigned bit = 1u << (s & 31);
-        if (atomicOr(&seen[s >> 5], bit) & bit) continue;
+        if (atomicOr(&seen[(s - base) >> 5], bit) & bit) continue;
         logits[s] = apply_penalties(logits[s], known_hit_count(hrow, h, v, p.penalty_freq), p);
     }
 }
@@ -1154,7 +1170,7 @@ bool stream_capturing(void* stream) {
 
 #include "sampler_scratch_cache.inl"
 
-int coupled_blocks(int nv) { return (nv + kSplitBlockSpan - 1) / kSplitBlockSpan; }
+int coupled_blocks(int nv) { return nv > 0 ? (nv - 1) / kSplitBlockSpan + 1 : 0; }
 int coupled_kpart(int nv) { return nv < kSelMax ? nv : kSelMax; }
 
 void check_launch(const char* what) {
@@ -1222,9 +1238,13 @@ void launch_draft_penalize_and_split(const char* tag, float* logits, int nv, con
         std::fprintf(stderr, "%s: %d logits need scratch and at most %d blocks\n", tag, nv, kSplitMaxBlocks);
         std::exit(1);
     }
-    const size_t shmem_bytes = (((size_t) nv + 31u) / 32u) * sizeof(unsigned);
-    coupled_penalize_kernel<<<1, 1024, (unsigned) shmem_bytes, s>>>(
-        logits, nv, id_to_sub, id_vocab, params, ring, cap, j);
+    // The common 248320-token model still uses one CTA (31,040 B).
+    // Larger vocabularies partition ownership instead of overallocating LDS.
+    constexpr int tile_limit = 32 * 8192;
+    const int tile = nv < tile_limit ? nv : tile_limit;
+    const size_t shmem_bytes = (((size_t) tile + 31u) / 32u) * sizeof(unsigned);
+    coupled_penalize_kernel<<<(nv - 1) / tile + 1, 1024, (unsigned) shmem_bytes, s>>>(
+        logits, nv, id_to_sub, id_vocab, params, ring, cap, j, tile);
     check_launch(tag);
 #if defined(STRATA_USE_HIP)
     sampler_split_part_kernel_plain<<<dim3((unsigned) n_blocks, 1u), kSplitWarps * kWarpSize, 0, s>>>(
@@ -1316,9 +1336,10 @@ static bool launch_split(const float* logits, int n_tokens, int n_vocab, const i
         stream_capturing(stream)) return false;
     static_assert(kWindowMaxT <= kSlotRunMax && kSlotRunMax <= kSplitMaxRows);
     const size_t rows = (size_t) (n_tokens > kSlotRunMax ? n_tokens : kSlotRunMax);
-    int2* scratch = split_scratch(stream, rows * n_blocks * kSelMax, tail == nullptr);
-    if (!scratch) return false;
     const int k = sampled_k(p.top_k, n_vocab);
+    static const bool compact = env_flag("STRATA_SAMPLER_COMPACT_SCRATCH");
+    int2* scratch = split_scratch(stream, rows * n_blocks * (compact ? k : kSelMax), tail == nullptr);
+    if (!scratch) return false;
 #if defined(STRATA_USE_HIP)
     const bool plain_enabled = (p.penalty_last_n <= 0 && p.logit_bias == nullptr);
     if (plain_enabled) {
@@ -1333,9 +1354,10 @@ static bool launch_split(const float* logits, int n_tokens, int n_vocab, const i
     // Check the part submission before launching merge for the new tail.
     // Otherwise a successful merge launch can mask a failed part and let
     // it consume scratch from an earlier window. Old callers are unchanged.
-    if (tail && cudaGetLastError() != cudaSuccess) {
-        *tail = SampleTailSubmit::Failed;
-        return true;
+    if (tail) {
+        if (cudaGetLastError() != cudaSuccess) { *tail = SampleTailSubmit::Failed; return true; }
+    } else {
+        check_launch("sample_tokens split part");
     }
     sampler_split_merge_kernel<<<(unsigned) n_tokens, kWarpSize, 0, (cudaStream_t) stream>>>(
         scratch, n_blocks, n_vocab, p, k, out);
@@ -1387,27 +1409,46 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
 #else
         99u * 1024u - 2048u;
 #endif
-    if (shmem_bytes > kMaxSamplerDynSmem) {
-        std::fprintf(stderr, "sample_tokens: penalty bitset shmem %zu exceeds device limit %zu\n",
-                     shmem_bytes, kMaxSamplerDynSmem);
-        std::exit(1);
-    }
-    const unsigned shmem = (unsigned) shmem_bytes;
-#if !defined(__HIPCC__)
-    if (shmem_bytes > 48u * 1024u - 2048u) {
-        auto opt_in_smem = [&](const void* fn) {
-            if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shmem_bytes) != cudaSuccess) {
-                std::fprintf(stderr, "sample_tokens: failed to opt in to %zu bytes dynamic smem: %s\n",
-                             shmem_bytes, cudaGetErrorString(cudaGetLastError()));
+    const bool greedy = p.greedy || !(p.temperature > 0.0f) || !std::isfinite(p.temperature);
+    const SampledPath path = greedy ? SampledPath::OneBlock : sampled_path();
+    if (!greedy) p.gumbel = gumbel_enabled_for(p);
+    auto finish = [&] {
+        check_launch("sample_tokens");
+        if (!stream) {
+            const auto se = sync_default_stream();
+            if (se != cudaSuccess) {
+                std::fprintf(stderr, "sample_tokens: completion: %s\n", cudaGetErrorString(se));
                 std::exit(1);
             }
-        };
-        opt_in_smem((const void*) sampler_greedy_kernel);
-        opt_in_smem((const void*) sampler_kernel);
-        opt_in_smem((const void*) sampler_one_block_kernel);
+        }
+    };
+    // Split owns a small per-part bitmap; its feasibility does not depend
+    // on fitting a dense whole-vocabulary bitmap in one block.
+    if (!greedy && launch_split(logits, n_tokens, n_vocab, history, history_len, p, out, stream, path)) {
+        finish(); return;
+    }
+    bool folded = shmem_bytes > kMaxSamplerDynSmem;
+#if !defined(__HIPCC__)
+    if (!folded && shmem_bytes > 48u * 1024u - 2048u) {
+        const void* fn = greedy ? (const void*) sampler_greedy_kernel
+            : path == SampledPath::Old ? (const void*) sampler_kernel : (const void*) sampler_one_block_kernel;
+        const auto attr = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shmem_bytes);
+        if (attr != cudaSuccess) {
+            if (attr != cudaErrorInvalidValue && attr != cudaErrorNotSupported && attr != cudaErrorInvalidConfiguration) {
+                std::fprintf(stderr, "sample_tokens: sampler configuration: %s\n", cudaGetErrorString(attr));
+                std::exit(1);
+            }
+            (void)cudaGetLastError(); folded = true;
+        }
     }
 #endif
-    if (p.greedy || !(p.temperature > 0.0f) || !std::isfinite(p.temperature)) {
+    if (folded) {
+        sampler_folded_history_kernel<<<(unsigned)n_tokens, 256, kFoldedPenaltyWords * sizeof(unsigned), (cudaStream_t)stream>>>(
+            logits, n_vocab, history, history_len, p, out);
+        finish(); return;
+    }
+    const unsigned shmem = (unsigned)shmem_bytes;
+    if (greedy) {
 #if !defined(__HIPCC__)
         bool used_cluster = false;
         if (shmem == 0 && !p.logit_bias) {
@@ -1428,23 +1469,20 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
         }
 #endif
     } else {
-        p.gumbel = gumbel_enabled_for(p);
-        const SampledPath path = sampled_path();
         if (path == SampledPath::Old) {
             sampler_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
                 logits, n_vocab, n_tokens, history, history_len, p, out);
-        } else if (!launch_split(logits, n_tokens, n_vocab, history, history_len, p, out, stream, path)) {
+        } else {
             sampler_one_block_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
                 logits, n_vocab, history, history_len, p, out);
         }
     }
-    check_launch("sample_tokens");
-    if (stream == nullptr) (void) sync_default_stream();
+    finish();
 }
 
 size_t coupled_draft_scratch_bytes(int nv) {
     if (nv <= 0 || coupled_blocks(nv) > kSplitMaxBlocks) return 0;
-    return (size_t) coupled_blocks(nv) * (size_t) kSelMax * sizeof(int2);
+    return (size_t)coupled_blocks(nv) * size_t(coupled_kpart(nv)) * sizeof(int2);
 }
 
 void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapped_hist, SamplerParams* params,
@@ -1484,7 +1522,8 @@ static bool sample_tokens_spec_impl(const float* logits, int n_tokens, int n_voc
     const size_t min_rows = (size_t) (n_tokens > kSlotRunMax ? n_tokens : kSlotRunMax);
     const auto mcta_cfg = strata::gfx1101::ext_wave5::MultiCtaVerifyConfig::compute(
         (uint32_t) min_rows, 1u, (uint32_t) n_vocab);
-    const size_t split_entries = min_rows * (size_t) n_blocks * (size_t) kSelMax;
+    static const bool compact = env_flag("STRATA_SAMPLER_COMPACT_SCRATCH");
+    const size_t split_entries = min_rows * (size_t)n_blocks * size_t(compact ? k : kSelMax);
     const size_t mcta_floor_entries = mcta_cfg.enabled
         ? (mcta_cfg.static_scratch_bytes((uint32_t) min_rows) + sizeof(int2) - 1u) / sizeof(int2)
         : 0u;
@@ -1508,7 +1547,11 @@ static bool sample_tokens_spec_impl(const float* logits, int n_tokens, int n_voc
     }
     if (stream == nullptr) {
         const cudaError_t sync = sync_default_stream();
-        if constexpr (Augmented) { if (sync != cudaSuccess) return false; }
+        if (sync != cudaSuccess) {
+            if constexpr (Augmented) return false;
+            std::fprintf(stderr, "sample_tokens_spec completion: %s\n", cudaGetErrorString(sync));
+            std::exit(1);
+        }
     }
     return true;
 }

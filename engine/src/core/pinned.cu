@@ -1,5 +1,6 @@
 // src/core/pinned.cu - P2.S1: the pinned host arena and the parallel expert load.
 #include "strata/core/pinned.hpp"
+#include "arena_range_plan.hpp"
 #include "strata/platform/memory.hpp"
 #if defined(__linux__)
 #include "strata/platform/raw_host_memory_room.hpp"
@@ -476,7 +477,7 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
                 slice_starts.reserve(bounds.size() - 1);
                 for (size_t i = 0; i + 1 < bounds.size(); ++i) {
                     const uint64_t off = bounds[i];
-                    if (bounds[i + 1] <= off || bounds[i + 1] > bytes) break;
+                    if (off != registered_bytes || bounds[i + 1] <= off || bounds[i + 1] > bytes) break;
                     const uint64_t n = bounds[i + 1] - off;
                     if (limited && (off > limit || n > limit - off)) break;
                     if (register_range(*this, (uint8_t*) base + off, n) != cudaSuccess) {
@@ -586,40 +587,7 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
     }
 #endif
     if (!none && !ranges.empty()) {
-        std::map<uint64_t, uint64_t> selected;   // priority-selected [start, end), non-overlapping
-        uint64_t sel_total = 0;
-        for (const auto& rg : ranges) {
-            if (rg.second == 0 || rg.first >= bytes) continue;
-            // INWARD: a registered page holds no byte of an unpinned neighbour blob; the boundary pages stay unregistered
-            const uint64_t rg_end = (rg.second > bytes - rg.first) ? bytes : (rg.first + rg.second);
-            uint64_t a = (rg.first + kPage - 1) & ~(kPage - 1);
-            if (a < rg.first) continue;
-            uint64_t b = rg_end & ~(kPage - 1);
-            auto it = selected.upper_bound(a);
-            if (it != selected.begin()) {
-                auto p = std::prev(it);
-                if (p->second > a) a = p->second;
-            }
-            if (it != selected.end() && it->first < b) b = it->first;
-            if (a >= b) continue;
-            if (cap > 0 && (sel_total > cap || (b - a) > cap - sel_total)) { capped = true; break; }
-            sel_total += b - a;
-            // Coalesce contiguous intervals in-place to cut std::map node count, lookup depth, and ioctl count.
-            const bool merge_prev = (it != selected.begin() && std::prev(it)->second == a);
-            const bool merge_next = (it != selected.end() && it->first == b);
-            if (merge_prev && merge_next) {
-                std::prev(it)->second = it->second;
-                selected.erase(it);
-            } else if (merge_prev) {
-                std::prev(it)->second = b;
-            } else if (merge_next) {
-                const uint64_t next_end = it->second;
-                auto next_it = selected.erase(it);
-                selected.emplace_hint(next_it, a, next_end);
-            } else {
-                selected.emplace_hint(it, a, b);
-            }
-        }
+        const auto selected=arena_detail::select_pin_ranges(ranges,bytes,cap,kPage,capped);
         pin_ranges.reserve(selected.size());
         for (const auto& sp : selected) {
             const uint64_t len = sp.second - sp.first;
@@ -728,7 +696,7 @@ void PinnedArena::register_slices(std::atomic<int>& ready) {
     int i = 0;
     for (; base != nullptr && i < n; ++i) {
         const uint64_t off = bounds_[(size_t) i];
-        if (bounds_[(size_t) i + 1] <= off || bounds_[(size_t) i + 1] > capacity) break;
+        if (off != registered_bytes || bounds_[(size_t) i + 1] <= off || bounds_[(size_t) i + 1] > capacity) break;
         const uint64_t len = bounds_[(size_t) i + 1] - off;
         if (register_range(*this, (uint8_t*) base + off, len) != cudaSuccess) {
             (void) cudaGetLastError();
@@ -781,25 +749,7 @@ PinnedArena::~PinnedArena() {
     (void) cudaGetLastError();
     release_alias_claims(alias_claims);
     release(mapping_base ? mapping_base : base, mapping_bytes ? mapping_bytes : capacity);
-    base = nullptr;
-    mapping_base = nullptr;
-    mapping_bytes = 0;
-    capacity = 0;
-    registered_bytes = 0;
-    locked_bytes = 0;
-    slice_bytes = 0;
-    registered_slices = 0;
-    shared_state = nullptr;
-    pin_ranges.clear();
-    pin_ranges.shrink_to_fit();
-    locked_ranges.clear();
-    locked_ranges.shrink_to_fit();
-    slice_starts.clear();
-    slice_starts.shrink_to_fit();
-    bounds_.clear();
-    bounds_.shrink_to_fit();
-    alias_claims.clear();
-    alias_claims.shrink_to_fit();
+
 }
 
 LoadStats load_experts(const std::string& path, uint8_t* dst, uint64_t blob_bytes, uint64_t blobs_per_layer,
@@ -898,7 +848,8 @@ LoadStats load_experts_direct(const std::string& path, uint8_t* dst, const std::
     if (eff_threads > 0) {
         std::vector<std::thread> pool;
         pool.reserve((size_t) (eff_threads - 1));
-        for (int i = 1; i < eff_threads; ++i) pool.emplace_back(worker);
+        try { for (int i=1;i<eff_threads;++i) pool.emplace_back(worker); }
+        catch (const std::system_error&) {} // existing readers and caller consume the same queue
         worker();
         for (auto& t : pool) t.join();
     }
@@ -1020,6 +971,10 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
     }
     st.layers = layers;
     st.bytes = 0;
+    uint64_t max_scatter=0,last_dst_end=0;
+    bool ordered=true;
+    std::vector<std::pair<uint64_t,uint64_t>> runs;
+    // Usual monotonically placed layers need no temporary directory.
     for (size_t L = 0; L < layer_bytes.size(); ++L) {
         const uint64_t off = layer_off[L];
         const uint64_t b = layer_bytes[L];
@@ -1038,14 +993,42 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
             return st;
         }
 #endif
+        if (b) {
+            const uint64_t start=pad?pad->dst_off[L]:off;
+            uint64_t end=off+b;
+            if (pad && !arena_detail::padded_span(start,pad->blob[L],pad->stride[L],b,pad->total,end)) {
+                st.ok=false; st.seconds=-1; st.error="load_experts_ranges: invalid padded destination extent"; return st;
+            }
+            if (start<last_dst_end) ordered=false;
+            last_dst_end=end;
+
+            if (pad && b>pad->blob[L] && pad->stride[L]!=pad->blob[L]) max_scatter=std::max(max_scatter,b);
+        }
         st.bytes += b;
     }
+    if (!ordered) {
+        // Out-of-order disjoint layers may still run concurrently. If padded
+        // envelopes intersect, they may simply interleave disjoint holes:
+        // preserve legal layouts and deterministic writer order without a race.
+        runs.reserve(static_cast<size_t>(layers));
+        for (size_t i=0;i<layers;++i) if (layer_bytes[i]) {
+            uint64_t end=layer_off[i]+layer_bytes[i];
+            if (pad) arena_detail::padded_span(pad->dst_off[i],pad->blob[i],pad->stride[i],layer_bytes[i],pad->total,end);
+            runs.emplace_back(pad?pad->dst_off[i]:layer_off[i],end);
+        }
+        std::sort(runs.begin(),runs.end());
+        for (size_t i=1;i<runs.size();++i) if (runs[i].first<runs[i-1].second) {
+            threads=1; break;
+        }
+    }
+    const size_t stage_size=static_cast<size_t>(std::min(chunk,max_scatter));
     if (threads < 1) threads = 1;
     const int eff_threads = (layers == 0) ? 0 : (int) std::min<uint64_t>((uint64_t) threads, layers);
 
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<uint64_t> layer_hash((size_t) layers, 1469598103934665603ull);
     alignas(64) std::atomic<uint64_t> next_layer{0};
+    std::atomic<size_t> staging_live{0},staging_peak{0};
     alignas(64) std::atomic<uint64_t> read_ns_sum{0};   // summed over the threads: see LoadStats::read_seconds
     alignas(64) std::atomic<uint64_t> copy_ns_sum{0};
     alignas(64) std::atomic<bool> failed{false};
@@ -1080,11 +1063,14 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
         // Use default-initialized `new uint8_t[chunk]` (no zero-fill) since pread/fread overwrites every byte.
         // For the common packed arena (`pad == nullptr`), reads land directly in `dst + off + pos`, saving
         // `threads * chunk` heap allocation and a full-arena DDR5 memcpy pass.
-        std::unique_ptr<uint8_t[]> buf(pad != nullptr ? new (std::nothrow) uint8_t[(size_t) chunk] : nullptr);
-        if (pad != nullptr && !buf) {
-            record_error("load_experts_ranges: failed to allocate pad staging buffer");
-            return;
-        }
+        struct Stage {
+            std::unique_ptr<uint8_t[]> buf;
+            std::atomic<size_t>& live;
+            size_t held=0;
+            ~Stage(){buf.reset();if(held)live.fetch_sub(held,std::memory_order_relaxed);}
+        } stage{{},staging_live};
+        auto& buf=stage.buf;
+
 #ifdef _WIN32
         // One handle per thread, seeked once per layer: a shared handle would need a lock around the seek and
         // would serialise the very thing the threads are here to parallelise.  `fread` on a `FILE*` rather than
@@ -1110,10 +1096,27 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
             if (failed.load(std::memory_order_relaxed)) break;
             const uint64_t L = next_layer.fetch_add(1, std::memory_order_relaxed);
             if (L >= layers) break;
-            if (ready != nullptr && L < (uint64_t) (std::numeric_limits<int>::max)())      // the slice must be registered before its pages are touched
-                while (ready->load(std::memory_order_acquire) <= (int) L) std::this_thread::yield();
+            if (ready != nullptr) {
+                // Neighbouring slices can share their boundary page. The final
+                // sentinel also covers layers not representable by int.
+                const auto next=std::min<uint64_t>(L+1, INT_MAX-1);
+                while (ready->load(std::memory_order_acquire) <= static_cast<int>(next)) {
+                    if (failed.load(std::memory_order_relaxed)) return;
+                    std::this_thread::yield();
+                }
+            }
             const uint64_t off = layer_off[(size_t) L];
             uint64_t remaining = layer_bytes[(size_t) L];
+            const bool scatter=pad && remaining>pad->blob[L] && pad->stride[L]!=pad->blob[L];
+            const uint64_t dst_start=pad?pad->dst_off[L]:off;
+            if (scatter && !buf) {
+                buf.reset(new (std::nothrow) uint8_t[stage_size]);
+                if (!buf) {record_error("load_experts_ranges: failed to allocate pad staging buffer");return;}
+                stage.held=stage_size;
+                const auto used=staging_live.fetch_add(stage_size,std::memory_order_relaxed)+stage_size;
+                auto peak=staging_peak.load(std::memory_order_relaxed);
+                while (used>peak && !staging_peak.compare_exchange_weak(peak,used,std::memory_order_relaxed)) {}
+            }
             uint64_t pos = 0;
             uint64_t h = 1469598103934665603ull;
 #ifdef _WIN32
@@ -1128,7 +1131,7 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
             while (remaining > 0) {
                 if (failed.load(std::memory_order_relaxed)) return;
                 const uint64_t n = remaining < chunk ? remaining : chunk;
-                uint8_t* const read_dst = (pad == nullptr) ? (dst + off + pos) : buf.get();
+                uint8_t* const read_dst = scatter ? buf.get() : (dst + dst_start + pos);
                 const auto t_read = std::chrono::steady_clock::now();
 #ifdef _WIN32
                 const size_t got = std::fread(read_dst, 1, (size_t) n, f);
@@ -1148,7 +1151,7 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
                     return;
                 }
                 const auto t_copy = std::chrono::steady_clock::now();
-                if (pad != nullptr) {   // the padded layout: a chunk may span blobs, each lands at its own page-aligned start
+                if (scatter) {   // the padded layout: a chunk may span blobs, each lands at its own page-aligned start
                     const uint64_t B = pad->blob[(size_t) L], S = pad->stride[(size_t) L];
                     if (B == 0) {
                         record_error("zero pad blob size in layer " + std::to_string(L));
@@ -1180,11 +1183,14 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
     if (eff_threads > 0 && !failed.load(std::memory_order_relaxed)) {
         std::vector<std::thread> pool;
         pool.reserve((size_t) (eff_threads - 1));
-        for (int i = 1; i < eff_threads; ++i) pool.emplace_back(worker);
+        try { for (int i=1;i<eff_threads;++i) pool.emplace_back(worker); }
+        catch (const std::system_error&) {} // existing readers and caller consume the same queue
         worker();
         for (auto& t : pool) t.join();
     }
 
+    st.pad_staging_observed=true;
+    st.pad_staging_peak_bytes=staging_peak.load(std::memory_order_relaxed);
     if (!err.empty()) {
         std::fprintf(stderr, "load_experts: %s\n", err.c_str());
         st.seconds = -1.0;

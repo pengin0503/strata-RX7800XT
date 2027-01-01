@@ -828,9 +828,13 @@ def _late_system_to_user(messages: list[dict]) -> list[dict]:
     Clients also send them mid-conversation - Claude Code's hook context as {"role": "system"} after the first user
     turn, some OpenAI clients a late "developer" message (issue #56) - so those become user messages, in place:
     merging them into the first one would change the prompt's start and cost the conversation cache every turn."""
-    if not any(m.get("role") == "system" for m in messages[1:]):
-        return messages
-    return [dict(m, role="user") if m.get("role") == "system" and i > 0 else m for i, m in enumerate(messages)]
+    out = None
+    for i, m in enumerate(messages):
+        if i and m.get("role") == "system":
+            if out is None:
+                out = messages.copy()
+            out[i] = dict(m, role="user")
+    return messages if out is None else out
 
 
 def _object_list(value, name: str) -> list[dict]:
@@ -916,19 +920,37 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
 def declared_parameters(tools, name):
     """The parameter names a request declares for the tool `name` (the OpenAI, Anthropic and Responses tool shapes, a
     Responses namespace included): a set, empty when the tool declares none; None when the request does not declare it."""
-    for t in tools if isinstance(tools, list) else ():
-        if not isinstance(t, dict):
-            continue
-        fn = t["function"] if isinstance(t.get("function"), dict) else t
-        if isinstance(t.get("tools"), list):                          # a namespace of tools
-            found = declared_parameters(t["tools"], name)
-            if found is not None:
-                return found
-        if isinstance(name, str) and name and (fn.get("name") == name or (isinstance(fn.get("name"), str) and name.endswith("." + fn["name"]))):
-            schema = fn.get("parameters") or fn.get("input_schema")
-            props = schema.get("properties") if isinstance(schema, dict) else None
-            return set(props) if isinstance(props, dict) else set()
-    return None
+    if not isinstance(name, str) or not name or not isinstance(tools, list):
+        return None
+    def declarations(group, prefix=""):
+        for tool in group:
+            if not isinstance(tool, dict):
+                continue
+            fn = tool["function"] if isinstance(tool.get("function"), dict) else tool
+            leaf = fn.get("name")
+            members = tool.get("tools")
+            if isinstance(members, list):
+                nested = f"{prefix}{leaf}." if isinstance(leaf, str) and leaf else prefix
+                yield from declarations(members, nested)
+            elif isinstance(leaf, str) and leaf:
+                yield prefix + leaf, leaf, fn
+
+    fallback = None
+    ambiguous = False
+    for full, leaf, fn in declarations(tools):
+        if full == name:
+            fallback = fn
+            ambiguous = False
+            break
+        if leaf == name or name.endswith("." + leaf):
+            if fallback is not None:
+                ambiguous = True
+            fallback = fn
+    if ambiguous or fallback is None:
+        return None
+    schema = fallback.get("parameters") or fallback.get("input_schema")
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    return set(props) if isinstance(props, dict) else set()
 
 
 def tool_arguments(raw, declared=None, *, tools=None, name=None) -> dict:

@@ -14,6 +14,7 @@
 // only behind cpu_avx1_ok() && !cpu_avx2_ok(), so no CPU that lacks those features can reach it - and no CPU that
 // has AVX2 changes what it runs.
 #include "strata/kernels/cpu/expert.hpp"
+#include "act_q8_block.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 
 #include <immintrin.h>
@@ -281,21 +282,21 @@ void act_quant_q8_1_avx1(const float* x, int n, ActQ& a) {
     if (!x || n <= 0) { a.nchunks = 0; a.bp_pairs = 0; return; }
     a.nchunks = n / QKA;
     if (a.nchunks > MAXC) a.nchunks = MAXC;
-    const __m128 absmask = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+    const __m128i absmask = _mm_set1_epi32(0x7fffffff);
     const __m128 half = _mm_set1_ps(0.5f), mhalf = _mm_set1_ps(-0.5f), zero = _mm_setzero_ps();
     const __m128i lo = _mm_set1_epi32(-127), hi = _mm_set1_epi32(127);
     for (int k = 0; k < a.nchunks; ++k) {
         const float* xb = x + k * QKA;
         __m128 v[8];
-        __m128 m = _mm_setzero_ps();
+        __m128i m = _mm_setzero_si128();
         for (int i = 0; i < 8; ++i) {
             v[i] = _mm_loadu_ps(xb + 4 * i);
-            m = _mm_max_ps(m, _mm_and_ps(v[i], absmask));
+            m = _mm_max_epu32(m, _mm_and_si128(_mm_castps_si128(v[i]), absmask));
         }
-        m = _mm_max_ps(m, _mm_movehl_ps(m, m));
-        const float amax = _mm_cvtss_f32(_mm_max_ss(m, _mm_movehdup_ps(m)));
-        const float s = amax > 0.f ? amax / 127.f : 0.f;
-        const float inv = s > 0.f ? 1.f / s : 0.f;
+        m = _mm_max_epu32(m, _mm_shuffle_epi32(m, 0x4e));
+        m = _mm_max_epu32(m, _mm_shuffle_epi32(m, 0xb1));
+        float s, inv;
+        if (!act_q8_block::scale(uint32_t(_mm_cvtsi128_si32(m)), a, k, s, inv)) continue;
         const __m128 vinv = _mm_set1_ps(inv);
         __m128i sum = _mm_setzero_si128();
         alignas(16) int32_t qi[QKA];

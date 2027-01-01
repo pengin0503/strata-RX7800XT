@@ -34,6 +34,7 @@
 #define hipStreamWaitEvent cudaStreamWaitEvent
 #define hipEventCreateWithFlags cudaEventCreateWithFlags
 #define hipErrorNotReady cudaErrorNotReady
+#define hipErrorUnknown cudaErrorUnknown
 #define hipStreamQuery cudaStreamQuery
 #define hipEventQuery cudaEventQuery
 #define hipEventRecord cudaEventRecord
@@ -177,38 +178,44 @@ Prefill::~Prefill() {
     release();
 }
 
-bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err) {
+bool Prefill::ensure_tap_storage(int64_t rows, size_t mine, int64_t hidden, std::string& err) {
 #if defined(STRATA_HAVE_DFLASH2)
-    tap_layers_ = layers;
-    tap_cap_ = cap_rows;
-    if (tap_dev_ != nullptr) return true;
-    size_t mine = 0;   // a layer split's stage keeps the taps of the layers it runs
-    for (int l : layers) if (l >= stage_lb_ && (stage_le_ < 0 || l < stage_le_)) ++mine;
-    if (mine == 0 || cap_rows <= 0 || n_embd <= 0) return true;
-    size_t tap_bytes = 0;
-    if (pf_mul_overflow((size_t) cap_rows, mine, tap_bytes) ||
-        pf_mul_overflow(tap_bytes, (size_t) n_embd, tap_bytes) ||
-        pf_mul_overflow(tap_bytes, (size_t) 4, tap_bytes)) {
-        tap_cap_ = 0;
-        tap_layers_.clear();
-        tap_layers_.shrink_to_fit();
-        err = "the prompt staging of the DFlash2 taps overflows buffer size";
-        return false;
+    if (rows <= 0 || hidden <= 0 || !core::tap_plan::rows_fit(size_t(rows), mine, size_t(hidden))) {
+        err = "the DFlash2 tap staging size is invalid"; return false;
     }
-    if (hipMalloc((void**) &tap_dev_, tap_bytes) != hipSuccess) {
-        (void) hipGetLastError();
-        tap_dev_ = nullptr;
-        tap_cap_ = 0;
-        tap_layers_.clear();
-        tap_layers_.shrink_to_fit();
-        err = "the prompt staging of the DFlash2 taps does not fit in VRAM";
-        return false;
+    const size_t bytes = size_t(rows) * mine * size_t(hidden) * sizeof(float);
+    if (tap_dev_ && bytes <= tap_alloc_bytes_) return true;
+    // Reserve is called before use. Growth replaces disposable staging rather
+    // than requiring old plus new VRAM at the same time on a capacity split.
+    if (tap_dev_ && hipFree(tap_dev_) != hipSuccess) {
+        (void)hipGetLastError(); err = "could not retire DFlash2 tap staging"; return false;
     }
+    tap_dev_ = nullptr; tap_alloc_bytes_ = 0;
+    if (hipMalloc((void**)&tap_dev_, bytes) != hipSuccess) {
+        (void)hipGetLastError(); tap_dev_ = nullptr;
+        err = "the prompt staging of the DFlash2 taps does not fit in VRAM"; return false;
+    }
+    tap_alloc_bytes_ = bytes; return true;
+#else
+    (void)rows; (void)mine; (void)hidden;
+    err = "no DFlash2 in this build"; return false;
+#endif
+}
+
+bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err, bool block_input) {
+#if defined(STRATA_HAVE_DFLASH2)
+    const auto style = block_input ? core::tap_plan::Style::BlockInput : core::tap_plan::Style::Output;
+    size_t mine = 0;
+    for (int r : layers) {
+        const int l = core::tap_plan::layer_of(r, style);
+        if (r >= 0 && l >= stage_lb_ && (stage_le_ < 0 || l < stage_le_)) ++mine;
+    }
+    if (mine && !ensure_tap_storage(cap_rows, mine, n_embd, err)) return false;
+    tap_layers_ = layers; tap_cap_ = cap_rows; tap_block_input_ = block_input;
     return true;
 #else
-    (void) layers; (void) cap_rows; (void) n_embd;
-    err = "no DFlash2 in this build";
-    return false;
+    (void)layers; (void)cap_rows; (void)n_embd; (void)block_input;
+    err = "no DFlash2 in this build"; return false;
 #endif
 }
 
@@ -219,6 +226,7 @@ void Prefill::clear_taps() {
     }
     tap_layers_.clear();
     tap_layers_.shrink_to_fit();
+    tap_alloc_bytes_ = 0;
     tap_cap_ = 0;
     on_taps = nullptr;
 }
@@ -804,7 +812,7 @@ void warm_gemm_libraries(int device) {
         std::vector<std::string> archs;
         int n = 0;
         if (hipGetDeviceCount(&n) != hipSuccess) { (void) hipGetLastError(); return std::make_pair(false, std::move(archs)); }
-        for (int i = 0; i < n && i < 32; ++i) {
+        for (int i = 0; i < n; ++i) {
             hipDeviceProp_t p{};
             if (cached_device_properties(i, p)) archs.emplace_back(p.gcnArchName);
         }
@@ -819,11 +827,10 @@ void warm_gemm_libraries(int device) {
     }
 #endif
     static std::mutex mu;
-    static unsigned done_mask = 0;   // per device: each card loads its own code objects
-    if (device < 0 || device >= 32) return;
+    static std::vector<int> warmed;   // per device: each card loads its own code objects
+    if (device < 0) return;
     std::lock_guard<std::mutex> lk(mu);
-    if (done_mask & (1u << device)) return;
-    done_mask |= 1u << device;
+    if (std::find(warmed.begin(), warmed.end(), device) != warmed.end()) return;
     int prev = 0;
     if (hipGetDevice(&prev) != hipSuccess) { (void) hipGetLastError(); return; }
     if (prev != device && hipSetDevice(device) != hipSuccess) { (void) hipGetLastError(); return; }
@@ -845,16 +852,21 @@ void warm_gemm_libraries(int device) {
         std::string err;
         ok = gm.init((void*) st, T * K, err);
         if (ok) {
-            (void) hipMemsetAsync(slab, 0, x_bytes + w_bytes, st);
+            ok = hipMemsetAsync(slab, 0, x_bytes + w_bytes, st) == hipSuccess;
+        }
+        if (ok) {
             gm.bf16(x, w, y, T, Nn, K);
             gm.f16(x, w, y, T, Nn, K);
-            (void) pf_sync_stream_fast(st);
+            ok = hipGetLastError() == hipSuccess;
+            const auto done = pf_sync_stream_fast(st);
+            ok = ok && done == hipSuccess;
         }
     }
     (void) hipGetLastError();
     if (slab) (void) hipFree(slab);
     if (st) (void) hipStreamDestroy(st);
     if (prev != device) (void) hipSetDevice(prev);
+    if (ok) warmed.push_back(device);
     if (ok)
         std::fprintf(stderr, "strata prefill: warmed the BF16 and FP16 GEMM libraries on GPU %d in %.0f ms (STRATA_PREFILL_WARM=0 skips)\n",
                      device, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());

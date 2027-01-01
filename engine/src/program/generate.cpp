@@ -15328,7 +15328,8 @@ int main(int argc, char** argv) {
             int64_t first = 0, flushed = 0;
             bool flushed_any = false;
             std::vector<int64_t> reached;
-            std::vector<int> slot0, nt, cs_dev;
+            std::vector<int> nt, cs_dev;
+            std::vector<std::vector<strata::core::tap_plan::Run>> runs;
             std::vector<cudaStream_t> cs;   // per stage: its copies into the landing (on the stage's own card)
             ~Df2PromptLand() {
                 for (size_t k = 0; k < cs.size(); ++k) {
@@ -15347,19 +15348,19 @@ int main(int argc, char** argv) {
         auto df2_stage_prompt_taps_reserve = [&](std::string& why) -> bool {
             const int64_t nl = g.n_layers;
             dland.nt.assign((size_t) n_stages, 0);
-            dland.slot0.assign((size_t) n_stages, 0);
+            dland.runs.resize((size_t)n_stages);
+            const auto style = o.draft_tap == "block-input" ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output;
             dland.reached.assign((size_t) n_stages, 0);
             for (int k = 0; k < n_stages; ++k) {
                 const int64_t lb = k == 0 ? 0 : split_at[(size_t) k - 1], le = k + 1 < n_stages ? split_at[(size_t) k] : nl;
-                for (int l : df2.tap_layers()) {
-                    if (l < 0 || l >= nl - 1) continue;
-                    if (l < lb) ++dland.slot0[(size_t) k];
-                    else if (l < le) ++dland.nt[(size_t) k];
-                }
+                auto& runs = dland.runs[(size_t)k];
+                runs = strata::core::tap_plan::gather_runs(df2.tap_layers(), style, lb, le, nl);
+                for (auto run : runs) dland.nt[(size_t)k] += int(run.count);
             }
             const strata::core::OnDevice on_d(df2.device());
             dland.dev_id = df2.device();
-            if (cudaMalloc((void**) &dland.dev, (size_t) 2048 * (size_t) df2.n_taps() * (size_t) g.n_embd * 4) != cudaSuccess) {
+            if (!strata::core::tap_plan::rows_fit(2048, df2.n_taps(), g.n_embd) ||
+                cudaMalloc((void**) &dland.dev, (size_t) 2048 * (size_t) df2.n_taps() * (size_t) g.n_embd * 4) != cudaSuccess) {
                 (void) cudaGetLastError();
                 dland.dev = nullptr;
                 why = "the prompt landing of the DFlash2 taps does not fit in VRAM";
@@ -15373,7 +15374,7 @@ int main(int argc, char** argv) {
                 dland.cs_dev[(size_t) k] = sdev;
                 const strata::core::OnDevice on_s(sdev);
                 if (cudaStreamCreateWithFlags(&dland.cs[(size_t) k], cudaStreamNonBlocking) != cudaSuccess) { why = "the prompt tap copy stream"; return false; }
-                if (!df2_stage_prefill(k).reserve_taps(df2.tap_layers(), 2048, g.n_embd, why)) return false;
+                if (!df2_stage_prefill(k).reserve_taps(df2.tap_layers(), 2048, g.n_embd, why, o.draft_tap == "block-input")) return false;
             }
             return true;
         };
@@ -15384,11 +15385,18 @@ int main(int argc, char** argv) {
                     std::lock_guard<std::mutex> lk(dland.mu);
                     const size_t ntot = (size_t) df2.n_taps(), N = (size_t) g.n_embd;
                     const int64_t row = pos0 - dland.first;
-                    if (row < 0 || row + rows > 2048) { e = "DFlash2 prompt taps: rows outside the landing"; return false; }
+                    if (row < 0 || row > 2048 || rows <= 0 || rows > 2048 - row) { e = "DFlash2 prompt taps: rows outside the landing"; return false; }
                     const size_t w = (size_t) dland.nt[(size_t) k] * N * 4;
-                    cudaError_t ce = cudaMemcpy2DAsync(dland.dev + ((size_t) row * ntot + (size_t) dland.slot0[(size_t) k]) * N, ntot * N * 4, taps, w, w,
-                                                       (size_t) rows, cudaMemcpyDefault, dland.cs[(size_t) k]);
-                    if (ce == cudaSuccess) ce = cudaStreamSynchronize(dland.cs[(size_t) k]);
+                    cudaError_t ce = cudaSuccess;
+                    for (auto run : dland.runs[(size_t)k]) {
+                        ce = cudaMemcpy2DAsync(dland.dev + ((size_t)row * ntot + run.dst) * N, ntot * N * sizeof(float),
+                                               taps + run.src * N, w, run.count * N * sizeof(float), (size_t)rows,
+                                               cudaMemcpyDefault, dland.cs[(size_t)k]);
+                        if (ce != cudaSuccess) break;
+                    }
+                    // Even when a later run is rejected, retire earlier reads before the stage reuses its taps.
+                    const auto done = cudaStreamSynchronize(dland.cs[(size_t)k]);
+                    if (ce == cudaSuccess) ce = done;
                     if (ce != cudaSuccess) { e = std::string("DFlash2 prompt taps: ") + cudaGetErrorString(ce); return false; }
                     if (dland.flushed < 0) dland.flushed = pos0;   // the first delivered row: a request that resumes reads from there on
                     else if (!dland.flushed_any) dland.flushed = std::min(dland.flushed, pos0);
@@ -15425,7 +15433,7 @@ int main(int argc, char** argv) {
             else if (!(df2_chain ? ver.tapping_chain() : ver.tapping())) why_not = "the verifier keeps no taps here";
             else if (!df2.bind(df2_on_last ? last_st->wt : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), why_not, df2_first ? last_st->dev : -1) ||
                      !df2.prepare(df2_chain ? df2.landing() : ver.tap_dev(), why_not) ||
-                     !(multi_gpu ? df2_stage_prompt_taps_reserve(why_not) : sp.reserve_taps(df2.tap_layers(), 2048, g.n_embd, why_not))) {
+                     !(multi_gpu ? df2_stage_prompt_taps_reserve(why_not) : sp.reserve_taps(df2.tap_layers(), 2048, g.n_embd, why_not, o.draft_tap == "block-input"))) {
                 if (why_not.empty()) why_not = "the drafter could not be set up";
             }
             if (!why_not.empty()) {
@@ -15822,7 +15830,8 @@ int main(int argc, char** argv) {
                                      segpool->capacity() >> 20, env_mib >= 0 ? "asked" : "default", want_mib, (long long) o.conversation_cache_mib);
                 } else {
                     if (env_cfg::park_trace_on()) std::fprintf(stderr, "strata parktrace: segpool not reserved (%zu MiB wanted)\n", want_mib);
-                    segpool = nullptr;   // (the object stays allocated, inert)
+                    delete segpool; // not installed: no buffer or global slot owns it
+                    segpool = nullptr;
                 }
             }
         }
@@ -16410,10 +16419,13 @@ int main(int argc, char** argv) {
                              conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes, reused_bytes);
                 if (segpool != nullptr) {
                     segpool_kick();   // what this park freed or the pool gave back is topped up again in the background
-                    if (env_cfg::park_trace_on())
-                        std::fprintf(stderr, "strata parktrace: segpool resident %zu MiB, live %zu MiB, idle %zu MiB, hits %llu, misses %llu; cache images %zu MiB\n",
-                                     segpool->resident_bytes() >> 20, segpool->live_requested() >> 20, segpool->idle_bytes() >> 20,
-                                     (unsigned long long) segpool->hits(), (unsigned long long) segpool->misses(), conversations.bytes() >> 20);
+                    if (env_cfg::park_trace_on()) {
+                        const auto m = segpool->snapshot();
+                        std::fprintf(stderr, "strata parktrace: segpool reserved=%zu charged=%zu peak_charged=%zu live_requested=%zu peak_live_requested=%zu occupied=%zu filling=%zu uncertain=%zu reclaimable=%zu rounding=%zu hits=%llu misses=%llu; cache images %zu MiB (owned/charged bytes, not RSS)\n",
+                                     m.reserved, m.charged, m.peak_charged, m.live_requested, m.peak_live_requested,
+                                     m.occupied, m.filling, m.uncertain, m.reclaimable, m.rounding,
+                                     (unsigned long long)m.hits, (unsigned long long)m.misses, conversations.bytes() >> 20);
+                    }
                 }
             } catch (const std::bad_alloc&) {
                 // The active state has not been touched. Continue with normal

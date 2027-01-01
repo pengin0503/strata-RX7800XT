@@ -3,6 +3,7 @@
 #include "../nemochonk_gguf_reader.hpp"
 #include "../nemochonk_safetensors_reader.hpp"
 #include "strata/quant/dequant.hpp"
+#include "strata/quant/e4m3fn.hpp"
 
 #include <algorithm>
 #include <array>
@@ -21,6 +22,19 @@
 #include <vector>
 
 namespace strata::nemochonk::cpu {
+
+// Only identically interpreted physical encodings are shared with the
+// common decoder. MXFP4 is tagged separately for adjacent-nibble decoding.
+inline constexpr uint32_t safetensors_matrix_wire(std::string_view dtype) noexcept {
+  if(dtype=="F32"||dtype=="FP32")return 0;
+  if(dtype=="F16"||dtype=="FP16")return 1;
+  if(dtype=="BF16")return 30;
+  if(dtype=="I8")return 24;
+  if(dtype=="I16")return 25;
+  if(dtype=="F8_E4M3")return 43;
+  if(dtype=="MXFP4")return 39;
+  return UINT32_MAX;
+}
 
 // A borrowed resident matrix. The actual GGUF type selects the canonical
 // Strata row decoder once, rather than inferring a layout from a file name,
@@ -173,10 +187,22 @@ class PackedGgufCpuMatrixView {
     if(!valid()||ids.size()>std::numeric_limits<size_t>::max()/cols_||
        out.size()!=ids.size()*cols_)return false;
     for(uint32_t id:ids)if(id>=rows_)return false;
-    for(size_t i=0;i<ids.size();++i) {
-      auto dst=out.subspan(i*cols_,cols_);
-      if(i&&ids[i]==ids[i-1])std::copy_n(out.data()+(i-1)*cols_,cols_,dst.data());
-      else if(!decode_row(ids[i],dst))return false;
+    for(size_t i=0;i<ids.size();) {
+      if(i&&ids[i]==ids[i-1]) {
+        std::copy_n(out.data()+(i-1)*cols_,cols_,out.data()+i*cols_);
+        ++i;continue;
+      }
+      size_t end=i+1;
+      if(decoder_&&!adjacent_mxfp4_) {
+        while(end<ids.size() && ids[end]==ids[end-1]+1U) ++end;
+        const size_t n=end-i;
+        const auto* src=data_+size_t(ids[i])*row_bytes();
+        auto* dst=out.data()+i*cols_;
+        if (n==1) {
+          if(!decoder_.decode(src,dst))return false;
+        } else if(!decoder_.decode_rows(src,n*row_bytes(),dst,n*cols_,n))return false;
+      }else if(!decode_row(ids[i],out.subspan(i*cols_,cols_)))return false;
+      i=end;
     }
     return true;
   }
@@ -239,7 +265,7 @@ class PackedGgufCpuMatrix {
   // become one exact E4M3 grid code per weight plus a 256-value scale LUT.
   bool load_safetensors(const ConsolidatedSafetensorsReader& reader,std::string_view name,
                         uint64_t ram_budget,std::string* err=nullptr,bool strict_ratio=true) {
-    const auto resolved=reader.resolve(name,err);
+    const auto resolved=reader.locate(name,err);
     return resolved&&load_safetensors_impl(reader,resolved->tensor,name,ram_budget,err,strict_ratio);
   }
   // For an indexed checkpoint use the consolidated overload; an isolated
@@ -258,7 +284,7 @@ class PackedGgufCpuMatrix {
                             uint64_t first_matrix,uint64_t matrices,uint64_t first_row,uint64_t rows,
                             uint64_t ram_budget,std::string* err=nullptr) {
     if(!matrices||!rows)return fail(err,"Empty Safetensors row interval.");
-    const auto resolved=reader.resolve(name,err);
+    const auto resolved=reader.locate(name,err);
     return resolved&&load_safetensors_impl(reader,resolved->tensor,name,ram_budget,err,true,
                                            first_matrix,matrices,first_row,rows);
   }
@@ -334,14 +360,6 @@ class PackedGgufCpuMatrix {
     return true;
   }
 
-  static float grid_value(uint8_t code) noexcept {
-    const unsigned mag=code&127U,exponent=mag>>3U,mantissa=mag&7U;
-    if(mag==127U)return std::numeric_limits<float>::quiet_NaN();
-    const float v=exponent==0?std::ldexp(float(mantissa),-9):
-        std::ldexp(1.0f+float(mantissa)/8.0f,int(exponent)-7);
-    return code&128U?-v:v;
-  }
-
   static uint8_t exact_grid_code(float v) noexcept {
     // v is already on the canonical E4M3 grid, not a new quantization.
     const uint32_t bits=std::bit_cast<uint32_t>(v);
@@ -363,11 +381,7 @@ class PackedGgufCpuMatrix {
     uint64_t rows=t.shape[t.shape.size()-2],count=t.shape.size()==3?t.shape[0]:1;
     if(!cols||cols>UINT32_MAX||!rows||rows>UINT32_MAX||!count)
       return fail(err,"Safetensors matrix geometry is not representable.");
-    uint32_t type=UINT32_MAX;
-    if(t.dtype=="F32"||t.dtype=="FP32")type=0;
-    else if(t.dtype=="F16"||t.dtype=="FP16")type=1;
-    else if(t.dtype=="BF16")type=30;
-    else if(t.dtype=="MXFP4")type=39;
+    const uint32_t type=safetensors_matrix_wire(t.dtype);
     if(type==UINT32_MAX)return fail(err,"No physical resident-row decoder for this Safetensors layout.");
     const auto decoder=strata::quant::prepare_f32_row_decoder(
         static_cast<strata::quant::Type>(type),static_cast<int64_t>(cols));
@@ -384,16 +398,19 @@ class PackedGgufCpuMatrix {
     if(grid&&type!=30)return fail(err,"Paired qscale requires the BF16 E4M3-grid contract.");
     uint64_t relative=0;
     if(selected_matrices||selected_rows) {
-      if(grid||!selected_matrices||!selected_rows||first_matrix>=count||
+      if(!selected_matrices||!selected_rows||first_matrix>=count||
          selected_matrices>count-first_matrix||first_row>=rows||selected_rows>rows-first_row||
          (selected_matrices>1&&(first_row||selected_rows!=rows)))
-        return fail(err,"Invalid raw Safetensors contiguous matrix range.");
+        return fail(err,"Invalid Safetensors contiguous matrix range.");
       relative=first_matrix*matrix_bytes+first_row*decoder.row_bytes(); // bounded by full payload
       rows=selected_rows;count=selected_matrices;
       matrix_bytes=rows*decoder.row_bytes();
       total=matrix_bytes*count; // subset of validated physical extent
     }
-    const uint64_t bytes=grid?elements:total;
+    // The entire scaled source is still checked against its qscale, including
+    // unselected rows. Only the selected contiguous codes need residency.
+    const uint64_t first_code=grid?relative/2:0;
+    const uint64_t bytes=grid?total/2:total;
     const uint64_t extra=grid?sizeof(std::array<float,256>):0;
     if(bytes>std::numeric_limits<size_t>::max()||bytes>budget||extra>budget-bytes||
        storage_bytes()>budget-bytes-extra)
@@ -408,7 +425,7 @@ class PackedGgufCpuMatrix {
         if(!reader.read_scalar_f32(qname,scale,err)||!std::isfinite(scale)||scale<=0.0f)
           return fail(err,"Invalid Safetensors BF16 grid scale.");
         lut=std::make_unique<std::array<float,256>>();
-        for(size_t i=0;i<lut->size();++i)(*lut)[i]=static_cast<float>(double(grid_value(uint8_t(i)))*double(scale));
+        for(size_t i=0;i<lut->size();++i)(*lut)[i]=static_cast<float>(double(strata::quant::kE4m3fnF32[i])*double(scale));
         // Bounded BF16 conversion staging, included in the actual peak
         // budget. Memoize codes only when room exists and reuse can pay off.
         uint64_t remaining=budget-bytes-extra-storage_bytes();
@@ -440,7 +457,8 @@ class PackedGgufCpuMatrix {
               if(!std::isfinite((*lut)[code]))return fail(err,"Non-finite E4M3 grid weight.");
               if(!memo.empty())memo[bits]=code;
             }
-            stage[static_cast<size_t>(at)+j]=code;
+            if(at+j>=first_code && at+j-first_code<bytes)
+              stage[static_cast<size_t>(at+j-first_code)]=code;
           }
           at+=n;
         }

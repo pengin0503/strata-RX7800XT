@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <limits>
 #include <unordered_map>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -227,7 +228,7 @@ public:
         if (target_len > cfg_.max_sequence_slots) return SpecKvStatus::Overflow;
         if (count > free_slots_.size()) return SpecKvStatus::OutOfMemory;
 
-        committed_slots_.reserve(static_cast<size_t>(target_len));
+        reserve_committed(static_cast<size_t>(target_len));
         for (uint32_t i = 0; i < count; ++i) {
             const uint32_t slot = pop_free_slot_unchecked();
             SpecKvSlotMeta& meta = slot_meta_[slot];
@@ -302,27 +303,21 @@ public:
 
         const size_t idx = draft_nodes_.size();
         if (idx == draft_nodes_.capacity()) {
-            draft_nodes_.reserve((std::max<size_t>)(16u, draft_nodes_.capacity() * 2u));
+            const size_t limit = (std::min)(cfg_.max_draft_nodes, cfg_.total_slots);
+            reserve_bounded(draft_nodes_, idx + 1, limit);
         }
-        node_index_.reserve(idx + 1);
 
+        // Let the map retain its high-water buckets across rounds. All possibly
+        // allocating operations precede slot ownership/generation changes.
+        if (!node_index_.emplace(node_id, idx).second) return SpecKvStatus::DuplicateNodeId;
         const uint32_t slot = pop_free_slot_unchecked();
         SpecKvSlotMeta& meta = slot_meta_[slot];
         meta.state = SpecKvSlotState::Speculative;
         meta.ref_count = 1;
         meta.owner_node = node_id;
-
-        SpecKvDraftNode entry{node_id, parent_node, slot,
-                              static_cast<uint32_t>(next_depth_u64),
-                              static_cast<uint32_t>(logical_pos_u64)};
-        try {
-            draft_nodes_.push_back(entry);
-            node_index_.emplace(node_id, idx);
-        } catch (...) {
-            if (draft_nodes_.size() > idx) draft_nodes_.pop_back();
-            recycle_slot_unchecked(slot);
-            throw;
-        }
+        draft_nodes_.push_back({node_id, parent_node, slot,
+                                static_cast<uint32_t>(next_depth_u64),
+                                static_cast<uint32_t>(logical_pos_u64)});
         stats_.total_draft_attached = sota_common::saturating_add_u64(stats_.total_draft_attached, 1);
         if (out_physical_slot != nullptr) *out_physical_slot = slot;
         return SpecKvStatus::Ok;
@@ -345,21 +340,26 @@ public:
         }
         if (leaf_node_id == kSpecKvInvalidNodeId) return SpecKvStatus::InvalidNodeId;
 
-        std::vector<uint32_t> suffix_slots;
-        uint32_t cur = leaf_node_id;
-        size_t steps = 0;
-        while (cur != kSpecKvRootNodeId) {
-            if (++steps > draft_nodes_.size()) return SpecKvStatus::InvalidNodeId;
-            const auto it = node_index_.find(cur);
-            if (it == node_index_.end()) return SpecKvStatus::InvalidNodeId;
-            const SpecKvDraftNode& node = draft_nodes_[it->second];
-            suffix_slots.push_back(node.physical_slot);
-            cur = node.parent_node_id;
-        }
-
-        out_slots.reserve(committed_slots_.size() + suffix_slots.size());
+        auto it = node_index_.find(leaf_node_id);
+        if (it == node_index_.end()) return SpecKvStatus::InvalidNodeId;
+        const size_t depth = draft_nodes_[it->second].depth;
+        if (depth == 0 || depth > draft_nodes_.size()) return SpecKvStatus::InvalidNodeId;
+        const size_t prefix = committed_slots_.size();
+        out_slots.reserve(prefix + depth);
         out_slots.insert(out_slots.end(), committed_slots_.begin(), committed_slots_.end());
-        out_slots.insert(out_slots.end(), suffix_slots.rbegin(), suffix_slots.rend());
+        out_slots.resize(prefix + depth);
+        // Depth is fixed at attachment. Emit the suffix directly in final
+        // order, without allocating a temporary reversed path for every leaf.
+        for (size_t remaining = depth; remaining != 0; --remaining) {
+            const auto& node = draft_nodes_[it->second];
+            out_slots[prefix + remaining - 1] = node.physical_slot;
+            if (remaining == 1 && node.parent_node_id == kSpecKvRootNodeId) break;
+            it = node_index_.find(node.parent_node_id);
+            if (it == node_index_.end() || remaining == 1) {
+                out_slots.clear();
+                return SpecKvStatus::InvalidNodeId;
+            }
+        }
         return SpecKvStatus::Ok;
     }
 
@@ -429,7 +429,7 @@ public:
             expected_parent = nid;
         }
 
-        committed_slots_.reserve(static_cast<size_t>(final_committed_u64));
+        reserve_committed(static_cast<size_t>(final_committed_u64));
         const size_t* acc_ptr = use_u64_fast ? fast_indices : accepted_indices.data();
         uint32_t rejected_count = 0;
         if (use_u64_fast) {
@@ -502,7 +502,7 @@ public:
             expected_parent = node.node_id;
         }
 
-        committed_slots_.reserve(static_cast<size_t>(final_committed_u64));
+        reserve_committed(static_cast<size_t>(final_committed_u64));
         const uint32_t rejected_count = recycle_rejected_bitmask(valid_bits & ~accepted_draft_bitmask);
         finalize_commit_internal(ordered, accepted_len, rejected_count, summary);
         return summary;
@@ -562,6 +562,23 @@ public:
     }
 
 private:
+    template<class T> static void reserve_bounded(std::vector<T>& directory, size_t wanted,
+                                                 size_t limit) {
+        const size_t cap = directory.capacity();
+        if (wanted <= cap) return;
+        const size_t grown = cap + (std::min)(limit - cap, (std::max)(size_t{1}, cap / 2));
+        if (grown > wanted) {
+            try { directory.reserve(grown); return; } catch (const std::bad_alloc&) {
+                // Growth is an optimization; do not veto a request which fits exactly.
+            }
+        }
+        directory.reserve(wanted);
+    }
+
+    void reserve_committed(size_t wanted) {
+        reserve_bounded(committed_slots_, wanted, cfg_.max_sequence_slots);
+    }
+
     uint32_t pop_free_slot_unchecked() noexcept {
         const uint32_t slot = free_slots_.back();
         free_slots_.pop_back();

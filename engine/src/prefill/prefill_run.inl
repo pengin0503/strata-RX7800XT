@@ -271,13 +271,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         tap_layers_, tap_block_input_ ? core::tap_plan::Style::BlockInput : core::tap_plan::Style::Output,
         stage_lb_, stage_le_, g.n_layers);
     if (!tap_local_.empty()) {
-        if (tap_dev_ == nullptr &&
-            cudaMalloc((void**) &tap_dev_, (size_t) tap_cap_ * tap_local_.size() * (size_t) g.n_embd * 4) != cudaSuccess) {
-            (void) cudaGetLastError();
-            tap_dev_ = nullptr;
-            err = "prefill: the DFlash2 tap staging does not fit in VRAM";
-            return false;
-        }
+        if (!ensure_tap_storage(tap_cap_, tap_local_.size(), g.n_embd, err)) return false;
         tap_slot.assign((size_t) g.n_layers, -1);
         for (size_t i = 0; i < tap_local_.size(); ++i) tap_slot[(size_t) tap_local_[i]] = (int) i;
     }

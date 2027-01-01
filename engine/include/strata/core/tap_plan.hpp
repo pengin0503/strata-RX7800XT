@@ -54,6 +54,33 @@ inline std::vector<int> stage_layers(const std::vector<int>& requested, Style s,
     return out;
 }
 
+// A stage stores taps in request order, but its global destination slots need
+// not be contiguous (and BlockInput moves a boundary tap to the next stage).
+struct Run { std::size_t src, dst, count; };
+
+inline std::vector<Run> gather_runs(const std::vector<int>& requested, Style style,
+                                    int lb, int le, int n_layers) {
+    std::vector<Run> out;
+    std::size_t src = 0, dst = 0;
+    for (int r : requested) {
+        if (!valid_requested(r, style, n_layers)) continue;
+        const int l = layer_of(r, style);
+        if (l >= lb && (le < 0 || l < le)) {
+            if (!out.empty() && out.back().dst + out.back().count == dst) ++out.back().count;
+            else out.push_back({src, dst, 1});
+            ++src;
+        }
+        ++dst;
+    }
+    return out;
+}
+
+inline bool rows_fit(std::size_t rows, std::size_t taps, std::size_t hidden) noexcept {
+    // All copy offsets are finally converted to float pointers and bytes.
+    constexpr auto max = (std::numeric_limits<std::ptrdiff_t>::max)() / sizeof(float);
+    return hidden != 0 && taps != 0 && taps <= max / hidden && rows <= max / (hidden * taps);
+}
+
 // Offset into the concatenated tap vector for stage [lb, le).
 inline std::size_t slot0(const std::vector<int>& requested, Style s, int lb, int n_layers) {
     std::size_t n = 0;

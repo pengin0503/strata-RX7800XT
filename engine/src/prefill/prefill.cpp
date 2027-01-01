@@ -432,3 +432,45 @@ bool prefill_dispatch_fused_kvq8_w6(
 }
 
 }  // namespace strata::prefill
+
+#if defined(STRATA_PREFILL_HIP_CUDA_SHIM)
+#undef STRATA_PREFILL_HIP_CUDA_SHIM
+#undef hipErrorUnknown
+#undef hipErrorNotReady
+#undef hipStreamQuery
+#undef hipEventQuery
+#undef hipEventSynchronize
+#undef hipError_t
+#undef hipSuccess
+#undef hipStream_t
+#undef hipEvent_t
+#undef hipDeviceProp_t
+#undef hipStreamNonBlocking
+#undef hipEventDisableTiming
+#undef hipHostMallocDefault
+#undef hipHostMallocMapped
+#undef hipHostMallocPortable
+#undef hipMemcpyHostToDevice
+#undef hipMemcpyDeviceToHost
+#undef hipMemcpyDeviceToDevice
+#undef hipDeviceSynchronize
+#undef hipGetLastError
+#undef hipGetErrorString
+#undef hipGetDevice
+#undef hipGetDeviceCount
+#undef hipSetDevice
+#undef hipMalloc
+#undef hipFree
+#undef hipHostMalloc
+#undef hipHostFree
+#undef hipHostGetDevicePointer
+#undef hipMemcpyAsync
+#undef hipMemsetAsync
+#undef hipStreamCreateWithFlags
+#undef hipStreamSynchronize
+#undef hipStreamDestroy
+#undef hipStreamWaitEvent
+#undef hipEventCreateWithFlags
+#undef hipEventRecord
+#undef hipEventDestroy
+#endif

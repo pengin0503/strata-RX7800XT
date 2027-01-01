@@ -10,6 +10,15 @@
 
 namespace strata::core::detail {
 
+struct LogprobWindow { int first, end; };
+inline LogprobWindow scored_window(const int32_t* ids, int n, int64_t vocab) {
+    auto valid = [=](int32_t id) { return id >= 0 && id < vocab; };
+    int first = 0;
+    while (first < n && !valid(ids[first])) ++first;
+    while (n > first && !valid(ids[n-1])) --n;
+    return {first,n};
+}
+
 struct LogprobSums { double sum = 0.0, without = 0.0; };
 
 inline LogprobSums logprob_ordered_sums(const float* row, int64_t vocab, double maxv, int64_t omit) {
@@ -21,16 +30,17 @@ inline LogprobSums logprob_ordered_sums(const float* row, int64_t vocab, double 
     };
     LogprobSums r;
     double sum_c = 0.0, without_c = 0.0;
-    if (omit < 0) {
+    if (omit < 0 || row[omit] == -std::numeric_limits<float>::infinity()) {
         for (int64_t i = 0; i < vocab; ++i) neumaier(r.sum, sum_c, std::exp(double(row[i]) - maxv));
         r.sum += sum_c;
+        if (omit >= 0) r.without = r.sum;  // omitting an exactly zero exponential
         return r;
     }
-    for (int64_t i = 0; i < omit; ++i) {
-        const double e = std::exp(double(row[i]) - maxv);
-        neumaier(r.sum, sum_c, e);
-        neumaier(r.without, without_c, e);
-    }
+    // Until the omitted term, both ordered reductions have identical state.
+    for (int64_t i = 0; i < omit; ++i)
+        neumaier(r.sum, sum_c, std::exp(double(row[i]) - maxv));
+    r.without = r.sum;
+    without_c = sum_c;
     neumaier(r.sum, sum_c, std::exp(double(row[omit]) - maxv));
     for (int64_t i = omit + 1; i < vocab; ++i) {
         const double e = std::exp(double(row[i]) - maxv);
@@ -69,7 +79,8 @@ inline void choose_logprob_topk(const float* row, int64_t vocab, int64_t k, std:
 inline bool write_logprob_rows(const float* logits, int64_t vocab, const int32_t* targets,
                                int T, int64_t pos0, int32_t extra_id, int topk,
                                std::FILE* out, std::string& err) {
-    if (logits == nullptr || targets == nullptr || out == nullptr || vocab <= 0 || T <= 0) {
+    if (logits == nullptr || targets == nullptr || out == nullptr || vocab <= 0 || T <= 0 ||
+        pos0 > std::numeric_limits<int64_t>::max() - (T-1)) {
         err = "window_logprobs: invalid arguments";
         return false;
     }

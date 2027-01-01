@@ -407,6 +407,9 @@ def main(argv=None):
     p.add_argument("--card",default="auto")
     p.add_argument("--max-vram-mib",type=int,default=15872)
     p.add_argument("--include-wrap",action="store_true")
+    p.add_argument("--memory-phases",action="store_true",help="collect explicit allocation-owner phase peaks")
+    p.add_argument("--relay-phases",action="store_true",help="collect completed directional FFN/LM payload")
+    p.add_argument("--round-bins",action="store_true",help="collect exact per-1024 output round work")
     p.add_argument("--long-prompt-file",action="append",type=Path,default=[])
     p.add_argument("--long-max-new",type=int,default=129)
     p.add_argument("--expected-model-sha256",default="auto",help="Actual digest (auto), historical pinned recipe (pinned), or explicit SHA-256")
@@ -445,8 +448,9 @@ def main(argv=None):
     common=[sys.executable,str(Path(__file__).with_name("kfd_unified_bench.py")),"--screen","--fail-fast"]
     for key in ("binary","hsaco-dir","model","draft-model","depth-json","ctx","shortlist","dflash2","card","max-vram-mib","expected-model-sha256","expected-draft-sha256","variant"):
         common.extend(("--"+key,str(getattr(a,key.replace("-","_")))))
-    if a.include_wrap:
-        common.append("--include-wrap")
+    for option in ("include-wrap","memory-phases","relay-phases","round-bins"):
+        if getattr(a,option.replace("-","_")):
+            common.append("--"+option)
     for path in a.long_prompt_file:
         common.extend(("--long-prompt-file",str(path)))
     if a.long_prompt_file:

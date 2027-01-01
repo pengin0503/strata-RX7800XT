@@ -136,6 +136,10 @@ struct LoadStats {
     uint64_t bytes = 0;
     uint64_t layers = 0;
     std::vector<uint64_t> layer_checksums;      // one FNV-1a per layer
+    // Buffered expert-file reader only: directly observed heap scratch requests
+    // (not process RSS). Other loader routes leave the sample unavailable.
+    bool pad_staging_observed = false;
+    uint64_t pad_staging_peak_bytes = 0;
     double gib_per_second() const { return seconds > 0 ? (double) bytes / (1024.0 * 1024 * 1024) / seconds : 0.0; }
     // Aggregate rate of the readers WHILE THEY WERE INSIDE THE READ CALL: `bytes` over the mean per-thread
     // read time.  `gib_per_second()` above divides the same bytes by the wall clock of the whole loop, which

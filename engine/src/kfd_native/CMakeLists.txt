@@ -20,6 +20,10 @@ set_target_properties(test_kfd_native_cxx23 PROPERTIES
 )
 target_link_libraries(test_kfd_native_cxx23 PRIVATE strata_kfd_native)
 
+add_executable(test_cuda_relay_owners tests/test_cuda_relay_owners.cpp)
+target_link_libraries(test_cuda_relay_owners PRIVATE strata_kfd_native)
+target_compile_options(test_cuda_relay_owners PRIVATE -UNDEBUG)
+
 add_executable(test_ffn_execution_plan tests/test_ffn_execution_plan.cpp)
 target_link_libraries(test_ffn_execution_plan PRIVATE strata_kfd_native)
 target_compile_options(test_ffn_execution_plan PRIVATE -UNDEBUG)
@@ -177,6 +181,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_test(NAME kfd_q8_projection_fixture_ref COMMAND test_kfd_q8_projection_fixture_ref)
     add_test(NAME kfd_v247_host COMMAND test_v247_host_ports)
     add_test(NAME kfd_native_host COMMAND test_kfd_native_cxx23)
+    add_test(NAME kfd_cuda_relay_owners COMMAND test_cuda_relay_owners)
     add_test(NAME kfd_ffn_execution_plan COMMAND test_ffn_execution_plan)
     add_test(NAME kfd_cuda_ple_raw_wire COMMAND test_cuda_ple_raw_wire)
     add_test(NAME kfd_hetero_gen3_resident_cost COMMAND test_hetero_gen3_resident_cost)
@@ -190,7 +195,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     endif()
     add_custom_target(check-kfd-host
       COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure -R "^kfd_"
-      DEPENDS test_ffn_execution_plan test_kfd_topology_bounds test_kfd_resource_retirement test_kfd_queue_submission test_kfd_sdma_safety test_kfd_dispatch_bounds test_hsaco_bounds test_kfd_q8_projection_fixture_ref test_shared_row_combine test_shared_row_m1 test_scoria_sorted_merge test_generic_projection_contract test_v247_host_ports test_kfd_native_cxx23 test_cuda_ple_raw_wire test_hetero_gen3_resident_cost test_kfd_wave_abcd_ports test_citri_ports_cxx23 strata-glimmer-kfd
+      DEPENDS test_cuda_relay_owners test_ffn_execution_plan test_kfd_topology_bounds test_kfd_resource_retirement test_kfd_queue_submission test_kfd_sdma_safety test_kfd_dispatch_bounds test_hsaco_bounds test_kfd_q8_projection_fixture_ref test_shared_row_combine test_shared_row_m1 test_scoria_sorted_merge test_generic_projection_contract test_v247_host_ports test_kfd_native_cxx23 test_cuda_ple_raw_wire test_hetero_gen3_resident_cost test_kfd_wave_abcd_ports test_citri_ports_cxx23 strata-glimmer-kfd
       USES_TERMINAL VERBATIM)
   endif()
 endif()
@@ -217,6 +222,17 @@ if(STRATA_KFD_ENABLE_CUDA_SM86)
     $<$<COMPILE_LANGUAGE:CUDA>:-O3;--use_fast_math;-Xptxas=-v>
   )
   target_link_libraries(strata_cuda_ffn_sm86 PUBLIC CUDA::cudart)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BUILD_TESTING AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA"
+     AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL 13.0 AND CUDAToolkit_VERSION VERSION_LESS 14)
+    # Exercise the actual engine's owner/rollback control flow; no GPU or model.
+    add_executable(test_cuda_relay_owner_lifecycle tests/test_cuda_relay_owner_lifecycle.cpp)
+    target_link_libraries(test_cuda_relay_owner_lifecycle PRIVATE strata_kfd_native strata_cuda_ffn_sm86)
+    target_compile_options(test_cuda_relay_owner_lifecycle PRIVATE -UNDEBUG)
+    add_test(NAME kfd_cuda_relay_owner_lifecycle COMMAND test_cuda_relay_owner_lifecycle)
+    if(TARGET check-kfd-host)
+      add_dependencies(check-kfd-host test_cuda_relay_owner_lifecycle)
+    endif()
+  endif()
 
   target_compile_definitions(strata-glimmer-kfd PRIVATE STRATA_KFD_HAS_CUDA_SM86=1)
   target_link_libraries(strata-glimmer-kfd PRIVATE strata_cuda_ffn_sm86)

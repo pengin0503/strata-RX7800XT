@@ -801,7 +801,7 @@ class SseChunkFormatter {
  private:
   void append_escaped(std::string_view text) {
     if (fast_escape_) append_json_escaped_fast(frame_, text);
-    else frame_ += json_escape(text);
+    else append_json_escaped(frame_, text);
   }
 
   bool chat_;
@@ -817,35 +817,17 @@ inline std::string format_non_stream_completion(
     std::string_view finish_reason,
     const StreamMetrics& m,
     bool fast_escape = false) {
-  if (fast_escape) {
-    std::string out;
-    out.reserve(cid.size() + model.size() + content.size() + finish_reason.size() + 384U);
-    out += "{\"id\":\"";
-    append_json_escaped_fast(out, cid);
-    out += "\",\"object\":\"chat.completion\",\"model\":\"";
-    append_json_escaped_fast(out, model);
-    out += "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"";
-    append_json_escaped_fast(out, content);
-    out += "\"},\"finish_reason\":\"";
-    append_json_escaped_fast(out, finish_reason);
-    out += "\"}]";
-    out += ",\"usage\":";
-    out += format_usage_json(m);
-    out += ",\"timings\":";
-    out += format_timings_json(m);
-    out += "}";
-    return out;
-  }
+  const auto escape = fast_escape ? append_json_escaped_fast : append_json_escaped;
   std::string out;
   out.reserve(cid.size() + model.size() + content.size() + finish_reason.size() + 384U);
   out += "{\"id\":\"";
-  out += json_escape(cid);
+  escape(out, cid);
   out += "\",\"object\":\"chat.completion\",\"model\":\"";
-  out += json_escape(model);
+  escape(out, model);
   out += "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"";
-  out += json_escape(content);
+  escape(out, content);
   out += "\"},\"finish_reason\":\"";
-  out += json_escape(finish_reason);
+  escape(out, finish_reason);
   out += "\"}]";
   out += ",\"usage\":";
   out += format_usage_json(m);

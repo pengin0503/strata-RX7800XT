@@ -45,4 +45,17 @@ STRATA_PENALTY_FN int bitmap_hit_count(bool use_bits, const unsigned int* penal_
     return known_hit_count(hrow, hlen, v, frequency);
 }
 
+// A folded bitmap is a negative filter only: collisions must go back to
+// the actual ID history even for repeat/presence-only sampling.
+inline constexpr unsigned kFoldedPenaltyWords = 1024;
+STRATA_PENALTY_FN unsigned folded_penalty_word(unsigned v) {
+    return (v >> 5) & (kFoldedPenaltyWords - 1);
+}
+STRATA_PENALTY_FN int folded_hit_count(const unsigned* bits, const int* hrow, int hlen, int v, float freq) {
+    if (!(bits[folded_penalty_word(unsigned(v))] & (1u << (v & 31)))) return 0;
+    if ((penalty_bits(freq) & 0x7fffffff) != 0) return history_count(hrow, hlen, v);
+    for (int i = 0; i < hlen; ++i) if (hrow[i] == v) return 1;
+    return 0;
+}
+
 #undef STRATA_PENALTY_FN

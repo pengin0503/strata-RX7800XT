@@ -28,11 +28,14 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
+#include <functional>
+#include <list>
+#include <map>
 #include <limits>
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #if __has_include("strata/core/external_wave2_adapt.hpp")
@@ -198,18 +201,22 @@ struct ChunkedPrefillConfig {
 [[nodiscard]] constexpr uint32_t max_tokens_for_scratchpad(
     const ChunkedPrefillConfig& cfg) noexcept {
   if (cfg.wmma_align == 0U) return 0U;
-  const uint32_t upper = align_down_wmma(cfg.max_token_budget_per_step, cfg.wmma_align);
+  // The token budget counts *logical* rows. Only the scratch charge is
+  // padded: a one-token request is legal when a single physical tile fits.
+  const uint32_t upper = align_up_wmma(cfg.max_token_budget_per_step, cfg.wmma_align);
   if (upper == 0U) return 0U;
-  if (estimate_peak_scratchpad_bytes(upper, cfg) <= cfg.max_scratchpad_bytes) {
-    return upper;
-  }
+  const auto fits = [&](uint32_t rows) {
+    const size_t bytes = estimate_peak_scratchpad_bytes(rows, cfg);
+    return bytes != std::numeric_limits<size_t>::max() && bytes <= cfg.max_scratchpad_bytes;
+  };
+  if (fits(upper)) return std::min(cfg.max_token_budget_per_step, upper);
   uint32_t lo = 1U;
   uint32_t hi = upper / cfg.wmma_align;
   uint32_t best = 0U;
   while (lo <= hi) {
     const uint32_t mid = lo + (hi - lo) / 2U;
     const uint32_t m = mid * cfg.wmma_align;
-    if (estimate_peak_scratchpad_bytes(m, cfg) <= cfg.max_scratchpad_bytes) {
+    if (fits(m)) {
       best = m;
       lo = mid + 1U;
     } else {
@@ -324,8 +331,15 @@ class ChunkedPrefillScheduler {
       return true;
     }
 
-    prefills_.emplace(seq_id, req);
-    prefill_queue_.push_back(seq_id);
+    auto [group, created] = prefill_queues_.try_emplace(priority);
+    try {
+      group->second.push_back(seq_id);
+      try { prefills_.emplace(seq_id, req); }
+      catch (...) { group->second.pop_back(); throw; }
+    } catch (...) {
+      if (created) prefill_queues_.erase(group);
+      throw;
+    }
     return true;
   }
 
@@ -343,7 +357,9 @@ class ChunkedPrefillScheduler {
                   size_t current_context_tokens,
                   size_t max_new_tokens = 0U,
                   uint32_t tokens_per_step = 1U) {
-    if (tokens_per_step == 0U || tokens_per_step > effective_budget_) {
+    const size_t first = max_new_tokens ? std::min<size_t>(tokens_per_step, max_new_tokens) : tokens_per_step;
+    if (tokens_per_step == 0U || first > effective_budget_ ||
+        (max_new_tokens && max_new_tokens > std::numeric_limits<size_t>::max() - current_context_tokens)) {
       return false;
     }
     if (decodes_.find(seq_id) != decodes_.end() || prefills_.find(seq_id) != prefills_.end()) {
@@ -355,22 +371,23 @@ class ChunkedPrefillScheduler {
     req.remaining_decode_tokens = max_new_tokens;
     req.bounded = (max_new_tokens > 0U);
     req.tokens_per_step = tokens_per_step;
-    decodes_.emplace(seq_id, req);
     decode_queue_.push_back(seq_id);
+    try { decodes_.emplace(seq_id, req); }
+    catch (...) { decode_queue_.pop_back(); throw; }
     return true;
   }
 
   bool remove_request(SeqId seq_id) {
-    bool removed = false;
-    if (prefills_.erase(seq_id) > 0U) {
-      std::erase(prefill_queue_, seq_id);
-      removed = true;
+    if (const auto it = prefills_.find(seq_id); it != prefills_.end()) {
+      auto group = prefill_queues_.find(it->second.priority);
+      group->second.remove(seq_id);
+      if (group->second.empty()) prefill_queues_.erase(group);
+      prefills_.erase(it);
+      return true;
     }
-    if (decodes_.erase(seq_id) > 0U) {
-      std::erase(decode_queue_, seq_id);
-      removed = true;
-    }
-    return removed;
+    if (!decodes_.erase(seq_id)) return false;
+    decode_queue_.remove(seq_id);
+    return true;
   }
 
   [[nodiscard]] bool has_pending_work() const noexcept {
@@ -398,89 +415,54 @@ class ChunkedPrefillScheduler {
     uint32_t budget_left = effective_budget_;
 
     // --- Phase 1: Decode-first admission (zero generation stall) ---
-    std::vector<SeqId> finished_decodes;
-    std::deque<SeqId> next_decode_queue;
-    uint32_t scheduled_decode_seqs = 0U;
-
-    while (!decode_queue_.empty()) {
-      const SeqId sid = decode_queue_.front();
-      decode_queue_.pop_front();
+    // Reserve the result before mutating queues. Moving existing list nodes
+    // schedules a turn without allocating a fresh queue per token.
+    plan.decode_seq_ids.reserve(std::min<size_t>({decodes_.size(), cfg_.max_decode_seqs_per_step, budget_left}));
+    plan.prefill_slices.reserve(std::min<size_t>({prefills_.size(), cfg_.max_prefill_seqs_per_step, budget_left}));
+    std::list<SeqId> served;
+    for (auto next = decode_queue_.begin(); next != decode_queue_.end();) {
+      auto cur = next++;
+      const SeqId sid = *cur;
       auto it = decodes_.find(sid);
-      if (it == decodes_.end()) continue;
-
       DecodeRequest& req = it->second;
-      const uint32_t need = req.tokens_per_step;
-      if (scheduled_decode_seqs < cfg_.max_decode_seqs_per_step && need <= budget_left) {
+      const uint32_t need = req.bounded
+          ? static_cast<uint32_t>(std::min<size_t>(req.remaining_decode_tokens, req.tokens_per_step))
+          : req.tokens_per_step;
+      if (plan.decode_seq_ids.size() < cfg_.max_decode_seqs_per_step && need <= budget_left) {
         plan.decode_seq_ids.push_back(sid);
         plan.decode_tokens += need;
         budget_left -= need;
-        ++scheduled_decode_seqs;
-
         ++req.steps_served;
         req.consecutive_stalls = 0ULL;
-        req.current_context_tokens += need;
-
-        bool done = false;
-        if (req.bounded) {
-          if (req.remaining_decode_tokens <= need) {
-            req.remaining_decode_tokens = 0U;
-            done = true;
-          } else {
-            req.remaining_decode_tokens -= need;
-          }
-        }
-        if (done) {
-          finished_decodes.push_back(sid);
+        req.current_context_tokens = sat_add_sz(req.current_context_tokens, need);
+        if (req.bounded) req.remaining_decode_tokens -= need;
+        if (req.bounded && !req.remaining_decode_tokens) {
+          decode_queue_.erase(cur);
+          decodes_.erase(it);
+          ++stats_.completed_decodes;
         } else {
-          next_decode_queue.push_back(sid);
+          served.splice(served.end(), decode_queue_, cur);
         }
       } else {
         ++req.consecutive_stalls;
         req.max_stall_steps = std::max(req.max_stall_steps, req.consecutive_stalls);
-        stats_.max_decode_stall_steps =
-            std::max(stats_.max_decode_stall_steps, req.consecutive_stalls);
-        next_decode_queue.push_back(sid);
+        stats_.max_decode_stall_steps = std::max(stats_.max_decode_stall_steps, req.consecutive_stalls);
       }
     }
-    decode_queue_ = std::move(next_decode_queue);
-    for (SeqId sid : finished_decodes) {
-      decodes_.erase(sid);
-      ++stats_.completed_decodes;
-    }
+    // Requests unable to fit this turn must precede already-served requests.
+    decode_queue_.splice(decode_queue_.end(), served);
 
-    // --- Phase 2: Chunked prefill fills remaining token budget ---
-    if (budget_left > 0U && !prefill_queue_.empty()) {
-      // Stable priority selection (highest priority first, preserving FCFS order).
-      std::vector<SeqId> ordered(prefill_queue_.begin(), prefill_queue_.end());
-      std::stable_sort(ordered.begin(), ordered.end(), [&](SeqId a, SeqId b) {
-        const auto ita = prefills_.find(a);
-        const auto itb = prefills_.find(b);
-        const uint32_t pa = (ita != prefills_.end()) ? ita->second.priority : 0U;
-        const uint32_t pb = (itb != prefills_.end()) ? itb->second.priority : 0U;
-        return pa > pb;
-      });
-
-      std::vector<SeqId> finished_prefills;
-      std::vector<SeqId> still_pending;
-      still_pending.reserve(ordered.size());
-      uint32_t scheduled_prefill_seqs = 0U;
-
-      for (SeqId sid : ordered) {
+    // Stable priority bands, rotating only equal-priority unfinished rows.
+    // Visit admitted rows only, never sort/copy the remaining long prompts.
+    for (auto group = prefill_queues_.begin(); group != prefill_queues_.end() &&
+         budget_left && plan.prefill_slices.size() < cfg_.max_prefill_seqs_per_step;) {
+      auto& queue = group->second;
+      size_t turns = queue.size();
+      while (turns-- && budget_left && plan.prefill_slices.size() < cfg_.max_prefill_seqs_per_step) {
+        const SeqId sid = queue.front();
         auto it = prefills_.find(sid);
-        if (it == prefills_.end()) continue;
         PrefillRequest& req = it->second;
-
-        if (budget_left == 0U || scheduled_prefill_seqs >= cfg_.max_prefill_seqs_per_step) {
-          still_pending.push_back(sid);
-          continue;
-        }
-
         const size_t rem = req.remaining_tokens();
-        if (rem == 0U) {
-          finished_prefills.push_back(sid);
-          continue;
-        }
-
         const uint32_t max_take = std::min(cfg_.chunk_size, budget_left);
         uint32_t take = static_cast<uint32_t>(std::min<size_t>(rem, max_take));
 #if STRATA_GLIMMER_PREFILL_HAS_EXT_WAVE2
@@ -507,21 +489,16 @@ class ChunkedPrefillScheduler {
         plan.prefill_slices.push_back(slice);
         plan.prefill_tokens += take;
         budget_left -= take;
-        ++scheduled_prefill_seqs;
-
         if (slice.is_final_chunk) {
-          req.completed = true;
-          finished_prefills.push_back(sid);
+          queue.pop_front();
+          prefills_.erase(it);
+          ++stats_.completed_prefills;
         } else {
-          still_pending.push_back(sid);
+          queue.splice(queue.end(), queue, queue.begin());
         }
       }
-
-      for (SeqId sid : finished_prefills) {
-        prefills_.erase(sid);
-        ++stats_.completed_prefills;
-      }
-      prefill_queue_.assign(still_pending.begin(), still_pending.end());
+      if (queue.empty()) group = prefill_queues_.erase(group);
+      else ++group;
     }
 
     // --- Phase 3: WMMA padding & scratchpad accounting ---
@@ -550,9 +527,9 @@ class ChunkedPrefillScheduler {
   uint64_t next_step_index_ = 0ULL;
 
   std::unordered_map<SeqId, PrefillRequest> prefills_;
-  std::deque<SeqId> prefill_queue_;
+  std::map<uint32_t, std::list<SeqId>, std::greater<>> prefill_queues_;
   std::unordered_map<SeqId, DecodeRequest> decodes_;
-  std::deque<SeqId> decode_queue_;
+  std::list<SeqId> decode_queue_;
   SchedulerStats stats_{};
 };
 
@@ -614,11 +591,11 @@ struct SimulationReport {
     bool promoted = false;
   };
   std::unordered_map<SeqId, PrefillTrack> prefill_tracks;
-  std::unordered_map<SeqId, bool> injected;
-
-  size_t max_arrival = 0U;
+  std::unordered_set<SeqId> injected;
+  std::vector<const SimulationRequestSpec*> arrivals;
+  arrivals.reserve(specs.size());
   for (const auto& s : specs) {
-    max_arrival = std::max(max_arrival, s.arrival_step);
+    arrivals.push_back(&s);
     if (s.is_prefill) {
       const size_t expected_suffix =
           (s.suffix_start_offset <= s.total_prompt_tokens)
@@ -641,24 +618,28 @@ struct SimulationReport {
   bool wmma_ok = true;
   bool budget_ok = true;
 
+  std::stable_sort(arrivals.begin(), arrivals.end(), [](const auto* a, const auto* b) {
+    return a->arrival_step < b->arrival_step;
+  });
+  size_t next_arrival = 0;
   for (size_t step = 0U; step < max_steps; ++step) {
-    for (const auto& s : specs) {
-      if (s.arrival_step == step && !injected[s.seq_id]) {
-        injected[s.seq_id] = true;
-        if (s.is_prefill) {
-          (void)scheduler.add_prefill(s.seq_id, s.total_prompt_tokens, s.suffix_start_offset,
-                                      s.priority);
-        } else {
-          (void)scheduler.add_decode(s.seq_id, s.total_prompt_tokens, s.decode_steps, 1U);
+    if (!scheduler.has_pending_work()) {
+      if (next_arrival == arrivals.size() || arrivals[next_arrival]->arrival_step >= max_steps) break;
+      step = std::max(step, arrivals[next_arrival]->arrival_step);
+    }
+    while (next_arrival < arrivals.size() && arrivals[next_arrival]->arrival_step == step) {
+      const auto& s = *arrivals[next_arrival++];
+      if (!injected.insert(s.seq_id).second) continue;
+      if (s.is_prefill) {
+        const bool ok = scheduler.add_prefill(s.seq_id, s.total_prompt_tokens, s.suffix_start_offset, s.priority);
+        if (ok && s.suffix_start_offset == s.total_prompt_tokens && s.promote_to_decode && s.decode_steps) {
+          prefill_tracks.at(s.seq_id).promoted = scheduler.add_decode(s.seq_id, s.total_prompt_tokens, s.decode_steps);
         }
+      } else {
+        (void)scheduler.add_decode(s.seq_id, s.total_prompt_tokens, s.decode_steps);
       }
     }
-
-    if (!scheduler.has_pending_work()) {
-      if (step > max_arrival) break;
-      continue;
-    }
-
+    if (!scheduler.has_pending_work()) continue;
     StepBatchPlan plan = scheduler.schedule_next_step();
     if (!plan.has_work()) break;
 

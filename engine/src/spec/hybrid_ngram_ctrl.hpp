@@ -116,10 +116,18 @@ public:
         return copy_streak_ >= 1 || copy_contiguous || copy_match >= thr;
     }
 
+    // External speculation controllers may initiate bypass from measured cost
+    // rather than a copy-miss streak. Synchronize the shadow evidence window
+    // on that transition; do not synthesize two copy-miss observations.
+    void begin_shadow_pause(uint32_t rounds) noexcept {
+        cooldown_=static_cast<int>(std::min<uint32_t>(rounds,INT32_MAX));
+        shadow_len_=shadow_hit_streak_=0;
+    }
+
     /// Record up to 2 shadow candidate tokens while paused for CPU-side early-resume matching.
     void record_shadow(const int32_t* cand, int n) noexcept {
         if (cooldown_ <= 0 || cand == nullptr || n <= 0) {
-            shadow_len_ = 0;
+            shadow_len_ = shadow_hit_streak_ = 0;
             return;
         }
         shadow_len_ = std::min(n, kShadowMaxLen);
@@ -130,13 +138,13 @@ public:
     /// resumes on 2-token exact match OR 2 consecutive 1-token matches.
     bool check_shadow_resume(const int32_t* emitted, int n_emitted) noexcept {
         if (cooldown_ <= 0 || shadow_len_ <= 0 || emitted == nullptr || n_emitted <= 0) {
-            shadow_len_ = 0;
+            shadow_len_ = shadow_hit_streak_ = 0;
             return false;
         }
         bool resume = false;
-        if (shadow_len_ >= 2 && n_emitted >= 2 &&
-            emitted[0] == shadow_cand_[0] && emitted[1] == shadow_cand_[1]) {
-            resume = true;
+        if (shadow_len_ >= 2 && n_emitted >= 2) {
+            resume = emitted[0] == shadow_cand_[0] && emitted[1] == shadow_cand_[1];
+            if (!resume) shadow_hit_streak_ = 0;
         } else if (emitted[0] == shadow_cand_[0]) {
             ++shadow_hit_streak_;
             if (shadow_hit_streak_ >= 2) resume = true;

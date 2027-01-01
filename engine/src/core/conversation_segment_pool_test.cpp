@@ -164,6 +164,24 @@ int main() {
         os.refuse_release=false;
         check(pool.shrink(4*MiB)==4*MiB && pool.resident_bytes()==0,"later positive discard releases uncertain pages");
     }
+    {
+        FakeOs os;SegmentPool pool(os,8*MiB);
+        os.refuse_commit=os.refuse_release=true;
+        check(pool.allocate(4*MiB)==nullptr, "unconfirmed partial commit cannot lend memory");
+        check(pool.allocate(4*MiB)==nullptr && os.commits==2,
+              "previous unconfirmed commit must recommit before reuse");
+        auto s=pool.snapshot();
+        check(s.uncertain==4*MiB && s.charged==4*MiB && !s.reclaimable && !s.live_requested,
+              "charged unknown pages are neither certified nor double counted");
+        os.refuse_commit=false;
+        void* p=pool.allocate(4*MiB-1); s=pool.snapshot();
+        check(p && !s.uncertain && s.charged==4*MiB && s.occupied==4*MiB && s.rounding==1,
+              "successful recommit converts ownership without double charging");
+        pool.deallocate(p,4*MiB-1); os.refuse_release=false;
+        check(pool.shrink(8*MiB)==4*MiB, "only positive discard lowers physical charge");
+        s=pool.snapshot();check(!s.charged && !s.live_requested && s.peak_charged==4*MiB
+              && s.peak_live_requested==4*MiB-1, "post-retirement snapshot preserves high-water evidence");
+    }
     // residency accounting: populate, idle, shrink; idle + live = resident
     {
         FakeOs os;

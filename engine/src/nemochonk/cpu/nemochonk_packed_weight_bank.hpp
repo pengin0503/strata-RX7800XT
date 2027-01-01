@@ -195,9 +195,9 @@ class PackedCpuWeightBank {
     if(requests.empty())return fail(err,"No Safetensors packed bindings requested.");
     try {
       struct Source {
-        ResolvedTensorLocation loc;
+        ConsolidatedSafetensorsReader::LocationView loc;
         std::string_view name;
-        uint64_t matrices,rows,cols,row_bytes,bytes;
+        uint64_t matrices,rows,cols,row_bytes;
         bool grid;
       };
       struct Item {
@@ -223,7 +223,7 @@ class PackedCpuWeightBank {
         auto it=strata::common::find_string(source_ids,req.tensor);
         size_t id;
         if(it==source_ids.end()) {
-          auto location=reader.resolve(req.tensor,err);
+          auto location=reader.locate(req.tensor,err);
           if(!location)return false;
           const auto& t=location->tensor;
           if((t.shape.size()!=2&&t.shape.size()!=3)||!t.shape.back()||
@@ -231,11 +231,7 @@ class PackedCpuWeightBank {
              t.shape[t.shape.size()-2]>UINT32_MAX)
             return fail(err,"Safetensors binding disagrees with matrix shape.");
           const uint64_t n=t.shape.size()==3?t.shape[0]:1U,r=t.shape[t.shape.size()-2],c=t.shape.back();
-          uint32_t type=UINT32_MAX;
-          if(t.dtype=="F32"||t.dtype=="FP32")type=0;
-          else if(t.dtype=="F16"||t.dtype=="FP16")type=1;
-          else if(t.dtype=="BF16")type=30;
-          else if(t.dtype=="MXFP4")type=39;
+          const uint32_t type=safetensors_matrix_wire(t.dtype);
           if(type==UINT32_MAX)return fail(err,"No row decoder for this Safetensors binding.");
           const auto dec=strata::quant::prepare_f32_row_decoder(static_cast<strata::quant::Type>(type),static_cast<int64_t>(c));
           if(!dec||!n)return fail(err,"Invalid physical Safetensors row geometry.");
@@ -247,9 +243,8 @@ class PackedCpuWeightBank {
           const bool grid=reader.has_tensor(paired_qscale_tensor_name(req.tensor));
           if(grid&&(type!=30||elements>UINT64_MAX-sizeof(std::array<float,256>)))
             return fail(err,"Invalid scaled Safetensors binding geometry.");
-          if(grid)bytes=elements+sizeof(std::array<float,256>);
           id=sources.size();source_ids.emplace(std::string(req.tensor),id);
-          sources.push_back({std::move(*location),req.tensor,n,r,c,dec.row_bytes(),bytes,grid});
+          sources.push_back({std::move(*location),req.tensor,n,r,c,dec.row_bytes(),grid});
         }else id=it->second;
         const auto& src=sources[id];
         if(req.cols!=src.cols||req.matrix_index>=src.matrices||req.first_row>=src.rows||
@@ -278,8 +273,14 @@ class PackedCpuWeightBank {
         const auto& a=items[i];const auto& src=sources[a.source];
         size_t j=i+1;uint64_t last=uint64_t(a.first)+a.rows;
         if(src.grid) {
-          while(j<items.size()&&items[j].source==a.source)++j;
-          regions.push_back({a.source,0,src.matrices,0,static_cast<uint32_t>(src.rows),i,j,src.bytes});i=j;continue;
+          while(j<items.size()&&items[j].source==a.source) {
+            last=std::max(last,uint64_t(items[j].first)+items[j].rows);++j;
+          }
+          const uint64_t count=items[j-1].matrix-a.matrix+1;
+          const uint32_t first=count==1?a.first:0U;
+          const uint32_t rows=count==1?static_cast<uint32_t>(last-first):static_cast<uint32_t>(src.rows);
+          const uint64_t bytes=count*rows*src.cols+sizeof(std::array<float,256>); // bounded by validated full extent
+          regions.push_back({a.source,a.matrix,count,first,rows,i,j,bytes});i=j;continue;
         }
         while(j<items.size()&&items[j].source==a.source&&items[j].matrix==a.matrix&&items[j].first<=last) {
           last=std::max(last,uint64_t(items[j].first)+items[j].rows);++j;
@@ -311,8 +312,7 @@ class PackedCpuWeightBank {
         const auto& src=sources[r.source];
         PackedGgufCpuMatrix owner;
         const uint64_t remaining=budget-storage_bytes_-staged_bytes;
-        const bool ok=src.grid?owner.load_safetensors(reader,src.name,remaining,err):
-          owner.load_safetensors_rows(reader,src.name,r.matrix,r.count,r.first,r.rows,remaining,err);
+        const bool ok=owner.load_safetensors_rows(reader,src.name,r.matrix,r.count,r.first,r.rows,remaining,err);
         if(!ok)return false;
         if(owner.storage_bytes()!=r.bytes)return fail(err,"Safetensors resident accounting mismatch.");
         staged_bytes+=r.bytes;

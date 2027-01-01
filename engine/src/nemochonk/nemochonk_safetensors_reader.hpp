@@ -917,6 +917,14 @@ class ConsolidatedSafetensorsReader {
     return find_bound(tensor_name) != nullptr;
   }
 
+  struct LocationView {std::string_view shard_filename;const SafetensorsTensorDescriptor& tensor;};
+  // Valid until this reader closes, reloads or moves.
+  std::optional<LocationView> locate(std::string_view name,std::string* err=nullptr) const {
+    const auto* b=find_bound(name);
+    if(!b) {if(err)*err="tensor not found in weight_map: "+std::string(name);return std::nullopt;}
+    return LocationView{*b->shard_name,*b->desc};
+  }
+
   std::optional<ResolvedTensorLocation> resolve(std::string_view tensor_name,
                                                 std::string* err = nullptr) const {
     const auto* bound = find_bound(tensor_name);

@@ -267,7 +267,7 @@ struct CgroupScan {
 
 // `dirs` runs from the top visible group down to the process's own.  False when a file that is there cannot be used.
 bool scan_levels(const std::vector<fs::path>& dirs, const char* const* limit_names, size_t n_limits,
-                 const char* current_name, bool v1, CgroupScan& out, std::string& scratch) {
+                 const char* current_name, bool v1, bool root_credit_needed, CgroupScan& out, std::string& scratch) {
     constexpr size_t kMaxLimitNames = 2;
     if (n_limits > kMaxLimitNames) return false;
     if (!dirs.empty() && n_limits > 0) out.limits.reserve(out.limits.size() + dirs.size() * n_limits);
@@ -287,8 +287,12 @@ bool scan_levels(const std::vector<fs::path>& dirs, const char* const* limit_nam
             continue;                          // no memory controller at this level (e.g. the host's root group)
         }
         out.any_files = true;
-        const CacheCredit credit = reclaimable_cache(dirs[i], current.n, v1, scratch);
-        if (!out.root_current) { out.root_current = current.n; out.root_credit = credit.inactive; }
+        const bool has_budget=std::any_of(limits.begin(),limits.begin()+n_limits,[&](const Value& v){
+            return v.kind==Value::number && (!v1 || v.n<(1ull<<62));
+        });
+        const CacheCredit credit=(has_budget || (root_credit_needed && i == 0 && !out.root_current))
+            ?reclaimable_cache(dirs[i],current.n,v1,scratch):CacheCredit{};
+        if (i == 0 && !out.root_current) { out.root_current = current.n; out.root_credit = credit.inactive; }
         for (size_t k = 0; k < n_limits; ++k) {
             const Value& v = limits[k];
             if (v.kind != Value::number) continue;
@@ -332,7 +336,7 @@ bool group_dirs(const fs::path& root, std::string_view group, std::vector<fs::pa
     return true;
 }
 
-bool scan_cgroups(const MemoryProbePaths& paths, CgroupScan& out, std::string& scratch) {
+bool scan_cgroups(const MemoryProbePaths& paths, CgroupScan& out, std::string& scratch, bool root_credit_needed) {
     std::optional<std::string_view> v2_group, v1_group;
     std::string groups_text;
     if (!read_proc_file(paths.self_cgroup, groups_text)) {
@@ -365,12 +369,12 @@ bool scan_cgroups(const MemoryProbePaths& paths, CgroupScan& out, std::string& s
     if (v2_group) {
         if (!group_dirs(paths.cgroup_root, *v2_group, dirs)) return false;
         static const char* const names[] = {"memory.max", "memory.high"};
-        if (!scan_levels(dirs, names, 2, "memory.current", false, out, scratch)) return false;
+        if (!scan_levels(dirs, names, 2, "memory.current", false, root_credit_needed, out, scratch)) return false;
     }
     if (!out.any_files && v1_group) {   // cgroup v1: the memory controller's own tree
         if (!group_dirs(fs::path(paths.cgroup_root) / "memory", *v1_group, dirs)) return false;
         static const char* const names[] = {"memory.limit_in_bytes"};
-        if (!scan_levels(dirs, names, 1, "memory.usage_in_bytes", true, out, scratch)) return false;
+        if (!scan_levels(dirs, names, 1, "memory.usage_in_bytes", true, root_credit_needed, out, scratch)) return false;
     }
     return true;
 }
@@ -424,21 +428,24 @@ CacheCredit cache_credit_from_stat(const std::string& stat, uint64_t current, bo
     const std::string_view writeback_key = v1 ? "total_writeback" : "file_writeback";
     std::optional<uint64_t> inactive, active;
     bool active_bad = false;
-    uint64_t dirty = 0, writeback = 0;
+    std::optional<uint64_t> dirty, writeback;
     std::string_view rem(stat), line;
     while (next_line(rem, line)) {
         std::string_view key, value, extra;
-        if (!next_token(line, key) || !next_token(line, value) || next_token(line, extra)) continue;
-        uint64_t* target = key == dirty_key ? &dirty : key == writeback_key ? &writeback : nullptr;
-        uint64_t n = 0;
-        const bool ok = parse_u64(value, n);
-        if (key == inactive_key) { if (!ok || inactive) return {}; inactive = n; }
-        else if (key == active_key) { if (!ok || active) active_bad = true; else active = n; }
-        else if (target != nullptr) { if (!ok) return {}; *target = n; }
+        if (!next_token(line,key)) continue;
+        if (key!=inactive_key && key!=active_key && key!=dirty_key && key!=writeback_key) continue;
+        uint64_t n=0;
+        const bool ok=next_token(line,value) && !next_token(line,extra) && parse_u64(value,n);
+        if (key==active_key) {if (!ok || active) active_bad=true; else active=n;}
+        else {
+            auto& slot=key==inactive_key?inactive:(key==dirty_key?dirty:writeback);
+            if (!ok || slot) return {}; // malformed/ambiguous dirty charge cannot increase RAM credit
+            slot=n;
+        }
     }
     if (!inactive) return {};
     auto clean = [&](uint64_t cached) {
-        return sat_sub(sat_sub(std::min(cached, current), dirty), writeback);
+        return sat_sub(sat_sub(std::min(cached, current), dirty.value_or(0)), writeback.value_or(0));
     };
     CacheCredit c;
     c.inactive = clean(*inactive);
@@ -524,11 +531,13 @@ uint64_t zfs_arc_reclaimable_from_text(const std::string& arcstats) {
     std::string_view rem(arcstats), line;
     while (next_line(rem, line)) {
         std::string_view name, type, data;
-        if (!next_token(line, name) || !next_token(line, type) || !next_token(line, data) ||
-            (name != "size" && name != "c_min")) continue;
-        uint64_t v = 0;
-        if (!parse_u64(data, v)) return 0;   // a malformed number: no credit
-        (name == "size" ? size : c_min) = v;
+        if (!next_token(line,name) || (name!="size" && name!="c_min")) continue;
+        std::string_view extra;
+        uint64_t v=0;
+        auto& slot=name=="size"?size:c_min;
+        if (slot || !next_token(line,type) || !next_token(line,data) || next_token(line,extra) ||
+            !parse_u64(data,v)) return 0;
+        slot=v;
     }
     if (!size || !c_min || *size <= *c_min) return 0;
     return *size - *c_min;
@@ -571,7 +580,7 @@ std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& path
     // combining with cgroup limits (which already deduct own_evictable_mapped_bytes) so container room is never double-subtracted.
     available = adjust_available_for_unlocked_ple(*available, unlocked_ple_bytes(), mem_guard_subtract_ple_active());
     CgroupScan cg;
-    if (!scan_cgroups(paths, cg, scratch)) {
+    if (!scan_cgroups(paths, cg, scratch,explicit_limit!=0)) {
         // Without an operator cap the cgroup files are only an extra: the guard falls back to MemAvailable alone (what
         // 0.1.41 used), once-warned.  With a cap the usage cannot be told, so the sample stays unknown.
         if (explicit_limit != 0) return {};
@@ -582,12 +591,14 @@ std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& path
         cg = CgroupScan{};
     }
     std::optional<uint64_t> own_mapped;
-    if (!cg.limits.empty()) {   // only a limit can use it
+    const bool inactive_only=mem_credit_inactive_only(std::getenv("STRATA_MEM_CREDIT_INACTIVE"));
+    if (!inactive_only && total && std::any_of(cg.limits.begin(),cg.limits.end(),
+            [&](const auto& l){return l.limit<*total && l.credit.lists!=0;})) {
         if (read_proc_file(paths.self_status, scratch)) {
             own_mapped = own_evictable_mapped_bytes(scratch, locked_own_file_bytes());
         }
     }
-    return combine(available, total, cg, explicit_limit, mem_credit_inactive_only(std::getenv("STRATA_MEM_CREDIT_INACTIVE")), own_mapped);
+    return combine(available, total, cg, explicit_limit, inactive_only, own_mapped);
 }
 
 std::optional<HostMemoryReading> sample_host_memory() {

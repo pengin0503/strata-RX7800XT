@@ -7,6 +7,7 @@
 // chunk scale, minus the weight scale times the chunk's `hx` (the -1 code offset); the quantizer is the scalar rule,
 // bit for bit.
 #include "strata/kernels/cpu/expert.hpp"
+#include "act_q8_block.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 
 #include <immintrin.h>
@@ -389,11 +390,10 @@ STRATA_Q2_ZEN5_FN void act_quant_q8_1_zen5(const float* x, ActQ& a) {
         if (k + 2 < a.nchunks) _mm_prefetch((const char*) (xb + 2 * QKA), _MM_HINT_T0);
         const __m512 v0 = _mm512_loadu_ps(xb);
         const __m512 v1 = _mm512_loadu_ps(xb + 16);
-        const __m512 a0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v0), absmask));
-        const __m512 a1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v1), absmask));
-        const float amax = _mm512_reduce_max_ps(_mm512_max_ps(a0, a1));
-        const float s = amax > 0.f ? amax / 127.f : 0.f;
-        const float inv = s > 0.f ? 1.f / s : 0.f;
+        const auto m0 = _mm512_and_si512(_mm512_castps_si512(v0), absmask);
+        const auto m1 = _mm512_and_si512(_mm512_castps_si512(v1), absmask);
+        float s, inv;
+        if (!act_q8_block::scale(_mm512_reduce_max_epu32(_mm512_max_epu32(m0,m1)), a, k, s, inv)) continue;
         const __m512 vinv = _mm512_set1_ps(inv);
         const __m512 t0 = _mm512_mul_ps(v0, vinv);
         const __m512 t1 = _mm512_mul_ps(v1, vinv);
@@ -428,7 +428,7 @@ void act_quant_q8_1_avx2(const float* x, int n, ActQ& a) {
         return;
     }
 #endif
-    const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    const __m256i absmask = _mm256_set1_epi32(0x7fffffff);
     const __m256 half = _mm256_set1_ps(0.5f), mhalf = _mm256_set1_ps(-0.5f), zero = _mm256_setzero_ps();
     const __m256i lo = _mm256_set1_epi32(-127), hi = _mm256_set1_epi32(127);
     const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
@@ -436,16 +436,16 @@ void act_quant_q8_1_avx2(const float* x, int n, ActQ& a) {
         const float* xb = x + k * QKA;
         if (k + 2 < a.nchunks) _mm_prefetch((const char*) (xb + 2 * QKA), _MM_HINT_T0);
         __m256 v[4];
-        __m256 m = _mm256_setzero_ps();
+        __m256i m = _mm256_setzero_si256();
         for (int i = 0; i < 4; ++i) {
             v[i] = _mm256_loadu_ps(xb + 8 * i);
-            m = _mm256_max_ps(m, _mm256_and_ps(v[i], absmask));
+            m = _mm256_max_epu32(m, _mm256_and_si256(_mm256_castps_si256(v[i]), absmask));
         }
-        __m128 h = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
-        h = _mm_max_ps(h, _mm_movehl_ps(h, h));
-        const float amax = _mm_cvtss_f32(_mm_max_ss(h, _mm_movehdup_ps(h)));
-        const float s = amax > 0.f ? amax / 127.f : 0.f;
-        const float inv = s > 0.f ? 1.f / s : 0.f;
+        auto h = _mm_max_epu32(_mm256_castsi256_si128(m),_mm256_extracti128_si256(m,1));
+        h = _mm_max_epu32(h, _mm_shuffle_epi32(h, 0x4e));
+        h = _mm_max_epu32(h, _mm_shuffle_epi32(h, 0xb1));
+        float s, inv;
+        if (!act_q8_block::scale(uint32_t(_mm_cvtsi128_si32(h)), a, k, s, inv)) continue;
         const __m256 vinv = _mm256_set1_ps(inv);
         __m256i qv[4];
         __m256i sum = _mm256_setzero_si256();

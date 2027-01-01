@@ -96,6 +96,35 @@ inline void test_glimmer_round_integrity() {
     assert(verify_block_lossless(17, draft, rows, sp, a).bonus_token ==
            verify_block_lossless(17, ref, rows, sp, b).bonus_token);
   }
+  // A sampled draft outside the target vocabulary has p=0, not a license
+  // to return target argmax. The residual here has support exactly {1}.
+  draft.tokens[0]=99; dup.count=2; dup.token_ids={99,0};
+  dup.probs={0.25f,0.75f}; sp.temperature=1;
+  for(uint64_t seed=0;seed<8;++seed) {
+    std::mt19937_64 draw(seed);
+    assert(verify_block_lossless(0,draft,rows,sp,draw).bonus_token==1);
+  }
+  AdaptiveSpecController::Config ac; ac.max_draft_len=3; ac.probe_draft_len=3;
+  AdaptiveSpecController limit(ac);
+  limit.set_regime(SpecRegime::kChat); limit.set_regime(SpecRegime::kCoder);
+  assert(limit.next_draft_len()<=3);
+  ac.ema_alpha=1; ac.cooldown_steps=4;
+  AdaptiveSpecController shadow(ac);
+  shadow.observe(3,0,40,1); assert(shadow.next_draft_len()==0);
+  // The actual controller's bypass activates the shadow subsystem.
+  const int32_t good[]{4,5};
+  const char* previous=std::getenv("STRATA_NGRAM_HYBRID_CTRL");
+  const std::string saved=previous ? previous : "";
+  ::setenv("STRATA_NGRAM_HYBRID_CTRL","1",1);
+  const int32_t partial[]{4,6};
+  shadow.record_ngram_shadow(good,2);
+  assert(!shadow.check_ngram_shadow_resume(partial,2));
+  shadow.record_ngram_shadow(good,2);
+  assert(!shadow.check_ngram_shadow_resume(partial,2));
+  shadow.record_ngram_shadow(good,2);
+  assert(shadow.check_ngram_shadow_resume(good,2) && !shadow.is_bypassed());
+  if(previous) ::setenv("STRATA_NGRAM_HYBRID_CTRL",saved.c_str(),1);
+  else ::unsetenv("STRATA_NGRAM_HYBRID_CTRL");
   HistoryProposal history(true, {1,2,3}, 4);
   std::array<int32_t,17> too_wide{};
   assert(history.commit(too_wide, too_wide) == 0);

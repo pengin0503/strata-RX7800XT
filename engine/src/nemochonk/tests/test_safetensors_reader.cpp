@@ -420,7 +420,7 @@ void test_multi_shard_valid_loading_and_qscale_guard() {
     {"mx1",name,0,1,1,32},{"raw","output.weight",0,1,1,2}};
   CHECK(bank.load_safetensors(reader,req,4096,&err));
   CHECK(bank.physical_regions()==4&&bank.logical_bindings()==6);
-  CHECK(bank.storage_bytes()==(1024+8)+(1024+4)+34+4);
+  CHECK(bank.storage_bytes()==(1024+8)+(1024+2)+34+4);
   std::vector<float> got(32),same(32),g1(4),g2(4),raw(2);
   CHECK(bank.view("mx0").decode_row(0,got)&&packed.matrix().decode_row(0,same)&&got==same);
   CHECK(bank.view("mx1").decode_row(0,got)&&packed.matrix().decode_row(1,same)&&got==same);
@@ -768,6 +768,53 @@ void test_packed_grid_all_finite_bf16() {
   std::puts("[PASS] 2,097,152 exact packed-grid BF16 conversions (4 scales, 4 rounding modes, 2 budgets)");
 }
 
+// Independent wire values, including both nonfinite bytes and both zeros.
+void test_day0_physical_numeric_rows() {
+  ScopedTempDir tmp("nemo_day0_wires");
+  const auto path=tmp.path()/"numeric.safetensors";
+  const std::string hdr=R"({"fp":{"dtype":"F8_E4M3","shape":[16,16],"data_offsets":[0,256]},"aux8":{"dtype":"I8","shape":[1,2],"data_offsets":[256,258]},"aux16":{"dtype":"I16","shape":[1,2],"data_offsets":[258,262]}})";
+  std::vector<uint8_t> data;
+  for(unsigned i=0;i<256;++i)data.push_back(static_cast<uint8_t>(i));
+  data.insert(data.end(),{0x80,0x7f,0x00,0x80,0xff,0x7f});
+  write_safetensors_file(path,hdr,data);
+  write_file_text(tmp.path()/"consolidated.safetensors.index.json",R"({"weight_map":{"fp":"numeric.safetensors","aux8":"numeric.safetensors","aux16":"numeric.safetensors"}})");
+  ConsolidatedSafetensorsReader r;std::string err;
+  CHECK(r.open_directory(tmp.path().string(),&err));
+  cpu::PackedCpuWeightBank bank;
+  const std::vector<cpu::PackedCpuBindingRequest> requests{{"a","fp",0,0,16,16},{"b","aux8",0,0,1,2},{"c","aux16",0,0,1,2}};
+  CHECK(bank.load_safetensors(r,requests,262,&err));
+  std::vector<float> decoded(16*19);const std::array<uint32_t,19> ids{8,3,3,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+  CHECK(bank.view("a").gather_rows(ids,decoded));
+  for(size_t j=0;j<decoded.size();++j){
+    const unsigned code=16*ids[j/16]+unsigned(j%16),m=code&7U,e=(code>>3)&15U;
+    const float v=decoded[j];CHECK(std::signbit(v)==(code>=128));
+    if(e==15&&m==7) CHECK(std::isnan(v));
+    else {const float a=e?std::ldexp(1.f+float(m)/8,int(e)-7):float(m)/512;
+          CHECK(v==(code>=128?-a:a));}
+  }
+  std::array<float,2> aux{};CHECK(bank.view("b").decode_row(0,aux)&&aux[0]==-128&&aux[1]==127);
+  CHECK(bank.view("c").decode_row(0,aux)&&aux[0]==-32768&&aux[1]==32767);
+}
+
+void test_grid_partial_whole_tensor_guard() {
+  ScopedTempDir tmp("nemo_grid_slice");const auto path=tmp.path()/"grid.safetensors";
+  constexpr uint32_t N=32768;
+  const std::string hdr=R"({"W.weight":{"dtype":"BF16","shape":[2,256,64],"data_offsets":[0,65536]},"W.qscale_weight":{"dtype":"F32","shape":[],"data_offsets":[65536,65540]}})";
+  std::vector<uint8_t> bytes;
+  for(size_t i=0;i<N;++i) append_le_u16(bytes,f32_to_bf16_rne(i==0?448.f:-1.f));
+  append_le_f32(bytes,1.f); write_safetensors_file(path,hdr,bytes);
+  write_file_text(tmp.path()/"consolidated.safetensors.index.json",R"({"weight_map":{"W.weight":"grid.safetensors","W.qscale_weight":"grid.safetensors"}})");
+  ConsolidatedSafetensorsReader r;std::string err;CHECK(r.open_directory(tmp.path().string(),&err));
+  cpu::PackedCpuWeightBank bank;
+  const std::vector<cpu::PackedCpuBindingRequest> req{{"last","W.weight",1,255,1,64}};
+  CHECK(bank.load_safetensors(r,req,4096,&err)&&bank.storage_bytes()==1088);
+  std::array<float,64> o{};CHECK(bank.view("last").decode_row(0,o)&&o.front()==-1);
+  r.close();bytes[0]=0xc0;bytes[1]=0x7f;
+  write_safetensors_file(path,hdr,bytes);CHECK(r.open_directory(tmp.path().string(),&err));
+  CHECK(!bank.load_safetensors(r,req,8192,&err));
+  CHECK(bank.storage_bytes()==1088&&bank.view("last").decode_row(0,o)&&o.back()==-1);
+}
+
 void test_packed_rank3_raw_bank() {
   ScopedTempDir tmp("nemo_raw_rank3");
   const auto path=tmp.path()/"raw.safetensors";
@@ -807,6 +854,8 @@ void test_packed_rank3_raw_bank() {
 int main() {
   test_bf16_in_place_widen_all_values();
   test_packed_rank3_raw_bank();
+  test_day0_physical_numeric_rows();
+  test_grid_partial_whole_tensor_guard();
   test_packed_grid_all_finite_bf16();
   test_bulk_bf16_grid_scalar_parity();
   test_mxfp4_in_place_blocks_and_tails();

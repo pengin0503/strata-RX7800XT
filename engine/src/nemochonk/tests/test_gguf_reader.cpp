@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cassert>
 #include <thread>
+#include <tuple>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -252,11 +253,11 @@ void test_ggml_wire_layouts(const ScopedTempDir& dir) {
   for (uint32_t id=0;id<256;++id) {
     const auto* physical=strata::quant::gguf_wire_layout(id);
     const auto* nemo=ggml_block_layout(id);
-    const bool expected=(id<=30 && id!=4 && id!=5) || (id>=39 && id<=42);
+    const bool expected=physical!=nullptr;
     CHECK((nemo!=nullptr)==expected);
     if(nemo) CHECK(nemo==physical && ggml_block_layout(nemo->name)==nemo);
   }
-  CHECK(!ggml_block_layout(43) && strata::quant::gguf_wire_layout(43));
+  CHECK(ggml_block_layout(43)==strata::quant::gguf_wire_layout(43));
   // Hand-sized blocks from GGML, independent of planning estimates in QuantFormatSpec.
   struct Case {
     uint32_t id;
@@ -265,6 +266,7 @@ void test_ggml_wire_layouts(const ScopedTempDir& dir) {
     size_t bytes;
   };
   constexpr Case cases[] = {
+      {34, "TQ1_0",256,54},{35,"TQ2_0",256,66},{43,"F8_E4M3",4,4},{143,"PTQ1_0",128,28},
       {10, "Q2_K", 256, 84},    {11, "Q3_K", 256, 110},   {12, "Q4_K", 256, 144},
       {13, "Q5_K", 256, 176},   {14, "Q6_K", 256, 210},   {16, "IQ2_XXS", 256, 66},
       {17, "IQ2_XS", 256, 74},  {18, "IQ3_XXS", 256, 98}, {19, "IQ1_S", 256, 50},
@@ -286,6 +288,27 @@ void test_ggml_wire_layouts(const ScopedTempDir& dir) {
     CHECK(reader.open_and_parse(path));
     const auto* x = reader.find_tensor("x");
     CHECK(x && x->byte_size == bytes);
+  }
+
+  // Route by physical type, not filename. Unknown passthrough has no loadable extent.
+  {
+    const SyntheticTensorDef auxiliary{"model.layers.32.mlp.experts.1.w.weight",{4},250,{0,0,0,0}};
+    write_bytes_to_file(path,build_synthetic_gguf(3,32,{}, {auxiliary}));
+    GgufReaderLimits lim;lim.allow_unknown_ggml_types=true;
+    CHECK(reader.open_and_parse(path,nullptr,lim));
+    const auto* t=reader.find_tensor(auxiliary.name);
+    CHECK(t&&t->sublayer_index==32&&t->tier==GgufTensorTier::Ddr5RamHotVramCache);
+    std::vector<uint8_t> data;CHECK(!reader.read_tensor_bytes(auxiliary.name,data));
+    const SyntheticTensorDef run{"fp8.weight",{2,2},43,{0x38,0x40,0x80,0xb8}};
+    write_bytes_to_file(path,build_synthetic_gguf(3,32,{}, {run}));
+    CHECK(reader.open_and_parse(path));
+    cpu::PackedGgufCpuMatrix m;CHECK(m.load(reader,run.name,4));
+    std::array<float,2> x{2,3},y{};std::vector<float> tmp;
+    CHECK(m.matrix().gemv(x,y,tmp)&&y[0]==8&&y[1]==-3);
+    const SyntheticTensorDef tq{"ternary.weight",{256,2},35,std::vector<uint8_t>(132,0x55)};
+    write_bytes_to_file(path,build_synthetic_gguf(3,32,{}, {tq}));
+    CHECK(reader.open_and_parse(path));m.reset();CHECK(m.load(reader,tq.name,132));
+    std::array<float,256> row{};CHECK(m.matrix().decode_row(1,row));
   }
 
   // 32 IQ3_XXS blocks occupy exactly 3136 bytes, even with no final padding.
@@ -890,6 +913,25 @@ void test_projected_sibling_metadata(const ScopedTempDir& dir) {
   tail.push_back(bad);
   write_bytes_to_file(second,build_synthetic_gguf(3,32,tail,{d2}));
   CHECK(!r.open_pack_and_parse(first,nullptr,budgets));
+  for (auto [f,l,valid] : std::vector<std::tuple<int,int,bool>>{
+         {2,-1,true},{2,0,true},{2,1,true},{2,3,false},{3,2,false},
+         {0,-1,true},{-1,-1,true},{-1,0,true},{-1,2,false},{-2,-1,false},{2,-2,false}}) {
+    auto mk=[&](uint32_t id,int total) {
+      auto fields=base(id);fields.pop_back();
+      if(total>=0)fields.push_back(make_kv_u32("split.tensors.count",static_cast<uint32_t>(total)));
+      if(total==-2)fields.push_back(make_kv_string("split.tensors.count","bad"));
+      return fields;
+    };
+    write_bytes_to_file(first,build_synthetic_gguf(3,32,mk(0,f),{d1}));
+    write_bytes_to_file(second,build_synthetic_gguf(3,32,mk(1,l),{d2}));
+    CHECK(r.open_pack_and_parse(first,nullptr,budgets)==valid);
+    if(valid) CHECK(r.read_tensor_bytes("b.weight",data)&&data==d2.payload);
+    else CHECK(!r.is_parsed() && r.tensor_count()==0);
+  }
+  auto duplicate=base(0);duplicate.push_back(make_kv_u32("split.no",0));
+  write_bytes_to_file(first,build_synthetic_gguf(3,32,duplicate,{d1}));
+  CHECK(!r.open_and_parse(first));
+  CHECK(!r.is_parsed() && r.kv_count()==0 && r.tensor_count()==0);
 }
 
 void test_parallel_payload_reads(const ScopedTempDir& dir) {

@@ -7,6 +7,7 @@
 #endif
 #include "nemochonk_checkpoint_loader.hpp"
 #include "nemochonk_config.hpp"
+#include "../../include/strata/artifact/gguf_split_tensors.hpp"
 #include "nemochonk_quant_codec.hpp"
 
 #if defined(__has_include)
@@ -209,6 +210,7 @@ inline std::optional<uint32_t> extract_gguf_sublayer_index(std::string_view name
 
   if (auto idx = parse_after_prefix("blk.")) return idx;
   if (auto idx = parse_after_prefix("layers.")) return idx;
+  if (auto idx = parse_after_prefix("model.layers.")) return idx;
   return std::nullopt;
 }
 
@@ -241,7 +243,18 @@ inline GgufTensorTier classify_gguf_tensor_tier(std::string_view name) noexcept 
                             (name.size() >= 5 && name.substr(name.size() - 5) == ".exps");
   const bool has_under_exps = (name.find("_exps.") != std::string_view::npos) ||
                               (name.size() >= 5 && name.substr(name.size() - 5) == "_exps");
-  if (has_dot_exps || has_under_exps) {
+  const bool unfused = [&] {
+    // Unfused HF and Mistral paths identify a *specific* expert by ordinal.
+    // Routers/shared experts which merely mention "experts" stay resident.
+    constexpr std::string_view key=".experts.";
+    const auto at=name.find(key);
+    if(at==std::string_view::npos)return false;
+    const auto suffix=name.substr(at+key.size());const auto dot=suffix.find('.');
+    uint32_t expert=0;
+    return dot!=std::string_view::npos && dot+1<suffix.size() &&
+           parse_u32_strict(suffix.substr(0,dot),expert);
+  }();
+  if (has_dot_exps || has_under_exps || unfused) {
     return GgufTensorTier::Ddr5RamHotVramCache;
   }
 
@@ -535,7 +548,9 @@ class GgufReader {
   bool open_and_parse(const std::string& path,
                       std::string* err = nullptr,
                       const GgufReaderLimits& limits = GgufReaderLimits{}) {
-    return open_and_parse_impl(path,err,limits,true);
+    if (open_and_parse_impl(path,err,limits,true)) return true;
+    reset_parsed_state();  // no partially valid directory on failed parse
+    return false;
   }
 
  private:
@@ -609,7 +624,7 @@ class GgufReader {
         !cursor.charge_kv_bytes(kv_structural, err)) return false;
     // Parse all typed metadata KV entries.
     kv_map_.reserve(static_cast<size_t>(kv_count));
-    kv_order_.reserve(static_cast<size_t>(kv_count));
+    if (retain_metadata) kv_order_.reserve(static_cast<size_t>(kv_count));
     for (uint64_t i = 0; i < kv_count; ++i) {
       std::string key;
       if (!cursor.read_string(key, /*charge_kv_budget=*/true, err)) return false;
@@ -634,7 +649,7 @@ class GgufReader {
       } else if (!cursor.skip_value(raw_vtype,err)) return false;
       // For sibling shards retain only keys for duplicate detection and
       // the fields needed for directory geometry. Values are never exposed.
-      kv_order_.push_back(key);
+      if (retain_metadata) kv_order_.push_back(key);
       kv_map_.emplace(std::move(key), std::move(val));
     }
 
@@ -857,11 +872,14 @@ class GgufReader {
       return true;
     if (!count || !*count || *count > 99999 || get_u64("split.no") != 0ULL) return fail("invalid first GGUF shard");
     auto total = declared(*this);
-    if (!total || !*total || *total > limits.max_tensors || tensor_count() > *total)
-      return fail("invalid total GGUF tensor count");
-    if (*total > limits.max_total_kv_bytes / (sizeof(GgufParsedTensor) +
-                                            sizeof(std::pair<const std::string,size_t>)))
-      return fail("split tensor directory exceeds configurable metadata memory budget");
+    const bool has_first_total=get_kv("split.tensors.count")!=nullptr;
+    if (has_first_total && !total) return fail("invalid total GGUF tensor count type");
+    const uint64_t first_total=total.value_or(0);
+    const uint64_t directory_limit=std::min(limits.max_tensors,
+        limits.max_total_kv_bytes / static_cast<uint64_t>(sizeof(GgufParsedTensor) +
+                                                      sizeof(std::pair<const std::string,size_t>)));
+    if (first_total>directory_limit || (first_total && tensor_count()>first_total) ||
+        tensor_count()>directory_limit) return fail("invalid total GGUF tensor count");
     auto five = [](uint32_t x) {
       std::string out(5, '0'); for (int i=4;i>=0;--i) { out[static_cast<size_t>(i)]=char('0' + x%10U); x/=10U; }
       return out;
@@ -875,18 +893,27 @@ class GgufReader {
       GgufReader part;
       part.codec_registry_ = codec_registry_; part.ggml_type_map_ = ggml_type_map_;
       auto remaining = limits;
-      remaining.max_tensors = *total - tensor_count();
+      remaining.max_tensors = (first_total ? first_total : directory_limit) - tensor_count();
       if (!part.open_and_parse_impl(sibling, err, remaining, false)) { reset_parsed_state(); return false; }
+      const auto later=declared(part);
+      const bool has_later=part.get_kv("split.tensors.count")!=nullptr;
       if (part.get_u64("split.no") != id || part.get_u64("split.count") != count ||
-          declared(part) != total) return fail("inconsistent GGUF shard metadata");
+          (has_later && !later) ||
+          !strata::artifact::split_tensors_count_ok(first_total,has_first_total,has_later,later.value_or(0)))
+        return fail("inconsistent GGUF shard metadata");
+      const size_t base=tensors_.size();
+      // Transfer already-owned hash nodes instead of copying each sibling name
+      // and allocating its index node a second time.
+      for (auto& [_,index] : part.tensor_index_) index+=base;
+      tensor_index_.merge(part.tensor_index_);
+      if (!part.tensor_index_.empty()) return fail("duplicate tensor across GGUF shards");
       for (auto& t : part.tensors_) {
-        if (!tensor_index_.emplace(t.name,tensors_.size()).second) return fail("duplicate tensor across GGUF shards");
         t.shard_index = id;
         tensors_.push_back(std::move(t));
       }
       other_shards_.push_back({std::move(part.file_),part.file_size_});
     }
-    if (tensor_count()!=*total) return fail("incomplete GGUF tensor directory");
+    if (!strata::artifact::split_full_set_tensors_ok(first_total,has_first_total,tensor_count(),true)) return fail("incomplete GGUF tensor directory");
     return true;
   }
 
@@ -911,6 +938,11 @@ class GgufReader {
   const GgufValue* get_kv(std::string_view key) const {
     auto it = strata::common::find_string(kv_map_, key);
     return (it == kv_map_.end()) ? nullptr : &it->second;
+  }
+
+  std::optional<std::string_view> get_string_view(std::string_view key) const {
+    const auto* v=get_kv(key);const auto* s=v?v->as_string():nullptr;
+    return s?std::optional<std::string_view>(*s):std::nullopt;
   }
 
   std::optional<std::string> get_string(std::string_view key) const {
@@ -977,6 +1009,12 @@ class GgufReader {
       if (err) *err = "GGUF tensor not found: " + std::string(tensor_name);
       return false;
     }
+    // An unknown layout admitted for directory inspection has no proven
+    // extent. It is not a successfully loaded zero-byte tensor.
+    if (!t->byte_size && t->num_elements) {
+      if (err) *err="GGUF payload extent is unknown";
+      return false;
+    }
     if (t->byte_size > max_bytes) {
       if (err) *err = "GGUF tensor byte_size exceeds read safety bound";
       return false;
@@ -996,7 +1034,8 @@ class GgufReader {
       return false;
     }
 
-    out.resize(static_cast<size_t>(t->byte_size));
+    try {out.resize(static_cast<size_t>(t->byte_size));}
+    catch(const std::bad_alloc&) {if(err)*err="GGUF payload allocation failed";return false;}
     if (!read_tensor_range(*t,0,out.data(),out.size())) {
       out.clear();
       if (err) *err = "short read while reading GGUF tensor payload";

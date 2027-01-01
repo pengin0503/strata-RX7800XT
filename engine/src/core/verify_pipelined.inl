@@ -345,8 +345,8 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
     if (commit_live_) {   // its graph reads the words below when it starts: the previous one has (a window ago)
         cudaError_t q = cudaEventQuery(ev_commit_);
         if (q == cudaErrorNotReady) q = cudaEventSynchronize(ev_commit_);
-        commit_live_ = false;
         if (q != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: commit: ") + cudaGetErrorString(q); return false; }
+        commit_live_ = false;
     }
     if (!prepare_verify_commit_words(h_commit_, max_t_, n_keep, last_t_, last_pos0_, false, ple_history_log_)) {
         err = "verify: invalid pipelined commit descriptor state";
@@ -359,7 +359,7 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
     const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
     if (le != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
     const cudaError_t re = cudaEventRecord(ev_commit_, cs_);
-    if (re != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: event record failed: ") + cudaGetErrorString(re); return false; }
+    if (re != cudaSuccess) { (void) cudaGetLastError(); (void) cudaStreamSynchronize(cs_); err = std::string("verify: event record failed: ") + cudaGetErrorString(re); return false; }
     commit_live_ = true;
     if (ple_stage())
         advance_verify_ple_history(ss_->ple_prev, last_tokens_, n_keep);

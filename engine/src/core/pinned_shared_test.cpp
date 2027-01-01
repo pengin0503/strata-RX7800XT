@@ -1,5 +1,8 @@
 // Linux selftest for the optional MAP_SHARED backing of PinnedArena.
 #include "strata/core/pinned.hpp"
+#include "arena_range_plan.hpp"
+#include <sys/mman.h>
+#include <cerrno>
 
 #include <cstdio>
 #include <cstdlib>
@@ -62,6 +65,62 @@ int main() {
     // retain the original single/duplicate arena test's registration policy.
     setenv("STRATA_ARENA_PIN_GIB","none",1);
     setenv("STRATA_ARENA_LOCK","0",1);
+    {
+        // Linux accepts non-page-sized model payloads; ownership and munmap
+        // still use the complete aligned mapping, not the logical payload.
+        setenv("STRATA_NO_LARGEPAGES","1",1);
+        const size_t page=static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        void* addr=nullptr;
+        {
+            strata::core::PinnedArena odd(page+1);
+            if (!odd.valid() || odd.mapping_bytes!=2*page || odd.shared_state!=nullptr) return 1;
+            addr=odd.data(); odd.data()[page]=17;
+        }
+        unsigned char residency[2]{};
+        if (mincore(addr,2*page,residency)==0 || errno!=ENOMEM) return 1;
+        uint64_t out=0;
+        if (!strata::core::arena_detail::rounded_extent(2097153,2097152,out) || out!=4194304 ||
+            strata::core::arena_detail::rounded_extent(UINT64_MAX,4096,out)) return 1;
+    }
+    {
+        bool capped=false;
+        using namespace strata::core::arena_detail;
+        const std::vector<std::pair<uint64_t,uint64_t>> req={{4,4},{12,4},{0,20},{20,4}};
+        if (select_pin_ranges(req,24,20,4,capped)!=std::map<uint64_t,uint64_t>{{0,20}} || !capped) return 1;
+        // Compare strided containment with every expert as a slow oracle.
+        for(uint64_t b=1;b<=10;++b) for(uint64_t stride=b;stride<=13;++stride)
+            for(uint64_t lo=0;lo<60;++lo) for(uint64_t hi=lo;hi<=70;++hi) {
+                bool any=false;
+                for(unsigned e=0;e<5;++e) any|=4+e*stride>=lo && 4+e*stride+b<=hi;
+                if (any!=contains_expert(lo,hi,4,stride,5,b)) return 1;
+            }
+    }
+    {
+        char pack[]="/tmp/strata-ranged-reader-XXXXXX";
+        const int f=mkstemp(pack); if(f<0) return 2;
+        uint8_t raw[63], dest[128];
+        for(size_t i=0;i<sizeof raw;++i) raw[i]=static_cast<uint8_t>(1+i);
+        if(write(f,raw,sizeof raw)!=sizeof raw) return 2;
+        close(f);
+        const strata::core::PadMap map{{56,0},{7,8},{7,13},128};
+        std::fill(std::begin(dest),std::end(dest),0x99);
+        auto st=strata::core::load_experts_ranges(pack,dest,{0,28},{28,35},2,8u<<20,nullptr,&map);
+        if(!st.ok || !st.pad_staging_observed || st.pad_staging_peak_bytes!=35 || st.bytes!=63 || st.layer_checksums.size()!=2 ||
+            st.layer_checksums[0]!=strata::core::fnv1a64(raw,28) ||
+            st.layer_checksums[1]!=strata::core::fnv1a64(raw+28,35)) return 1;
+        for(unsigned i=0;i<28;++i) if(dest[56+i]!=raw[i]) return 1;
+        for(unsigned i=0;i<35;++i) if(dest[(i/8)*13+i%8]!=raw[28+i]) return 1;
+        for(unsigned i: {8u,9u,10u,11u,12u,55u,84u}) if(dest[i]!=0x99) return 1;
+        auto direct=map;direct.stride=direct.blob;
+        st=strata::core::load_experts_ranges(pack,dest,{0,28},{28,35},2,8u<<20,nullptr,&direct);
+        if (!st.ok || !st.pad_staging_observed || st.pad_staging_peak_bytes!=0 ||
+            st.layer_checksums[0]!=strata::core::fnv1a64(raw,28) || st.layer_checksums[1]!=strata::core::fnv1a64(raw+28,35)) return 1;
+        auto truncated=map;truncated.total=83;
+        std::fill(std::begin(dest),std::end(dest),0x99);
+        st=strata::core::load_experts_ranges(pack,dest,{0,28},{28,35},2,17,nullptr,&truncated);
+        if(st.ok || !std::all_of(std::begin(dest),std::end(dest),[](uint8_t b){return b==0x99;})) return 1;
+        unlink(pack);
+    }
     // Simulate a creator that died after sizing the file, before publishing
     // its header. With an exclusive FD lock this is immediate, not a ten
     // second speculative wait, and the old pack-mismatch check still holds.

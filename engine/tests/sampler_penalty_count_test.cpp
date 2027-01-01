@@ -44,6 +44,18 @@ int main() {
             }
         }
     }
+    // Force actual low-bit collisions at 32K intervals even with zero
+    // frequency. A positive folded bit alone must never apply a penalty.
+    const int ids[] = {1, 32769, 32769, 32769, 131073, 524288, 524288};
+    unsigned fold[kFoldedPenaltyWords]{};
+    for (auto id:ids) fold[folded_penalty_word(id)] |= 1u << (id & 31);
+    int folded_checks=0;
+    for (int id=0;id<=1048576;++id) for(float freq:{0.f,0.75f}) {
+        const int exact=std::count(std::begin(ids),std::end(ids),id);
+        CHECK(folded_hit_count(fold,ids,int(std::size(ids)),id,freq) == (freq==0 ? int(exact>0) : exact));
+        ++folded_checks;
+    }
+    std::printf("folded count parity: %d ids/frequencies\n", folded_checks);
     // Typical large window: only the initial bitmap build reads history.
     // A nonzero frequency still requires the exact multiplicity of each ID.
     std::vector<int> many(4096);

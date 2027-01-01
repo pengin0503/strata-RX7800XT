@@ -69,6 +69,15 @@ void lazy_chunks() {
 
 void diagnostics_unchanged() {
     using namespace strata::core::detail;
+    for(int t=1;t<=10;++t) for(int mask=0;mask<(1<<t);++mask) {
+        std::vector<int32_t> ids(t,-1);
+        for(int i=0;i<t;++i) ids[i]=(mask>>i)&1 ? i%5 : (i&1 ? 5 : -1);
+        const auto r=scored_window(ids.data(),t,5);
+        check(r.first<=r.end && r.end<=t, "diagnostic span within bounds");
+        for(int i=0;i<t;++i) if(ids[i]>=0 && ids[i]<5)
+            check(i>=r.first && i<r.end, "no scored target discarded");
+        check(r.first==r.end || (ids[r.first]>=0 && ids[r.first]<5 && ids[r.end-1]>=0 && ids[r.end-1]<5), "span minimal");
+    }
     uint32_t state = 0x1a3927f2;
     std::vector<int32_t> top, oracle;
     for (int shape : {1, 2, 3, 4, 8, 33, 223, 256, 263, 8192}) {

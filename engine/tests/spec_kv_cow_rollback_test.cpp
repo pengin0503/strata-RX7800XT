@@ -624,10 +624,48 @@ void test_adversarial_reinit_recommit_and_out_of_range_ids() {
     assert(!mgr.verify_invariants());
 }
 
+void test_incremental_long_directory_and_resolved_subtrees() {
+    SpecKvCowConfig cfg{};
+    constexpr uint32_t prefix = 8192;
+    constexpr uint32_t steps = 512;
+    cfg.total_slots = cfg.max_sequence_slots = prefix + steps + 8;
+    SpecKvCowRollbackManager mgr(cfg);
+    assert(mgr.allocate_committed_slots(prefix) == SpecKvStatus::Ok);
+    unsigned moves = 0;
+    for (uint32_t i = 0; i < steps; ++i) {
+        auto old_cap = mgr.committed_slots().capacity();
+        if (i % 3u == 0) {
+            assert(mgr.allocate_committed_slots(1) == SpecKvStatus::Ok);
+        } else {
+            assert(mgr.begin_speculative_tree() == SpecKvStatus::Ok);
+            assert(mgr.attach_draft_node(kSpecKvRootNodeId, 89) == SpecKvStatus::Ok);
+            assert((i % 3u == 1 ? mgr.commit_accepted_path_detailed({89})
+                                : mgr.commit_accepted_bitmask_detailed(1)).status == SpecKvStatus::Ok);
+        }
+        moves += mgr.committed_slots().capacity() != old_cap;
+        assert(mgr.committed_slots().back() == prefix + i);
+    }
+    assert(moves < 10);
+    assert(mgr.begin_speculative_tree() == SpecKvStatus::Ok);
+    uint32_t a, b, c;
+    assert(mgr.attach_draft_node(kSpecKvRootNodeId, 30, &a) == SpecKvStatus::Ok);
+    assert(mgr.attach_draft_node(30, 203, &b) == SpecKvStatus::Ok);
+    assert(mgr.attach_draft_node(30, 11, &c) == SpecKvStatus::Ok);
+    std::vector<uint32_t> out;
+    for (const auto& [leaf, slot] : {std::pair{203u,b}, std::pair{11u,c}}) {
+        assert(mgr.resolve_branch_slots(leaf, out) == SpecKvStatus::Ok);
+        assert(out.size() == prefix + steps + 2);
+        assert(std::equal(mgr.committed_slots().begin(), mgr.committed_slots().end(), out.begin()));
+        assert(out[prefix + steps] == a && out.back() == slot);
+    }
+    assert(mgr.verify_invariants());
+}
+
 }  // namespace
 
 int main() {
     RUN_TEST(test_dynamic_env_toggle);
+    RUN_TEST(test_incremental_long_directory_and_resolved_subtrees);
     RUN_TEST(test_16_node_tree_commit_5_node_path);
     RUN_TEST(test_full_abort_restores_exact_baseline);
     RUN_TEST(test_empty_accepted_path_rejects_full_tree);

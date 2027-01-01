@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -257,7 +258,7 @@ class ContinuousBatchManager {
     // Phase 1: Reclaim idle prefix cache & enforce watermark via preemption.
     if (free_kv_pages() < cfg_.watermark_free_pages) {
       reclaim_idle_prefix_pages(cfg_.watermark_free_pages);
-      preempt_until_watermark(cfg_.watermark_free_pages, kInvalidSeqId, result);
+      preempt_until_watermark(cfg_.watermark_free_pages, std::nullopt, result);
     }
 
     // Phase 2: Admitting preempted requests first, then waiting requests.
@@ -427,7 +428,6 @@ class ContinuousBatchManager {
   }
 
  private:
-  static constexpr SeqId kInvalidSeqId = std::numeric_limits<SeqId>::max();
 
   struct RequestEntry {
     SeqId seq_id = 0ULL;
@@ -611,8 +611,8 @@ class ContinuousBatchManager {
     }
   }
 
-  [[nodiscard]] SeqId select_preemption_victim(SeqId exclude_seq_id) const noexcept {
-    SeqId victim = kInvalidSeqId;
+  [[nodiscard]] std::optional<SeqId> select_preemption_victim(std::optional<SeqId> exclude_seq_id) const noexcept {
+    std::optional<SeqId> victim;
     uint32_t worst_priority = std::numeric_limits<uint32_t>::max();
     uint64_t latest_admit = 0ULL;
 
@@ -626,7 +626,7 @@ class ContinuousBatchManager {
       }
       if (r.kv_pages.empty()) continue;
 
-      if (victim == kInvalidSeqId || r.priority < worst_priority ||
+      if (!victim || r.priority < worst_priority ||
           (r.priority == worst_priority && r.admit_order > latest_admit)) {
         victim = sid;
         worst_priority = r.priority;
@@ -652,18 +652,18 @@ class ContinuousBatchManager {
   }
 
   void preempt_until_watermark(uint32_t target_free_pages,
-                               SeqId exclude_seq_id,
+                               std::optional<SeqId> exclude_seq_id,
                                StepResult& result) {
     while (free_kv_pages() < target_free_pages) {
       // Avoid preempting the sole active sequence when no other seq exists.
-      if (exclude_seq_id == kInvalidSeqId && running_seq_ids_.size() <= 1U) {
+      if (!exclude_seq_id && running_seq_ids_.size() <= 1U) {
         break;
       }
-      const SeqId victim_id = select_preemption_victim(exclude_seq_id);
-      if (victim_id == kInvalidSeqId) {
+      const auto victim_id = select_preemption_victim(exclude_seq_id);
+      if (!victim_id) {
         break;
       }
-      auto it = requests_.find(victim_id);
+      auto it = requests_.find(*victim_id);
       if (it == requests_.end()) break;
       preempt_sequence(it->second, result);
     }
@@ -675,21 +675,28 @@ class ContinuousBatchManager {
         reclaim_idle_prefix_pages(1U);
       }
       if (free_kv_pages() == 0U) {
-        const SeqId victim_id = select_preemption_victim(req.seq_id);
-        if (victim_id == kInvalidSeqId) {
+        const auto victim_id = select_preemption_victim(req.seq_id);
+        if (!victim_id) {
           return false;
         }
-        auto it = requests_.find(victim_id);
+        auto it = requests_.find(*victim_id);
         if (it == requests_.end()) return false;
         preempt_sequence(it->second, result);
+        // Releasing a borrowed page may merely unpin a cache leaf; retry
+        // reclamation before declaring there is no room for this request.
+        continue;
       }
 
+      // Grow the request directory before acquiring a physical page. A
+      // failed vector allocation must not orphan a retained KV owner.
+      req.kv_pages.push_back(kv_compact::kInvalidPage);
       const PageId pid = kv_pool_.allocate();
       if (pid == kv_compact::kInvalidPage) {
+        req.kv_pages.pop_back();
         return false;
       }
       retain_page(pid);
-      req.kv_pages.push_back(pid);
+      req.kv_pages.back() = pid;
       stats_.peak_used_kv_pages=std::max(stats_.peak_used_kv_pages,kv_pool_.used_pages());
       stats_.min_free_kv_pages=std::min(stats_.min_free_kv_pages,kv_pool_.free_pages());
     }
@@ -710,7 +717,7 @@ class ContinuousBatchManager {
   }
 
   void admit_from_queue(std::deque<SeqId>& queue, bool is_resumption, StepResult& result) {
-    if (queue.empty() || free_slots() == 0U) {
+    if (queue.empty() || free_slots() == 0U || scheduler_.effective_token_budget() == 0U) {
       return;
     }
 
@@ -745,7 +752,7 @@ class ContinuousBatchManager {
           radix_cache_.pin_prefix(match.matched_node_id);
       const size_t suffix_offset = reuse ? match.suffix_start_offset : 0U;
       const size_t rest = total_ctx-suffix_offset;
-      const size_t next_tokens = rest ? std::min<size_t>(rest,cfg_.token_budget_per_step)
+      const size_t next_tokens = rest ? std::min<size_t>(rest,scheduler_.effective_token_budget())
                                   : (req.generated_tokens<req.max_gen_tokens ? 1U : 0U);
       const uint64_t required = pages_for_tokens(next_tokens) +
           (active_slots_ ? static_cast<uint64_t>(cfg_.watermark_free_pages) : 0U);

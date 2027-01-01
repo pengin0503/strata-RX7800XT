@@ -27,6 +27,7 @@
 #include "strata/core/batch_graph_key.hpp"
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/verify_replay.hpp"
+#include "strata/core/tap_plan.hpp"
 #include "strata/core/verify_logit_replay.hpp"
 #if defined(STRATA_MIXED_SPLIT)
 #include "strata/core/mixed_verify_front.hpp"
@@ -765,6 +766,9 @@ private:
     std::vector<int> tap_req_;                    ///< set_taps
     bool tap_block_input_ = false;                ///< true: tap mixed_ entering layer (r + 1) (Qwen4 DFlash2)
     std::vector<int> tap_layers_;                 ///< the tapped layer ids (zero-based, completed outputs)
+    std::vector<tap_plan::Run> tap_runs_;          ///< local slots to original request-order landing slices
+    size_t tap_count_ = 0;                        ///< global valid requested slots (fixed during init)
+    bool copy_tap_chain(float*, int, bool, int, int, int, cudaStream_t, std::string&);
     std::vector<int> tap_slot_;                   ///< layer -> slot in tap_layers_, or -1
     float* tap_dev_ = nullptr;                    ///< [max_t][n_taps][n_embd]
     float* tap_scratch_ = nullptr;                ///< one row's streams, [hc][n_embd]

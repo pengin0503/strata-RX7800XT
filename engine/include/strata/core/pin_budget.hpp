@@ -168,11 +168,14 @@ inline cudaError_t alloc_locked(State& s, void** p, size_t bytes, unsigned flags
     }
     return e;
 }
-inline void free_locked(State& s, void* p) {
-    if (p == nullptr) return;
+inline cudaError_t free_locked(State& s, void* p) {
+    if (p == nullptr) return cudaSuccess;
+    const auto result=cudaFreeHost(p);
+    if (result!=cudaSuccess) return result; // ownership unknown: retain the budget charge
+
     sim_uncharge(s, p);
     x05_untrack_release(s, p);
-    (void) cudaFreeHost(p);
+    return cudaSuccess;
 }
 
 inline uint64_t soft_reserve_default_mib() {
@@ -333,15 +336,19 @@ inline void pin_reserve_take() {
     if (got_mib < want_mib)
         std::fprintf(stderr, "strata: WARNING: pinned-memory budget is already nearly spent before the expert arena "
                              "(got %llu of %llu MiB of headroom)\n",
-                     (unsigned long long) ((s.soft_bytes + s.hard_bytes) >> 20), (unsigned long long) (soft_mib + hard_mib));
+                     (unsigned long long) got_mib, (unsigned long long) want_mib);
 }
 /// The arena is placed: hand the soft reserve back.
 inline void pin_reserve_release_soft() {
     auto& s = pin_detail::st();
     std::lock_guard<std::mutex> g(s.mu);
     if (s.soft == nullptr) return;
-    pin_detail::free_locked(s, s.soft);
-    s.soft = nullptr;
+    const auto freed=pin_detail::free_locked(s,s.soft);
+    s.soft=nullptr; // do not retry an ambiguous driver free
+    if (freed!=cudaSuccess) {
+        std::fprintf(stderr,"strata: soft pinned headroom release not confirmed: %s\n",cudaGetErrorString(freed));
+        s.soft_bytes=0; return;
+    }
     std::fprintf(stderr, "strata: pinned-memory headroom: %llu MiB handed back after the expert arena\n",
                  (unsigned long long) (s.soft_bytes >> 20));
     s.soft_bytes = 0;
@@ -398,8 +405,16 @@ inline cudaError_t host_alloc_guarded_owner(void** p, size_t bytes, unsigned fla
         if (e == cudaSuccess) return e;
         (void) cudaGetLastError();
         if (e != cudaErrorMemoryAllocation || (s.hard == nullptr && s.soft == nullptr)) return e;
-        if (s.soft != nullptr) { pin_detail::free_locked(s, s.soft); s.soft = nullptr; s.soft_bytes = 0; }
-        if (s.hard != nullptr) { pin_detail::free_locked(s, s.hard); s.hard = nullptr; s.hard_bytes = 0; }
+        cudaError_t first_error=cudaSuccess;
+        auto retire=[&](void*& ptr,uint64_t& held) {
+            if (!ptr) return;
+            const auto ret=pin_detail::free_locked(s,ptr);
+            ptr=nullptr; held=0;
+            if (first_error==cudaSuccess) first_error=ret;
+        };
+        retire(s.soft,s.soft_bytes);
+        retire(s.hard,s.hard_bytes);
+        if (first_error!=cudaSuccess) return first_error;
         ++s.hard_retries;
         std::fprintf(stderr, "strata: pinned-memory headroom: a %llu KiB pinned buffer was refused; the held headroom is handed back "
                              "and the allocation retried\n", (unsigned long long) (bytes >> 10));

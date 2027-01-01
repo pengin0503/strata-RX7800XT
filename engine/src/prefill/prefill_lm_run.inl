@@ -321,13 +321,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     tap_slot.clear();
     const bool tap_on = !tap_layers_.empty() && on_taps && segs.size() == 1 && LB == 0 && LE == L && tap_cap_ > 0;
     if (tap_on) {
-        if (tap_dev_ == nullptr &&
-            cudaMalloc((void**) &tap_dev_, (size_t) tap_cap_ * tap_layers_.size() * (size_t) g.n_embd * 4) != cudaSuccess) {
-            (void) cudaGetLastError();
-            tap_dev_ = nullptr;
-            err = "prefill: the DFlash2 tap staging does not fit in VRAM";
-            return false;
-        }
+        if (!ensure_tap_storage(tap_cap_, tap_layers_.size(), g.n_embd, err)) return false;
         const auto lm_taps = core::tap_plan::stage_layers(
             tap_layers_, tap_block_input_ ? core::tap_plan::Style::BlockInput : core::tap_plan::Style::Output,
             stage_lb_, stage_le_, g.n_layers);

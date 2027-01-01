@@ -26,6 +26,9 @@ struct ToolMessageFields {
     std::string calls_json;
     std::string call_id;
     std::string name;
+    std::string reasoning;
+    std::string recipient;
+    std::optional<bool> end_turn;
 };
 struct StructuredConversation {
     std::vector<ChatMessage> messages;
@@ -272,6 +275,9 @@ inline std::optional<StructuredConversation> structured_conversation(const Parse
         if (!content.empty()) msg.content.push_back({ContentPart::Type::kText,content});
         if (next<req.tool_history.size() && req.tool_history[next].message_index==i) {
             const auto& ext=req.tool_history[next++];
+            if (!ext.reasoning.empty()) msg.reasoning=ext.reasoning;
+            if (!ext.recipient.empty()) msg.recipient=ext.recipient;
+            if (ext.end_turn.has_value()) msg.end_turn=ext.end_turn;
             if (!ext.name.empty()) msg.name=ext.name;
             if (!ext.call_id.empty()) msg.tool_call_id=ext.call_id;
             if (!ext.calls_json.empty() && (role!="assistant" ||
@@ -317,7 +323,8 @@ inline bool parse_message_object(std::string_view src, size_t& pos,
     bool calls_seen = false;
     bool calls_is_array = false;
     std::string_view calls_span, call_id_span, name_span;
-    bool call_id_seen=false,name_seen=false;
+    bool call_id_seen=false,name_seen=false,reason_seen=false,recipient_seen=false,end_seen=false;
+    std::string_view reason_span,recipient_span,end_span;
     std::string role;
     std::string content;
     std::string_view content_span;
@@ -347,6 +354,12 @@ inline bool parse_message_object(std::string_view src, size_t& pos,
             if (!json::skip_json_value(src, pos, 3)) return false;
             calls_span=src.substr(start,pos-start);
             calls_is_array = calls_span.starts_with('[');
+        } else if (key == "reasoning_content") {
+            if (!take_span(src,pos,reason_span,reason_seen)) return false;
+        } else if (key == "recipient") {
+            if (!take_span(src,pos,recipient_span,recipient_seen)) return false;
+        } else if (key == "end_turn") {
+            if (!take_span(src,pos,end_span,end_seen)) return false;
         } else if (key == "tool_call_id") {
             if (!take_span(src,pos,call_id_span,call_id_seen)) return false;
         } else if (key == "name") {
@@ -362,7 +375,7 @@ inline bool parse_message_object(std::string_view src, size_t& pos,
     }
     if (!role_seen) return false;
     if (!content_seen) {
-        if (!(role == "assistant" && calls_is_array)) return false;
+        if (!(role == "assistant" && (calls_is_array || reason_span.starts_with('"')))) return false;
     } else if (!content_string) {
         if (!parse_message_content(content_span, content)) return false;
     }
@@ -377,7 +390,13 @@ inline bool parse_message_object(std::string_view src, size_t& pos,
     if (nonempty_array(calls_span)) ext.calls_json=calls_span;
     if (!call_id_span.empty()) (void)read_string(call_id_span,ext.call_id);
     if (role=="tool" && !name_span.empty()) (void)read_string(name_span,ext.name);
-    if (!ext.calls_json.empty() || !ext.call_id.empty() || !ext.name.empty())
+    if (role=="assistant") {
+        if (reason_span.starts_with('"')) (void)read_string(reason_span,ext.reasoning);
+        if (recipient_span.starts_with('"')) (void)read_string(recipient_span,ext.recipient);
+        if (end_span=="true" || end_span=="false") ext.end_turn=end_span=="true";
+    }
+    if (!ext.calls_json.empty() || !ext.call_id.empty() || !ext.name.empty() ||
+        !ext.reasoning.empty() || !ext.recipient.empty() || ext.end_turn.has_value())
         request.tool_history.push_back(std::move(ext));
     out.emplace_back(std::move(role), std::move(content));
     return true;

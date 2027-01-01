@@ -15,12 +15,20 @@ class ChatPromptCache {
   using Message = std::pair<std::string, std::string>;
 
   explicit ChatPromptCache(const tokenizer::GlimmerBpeTokenizer& tok, std::string default_role = {},
-                           std::string assistant_header = "assistant")
+                           std::string assistant_header = "assistant",
+                           bool cache_structured = structured_cache_requested())
       : tok_(tok), default_role_(std::move(default_role)),
-        assistant_header_(std::move(assistant_header)) {}
+        assistant_header_(std::move(assistant_header)), cache_structured_(cache_structured) {}
 
   // Result lives until the next encode. An empty result means encoding failed.
   [[nodiscard]] const std::vector<int32_t>& encode(std::span<const Message> messages) {
+    if (cache_structured_ && !structured_text_.empty()) {
+      // Keep only the active representation; no simultaneous full text and
+      // structured conversation retention.
+      std::string{}.swap(structured_text_);
+      std::vector<Boundary>{}.swap(structured_bounds_);
+      std::vector<int32_t>{}.swap(structured_ids_);
+    }
     size_t keep = 0;
     while (keep < messages.size() && keep < previous_.size() &&
            previous_[keep].message == messages[keep]) ++keep;
@@ -99,9 +107,29 @@ class ChatPromptCache {
     static constexpr std::array<std::pair<std::string_view,int32_t>,5> markers{{
       {T::kBosStr,T::kBos},{T::kStartStr,T::kStart},{T::kMessageStr,T::kMessage},
       {T::kEomStr,T::kEom},{T::kEotStr,T::kEot}}};
-    structured_ids_.clear();
     const std::string_view text(prompt);
-    size_t begin=0,scan=0;
+    size_t begin=0, keep=0;
+    if (cache_structured_) {
+      if (!previous_.empty()) {
+        std::vector<Entry>{}.swap(previous_);
+        std::vector<int32_t>{}.swap(ids_);
+      }
+      // Only complete template markers terminate reusable token sequences.
+      // Check actual rendered bytes, never a hash or original message count.
+      // Clear the published key *before* mutating IDs in case encoding throws.
+      std::string old;
+      old.swap(structured_text_);
+      for (const auto& edge : structured_bounds_) {
+        if (edge.bytes > text.size() || edge.bytes > old.size() ||
+            text.substr(begin,edge.bytes-begin) !=
+                std::string_view(old).substr(begin,edge.bytes-begin)) break;
+        begin = edge.bytes;
+        ++keep;
+      }
+    }
+    structured_bounds_.resize(keep);
+    structured_ids_.resize(keep ? structured_bounds_.back().ids : 0);
+    size_t scan=begin;
     auto append_segment=[&](std::string_view segment) {
       if (segment.empty()) return true;
       if (!tok_.encode_with_workspace(segment,part_,false,nullptr,encode_workspace_)) {
@@ -118,16 +146,22 @@ class ChatPromptCache {
         structured_ids_.push_back(id);
         scan+=marker.size();
         begin=scan;
+        if (cache_structured_) structured_bounds_.push_back({begin,structured_ids_.size()});
         matched=true;
         break;
       }
       if (!matched) scan+=2;
     }
-    (void)append_segment(text.substr(begin));
+    if (append_segment(text.substr(begin)) && cache_structured_) structured_text_=std::move(prompt);
     return structured_ids_;
   }
 
  private:
+  static bool structured_cache_requested() noexcept {
+    const char* value=std::getenv("STRATA_GLIMMER_STRUCTURED_BPE_CACHE");
+    return value && std::string_view(value)=="1";
+  }
+  struct Boundary { size_t bytes, ids; };
   struct Entry {
     Message message;
     size_t end;
@@ -141,6 +175,9 @@ class ChatPromptCache {
   std::vector<int32_t> ids_;
   tokenizer::GlimmerBpeTokenizer::EncodeWorkspace encode_workspace_;
   std::vector<int32_t> part_;
+  bool cache_structured_;
+  std::string structured_text_;
+  std::vector<Boundary> structured_bounds_;
   std::vector<int32_t> structured_ids_;
 };
 

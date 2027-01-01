@@ -286,11 +286,17 @@ inline bool is_routed_expert_suffix(std::string_view full_name,
 inline uint32_t compute_effective_bpw_x1000(std::string_view codec_name,
                                             const QuantCodecRegistry& reg) noexcept {
   constexpr uint64_t kMaxU32 = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max());
+  if (const auto* layout=ggml_block_layout(codec_name))
+    return static_cast<uint32_t>((uint64_t(layout->bytes)*8000U+layout->elements/2)/layout->elements);
   if (auto prim = primitive_dtype_bytes(codec_name)) {
     return static_cast<uint32_t>(std::min<uint64_t>((*prim) * 8000ULL, kMaxU32));
   }
-  const auto spec = reg.find((codec_name == "F16") ? std::string_view("FP16") : codec_name);
+  const auto* spec = reg.find_spec((codec_name == "F16") ? std::string_view("FP16") : codec_name);
   if (!spec || spec->block_size == 0U) return 0U;
+  if (spec->exact_block_bytes) {
+    const auto bpw=(uint64_t(spec->exact_block_bytes)*8000U+spec->block_size/2)/spec->block_size;
+    return static_cast<uint32_t>(std::min(bpw,kMaxU32));
+  }
   const uint64_t extra = (static_cast<uint64_t>(spec->scale_bytes_per_block) * 8000ULL) /
                          static_cast<uint64_t>(spec->block_size);
   return static_cast<uint32_t>(std::min(static_cast<uint64_t>(spec->bits_per_weight_x1000) + extra, kMaxU32));
@@ -307,7 +313,7 @@ inline CommunityGgufFlavor detect_community_flavor(const GgufReader& reader) {
   }};
   for (std::string_view key : {"general.quantized_by", "general.name", "general.basename",
                                "general.repo_url", "general.author", "general.description"}) {
-    if (auto val = reader.get_string(key)) {
+    if (auto val = reader.get_string_view(key)) {
       for (const auto& [tok, flv] : kFlavorTokens) {
         if (contains_icase(*val, tok)) return flv;
       }

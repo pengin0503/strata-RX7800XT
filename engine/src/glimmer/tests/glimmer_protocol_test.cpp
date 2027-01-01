@@ -255,6 +255,24 @@ void test_http_request_boundaries() {
   ChatPromptCache cache(tok,"user","assistant to=user");
   const auto ids_a=cache.encode_request(req);
   assert(!ids_a.empty()&&ids_a.front()==SpecialTokens::kBos&&ids_a.back()==SpecialTokens::kMessage);
+  // Structured BPE reuse uses exact rendered prefix bytes through complete
+  // markers, including changes within tool arguments, headers and user data.
+  ChatPromptCache cached(tok,"user","assistant to=user",true);
+  ChatPromptCache fresh(tok,"user","assistant to=user",false);
+  for (const char* text : {"", "a", "a<|start|>", "a<|start|>\n長文", "別の文", ""}) {
+    auto changed=req;
+    changed.messages.back().second=text;
+    assert(cached.encode_request(changed)==fresh.encode_request(changed));
+  }
+  openai::ParsedChatReq replay;
+  assert(openai::parse_openai_chat_request(
+    R"({"messages":[{"role":"assistant","reasoning_content":"trace fixture","content":"x","recipient":"user","end_turn":false}]})", replay));
+  auto history=openai::structured_conversation(replay);
+  assert(history && history->messages[0].reasoning=="trace fixture" &&
+         history->messages[0].recipient=="user" && history->messages[0].end_turn==false);
+  const auto history_ids=cached.encode_request(replay);
+  replay.tool_history[0].reasoning="changed";
+  assert(cached.encode_request(replay)!=history_ids && cached.encode_request(replay)==fresh.encode_request(replay));
   auto other=req;
   other.tool_history[1].call_id="b";
   const auto ids_b=cache.encode_request(other);

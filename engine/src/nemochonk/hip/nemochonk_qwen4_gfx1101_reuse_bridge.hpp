@@ -31,8 +31,10 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #if __has_include("strata/gfx1101/arch_and_mem.cuh")
@@ -145,7 +147,8 @@ enum class GgmlQuantId : int32_t {
   IQ3_XXS = 18,
   IQ2_S = 22,
   BF16 = 30,
-  F8_E4M3 = 39,
+  MXFP4 = 39,
+  F8_E4M3 = 43,
 };
 
 struct QuantKernelContract {
@@ -193,12 +196,14 @@ constexpr QuantKernelContract get_quant_kernel_contract(GgmlQuantId id) noexcept
       return QuantKernelContract{
           GgmlQuantId::Q4_0, "Q4_0", 32U, 18U, 0U, 0U,
           false, false, -1, 32U, false, -1};
+    case GgmlQuantId::MXFP4:
+      return QuantKernelContract{GgmlQuantId::MXFP4, "MXFP4", 32U, 17U};
     case GgmlQuantId::F8_E4M3:
       return QuantKernelContract{
           GgmlQuantId::F8_E4M3, "F8_E4M3", 1U, 1U, 0U, 0U,
           false, false, -1, 32U, false, -1};
   }
-  return QuantKernelContract{};
+  return QuantKernelContract{id,"unknown",0U,0U};
 }
 
 // ============================================================================
@@ -683,9 +688,8 @@ inline BlockKvQ8_0 quantize_block_q8_0(const float* src) noexcept {
   const float inv_d = (df > 0.0f && std::isfinite(df)) ? (1.0f / df) : 0.0f;
   for (uint32_t i = 0U; i < kKvQuantBlockSize; ++i) {
     const float v = std::isfinite(src[i]) ? src[i] : 0.0f;
-    const long q = std::lround(static_cast<double>(v * inv_d));
-    const long clamped = std::clamp(q, -127L, 127L);
-    blk.qs[i] = static_cast<int8_t>(clamped);
+    const float q = std::clamp(v * inv_d, -127.0f, 127.0f);
+    blk.qs[i] = static_cast<int8_t>(std::lround(q));
   }
   return blk;
 }
@@ -711,8 +715,8 @@ inline BlockKvQ4_0 quantize_block_q4_0(const float* src) noexcept {
   for (uint32_t j = 0U; j < 16U; ++j) {
     const float v0 = std::isfinite(src[j]) ? src[j] : 0.0f;
     const float v1 = std::isfinite(src[j + 16U]) ? src[j + 16U] : 0.0f;
-    const int q0 = std::clamp(static_cast<int>(std::trunc(v0 * inv_d + 8.5f)), 0, 15);
-    const int q1 = std::clamp(static_cast<int>(std::trunc(v1 * inv_d + 8.5f)), 0, 15);
+    const int q0 = static_cast<int>(std::clamp(v0 * inv_d + 8.5f, 0.0f, 15.0f));
+    const int q1 = static_cast<int>(std::clamp(v1 * inv_d + 8.5f, 0.0f, 15.0f));
     blk.qs[j] = static_cast<uint8_t>((q0 & 0x0F) | ((q1 & 0x0F) << 4));
   }
   return blk;
@@ -748,25 +752,23 @@ struct KvScratchSavingsReport {
   double total_scratch_saved_mib = 0.0;
   uint64_t quantized_kv_pool_bytes = 0ULL;
   uint64_t fp16_kv_pool_bytes = 0ULL;
+  bool representable = true;
 };
 
-inline uint64_t kv_plane_storage_bytes(KvCacheQuantType type,
-                                       uint64_t total_rows,
-                                       uint32_t head_dim) noexcept {
-  const uint64_t elems = total_rows * static_cast<uint64_t>(head_dim);
-  const uint64_t blocks =
-      total_rows * static_cast<uint64_t>((head_dim + kKvQuantBlockSize - 1U) / kKvQuantBlockSize);
+inline uint64_t kv_plane_row_bytes(KvCacheQuantType type, uint32_t head_dim) noexcept {
+  const uint64_t blocks = (uint64_t(head_dim) + kKvQuantBlockSize - 1) / kKvQuantBlockSize;
   switch (type) {
-    case KvCacheQuantType::F16:
-      return elems * sizeof(uint16_t);
-    case KvCacheQuantType::Q8_0:
-      return blocks * sizeof(BlockKvQ8_0);
-    case KvCacheQuantType::Q4_0:
-      return blocks * sizeof(BlockKvQ4_0);
-    case KvCacheQuantType::F8_E4M3:
-      return blocks * sizeof(BlockKvF8E4M3);
+    case KvCacheQuantType::F16: return uint64_t(head_dim) * sizeof(uint16_t);
+    case KvCacheQuantType::Q8_0: return blocks * sizeof(BlockKvQ8_0);
+    case KvCacheQuantType::Q4_0: return blocks * sizeof(BlockKvQ4_0);
+    case KvCacheQuantType::F8_E4M3: return blocks * sizeof(BlockKvF8E4M3);
   }
-  return 0ULL;
+  return 0;
+}
+inline uint64_t kv_plane_storage_bytes(KvCacheQuantType type, uint64_t rows,
+                                       uint32_t head_dim) noexcept {
+  const uint64_t rb = kv_plane_row_bytes(type, head_dim);
+  return rb && rows > UINT64_MAX / rb ? UINT64_MAX : rows * rb;
 }
 
 /// Computes exact FP16 KV scratch materialization VRAM saved by inline quantized KV
@@ -784,19 +786,26 @@ inline KvScratchSavingsReport compute_inline_kv_scratch_savings(KvCacheQuantType
   r.k_type = k_type;
   r.v_type = v_type;
 
-  const uint64_t total_rows = static_cast<uint64_t>(n_layers) * static_cast<uint64_t>(n_slots) *
-                              static_cast<uint64_t>(n_kv_heads) * static_cast<uint64_t>(kv_len);
-  const uint64_t fp16_plane_bytes = total_rows * static_cast<uint64_t>(head_dim) * sizeof(uint16_t);
-
-  r.k_scratch_saved_bytes = (k_type == KvCacheQuantType::F16) ? 0ULL : fp16_plane_bytes;
-  r.v_scratch_saved_bytes = (v_type == KvCacheQuantType::F16) ? 0ULL : fp16_plane_bytes;
-  r.total_scratch_saved_bytes = r.k_scratch_saved_bytes + r.v_scratch_saved_bytes;
-  r.total_scratch_saved_mib =
-      static_cast<double>(r.total_scratch_saved_bytes) / (1024.0 * 1024.0);
-  r.quantized_kv_pool_bytes =
-      kv_plane_storage_bytes(k_type, total_rows, head_dim) +
-      kv_plane_storage_bytes(v_type, total_rows, head_dim);
-  r.fp16_kv_pool_bytes = fp16_plane_bytes * 2ULL;
+  // Overflow is not a small allocation or a valid savings estimate.
+  const auto mul = [&](uint64_t a, uint64_t b) -> uint64_t {
+    if (b && a > UINT64_MAX / b) { r.representable = false; return UINT64_MAX; }
+    return a * b;
+  };
+  const auto add = [&](uint64_t a, uint64_t b) -> uint64_t {
+    if (a > UINT64_MAX - b) { r.representable = false; return UINT64_MAX; }
+    return a + b;
+  };
+  if (!head_dim || !n_layers || !n_slots || !n_kv_heads || !kv_len) return r;
+  const uint64_t total_rows = mul(uint64_t(n_layers)*n_slots, uint64_t(n_kv_heads)*kv_len);
+  const auto kr = kv_plane_row_bytes(k_type, head_dim), vr = kv_plane_row_bytes(v_type, head_dim);
+  if (!kr || !vr) { r.representable = false; return r; }
+  const uint64_t fp16_plane_bytes = mul(total_rows, uint64_t(head_dim) * sizeof(uint16_t));
+  r.k_scratch_saved_bytes = (k_type == KvCacheQuantType::F16) ? 0 : fp16_plane_bytes;
+  r.v_scratch_saved_bytes = (v_type == KvCacheQuantType::F16) ? 0 : fp16_plane_bytes;
+  r.total_scratch_saved_bytes = add(r.k_scratch_saved_bytes, r.v_scratch_saved_bytes);
+  r.total_scratch_saved_mib = static_cast<double>(r.total_scratch_saved_bytes) / (1024.0 * 1024.0);
+  r.quantized_kv_pool_bytes = mul(total_rows, kr + vr);
+  r.fp16_kv_pool_bytes = mul(fp16_plane_bytes, 2);
   return r;
 }
 
@@ -827,34 +836,36 @@ struct QuantizedKvPool {
     if (pool_rows == 0U || kv_heads == 0U || hdim == 0U || (hdim % kKvQuantBlockSize) != 0U) {
       return false;
     }
-    k_type = kt;
-    v_type = vt;
-    total_pool_rows = pool_rows;
-    n_kv_heads = kv_heads;
-    head_dim = hdim;
-
-    const std::size_t rows =
-        static_cast<std::size_t>(pool_rows) * static_cast<std::size_t>(kv_heads);
-    const std::size_t blocks_per_row = static_cast<std::size_t>(hdim / kKvQuantBlockSize);
-
-    k_f16.clear();
-    v_f16.clear();
-    k_q8_0.clear();
-    v_q8_0.clear();
-    k_q4_0.clear();
-    v_q4_0.clear();
-    k_f8.clear();
-    v_f8.clear();
-
-    if (kt == KvCacheQuantType::F16) k_f16.resize(rows * hdim, 0U);
-    if (kt == KvCacheQuantType::Q8_0) k_q8_0.resize(rows * blocks_per_row);
-    if (kt == KvCacheQuantType::Q4_0) k_q4_0.resize(rows * blocks_per_row);
-    if (kt == KvCacheQuantType::F8_E4M3) k_f8.resize(rows * blocks_per_row);
-
-    if (vt == KvCacheQuantType::F16) v_f16.resize(rows * hdim, 0U);
-    if (vt == KvCacheQuantType::Q8_0) v_q8_0.resize(rows * blocks_per_row);
-    if (vt == KvCacheQuantType::Q4_0) v_q4_0.resize(rows * blocks_per_row);
-    if (vt == KvCacheQuantType::F8_E4M3) v_f8.resize(rows * blocks_per_row);
+    const uint64_t rows = uint64_t(pool_rows) * kv_heads;
+    const uint64_t kr = kv_plane_row_bytes(kt, hdim), vr = kv_plane_row_bytes(vt, hdim);
+    if (!kr || !vr || rows > uint64_t(PTRDIFF_MAX) / std::max(kr,vr)) return false;
+    const auto count = [&](KvCacheQuantType t) -> std::size_t {
+      return static_cast<std::size_t>(rows * (t == KvCacheQuantType::F16 ? hdim : hdim / kKvQuantBlockSize));
+    };
+    const auto reset = [](auto& vec, std::size_t n) {
+      // Release obsolete representations on codec changes; reuse capacity
+      // when reinitializing the same one instead of a second peak allocation.
+      if (n) vec.assign(n, typename std::decay_t<decltype(vec)>::value_type{});
+      else { std::decay_t<decltype(vec)> empty; vec.swap(empty); }
+    };
+    auto prepare = [&](KvCacheQuantType t, auto& f, auto& q8, auto& q4, auto& e4) {
+      if (t != KvCacheQuantType::F16) reset(f,0);
+      if (t != KvCacheQuantType::Q8_0) reset(q8,0);
+      if (t != KvCacheQuantType::Q4_0) reset(q4,0);
+      if (t != KvCacheQuantType::F8_E4M3) reset(e4,0);
+      switch (t) {
+        case KvCacheQuantType::F16: reset(f,count(t)); break;
+        case KvCacheQuantType::Q8_0: reset(q8,count(t)); break;
+        case KvCacheQuantType::Q4_0: reset(q4,count(t)); break;
+        case KvCacheQuantType::F8_E4M3: reset(e4,count(t)); break;
+      }
+    };
+    try {
+      prepare(kt,k_f16,k_q8_0,k_q4_0,k_f8);
+      prepare(vt,v_f16,v_q8_0,v_q4_0,v_f8);
+    } catch (const std::bad_alloc&) { *this = QuantizedKvPool{}; return false; }
+    k_type = kt; v_type = vt;
+    total_pool_rows = pool_rows; n_kv_heads = kv_heads; head_dim = hdim;
     return true;
   }
 
@@ -1084,45 +1095,42 @@ inline InlineKvAttnStatus flash_attention_unfused_fp16_materialized_ref(
     return InlineKvAttnStatus::InvalidKvRowIndex;
   }
 
-  const std::size_t blocks_per_row = static_cast<std::size_t>(pool.head_dim / kKvQuantBlockSize);
-  const std::size_t plane_elems = static_cast<std::size_t>(n_kv_active) *
-                                  static_cast<std::size_t>(pool.n_kv_heads) *
-                                  static_cast<std::size_t>(pool.head_dim);
-
-  // Materialize separate FP16 K/V scratch buffers (only when plane is quantized, else read directly)
-  std::vector<uint16_t> k_f16_scratch(plane_elems, 0U);
-  std::vector<uint16_t> v_f16_scratch(plane_elems, 0U);
-
-  for (uint32_t t = 0U; t < n_kv_active; ++t) {
-    const uint32_t phys_row = kv_rows.empty() ? t : static_cast<uint32_t>(kv_rows[t]);
-    for (uint32_t kvh = 0U; kvh < pool.n_kv_heads; ++kvh) {
-      const std::size_t src_row =
-          static_cast<std::size_t>(phys_row) * static_cast<std::size_t>(pool.n_kv_heads) +
-          static_cast<std::size_t>(kvh);
-      const std::size_t dst_base =
-          (static_cast<std::size_t>(t) * static_cast<std::size_t>(pool.n_kv_heads) +
-           static_cast<std::size_t>(kvh)) *
-          static_cast<std::size_t>(pool.head_dim);
-
-      for (std::size_t b = 0U; b < blocks_per_row; ++b) {
-        float k_reg[kKvQuantBlockSize];
-        float v_reg[kKvQuantBlockSize];
-        inline_dequant_kv_block_32(pool, false, src_row, b, false, k_reg);
-        inline_dequant_kv_block_32(pool, true, src_row, b, false, v_reg);
-        for (uint32_t i = 0U; i < kKvQuantBlockSize; ++i) {
-          k_f16_scratch[dst_base + b * kKvQuantBlockSize + i] = f32_to_f16_bits(k_reg[i]);
-          v_f16_scratch[dst_base + b * kKvQuantBlockSize + i] = f32_to_f16_bits(v_reg[i]);
+  const std::size_t blocks_per_row = pool.head_dim / kKvQuantBlockSize;
+  const uint64_t rows = static_cast<uint64_t>(n_kv_active) * pool.n_kv_heads;
+  if (rows > std::vector<uint16_t>().max_size() / pool.head_dim)
+    return InlineKvAttnStatus::InvalidArgument;
+  const std::size_t plane_elems = static_cast<std::size_t>(rows) * pool.head_dim;
+  const auto physical = [&](uint32_t t) {
+    return kv_rows.empty() ? t : static_cast<uint32_t>(kv_rows[t]);
+  };
+  const auto offset = [&](uint32_t t, uint32_t kvh) {
+    return (static_cast<std::size_t>(t) * pool.n_kv_heads + kvh) * pool.head_dim;
+  };
+  // An F16 plane already has precisely the unfused reference representation.
+  // Keep its physical gather. Only converted planes have logical row order.
+  const auto materialize = [&](bool value, KvCacheQuantType type) {
+    std::vector<uint16_t> plane;
+    if (type == KvCacheQuantType::F16) return plane;
+    plane.resize(plane_elems);
+    for (uint32_t t = 0; t < n_kv_active; ++t) {
+      for (uint32_t h = 0; h < pool.n_kv_heads; ++h) {
+        const std::size_t row = static_cast<std::size_t>(physical(t)) * pool.n_kv_heads + h;
+        auto* dst = plane.data() + offset(t,h);
+        for (std::size_t b = 0; b < blocks_per_row; ++b) {
+          float reg[kKvQuantBlockSize];
+          inline_dequant_kv_block_32(pool, value, row, b, false, reg);
+          for (auto x : reg) *dst++ = f32_to_f16_bits(x);
         }
       }
     }
-  }
-
-  if (materialized_scratch_bytes_out) {
-    const uint64_t plane_bytes = static_cast<uint64_t>(plane_elems) * sizeof(uint16_t);
-    *materialized_scratch_bytes_out =
-        ((pool.k_type == KvCacheQuantType::F16) ? 0ULL : plane_bytes) +
-        ((pool.v_type == KvCacheQuantType::F16) ? 0ULL : plane_bytes);
-  }
+    return plane;
+  };
+  const auto k_scratch = materialize(false, pool.k_type);
+  const auto v_scratch = materialize(true, pool.v_type);
+  const auto& keys = k_scratch.empty() ? pool.k_f16 : k_scratch;
+  const auto& vals = v_scratch.empty() ? pool.v_f16 : v_scratch;
+  if (materialized_scratch_bytes_out)
+    *materialized_scratch_bytes_out = (uint64_t(k_scratch.size()) + v_scratch.size()) * sizeof(uint16_t);
 
   const uint32_t gqa_group = n_head / pool.n_kv_heads;
   std::vector<float> scores(n_kv_active, 0.0f);
@@ -1133,13 +1141,10 @@ inline InlineKvAttnStatus flash_attention_unfused_fp16_materialized_ref(
 
     float max_score = -std::numeric_limits<float>::infinity();
     for (uint32_t t = 0U; t < n_kv_active; ++t) {
-      const std::size_t base =
-          (static_cast<std::size_t>(t) * static_cast<std::size_t>(pool.n_kv_heads) +
-           static_cast<std::size_t>(kvh)) *
-          static_cast<std::size_t>(pool.head_dim);
+      const auto base = offset(k_scratch.empty() ? physical(t) : t, kvh);
       float dot = 0.0f;
       for (uint32_t d = 0U; d < pool.head_dim; ++d) {
-        dot += q_row[d] * f16_bits_to_f32(k_f16_scratch[base + d]);
+        dot += q_row[d] * f16_bits_to_f32(keys[base + d]);
       }
       scores[t] = dot * attn_scale;
       if (std::isfinite(scores[t]) && scores[t] > max_score) max_score = scores[t];
@@ -1158,12 +1163,9 @@ inline InlineKvAttnStatus flash_attention_unfused_fp16_materialized_ref(
     std::fill(dst, dst + pool.head_dim, 0.0f);
     for (uint32_t t = 0U; t < n_kv_active; ++t) {
       const float w = scores[t] * inv_sum;
-      const std::size_t base =
-          (static_cast<std::size_t>(t) * static_cast<std::size_t>(pool.n_kv_heads) +
-           static_cast<std::size_t>(kvh)) *
-          static_cast<std::size_t>(pool.head_dim);
+      const auto base = offset(v_scratch.empty() ? physical(t) : t, kvh);
       for (uint32_t d = 0U; d < pool.head_dim; ++d) {
-        dst[d] += w * f16_bits_to_f32(v_f16_scratch[base + d]);
+        dst[d] += w * f16_bits_to_f32(vals[base + d]);
       }
     }
   }

@@ -285,14 +285,14 @@ def read_nv_telemetry() -> tuple[float | None, float | None] | None:
     return None
 
 
-def read_proc_rss_bytes(pid: int) -> int:
+def read_proc_rss_bytes(pid: int) -> int | None:
     try:
         for line in pathlib.Path(f"/proc/{pid}/status").read_text().splitlines():
             if line.startswith("VmRSS:"):
                 return int(line.split()[1]) * 1024
     except (OSError, ValueError):
         pass
-    return 0
+    return None
 
 
 def integrate_power_window(
@@ -379,9 +379,9 @@ def run_with_telemetry(
             raise RuntimeError("Cannot screen: pre-existing VRAM exceeds cap")
     abort_reason = []
     peak: dict[str, Any] = {
-        "vram_bytes": 0,
-        "gtt_bytes": 0,
-        "rss_bytes": 0,
+        "vram_bytes": None,
+        "gtt_bytes": None,
+        "rss_bytes": None,
         "nv_vram_mib": None,
     }
     amd_samples: list[tuple[float, float | None]] = []
@@ -442,15 +442,17 @@ def run_with_telemetry(
             while not stop.is_set():
                 vram = read_drm_bytes(card, "mem_info_vram_used")
                 gtt = read_drm_bytes(card, "mem_info_gtt_used")
-                peak["vram_bytes"] = max(peak["vram_bytes"], vram)
-                peak["gtt_bytes"] = max(peak["gtt_bytes"], gtt)
-                peak["rss_bytes"] = max(peak["rss_bytes"], read_proc_rss_bytes(proc.pid))
+                rss = read_proc_rss_bytes(proc.pid)
+                for key,value in (("vram_bytes",vram),("gtt_bytes",gtt),("rss_bytes",rss)):
+                    if value is not None and value>=0:
+                        previous=peak[key]
+                        peak[key]=value if previous is None else max(previous,value)
                 if max_vram_mib is not None or guard is not None:
                     try:
                         if max_vram_mib is not None:
                             if vram < 0 or gtt < 0:
                                 raise ValueError("VRAM telemetry unavailable during run")
-                            if peak["vram_bytes"] > max_vram_mib * 1024**2:
+                            if peak["vram_bytes"] is None or peak["vram_bytes"] > max_vram_mib * 1024**2:
                                 raise ValueError("VRAM cap exceeded")
                             if read_pswp() != pswp_before or not placement.zero_swap_used():
                                 raise ValueError("swap activity or unavailable counter")
@@ -496,11 +498,11 @@ def run_with_telemetry(
         final_gtt=read_drm_bytes(card,"mem_info_gtt_used")
         if (pswp_after != pswp_before or not placement.zero_swap_used()
                 or final_total<=0 or not 0<=final_used<=final_total or final_gtt<0
-                or not 0<peak["vram_bytes"]<=max_vram_mib*1024**2
+                or peak["vram_bytes"] is None or not 0<peak["vram_bytes"]<=max_vram_mib*1024**2
                 or final_used>max_vram_mib*1024**2):
             raise RuntimeError("Early stop: failed final VRAM/swap receipt")
         peak["vram_bytes"]=max(peak["vram_bytes"],final_used)
-        peak["gtt_bytes"]=max(peak["gtt_bytes"],final_gtt)
+        peak["gtt_bytes"]=max(peak["gtt_bytes"] if peak["gtt_bytes"] is not None else 0,final_gtt)
     if guard is not None:
         guard.check(final=True)
     for counter in SWAP_COUNTERS:
@@ -764,6 +766,161 @@ def bind_relay_phases(stderr, rows):
     return True
 
 
+# Ownership snapshots are disjoint allocation domains, not sampled RSS/board
+# usage. CUDA HostAlloc bytes exclude KFD GTT and borrowed device buffers.
+OWNER_SETUP = ("setup_embedding", "ffn_owners", "lm_binding", "target_lm_upload", "workspace_draft_repack", "kv", "ib_and_draft")
+OWNER_REQUEST = ("before_request", "prefill", "decode")
+OWNER_KFD_FIELDS = ("rx_live", "rx_peak", "gtt_live", "gtt_peak")
+OWNER_CUDA_FIELDS = tuple(f"{owner}_{counter}" for owner in ("nv", "pin", "relay_host")
+                          for counter in ("live", "peak", "acquired", "retired")) + ("relay_gtt_live",)
+OWNER_PLAN_FIELDS = ("nv_budget", "cuda_pin_budget", "relay_gtt_bytes")
+
+
+def _owner_line(prefix, fields, scope, *, phase=True):
+    return re.compile(re.escape(prefix) + (r" phase=([a-z_]+)" if phase else "") +
+                      "".join(f" {key}=([0-9]{{1,20}})" for key in fields) +
+                      " scope=" + re.escape(scope))
+
+
+OWNER_KFD_LINE = _owner_line("[KFD OWNER PHASE]", OWNER_KFD_FIELDS, "kfd_owned_BO_bytes")
+OWNER_CUDA_LINE = _owner_line("[CUDA OWNER PHASE]", OWNER_CUDA_FIELDS,
+                             "cuda_owned_payload_and_layer_table")
+OWNER_PLAN_LINE = _owner_line("[KFD OWNER PLAN]", OWNER_PLAN_FIELDS,
+                             "placement_estimate_not_allocation", phase=False)
+OWNER_MARKER = re.compile(r"^\[(?:KFD OWNER PHASE|CUDA OWNER PHASE|KFD OWNER PLAN)\][^\n]*", re.M)
+
+
+def bind_owner_phases(stderr, rows, expect_cuda):
+    """Attach only a complete process receipt, preserving allocation scopes.
+    A failed/missing/unknown snapshot remains unavailable, not zero bytes.
+    Per-phase peaks are maxima, never summed across time or domains.
+    """
+    if not rows:
+        return None
+    stream = iter(OWNER_MARKER.finditer(stderr))
+    previous_cuda = dict.fromkeys(("nv", "pin", "relay_host"),0)
+    previous_kfd = dict.fromkeys(("rx", "gtt"),0)
+
+    def read(pattern, fields, phase=None):
+        item = next(stream, None)
+        m = pattern.fullmatch(item[0].rstrip("\r")) if item else None
+        if not m or (phase is not None and m[1] != phase):
+            raise ValueError("missing/out-of-order owner receipt")
+        counts = tuple(map(int, m.groups()[1 if phase is not None else 0:]))
+        if any(n >= 1 << 64 for n in counts):
+            raise ValueError("owner receipt exceeds uint64")
+        return dict(zip(fields, counts))
+
+    def phase_snapshot(phase, with_cuda):
+        kfd = read(OWNER_KFD_LINE, OWNER_KFD_FIELDS, phase)
+        for owner, previous in previous_kfd.items():
+            if max(previous,kfd[f"{owner}_live"]) > kfd[f"{owner}_peak"]:
+                raise ValueError("invalid KFD high-water mark")
+            previous_kfd[owner] = kfd[f"{owner}_live"]
+        result = {"kfd": kfd}
+        if with_cuda:
+            cuda = read(OWNER_CUDA_LINE, OWNER_CUDA_FIELDS, phase)
+            if cuda["relay_gtt_live"] > kfd["gtt_live"]:
+                raise ValueError("relay BO not present in total KFD GTT ownership")
+            for owner, previous in previous_cuda.items():
+                live, peak, acquired, retired = (cuda[f"{owner}_{k}"] for k in
+                                                 ("live", "peak", "acquired", "retired"))
+                if (previous+acquired-retired != live or
+                        not max(previous,live)<=peak<=previous+acquired):
+                    raise ValueError("CUDA acquisition/retirement mismatch")
+                previous_cuda[owner]=live
+            result["cuda"] = cuda
+        return result
+
+    try:
+        setup = {OWNER_SETUP[0]: phase_snapshot(OWNER_SETUP[0], False)}
+        plan = read(OWNER_PLAN_LINE, OWNER_PLAN_FIELDS) if expect_cuda else None
+        for phase in OWNER_SETUP[1:]:
+            setup[phase] = phase_snapshot(phase, expect_cuda)
+        requests = [{phase: phase_snapshot(phase, expect_cuda) for phase in OWNER_REQUEST} for _ in rows]
+        cleanup = phase_snapshot("cleanup", expect_cuda)
+        if next(stream, None) is not None:
+            return None
+    except ValueError:
+        return None
+    plan_delta = None
+    if plan is not None:
+        # Budget incorporates reserved headroom; a positive delta is slack,
+        # not evidence of actual usable VRAM or driver overhead.
+        load = [setup[name]["cuda"] for name in ("ffn_owners","lm_binding","target_lm_upload")]
+        init = load[-1]
+        plan_delta = {"nv_budget_minus_peak": plan["nv_budget"] - max(m["nv_peak"] for m in load),
+                      "cuda_pin_budget_minus_peak": plan["cuda_pin_budget"] - max(m["pin_peak"] for m in load),
+                      "relay_gtt_bytes_minus_live": plan["relay_gtt_bytes"] - init["relay_gtt_live"]}
+    for row, phases in zip(rows, requests):
+        row["memory_owner_phases"] = phases
+    return {"scope": "explicit_owned_allocation_bytes_not_board_usage_or_rss",
+            "setup": setup, "cleanup": cleanup, "plan": plan, "plan_delta": plan_delta}
+
+
+def owner_phase_peaks(rows, phase):
+    """Project complete receipts onto comparable phase peaks without summing."""
+    maxima = {}
+    has_cuda = None
+    for row in rows:
+        phases = row.get("memory_owner_phases")
+        snapshot = phases.get(phase) if isinstance(phases, dict) else None
+        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("kfd"), dict):
+            return {}
+        if has_cuda is not None and has_cuda != ("cuda" in snapshot):
+            return {}
+        has_cuda = "cuda" in snapshot
+        for domain, fields in (("kfd", ("rx", "gtt")), ("cuda", ("nv", "pin", "relay_host"))):
+            observed = snapshot.get(domain)
+            if observed is None and domain == "cuda":
+                continue
+            if not isinstance(observed, dict):
+                return {}
+            for k in fields:
+                value = observed.get(k+"_peak")
+                live = observed.get(k+"_live")
+                if type(value) is not int or type(live) is not int or not 0<=live<=value<1<<64:
+                    return {}
+                maxima[k] = max(maxima.get(k,0),value)
+    return maxima
+
+
+TREE_YIELD_LINE=re.compile(r"^\[KFD tree yield\] fanout=(4|2) adaptive=([01]) verify_rows=(32) "
+                          r"observed_rounds=([0-9]{1,20}) committed=([0-9]{1,20}) compute_wall_ms=(\S+)$")
+
+
+def bind_tree_yield(stderr, rows, adaptive):
+    """Attach only completed, uncensored Tree32 NeuralOnly observations.
+    This changes fanout, not physical verify rows. Compute time excludes streaming.
+    """
+    receipts=[]
+    lines=re.finditer(r"^\[KFD tree yield\][^\n]*",stderr,re.M)
+    for row in rows:
+        arms={}
+        for fanout in ("4","2"):
+            marker=next(lines,None)
+            m=TREE_YIELD_LINE.fullmatch(marker[0].rstrip("\r")) if marker else None
+            if not m or m[1]!=fanout or int(m[2])!=int(adaptive):
+                return False
+            rounds,tokens=map(int,m.groups()[3:5])
+            try: ms=float(m[6])
+            except ValueError: return False
+            if (not 0<=rounds<1<<64 or not rounds<=tokens<=rounds*16 or tokens>=1<<64
+                    or not math.isfinite(ms) or (ms<=0 if rounds else ms!=0)
+                    or (fanout=="2" and not adaptive and rounds)):
+                return False
+            arms[fanout]={"rounds":rounds,"committed":tokens,"compute_wall_ms":ms,
+                          "committed_per_compute_s":tokens*1000/ms if rounds else None}
+        if (type(row.get("decode_tok")) is not int or type(row.get("spec_rounds")) is not int
+                or sum(a["committed"] for a in arms.values())>row["decode_tok"]
+                or sum(a["rounds"] for a in arms.values())>row["spec_rounds"]):
+            return False
+        receipts.append({"adaptive":adaptive,"verify_rows":32,"arms":arms})
+    if not rows or next(lines,None) is not None: return False
+    for row,receipt in zip(rows,receipts): row["tree_yield"]=receipt
+    return True
+
+
 def phase_rates(rows,stage):
     n=0
     sums=dict.fromkeys(PHASE_FIELDS[1:],0)
@@ -825,8 +982,20 @@ def parse_stats(stdout: str) -> dict[str, Any]:
     return out
 
 
+def sampled_bytes_mib(peak,key):
+    value=peak.get(key)
+    if type(value) not in (int,float) or not math.isfinite(value) or value<0:
+        return None
+    return value/1024**2
+
+
+def sampled_mib_rounded(peak,key):
+    value=sampled_bytes_mib(peak,key)
+    return round(value,2) if value is not None else None
+
+
 def summarize_memory(peak: dict[str, Any], max_vram_mib: float) -> dict[str, Any]:
-    vram_mib = (peak.get("vram_bytes") or 0) / 1024**2
+    vram_mib = sampled_bytes_mib(peak,"vram_bytes")
     swap_in, swap_out = (peak.get(f"{counter}_delta") for counter in SWAP_COUNTERS)
     swap_delta = (
         swap_in + swap_out
@@ -836,7 +1005,7 @@ def summarize_memory(peak: dict[str, Any], max_vram_mib: float) -> dict[str, Any
     return {
         "peak_vram_mib": vram_mib if positive_finite(vram_mib) else None,
         "swap_delta": swap_delta,
-        "vram_ok": 0 < vram_mib <= max_vram_mib,
+        "vram_ok": vram_mib is not None and 0 < vram_mib <= max_vram_mib,
         "swap_ok": swap_delta == 0,
     }
 
@@ -883,8 +1052,8 @@ def _parse_batch_lines(
     expected_cases=None,
 ) -> list[dict[str, Any]]:
     memory = summarize_memory(peak, max_vram_mib)
-    gtt_mib = round(float(peak.get("gtt_bytes", 0)) / (1024 * 1024), 2)
-    rss_mib = round(float(peak.get("rss_bytes", 0)) / (1024 * 1024), 2)
+    gtt_mib = sampled_mib_rounded(peak,"gtt_bytes")
+    rss_mib = sampled_mib_rounded(peak,"rss_bytes")
     records: list[dict[str, Any]] = []
     # JSON strings can contain Unicode line separators. Only LF delimits records.
     for raw in lines:
@@ -1443,7 +1612,13 @@ def compare_ab_reports(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, 
         a,b=phase_rates(base_runs,stage),phase_rates(cand_runs,stage)
         if a or b:
             phases[stage]={k:metric(a.get(k),b.get(k),process_errors) for k in PHASE_FIELDS[1:]}
+    owner_peaks={}
+    for stage in ("prefill","decode"):
+        a,b=owner_phase_peaks(base_runs,stage),owner_phase_peaks(cand_runs,stage)
+        if a or b:
+            owner_peaks[stage]={k:metric(a.get(k),b.get(k),process_errors) for k in sorted(a.keys()|b.keys())}
     return {
+        "owner_phase_peak_bytes":owner_peaks,
         "logical_relay_bytes_per_phase_token":phases,
         "fixed_round_work": round_work("fixed"),
         "chat_round_work": round_work("chat"),
@@ -1537,6 +1712,13 @@ def format_ab_markdown(diff: dict[str, Any]) -> str:
         for stage,metrics in phase_metrics.items():
             for key,value in metrics.items():
                 lines.append(energy_row(f"{stage.title()} {key}",value))
+    owner_metrics=diff.get("owner_phase_peak_bytes",{})
+    if owner_metrics:
+        lines.extend(["","Explicit owner phase peaks (allocation bytes; not RSS or physical board usage):",
+                      "| Phase and owner (B) | Baseline | Candidate | Delta |","|---|---:|---:|---:|"])
+        for stage,metrics in owner_metrics.items():
+            for key,value in metrics.items():
+                lines.append(energy_row(f"{stage.title()} {key}",value,0))
     if diff.get("process_scope_errors"):
         lines.append("Whole-process comparison unavailable: "+"; ".join(diff["process_scope_errors"])+".")
     for name in ("fixed", "chat"):
@@ -2015,6 +2197,8 @@ def main() -> int:
                     help="Explicitly use a verified model-free CUDA H2D/D2H link calibration for placement cost")
     ap.add_argument("--relay-phases",action="store_true",
                     help="Observe per-request completed FFN/LM H2D and D2H payload for prefill and decode")
+    ap.add_argument("--memory-phases", action="store_true",
+                    help="Record complete KFD/CUDA allocation ownership phase peaks, separate from whole-board/RSS samples")
     ap.add_argument("--round-bins", action="store_true",
                     help="Record true accepted proposals/forced IDs and completion-scoped round work per 1024 generated IDs")
     ap.add_argument("--require-token-ids", action="store_true",
@@ -2147,6 +2331,7 @@ def main() -> int:
     env["STRATA_BENCH_GENERATED_IDS"] = "1"
     if args.round_bins: env["STRATA_BENCH_ROUND_BINS"] = "1"
     if args.relay_phases: env["STRATA_KFD_RELAY_PHASES"] = "1"
+    if args.memory_phases: env["STRATA_KFD_MEMORY_PHASES"] = "1"
     from qualification_environment import validate_execution_environment
     try:
         validate_execution_environment(env,timed=True)
@@ -2346,6 +2531,7 @@ def main() -> int:
     gpu2_plans: dict[str, str | None] = {}
     relay_receipts: dict[str, dict[str, Any] | None] = {}
     process_energy_records: list[dict[str, Any]] = []
+    owner_phase_receipts: dict[str, Any] = {}
     def partial(reason, records, mode):
         payload=dict(schema_version=2, scope="incomplete-benchmark", partial=True, execution_mode=mode,
                      workload_sha256=workload_sha256, hashes=hashes, release_gate_eligible=False,
@@ -2410,6 +2596,11 @@ def main() -> int:
                 return partial(exc,all_parsed,"single_load")
             if sample_nv:
                 bind_relay_phases(stderr,all_parsed)
+            if args.round_bins and args.dflash2=="tree32":
+                bind_tree_yield(stderr,all_parsed,env.get("STRATA_KFD_DF2_ROUND_YIELD")=="1")
+            if args.memory_phases:
+                owner_phase_receipts["batch"]=bind_owner_phases(stderr,all_parsed,
+                    expect_cuda=str(gpu2_plans.get("batch")).startswith("cuda "))
             for name, trial in flag_trials.items():
                 receipt=flag_screen.observe(name,trial["requested"],stdout+"\n"+stderr,all_parsed)
                 trial["observed_processes"]={"batch":receipt} if receipt is not None else {}
@@ -2461,14 +2652,18 @@ def main() -> int:
                 **{k: v for k, v in stats.items() if k != "output_text"},
                 **summarize_memory(peak, args.max_vram_mib),
                 "peak_nv_vram_mib": (round(peak["nv_vram_mib"], 2) if peak.get("nv_vram_mib") is not None else None),
-                "peak_gtt_mib": round(float(peak["gtt_bytes"]) / (1024 * 1024), 2),
-                "peak_rss_mib": round(float(peak["rss_bytes"]) / (1024 * 1024), 2),
+                "peak_gtt_mib": sampled_mib_rounded(peak,"gtt_bytes"),
+                "peak_rss_mib": sampled_mib_rounded(peak,"rss_bytes"),
                 "avg_total_gpu_power_w": peak.get("avg_total_gpu_power_w"),
                 "gpu_power_scope": "whole_process_including_load_prefill_decode",
                 "decode_tok_per_joule": None,
             }
             rec["timings_ok"] = complete_timings(rec)
             if sample_nv: bind_relay_phases(stderr,[rec])
+            if args.round_bins and args.dflash2=="tree32":
+                bind_tree_yield(stderr,[rec],env.get("STRATA_KFD_DF2_ROUND_YIELD")=="1")
+            if args.memory_phases:
+                owner_phase_receipts[cid]=bind_owner_phases(stderr,[rec],expect_cuda=str(gpu2_plans.get(cid)).startswith("cuda "))
             if cid == WRAP_ID:
                 rec["wrap_ok"] = check_wrap(rec.get("prefill_tok", 0), stats["output_text"])
             if cid in expect_by_id:
@@ -2567,8 +2762,18 @@ def main() -> int:
         report["gates"]["token_ids_ok"]=token_match is True if args.require_token_ids else token_match
     if args.relay_phases:
         report["relay_phases_observed"]=all("relay_phase_bytes" in r for rows in run_suites.values() for r in rows)
+    if args.memory_phases:
+        report["memory_owner_receipts"]=owner_phase_receipts
+        report["memory_owner_phases_observed"]=bool(owner_phase_receipts) and all(
+            receipt is not None for receipt in owner_phase_receipts.values())
     if args.round_bins:
         report["gates"]["round_bins_observed"]=all("round_trace" in row for rows in run_suites.values() for row in rows)
+        if args.dflash2=="tree32":
+            report["tree_yield_observed"]=all("tree_yield" in row for rows in run_suites.values() for row in rows)
+            report["tree_yield_fanout2_used"]=(any(
+                row["tree_yield"]["arms"]["2"]["rounds"]>0
+                for rows in run_suites.values() for row in rows)
+                if report["tree_yield_observed"] else None)
     report["scope"] = "short-placement-screen" if args.screen else "standard-benchmark"
     report["release_gate_eligible"] = False  # qualification is separate
     report["zero_swap_at_bounds"] = swap_current()

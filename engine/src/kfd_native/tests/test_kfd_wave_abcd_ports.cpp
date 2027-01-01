@@ -28,6 +28,7 @@
 #include "kfd_shared_row_attn.hpp"
 #include "pm4_ib_engine.hpp"
 #include "kfd_tree.hpp"
+#include "kfd_round_yield.hpp"
 #include "vram_allocator.hpp"
 
 #include <array>
@@ -236,9 +237,9 @@ void test_suffix_index() {
     prompt.resize(1490);
     verify(1489, 1489);
     prompt[100] = 9000;
-    verify(1489, 0);
+    verify(1489, 100);
     prompt.resize(4000, 7);
-    verify(1490, 0);
+    verify(1490, 1490);
     verify(0, 0);
 
 
@@ -308,7 +309,7 @@ void test_suffix_index() {
     std::vector<int32_t> changed = long_prompt;
     changed[2998] = 99;  // token inside the requested reused prefix changed
     KFD_CHECK(growing.prepare_prompt(changed, changed.size() + 128,
-                                     changed.size() - 1) == 0u);
+                                     changed.size() - 1) == 2998u);
     OnlineSuffixIndex fresh_changed(changed.size() + 128);
     for (int32_t t : changed) fresh_changed.append(t);
     const auto gm = growing.find({}, 37);
@@ -320,6 +321,60 @@ void test_suffix_index() {
     // Exact reuse validates the full contiguous prefix and truncates cleanly.
     KFD_CHECK(fresh_changed.prepare_prompt(changed, changed.size() + 128,
                                            changed.size() - 1) == changed.size() - 1);
+}
+
+void test_observed_round_yield() {
+    DraftTileWorkspace ws;
+    const std::array<int32_t,4> p{1,20*16,20*16,1000000000};
+    build_draft_tiles(1600000000,9*16,p,ws);
+    KFD_CHECK(ws.chosen.empty() && (ws.tiles==std::vector<int32_t>{0,1,2,3,4,5,6,20,62500000}));
+    TreeRoundYield policy;
+    policy.observe(0,2,1); policy.observe(4,0,1); policy.observe(2,2,NAN);
+    KFD_CHECK(!policy.totals(2).rounds && !policy.totals(4).rounds);
+    // Arm with MORE tokens/round can be slower per committed token.
+    std::array<unsigned,2> c{};
+    for(unsigned i=0;i<128;++i){
+        const auto w=policy.fanout(); c[w==4]++;
+        policy.observe(w,w==4?6u:4u,w==4?12.0:4.0);
+    }
+    KFD_CHECK(c[0]>100 && c[1]>=4);
+    c={};
+    // Changed long-generation regime: periodic probes and sample expiration
+    // recover even though the early winner led for many more rounds.
+    for(unsigned i=0;i<512;++i) {
+        const auto w=policy.fanout(); policy.observe(w,w==4?7u:2u,4);
+        if(i>=384)c[w==4]++;
+    }
+    KFD_CHECK(c[1]>110 && c[0]>0);
+    KFD_CHECK(policy.totals(4).rounds+policy.totals(2).rounds==640);
+    // Verify emitted IDs are target-greedy at each physical path node, for
+    // both fanouts across thousands of rounds/real 1K output boundaries.
+    int32_t primary[15]{},ids[15][16]{}; float scores[15][16]{};
+    uint64_t outputs=0;
+    for(unsigned r=0;r<2048;++r) {
+        for(unsigned d=0;d<15;++d) {
+            primary[d]=static_cast<int32_t>((d+r)%5);
+            for(unsigned k=0;k<4;++k){ids[d][k]=(primary[d]+static_cast<int>(k))%5;
+                scores[d][k]=-float(k)/3;}
+        }
+        AdaptiveTreeConfig cfg; cfg.node_budget=32; cfg.allow_chain_fast_path=false;
+        const auto w=policy.fanout(); cfg.max_children_per_node=w;
+        const auto tree=build_adaptive_tree<32>(2,primary,ids,scores,15,2,cfg);
+        KFD_CHECK(validate_adaptive_tree(tree));
+        std::array<int32_t,32> target{};
+        for(unsigned j=0;j<tree.num_nodes;++j)
+            target[j]=(tree.tokens[j]+1+int(r%2))%5;
+        const auto path=verify_adaptive_tree32_greedy(tree,target);
+        KFD_CHECK(path.accepted_len>0 && path.accepted_len<=16);
+        int prev=2;
+        for(unsigned j=0;j<path.accepted_len;++j) {
+            prev=(prev+1+int(r%2))%5;
+            KFD_CHECK(path.accepted_tokens[j]==prev);
+        }
+        outputs+=path.accepted_len;
+        policy.observe(w,path.accepted_len,3+tree.num_nodes/4.);
+    }
+    KFD_CHECK(outputs>2048);
 }
 
 void test_history_consensus() {
@@ -7013,6 +7068,7 @@ int main() {
     test_suffix_frontier();
     test_suffix_index();
     test_history_consensus();
+    test_observed_round_yield();
     test_affine_unpack();
     test_attention_split_ranges();
     test_shared_row_masked_v_64key_parity();

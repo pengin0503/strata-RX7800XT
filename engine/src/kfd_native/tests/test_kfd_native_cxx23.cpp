@@ -1956,7 +1956,8 @@ static void test_cuda_lm_upload_layout() {
     }
     KFD_CHECK(!CudaLmUploadLayout::make(31,3360,true).valid());
     KFD_CHECK(!CudaLmUploadLayout::make(32,UINT64_MAX,true).valid());
-    KFD_CHECK(!CudaLmUploadLayout::make(32,MiB,true).valid());
+    const auto wide_tile=CudaLmUploadLayout::make(32,MiB,true);
+    KFD_CHECK(wide_tile.valid() && wide_tile.slot_bytes==8*MiB && wide_tile.slots==2);
 }
 
 static void test_hetero_cuda_geometry_admission() {

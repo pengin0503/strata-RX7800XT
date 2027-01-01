@@ -293,8 +293,8 @@ void test_mixed_iq3_95b_zero_ssd_and_late_moe_mapping(const ScopedTempDir& dir) 
   // Mixed IQ3 must NOT trigger uniform 2-bit reasoning_loop_risk
   CHECK(!res.reasoning_loop_risk);
   CHECK(!res.uniform_2bit_routed_experts);
-  CHECK(res.min_routed_expert_bpw_x1000 == 3060U); // IQ3_XXS
-  CHECK(res.max_routed_expert_bpw_x1000 == 3440U); // IQ3_S
+  CHECK(res.min_routed_expert_bpw_x1000 == 3063U); // IQ3_XXS
+  CHECK(res.max_routed_expert_bpw_x1000 == 3438U); // IQ3_S
 
   // Exact 0-SSD VRAM + RAM split computed from actual parsed GGUF byte sizes
   CHECK(res.placement.valid);

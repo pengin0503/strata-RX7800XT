@@ -27,6 +27,9 @@ namespace {
 
 void test_quant_contracts_and_arch_guards() {
   // Exact GGML quant IDs & block geometry matching upstream gfx1101 headers
+  CHECK(get_quant_kernel_contract(static_cast<GgmlQuantId>(39)).block_bytes==17);
+  CHECK(get_quant_kernel_contract(static_cast<GgmlQuantId>(43)).qk==1);
+  CHECK(get_quant_kernel_contract(static_cast<GgmlQuantId>(999)).qk==0);
   const auto iq2s = get_quant_kernel_contract(GgmlQuantId::IQ2_S);
   CHECK(static_cast<int32_t>(iq2s.id) == 22);
   CHECK(iq2s.qk == 256U && iq2s.block_bytes == 82U && iq2s.l1_ipb == 8U);
@@ -321,6 +324,26 @@ void test_llama_cpp_31802_inline_kv_and_multislot_gather() {
   verify_inline_kv_case(KvCacheQuantType::F8_E4M3, KvCacheQuantType::Q4_0, 16U, 1U, 256U, 96U,
                         scrambled_slot1, 402U);
 
+  for (auto kt : {KvCacheQuantType::F16, KvCacheQuantType::Q4_0})
+    for (auto vt : {KvCacheQuantType::F16, KvCacheQuantType::Q8_0})
+      verify_inline_kv_case(kt, vt, 8U, 2U, 128U, 96U, scrambled_slot1, 403U);
+  // Saturating scales must clamp to code range before any conversion to integer.
+  float wide[32]{};
+  wide[0] = std::numeric_limits<float>::max();
+  wide[16] = -wide[0];
+  const auto b8 = quantize_block_q8_0(wide);
+  const auto b4 = quantize_block_q4_0(wide);
+  CHECK(b8.qs[0] == 127 && b8.qs[16] == -127 && b8.qs[1] == 0);
+  CHECK(b4.qs[0] == 0xf0 && b4.qs[1] == 0x88);
+  QuantizedKvPool reused{};
+  CHECK(reused.init(KvCacheQuantType::F16, KvCacheQuantType::Q4_0, 32, 2, 64));
+  CHECK(!reused.init(KvCacheQuantType::F16, KvCacheQuantType::F16, UINT32_MAX, UINT32_MAX, 64));
+  CHECK(!reused.init(static_cast<KvCacheQuantType>(99), KvCacheQuantType::F16, 1, 1, 64));
+  CHECK(reused.total_pool_rows == 32 && reused.k_f16.size() == 4096);
+  CHECK(reused.init(KvCacheQuantType::Q8_0, KvCacheQuantType::F16, 4, 1, 64));
+  CHECK(reused.k_f16.capacity() == 0 && reused.v_q4_0.capacity() == 0);
+  CHECK(reused.k_q8_0.size() == 8 && reused.v_f16.size() == 256);
+
   // 4. Invalid / out-of-bounds kv_rows guard
   QuantizedKvPool small_pool{};
   CHECK(small_pool.init(KvCacheQuantType::Q8_0, KvCacheQuantType::Q8_0, 8U, 1U, 128U));
@@ -339,6 +362,11 @@ void test_llama_cpp_31802_inline_kv_and_multislot_gather() {
 }
 
 void test_exact_vram_scratch_savings_report() {
+  CHECK(kv_plane_storage_bytes(KvCacheQuantType::Q4_0,1,UINT32_MAX)==(uint64_t{1}<<27)*18);
+  CHECK(kv_plane_storage_bytes(KvCacheQuantType::Q4_0,UINT64_MAX,64)==UINT64_MAX);
+  const auto large = compute_inline_kv_scratch_savings(KvCacheQuantType::Q8_0, KvCacheQuantType::F16,
+                                                       UINT32_MAX,UINT32_MAX,2,2,64);
+  CHECK(!large.representable && large.fp16_kv_pool_bytes==UINT64_MAX);
   // NemoChonk-95B DSA: 8 layers, 4 concurrent slots, 1 kv_head, top_k=2048, head_dim=256
   // FP16 K+V scratch = 8 * 4 * 1 * 2048 * 256 * 2 B * 2 planes = 67,108,864 B = 64.0 MiB
   const auto f16_rep = compute_inline_kv_scratch_savings(

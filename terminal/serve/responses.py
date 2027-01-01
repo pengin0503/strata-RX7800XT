@@ -56,6 +56,7 @@ _FUNC_OR_SEARCH_TYPES = frozenset(("function", "tool_search"))
 _DECLARED_TOOL_TYPES = frozenset(("function", "custom"))
 _JSON_SCHEMA_KEYS = ("name", "schema", "strict", "description")
 _FLOAT_PARAMS = ("temperature", "top_p")
+_TITLE_LINES = re.compile(r"[^\n\r\v\f\x1c-\x1e\x85\u2028\u2029]+")
 _TITLE_TRAILING_PUNCT = ".。!！?？,，;；:："
 _JSON_ENCODE = json.JSONEncoder(ensure_ascii=False).encode
 _JSON_STRICT_ENCODE = json.JSONEncoder(allow_nan=False).encode
@@ -150,8 +151,20 @@ def _content(content, param):
 def _reasoning_text(item, param) -> str:
     """The thinking a reasoning item carries: its reasoning_text content, else our own encrypted_content.  A summary
     alone, or another server's encrypted_content, carries none that can go back into the prompt."""
-    texts = [p.get("text") or "" for p in item.get("content") or () if isinstance(p, dict)
-             and p.get("type") in _REASONING_TEXT_TYPES]
+    content = item.get("content")
+    if content is not None and not isinstance(content, list):
+        raise ResponsesError("reasoning content must be an array", param + ".content")
+    texts = []
+    for j, part in enumerate(content or ()):
+        if not isinstance(part, dict):
+            continue
+        kind = part.get("type")
+        if not isinstance(kind, str) or kind not in _REASONING_TEXT_TYPES:
+            continue
+        value = part.get("text")
+        if value is not None and not isinstance(value, str):
+            raise ResponsesError("reasoning text must be text", f"{param}.content[{j}].text")
+        texts.append(value or "")
     if texts:
         return "".join(texts)
     enc = item.get("encrypted_content")
@@ -244,6 +257,13 @@ def _agent_message(item, param) -> str:
     return f"Message from {author} to {recipient}:\n{body}"
 
 
+def _call_id(item, param):
+    value = item.get("call_id")
+    if value is not None and not isinstance(value, str):
+        raise ResponsesError("call_id must be text", param + ".call_id")
+    return value
+
+
 def input_messages(req: dict) -> list[dict]:
     """`instructions` + `input` -> the chat template's messages."""
     messages = []
@@ -259,6 +279,7 @@ def input_messages(req: dict) -> list[dict]:
     if not isinstance(items, list):
         raise ResponsesError("input must be a string or an array of input items", "input")
     thinking = []                                    # reasoning waiting for the assistant turn it belongs to
+    commentary = []                                  # fragments attached to a tool turn
     open_turn = None                                 # the assistant message the next function_call joins
     unanswered = set()                               # call ids of the last turn's calls whose outputs have not come yet
     held = []                                        # agent messages that arrived while calls were unanswered
@@ -269,8 +290,14 @@ def input_messages(req: dict) -> list[dict]:
         messages.extend(held)
         held.clear()
 
+    def close_commentary():
+        if commentary:
+            open_turn["content"] = "\n".join(commentary)
+            commentary.clear()
+
     def turn(content=""):
         nonlocal open_turn
+        close_commentary()
         unanswered.clear()
         open_turn = {"role": "assistant", "content": content}
         if thinking:
@@ -309,12 +336,16 @@ def input_messages(req: dict) -> list[dict]:
                 # results adjacent to their calls for name lookup and sorting.
                 if open_turn is not None and open_turn.get("tool_calls") and not thinking:
                     if text:
-                        open_turn["content"] = f"{open_turn['content']}\n{text}" if open_turn["content"] else text
+                        if not commentary and open_turn["content"]:
+                            commentary.append(open_turn["content"])
+                        commentary.append(text)
                 else:
                     turn(text)
             else:
+                close_commentary()
                 open_turn = None
                 thinking.clear()
+                unanswered.clear()
                 if role in ("developer", "system"):
                     has_system_message = True
                 messages.append({"role": "system" if role == "developer" else role, "content": content})
@@ -322,6 +353,7 @@ def input_messages(req: dict) -> list[dict]:
             text = _reasoning_text(item, f"input[{i}]")
             if text:
                 if open_turn is not None and (open_turn.get("tool_calls") or open_turn["content"]):
+                    close_commentary()
                     open_turn = None                 # thinking starts a new model turn
                 thinking.append(text)
         elif kind in _CALL_INPUT_TYPES:
@@ -332,6 +364,8 @@ def input_messages(req: dict) -> list[dict]:
             if not isinstance(name, str) or not name:
                 raise ResponsesError(f"a {kind} needs a {field}", f"input[{i}].{field}")
             ns = item.get("namespace")
+            if ns is not None and not isinstance(ns, str):
+                raise ResponsesError("a tool namespace must be text", f"input[{i}].namespace")
             if ns:
                 name = f"{ns}.{name}"
             if kind != "custom_tool_call":
@@ -346,7 +380,7 @@ def input_messages(req: dict) -> list[dict]:
                 raw_in = item.get("input")
                 args = {"input": raw_in if isinstance(raw_in, str) else ""}
             target = open_turn if open_turn is not None and not thinking else turn()
-            call_id = item.get("call_id")
+            call_id = _call_id(item, f"input[{i}]")
             target.setdefault("tool_calls", []).append({"function": {"name": name, "arguments": args},
                                                         "_call_id": call_id})
             if call_id:
@@ -355,7 +389,7 @@ def input_messages(req: dict) -> list[dict]:
             has_tool_records = True
             # #4621: the model wrote it as the function `tool_search`, so it goes back as that call
             target = open_turn if open_turn is not None and not thinking else turn()
-            call_id = item.get("call_id")
+            call_id = _call_id(item, f"input[{i}]")
             target.setdefault("tool_calls", []).append({
                 "function": {"name": CLIENT_TOOL_SEARCH, "arguments": _arguments(item.get("arguments"),
                                                                                f"input[{i}].arguments")},
@@ -364,7 +398,7 @@ def input_messages(req: dict) -> list[dict]:
                 unanswered.add(call_id)
         elif kind in _OUTPUT_INPUT_TYPES:
             has_tool_records = True
-            call_id = item.get("call_id")
+            call_id = _call_id(item, f"input[{i}]")
             if kind == "tool_search_output":         # declared below, once the results are in the model's order
                 has_found = True
                 messages.append({"role": "tool", "content": "", "_found": (item, f"input[{i}]"), "_call_id": call_id})
@@ -377,6 +411,7 @@ def input_messages(req: dict) -> list[dict]:
                 else:
                     out_content = _tool_output(item, f"input[{i}]")
                 messages.append({"role": "tool", "content": out_content, "_call_id": call_id})
+            close_commentary()
             open_turn = None
             thinking.clear()
             unanswered.discard(call_id)
@@ -384,6 +419,7 @@ def input_messages(req: dict) -> list[dict]:
                 flush_held()
         elif kind == "agent_message":
             message = {"role": "user", "content": _agent_message(item, f"input[{i}]")}
+            close_commentary()
             open_turn = None
             thinking.clear()
             (held if unanswered else messages).append(message)
@@ -393,12 +429,14 @@ def input_messages(req: dict) -> list[dict]:
             # #6459 (Codex): remote compaction trigger input item; accept cleanly instead of HTTP 400 so long sessions
             # can compact without aborting. Preserve any explicit prompt/content if supplied, otherwise ignore the marker.
             if item.get("content") not in (None, "", []):
+                close_commentary()
                 open_turn = None
                 thinking.clear()
                 messages.append({"role": "user", "content": _content(item.get("content"), f"input[{i}].content")})
             else:
                 text = item.get("prompt") or item.get("text")
                 if isinstance(text, str) and text.strip():
+                    close_commentary()
                     open_turn = None
                     thinking.clear()
                     messages.append({"role": "user", "content": text})
@@ -410,6 +448,7 @@ def input_messages(req: dict) -> list[dict]:
             raise ResponsesError(f"input items of type {kind!r} are not supported", f"input[{i}].type",
                                  "unsupported_parameter")
     flush_held()
+    close_commentary()
     if has_tool_records:
         _order_tool_results(messages)
     if has_found:
@@ -541,10 +580,11 @@ def request_tools(req: dict, *, keep_prompt_tools=False):
     # #782 (Codex v0.160): `additional_tools` input items carry more tool definitions (a `tools` array, as the request
     # has); they join the request's own, and an item without a usable array adds nothing
     req_input = req.get("input")
-    extra = [t for item in req_input
-             if isinstance(item, dict) and item.get("type") == "additional_tools" and isinstance(item.get("tools"), list)
-             for t in item["tools"]] if isinstance(req_input, list) else []
-    _declare_tools(list(given) + extra if extra else given, "tools", tools, names, skipped)
+    _declare_tools(given, "tools", tools, names, skipped)
+    if isinstance(req_input, list):
+        for i, item in enumerate(req_input):
+            if isinstance(item, dict) and item.get("type") == "additional_tools" and isinstance(item.get("tools"), list):
+                _declare_tools(item["tools"], f"input[{i}].tools", tools, names, skipped)
     choice = req.get("tool_choice")
     if choice == "none" and not keep_prompt_tools:
         return None, names, skipped
@@ -565,25 +605,28 @@ def _found_declarations(item, param, searched: set) -> str:
     declared, as the template declares tools (one JSON object per line in <tools>), each namespace's description said
     once in the conversation, before its first tools.  A tool found again is only named.  `searched` holds what
     earlier searches declared: tool names, and ("namespace", name) for the namespaces they described."""
-    tools, _, ns_descriptions = _found_tools(item, param)
+    tools, names, ns_descriptions = _found_tools(item, param)
     if not tools:
         return "No tools matched this search."
     new = []
     again = []
+    again_seen = set()
+    new_namespaces = set()
     for t in tools:
         tname = t["name"]
         if tname not in searched:
             new.append(t)
-        else:
+            searched.add(tname)
+            new_namespaces.add(names[tname][0])
+        elif tname not in again_seen:
             again.append(tname)
-    searched.update(t["name"] for t in new)
+            again_seen.add(tname)
     parts = []
     if new:
         notes = []
         for ns, text in ns_descriptions.items():
             if isinstance(ns, str) and ns and ("namespace", ns) not in searched:
-                prefix = ns + "."
-                if any(t["name"].startswith(prefix) for t in new):
+                if ns in new_namespaces:
                     notes.append(f"{ns}: {text}")
                     searched.add(("namespace", ns))
         lines = "\n".join(_JSON_ENCODE(t) for t in new)
@@ -608,10 +651,10 @@ def client_found_tools(req: dict):
         if isinstance(item, dict) and item.get("type") == "tool_search_output":
             found, found_names, _ = _found_tools(item, f"input[{i}]")
             for t in found:                                        # a tool found twice is declared once
-                if t["name"] not in names:
+                k = t["name"]
+                if k not in names:
                     tools.append(t)
-            for k, v in found_names.items():
-                names.setdefault(k, v)
+                    names[k] = found_names[k]
     return tools, names
 
 
@@ -627,29 +670,60 @@ def _turn_body(req: dict):
 
 def _title_text(req: dict) -> str:
     """The user line Codex asked to name, cut to the schema's 36 characters."""
-    parts = []
     items = req.get("input")
-    if isinstance(items, str):
-        items = [{"role": "user", "content": items}]
-    if isinstance(items, list):
-        for item in items:
-            if not isinstance(item, dict) or item.get("role") != "user":
+    def texts():
+        if isinstance(items, str):
+            yield items
+        elif isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict) or item.get("role") != "user":
+                    continue
+                content = item.get("content")
+                if isinstance(content, str):
+                    yield content
+                elif isinstance(content, list):
+                    for piece in content:
+                        if isinstance(piece, dict) and isinstance(piece.get("text"), str):
+                            yield piece["text"]
+
+    # A marker anywhere overrides earlier commentary. Since parts are joined
+    # with newlines, neither the marker nor a candidate line can span parts.
+    first = ""
+    marked = False
+    marker = "User prompt:"
+    for part in texts():
+        pos = -1 if marked else part.find(marker)
+        if pos >= 0:
+            marked = True
+            first = ""
+            start = pos + len(marker)
+        elif first:
+            continue
+        else:
+            start = 0
+        # Same Unicode line breaks as splitlines(), without splitting the
+        # entire history or successively slicing a long punctuation suffix.
+        for m in _TITLE_LINES.finditer(part, start):
+            lo, hi = m.span()
+            while lo < hi and part[lo].isspace():
+                lo += 1
+            if lo == hi:
                 continue
-            content = item.get("content")
-            if isinstance(content, str):
-                parts.append(content)
-            elif isinstance(content, list):
-                for piece in content:
-                    if isinstance(piece, dict) and isinstance(piece.get("text"), str):
-                        parts.append(piece["text"])
-    text = "\n".join(parts)
-    if "User prompt:" in text:
-        text = text.split("User prompt:", 1)[1]
-    line = next((x.strip() for x in text.splitlines() if x.strip()), "Untitled")
-    line = line.strip(" \"'`")
-    while line and line[-1] in _TITLE_TRAILING_PUNCT:
-        line = line[:-1].rstrip()
-    return line[:36].rstrip() or "Untitled"
+            while hi > lo and part[hi-1].isspace():
+                hi -= 1
+            while lo < hi and part[lo] in " \"'`":
+                lo += 1
+            while hi > lo and part[hi-1] in " \"'`":
+                hi -= 1
+            while hi > lo and part[hi-1] in _TITLE_TRAILING_PUNCT:
+                hi -= 1
+                while hi > lo and part[hi-1].isspace():
+                    hi -= 1
+            first = part[lo:min(hi,lo+36)].rstrip() or "Untitled"
+            break
+        if marked and first:
+            break
+    return first or "Untitled"
 
 
 def thread_title_events(req: dict, model: str):
@@ -1052,6 +1126,8 @@ class Assembler:
             if item is None or ev.call is None or item.get("call_id") != ev.call.id:
                 return []
             delta = ev.text or ""
+            if not delta:
+                return []
             if item["type"] == "function_call":         # a custom tool's input is sent whole, at its end
                 frags = self._fragments
                 if frags is None:
@@ -1079,11 +1155,13 @@ class Assembler:
                 out += self._call_started()
                 out += self._open(self._call_item(ev))
                 item = self.item
-                if item["type"] == "function_call":
-                    item["arguments"] = _JSON_ENCODE(ev.call.arguments)
-                    if self.emit_intermediate:
-                        out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
-                                              output_index=self._output_index, delta=item["arguments"]))
+            # Some dialects announce a call, then yield only its final object.
+            # Do not publish an empty argument string in that valid sequence.
+            if item["type"] == "function_call" and not self._fragments:
+                item["arguments"] = _JSON_ENCODE(ev.call.arguments)
+                if self.emit_intermediate:
+                    out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
+                                          output_index=self._output_index, delta=item["arguments"]))
             if item["type"] == "custom_tool_call":
                 value = ev.call.arguments.get("input") if isinstance(ev.call.arguments, dict) else None
                 item["input"] = value if isinstance(value, str) else _JSON_ENCODE(ev.call.arguments)

@@ -54,8 +54,12 @@ int main() {
         const sq::TypeInfo* ti = sq::type_info(tq_ids[i]);
         CHECK(ti != nullptr && ti->blck == 128 && ti->bytes == tq_bytes[i], "trellis id %d: 128 values / %zu bytes", tq_ids[i], tq_bytes[i]);
     }
+    // Extension 43 is outside the vendored ggml table, but has a host decoder.
+    const auto* fp8 = sq::type_info(43);
+    CHECK(fp8 && fp8->blck == 1 && fp8->bytes == 1 && !fp8->has_dot && !fp8->is_act,
+          "FP8 E4M3 physical layout/CPU contract");
     // ids in neither table are unknown, never read out of range
-    const int unknown[] = {-1, 4, 5, (int) GGML_TYPE_COUNT, 143, 150, 1000};
+    const int unknown[] = {-1, 4, 5, 44, 143, 150, 1000};
     for (int t : unknown) CHECK(sq::type_info(t) == nullptr, "id %d unknown", t);
     std::printf("type_geometry_oracle: %d ids equal to ggml's, %d in ggml's table only, %d failures\n", same, ggml_only, g_fail);
     return g_fail == 0 ? 0 : 1;

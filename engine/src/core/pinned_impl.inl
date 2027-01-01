@@ -589,10 +589,11 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
     if (no_largepages || numa_arena) {
         note = numa_arena ? "large pages skipped (STRATA_NUMA_ARENA=1); using 4 KB pages"
                           : "large pages skipped (STRATA_NO_LARGEPAGES); using 4 KB pages";
-    } else if (bytes <= (uint64_t) (std::numeric_limits<size_t>::max)()) {
-        void* p = mmap(nullptr, (size_t) bytes, PROT_READ | PROT_WRITE,
+    } else if (uint64_t extent=0; arena_detail::rounded_extent(bytes,2ull<<20,extent)) {
+        void* p = mmap(nullptr, (size_t) extent, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB, -1, 0);
         if (p != MAP_FAILED) {
+            mapping_base=p; mapping_bytes=extent; // hugetlb munmap requires huge-page multiples
             got = PageBacking::LargePages;
             note = "hugetlb 2 MB pages";
             return p;
@@ -615,20 +616,24 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
     // this arena; with 4 KB pages every 3 MB expert costs ~750 TLB misses.
     constexpr uint64_t kAlign = 2ull << 20;
     const uint64_t max_map = std::min<uint64_t>(UINT64_MAX, (uint64_t) (std::numeric_limits<size_t>::max)());
-    if (bytes == 0 || bytes > max_map - kAlign) {
+    const long host_page=sysconf(_SC_PAGESIZE);
+    uint64_t extent=0;
+    if (host_page<=0 || !arena_detail::rounded_extent(bytes,static_cast<uint64_t>(host_page),extent) ||
+        extent > max_map - kAlign) {
         got = PageBacking::NormalPages;
         return nullptr;
     }
-    const uint64_t padded = bytes + kAlign;
+    const uint64_t padded = extent + kAlign;
     void* raw = mmap(nullptr, padded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     got = PageBacking::NormalPages;
     if (raw == MAP_FAILED) return nullptr;
     const uintptr_t start = (uintptr_t) raw;
     const uintptr_t aligned = (start + kAlign - 1) & ~(uintptr_t) (kAlign - 1);
     if (aligned > start) munmap(raw, aligned - start);
-    const uintptr_t end = aligned + bytes, raw_end = start + padded;
+    const uintptr_t end = aligned + extent, raw_end = start + padded;
     if (raw_end > end) munmap((void*) end, raw_end - end);
     void* p = (void*) aligned;
+    mapping_base=p; mapping_bytes=extent;
     if (numa_arena) {
         (void) madvise(p, bytes, MADV_NOHUGEPAGE);
         return p;

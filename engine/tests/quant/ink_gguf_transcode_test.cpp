@@ -230,14 +230,14 @@ static bool test_mixed_wire_views() {
     scales.up_scale={-0.f}; ok &= scales.sf4_repack_eligible(1) && !scales.sf4_repack_eligible(2);
     scales.is_fused_gu=true;scales.up_scale.clear();
     ok &= scales.sf4_repack_eligible(1) && std::signbit(scales.up_multiplier(0));
-    for(uint32_t wire : {15u,25u,34u,35u,41u}) {
+    for(uint32_t wire : {15u,25u,34u,35u,41u,43u}) {
         strata::TensorInfo ti{"role",{256,2,2},wire,0};
         const auto rb=ink2::gguf_detail::gguf_prepare_row_decode(wire,256).row_bytes();
         ok &= cpu_gguf_projection_supported(wire,256) && ink2::gguf_detail::expert_wire_stride(ti,256,2,2)==2*rb;
         ok &= !ink2::gguf_detail::expert_wire_stride(ti,256,1,4);
     }
-    ok &= !cpu_gguf_projection_supported(43,256) &&
-          ink2::gguf_detail::expert_wire_stride({"physical",{256,2,2},43,0},256,2,2)==512;
+    ok &= !cpu_gguf_projection_supported(143,256) &&
+          ink2::gguf_detail::expert_wire_stride({"physical",{256,2,2},143,0},256,2,2)==112;
     return ok;
 }
 
@@ -256,7 +256,7 @@ static bool test_transcode_failure_atomicity() {
         return transcode_gguf_raw_expert_into(raw.data(),src_size,src_off,256,128,out.data()+1,dst_size,doff,g,d,err);
     };
     if(run(down-1,raw.size(),bytes)||run(down,raw.size()-1,bytes)||run(down,raw.size(),bytes-1))return false;
-    raw[8]=43; // physically valid F8, no CPU decoder for Down
+    raw[8]=143; // physical PTQ1_0, no CPU decoder for Down
     if(run(down,raw.size(),bytes)||!std::all_of(out.begin(),out.end(),[](uint8_t v){return v==0xcd;}))return false;
     raw[8]=8;
     return run(down,raw.size(),bytes) && doff==off && out.front()==0xcd && out.back()==0xcd;
@@ -270,7 +270,7 @@ static bool test_prepared_row_decoder() {
     ok &= ink2::gguf_detail::gguf_row_bytes(19, 2305) == 0;
     ok &= ink2::gguf_detail::gguf_row_bytes(0, -1) == 0;
     ok &= !sq::prepare_f32_row_decoder(sq::Type::Q4_K, 257);
-    ok &= !sq::prepare_f32_row_decoder(static_cast<sq::Type>(43), 256);
+    ok &= !sq::prepare_f32_row_decoder(static_cast<sq::Type>(143), 256);
     ok &= !sq::prepare_f32_row_decoder(sq::Type::F32, INT64_MAX);
     // Host decodability, not the GPU admission list, decides CPU fallback.
     for (uint32_t wire : {9u, 15u, 34u, 35u, 41u}) {
@@ -426,7 +426,7 @@ static bool test_prepared_row_decoder() {
     // Raw GGUF rows are byte spans, including when wrapped in other
     // artifact containers. Every recognized CPU decoder must accept an
     // arbitrary input offset without a typed unaligned dereference.
-    for(int id=0;id<=42;++id) {
+    for(int id=0;id<=43;++id) {
         const auto type=static_cast<sq::Type>(id);
         if(!sq::can_dequant(type)) continue;
         const auto* info=sq::type_info(type);

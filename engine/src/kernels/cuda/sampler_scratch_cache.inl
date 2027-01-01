@@ -59,13 +59,13 @@ int2* split_scratch(void* stream, size_t entries, bool may_allocate = true) {
     int2* ptr = nullptr;
     if (cudaMalloc(&ptr, want * sizeof(int2)) != cudaSuccess) {
         (void) cudaGetLastError();
-        want = entries;
-        if (cudaMalloc(&ptr, want * sizeof(int2)) != cudaSuccess) {
+        if (want == entries || cudaMalloc(&ptr, entries * sizeof(int2)) != cudaSuccess) {
             (void) cudaGetLastError();
             slot->failed = entries;
             slot->fail_cooldown = 64u;
             return nullptr;
         }
+        want = entries;
     }
     if (slot->ptr != nullptr) retired.push_back(slot->ptr);
     slot->ptr = ptr;

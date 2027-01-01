@@ -394,7 +394,7 @@ int main(int argc, char** argv) {
                   << (100.0 * V_nv / V_total) << "%, "
                   << (static_cast<double>(V_nv) * row_bytes / (1024.0 * 1024.0)) << " MiB)\n";
         CudaFfnEngine eng;
-        if (!eng.init(dev.device_index, 1, H, 256, 32, true, &err)) { std::cerr << "[FAIL] init: " << err << "\n"; return 1; }
+        if (!eng.init_lm_only(dev.device_index,H,&err)) { std::cerr << "[FAIL] init: " << err << "\n"; return 1; }
         const uint8_t* raw_nv = static_cast<const uint8_t*>(t_out->host_ptr) + static_cast<size_t>(V_off) * row_bytes;
         if (!eng.upload_lm_head_q6k(raw_nv, V_nv, V_off, 1.0f, &err)) {
             std::cerr << "[FAIL] upload_lm_head_q6k: " << err << "\n"; return 1;

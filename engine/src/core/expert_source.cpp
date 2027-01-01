@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "arena_range_plan.hpp"
 #include "strata/core/expert_fetch_worker_pool.hpp"
 #include "strata/core/expert_aio_receipt.hpp"
 #include "strata/core/stage_directory.hpp"

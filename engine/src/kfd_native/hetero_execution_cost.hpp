@@ -110,9 +110,10 @@ struct CudaLmUploadLayout {
         if(!vocab||vocab%32||!row||row>uint64_t(std::numeric_limits<ptrdiff_t>::max())/vocab)return {};
         const uint64_t nominal=uint64_t{std::min<uint32_t>(vocab,kCudaLmChunkRows)}*row;
         if(!pipe)return {nominal,1};
-        const uint64_t cap=std::min<uint64_t>(nominal,kCudaUploadSlotBytes);
-        if(row>cap/8)return {};
-        const uint64_t group=8*row;
+        const uint64_t group=8*row; // row*vocab already checked; vocab>=32
+        // The DMA preference is not a wire-format boundary. Fit one whole
+        // Tile8 group even when an otherwise legal wide row exceeds it.
+        const uint64_t cap=std::max(group,std::min<uint64_t>(nominal,kCudaUploadSlotBytes));
         const uint64_t slot=cap/group*group;
         return {slot,uint64_t{vocab}*row>slot?2u:1u};
     }

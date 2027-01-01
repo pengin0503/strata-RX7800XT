@@ -7,6 +7,7 @@
 #include "kfd_attention_plan.hpp"
 #include "kfd_rope_phase.hpp"
 #include "kfd_tree.hpp"
+#include "kfd_round_yield.hpp"
 #include "kfd_reasoning_guard.hpp"
 #include "kfd_shared_row_attn.hpp"
 #include "kfd_pf64_prefill.hpp"
@@ -1672,21 +1673,43 @@ int main(int argc, char** argv) {
     bool    lm_split_on = false;
     int32_t lm_v_amd    = V;
     int32_t lm_v_nv     = 0;
-    const bool report_memory=std::getenv("STRATA_KFD_MEMORY_PHASES")&&
-        std::string_view(std::getenv("STRATA_KFD_MEMORY_PHASES"))=="1";
+    const char* report_memory_env=std::getenv("STRATA_KFD_MEMORY_PHASES");
+    const bool report_memory=report_memory_env&&std::string_view(report_memory_env)=="1";
+#ifdef STRATA_KFD_HAS_CUDA_SM86
+    hetero::Hetero2GpuRuntime hetero_rt{};
+    uint64_t nv_owner_reserve=0,cuda_pin_budget=0,relay_gtt_plan=0;
+#endif
     auto finish_memory_phase=[&](const char* phase){
         if(!report_memory)return;
         const auto m=drv.finish_owner_phase();
         if(!m.vram.known||!m.gtt.known){
-            std::cerr<<"[KFD OWNER PHASE] phase="<<phase<<" scope=unknown reason=inconsistent_ledger\n";return;
+            std::cerr<<"[KFD OWNER PHASE] phase="<<phase<<" scope=unknown reason=inconsistent_ledger\n";
+        } else {
+            std::cerr<<"[KFD OWNER PHASE] phase="<<phase<<" rx_live="<<m.vram.live
+                     <<" rx_peak="<<m.vram.phase_peak<<" gtt_live="<<m.gtt.live
+                     <<" gtt_peak="<<m.gtt.phase_peak<<" scope=kfd_owned_BO_bytes\n";
         }
-        std::cerr<<"[KFD OWNER PHASE] phase="<<phase<<" rx_live="<<m.vram.live
-                 <<" rx_peak="<<m.vram.phase_peak<<" gtt_live="<<m.gtt.live
-                 <<" gtt_peak="<<m.gtt.phase_peak<<" scope=kfd_owned_BO_bytes\n";
+#ifdef STRATA_KFD_HAS_CUDA_SM86
+        if (hetero_plan.enabled) {
+            const auto n=hetero_rt.finish_cuda_owner_phase();
+            if (!n.device.known||!n.pinned.known||!n.host.known) {
+                std::cerr<<"[CUDA OWNER PHASE] phase="<<phase<<" scope=unknown reason=inconsistent_ledger\n";
+            } else {
+                std::cerr<<"[CUDA OWNER PHASE] phase="<<phase
+                         <<" nv_live="<<n.device.live<<" nv_peak="<<n.device.peak
+                         <<" nv_acquired="<<n.device.acquired<<" nv_retired="<<n.device.retired
+                         <<" pin_live="<<n.pinned.live<<" pin_peak="<<n.pinned.peak
+                         <<" pin_acquired="<<n.pinned.acquired<<" pin_retired="<<n.pinned.retired
+                         <<" relay_host_live="<<n.host.live<<" relay_host_peak="<<n.host.peak
+                         <<" relay_host_acquired="<<n.host.acquired<<" relay_host_retired="<<n.host.retired
+                         <<" relay_gtt_live="<<hetero_rt.relay_gtt_owned_bytes()
+                         <<" scope=cuda_owned_payload_and_layer_table\n";
+            }
+        }
+#endif
     };
     finish_memory_phase("setup_embedding");
 #ifdef STRATA_KFD_HAS_CUDA_SM86
-    hetero::Hetero2GpuRuntime hetero_rt{};
     cuda_ffn::DeviceInfo nv_dev{};
     bool hetero_overlap_load=false;
     uint64_t overlapped_layers=0;
@@ -1892,6 +1915,9 @@ int main(int argc, char** argv) {
             return 1;
         }
         const uint64_t additional_pin=Shape::sat_add(host_base,choice.lm_pin);
+        nv_owner_reserve=Shape::sat_add(exec_shape.cuda_reserve(static_cast<uint32_t>(hetero_plan.I_nv)),choice.lm_cuda);
+        cuda_pin_budget=Shape::sat_add(exec_shape.cuda_host_bytes(),choice.lm_pin);
+        relay_gtt_plan=abi::align_up(relay_layout.total_bytes,abi::kGpuPageSize);
         // Existing system/cgroup pin policy; no pageable/SSD fallback when
         // these mandatory CUDA and KFD relay allocations cannot fit.
         if (additional_pin > host_budget.safe_pin_ceiling_bytes) {
@@ -1976,6 +2002,16 @@ int main(int argc, char** argv) {
         plan_amd_bytes+=p->amd.bytes;plan_cuda_bytes+=p->cuda.bytes;
         ffn_plans.push_back(*p);
     }
+#ifdef STRATA_KFD_HAS_CUDA_SM86
+    // Exact FFN slice geometry, plus the planner's conservative reserve for
+    // scratch/driver/LM. CUDA pin and rounded KFD relay BO are distinct.
+    if (report_memory && hetero_on) {
+        const uint64_t nv_budget=hetero::HeteroExecutionShape::sat_add(plan_cuda_bytes,nv_owner_reserve);
+        std::cerr<<"[KFD OWNER PLAN] nv_budget="<<nv_budget
+                 <<" cuda_pin_budget="<<cuda_pin_budget<<" relay_gtt_bytes="<<relay_gtt_plan
+                 <<" scope=placement_estimate_not_allocation\n";
+    }
+#endif
 
 
     // Experimental load-time path (STRATA_KFD_STREAM_REPACK=1, default OFF):
@@ -2290,6 +2326,7 @@ int main(int argc, char** argv) {
     // Source offsets and upload spans are no longer needed; execution retains
     // only the immutable local matrix and activation contracts.
     std::vector<ffn_plan::SplitFfn>().swap(ffn_plans);
+    finish_memory_phase("ffn_owners");
 
     const uint64_t out_w_bytes_amd=lm->amd_bytes;
     auto out_norm_buf = drv.alloc_buffer(MemoryDomain::VramData, t_out_norm->byte_size,
@@ -2344,6 +2381,9 @@ int main(int argc, char** argv) {
                   << " (" << (static_cast<double>(t_out_w->byte_size - out_w_bytes_amd) / (1024.0 * 1024.0))
                   << " MiB, KL=0 exact merge)\n";
     }
+#endif
+    finish_memory_phase("lm_binding");
+#ifdef STRATA_KFD_HAS_CUDA_SM86
     if (hetero_on) {
         std::string serr;
         const int32_t replay_rows = !gpu2_graph ? 0 :
@@ -5638,6 +5678,9 @@ int main(int argc, char** argv) {
             history.append(next_tok);
 
             HybridDraftArbitrator arb{};
+            const char* yield_flag=std::getenv("STRATA_KFD_DF2_ROUND_YIELD");
+            const bool yield_enabled=tree32_mode && yield_flag && std::strcmp(yield_flag,"1")==0;
+            TreeRoundYield yield_policy;
             uint32_t last_ctx_seq = 0u; // prefill already committed synchronously
             int32_t anchor_tok = next_tok;
             int rounds = 0;
@@ -5661,9 +5704,12 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 // 1. Wave C Hybrid Arbitration (CopyOnly / HybridMerge / NeuralOnly, zero input-name checks)
-                const auto round_start = bench_rounds ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                const auto round_start = (bench_rounds || yield_enabled) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 const ArbitratorDecision dec = arb.decide(history);
                 const bool copy_only = (dec.mode == DraftMode::CopyOnly);
+                const bool yield_round=tree32_mode && (bench_rounds || yield_enabled) && dec.mode==DraftMode::NeuralOnly &&
+                    req_max_tokens-static_cast<int>(gen_ids.size())>=16 && ctx_len-pos>=16;
+                const unsigned fanout=yield_enabled && yield_round ? yield_policy.fanout() : 4u;
                 double round_draft_ms = 0.0;
                 if (copy_only) {
                     if (!df2_engine.wait_ctx_done(last_ctx_seq)) return out;
@@ -5698,6 +5744,7 @@ int main(int argc, char** argv) {
                     if (tree32_mode) {
                         AdaptiveTreeConfig tcfg{};
                         tcfg.node_budget = 32u;
+                        tcfg.max_children_per_node=fanout;
                         tcfg.chain_ema_threshold = 5.0f;
                         adaptive_tree32 = build_adaptive_tree<32u>(
                             anchor_tok, std::span<const int32_t>(proposal + 1, 15u),
@@ -5861,6 +5908,11 @@ int main(int argc, char** argv) {
                 const std::span accepted(output,static_cast<size_t>(acc));
                 gen_ids.insert(gen_ids.end(),accepted.begin(),accepted.end());
                 history.append_tokens(accepted);
+                if(yield_round && !overridden && acc==std::min<int>(16,path32.accepted_len) &&
+                   !(req_chat && SpecialTokens::is_stop_token(output[acc-1]))) {
+                    yield_policy.observe(fanout,static_cast<uint32_t>(acc),
+                        std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-round_start).count());
+                }
                 if(on_delta)for(auto id:accepted) {
                     if(!emit_token_delta(id))break;
                 }
@@ -5877,6 +5929,12 @@ int main(int argc, char** argv) {
             }
             if (!df2_engine.wait_ctx_done(last_ctx_seq)) return out;
             const auto td1_sp = std::chrono::steady_clock::now();
+            if(tree32_mode && bench_rounds) for(unsigned fanout : {4u,2u}) {
+                const auto& t=yield_policy.totals(fanout);
+                std::cerr << "[KFD tree yield] fanout=" << fanout << " adaptive=" << int(yield_enabled) << " verify_rows=" << verify_m
+                          << " observed_rounds=" << t.rounds << " committed=" << t.tokens
+                          << " compute_wall_ms=" << t.wall_ms << '\n';
+            }
             const auto& as = arb.stats();
             const int sp_n = static_cast<int>(gen_ids.size()) - 1 - forced_count;
             out.rounds = rounds;
@@ -6546,6 +6604,7 @@ int main(int argc, char** argv) {
     df2_engine.destroy();
 #ifdef STRATA_KFD_HAS_CUDA_SM86
     hetero_rt.destroy();
+    if (!hetero_rt.cleanup_complete()) park_error=true;
 #endif
     if (swa_ckpt_buf.size) drv.free_buffer(swa_ckpt_buf);
     if (sys_prefix_buf.size) drv.free_buffer(sys_prefix_buf);
@@ -6565,6 +6624,9 @@ int main(int argc, char** argv) {
     if (snapshot_idle&&parked_kv.size)drv.free_buffer(parked_kv);
     arena.destroy(drv);
     reg.destroy(drv);
+    // This is an explicit-owner snapshot before driver destruction, not an
+    // assertion that process RSS or all driver allocations reached zero.
+    finish_memory_phase("cleanup");
 #ifdef STRATA_KFD_HAS_CUDA_SM86
     if (hetero_on && !park_error && !drv.cleanup_failed() && hetero_rt.completed_jobs()>0) {
         std::cerr<<"[HETERO 2GPU RECEIPT] scope="<<(serve_mode?"serve":!batch_jsonl_path.empty()?"batch":"single")

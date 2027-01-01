@@ -2,6 +2,7 @@
 
 #include "ffn_quant_contract.hpp"
 #include "cuda_lm_execution.hpp"
+#include "relay_owner_phase.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -145,6 +146,10 @@ public:
     bool init(int device_index,uint32_t num_layers,int32_t H,int32_t I_nv,
               int32_t max_batch,bool use_fp16_d2h,std::string* err,bool preserve_legacy_tail);
 
+    // Vocabulary-only clients need a compute stream (and optional upload
+    // events), not fictitious FFN layers or ff-input/output/intermediate slots.
+    bool init_lm_only(int device_index,int32_t hidden,std::string* err=nullptr);
+
     // Upload raw GGML slices for one layer and repack on RTX 3060 into Warp32 Tile-8-SOA.
     bool upload_layer(const LayerUploadDesc& desc, std::string* err = nullptr);
 
@@ -213,6 +218,10 @@ public:
     // Execute directly from pinned_x_i8()/pinned_x_sc() into pinned_y_f32() (or pinned_y_f16()).
     bool run_layer_i8_pinned(uint32_t layer_idx, int32_t M, bool out_f16 = false);
 
+    // Phase transitions only on the owner thread after joining any upload.
+    // Owning CUDA allocation payloads and host layer-table capacity; excludes
+    // CUDA driver-internal graph reservations, mmap and unrelated process RSS.
+    [[nodiscard]] RelayOwnerPhase finish_owner_phase() noexcept;
     [[nodiscard]] uint64_t vram_used_bytes() const noexcept;
     [[nodiscard]] double   repack_ms() const noexcept;
     [[nodiscard]] int32_t  hidden_size() const noexcept;
@@ -224,9 +233,14 @@ public:
     [[nodiscard]] bool bind_current_thread() noexcept;
 
 
+    // Unlike !initialized(), a faulted instance with retained DMA owners is
+    // NOT a completed teardown. destroy() may be retried after a failed fence.
+    [[nodiscard]] bool cleanup_complete() const noexcept;
     void destroy() noexcept;
 
 private:
+    bool init_impl(int device_index,uint32_t layers,int32_t h,int32_t i,int32_t batch,
+                   bool fp16,std::string* err,bool preserve_tail,bool lm_only);
     struct Impl;
     Impl* impl_{nullptr};
 };

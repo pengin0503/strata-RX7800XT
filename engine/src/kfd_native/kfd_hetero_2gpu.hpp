@@ -500,6 +500,7 @@ public:
               std::string* err = nullptr,bool zero_init=true,int32_t cuda_batch=kCudaFfnBatch,
               bool compact_fp16_return=false,bool report_logical_ranges=false) {
         destroy();
+        if(!cleanup_complete()){if(err)*err="Previous relay CUDA/GTT release unconfirmed";return false;}
         if (!num_layers || num_layers > kMaxHeteroLayers || max_pf_m <= 0 || max_i8_m <= 0 ||
             cuda_batch<=0||effective_cuda_relay_batch(cuda_batch,max_pf_m)!=cuda_batch) {
             if (err) *err = "Invalid relay layer or batch capacity";
@@ -540,8 +541,8 @@ public:
         sync_->reset_round(num_layers);
 
         if(!cuda_eng_.init(cuda_dev,num_layers,H,I_nv,cuda_batch,verify_fp16_d2h,err,cuda_batch>kCudaFfnBatch)) {
-            drv.free_buffer(gtt_buf_);
-            gtt_buf_ = {};
+            (void)drv.free_buffer(gtt_buf_); // partial retirement retained for destroy/retry
+            sync_=nullptr;
             return false;
         }
         active_ = true;
@@ -712,6 +713,9 @@ public:
         return reinterpret_cast<const float*>(static_cast<const uint8_t*>(gtt_buf_.host_ptr) + layout_.off_amd_lm_val);
     }
 
+    // Subset of the KFD GTT driver ledger, not a CUDA pinned allocation.
+    [[nodiscard]] uint64_t relay_gtt_owned_bytes() const noexcept {return gtt_buf_.handle ? gtt_buf_.size : 0;}
+    [[nodiscard]] cuda_ffn::RelayOwnerPhase finish_cuda_owner_phase() noexcept { return cuda_eng_.finish_owner_phase(); }
     [[nodiscard]] uint64_t nv_vram_used_bytes() const noexcept { return cuda_eng_.vram_used_bytes(); }
     [[nodiscard]] double   nv_repack_ms() const noexcept       { return cuda_eng_.repack_ms(); }
     // Logical accepted-step CUDA payloads, not link counters or throughput.
@@ -732,6 +736,9 @@ public:
     [[nodiscard]] double   total_wait_in_ms() const noexcept   { return total_wait_in_ms_.load(std::memory_order_relaxed); }
     [[nodiscard]] bool     active() const noexcept             { return active_; }
 
+    [[nodiscard]] bool cleanup_complete() const noexcept {
+        return !worker_.joinable() && cuda_eng_.cleanup_complete() && !gtt_buf_.handle;
+    }
     void destroy() noexcept {
         if (worker_.joinable()) {
             {
@@ -743,11 +750,10 @@ public:
         }
         cuda_eng_.destroy();
         if (drv_ && gtt_buf_.size) {
-            drv_->free_buffer(gtt_buf_);
-            gtt_buf_ = {};
+            (void)drv_->free_buffer(gtt_buf_);
         }
         sync_   = nullptr;
-        drv_    = nullptr;
+        if(!gtt_buf_.handle)drv_=nullptr; // retain driver ownership until free succeeds
         active_ = false;
     }
 

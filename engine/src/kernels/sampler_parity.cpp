@@ -692,6 +692,24 @@ int main(int argc, char** argv) {
         cudaFree(db);
     }
 
+    // A whole-vocab dense bitmap for this fixture exceeds both gfx1101
+    // LDS and sm86 dynamic shared memory; colliding IDs remain distinct.
+    {
+        const int V = 1048577, nonhit = 32769;
+        std::vector<float> raw(V, -100);
+        raw[1]=10; raw[nonhit]=8; raw[65537]=7;
+        std::vector<int> hist{1,1,1,65537,65537};
+        DeviceRows observed(raw,1,hist,int(hist.size()));
+        for (bool greedy : {true,false}) for(float f : {0.0f,0.75f}) {
+            auto ref=raw; ref[1]=ref[1]/2.0f-3*f; ref[65537]=ref[65537]/2.0f-2*f;
+            DeviceRows expected(ref,1,{},0);
+            strata::kernels::SamplerParams p; p.greedy=greedy; p.temperature=0.8f; p.top_k=3; p.seed=127;
+            auto want=expected.sample(p,nullptr);
+            p.penalty_last_n=int(hist.size()); p.penalty_repeat=2; p.penalty_freq=f;
+            if (observed.sample(p,nullptr)!=want) ++bad;
+        }
+    }
+
     // ---- fixture 1: plain greedy.  top_k = 0 (disabled), top_p = 1 (disabled), T = 1 -> argmax.
     {
         strata::kernels::SamplerParams p; p.top_k = 0; p.top_p = 1.0f; p.temperature = 1.0f; p.greedy = true;

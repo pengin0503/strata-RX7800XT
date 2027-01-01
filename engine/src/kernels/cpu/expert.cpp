@@ -4,6 +4,7 @@
 // (rel 1.461e-06 against the ggml formula) and the three performance findings recorded in
 // include/strata/kernels/cpu/expert.hpp.  Read that header first; it says why each piece is shaped this way.
 #include "strata/kernels/cpu/expert.hpp"
+#include "act_q8_block.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/zen5_expert_fastpath.hpp"
 
@@ -75,6 +76,7 @@ inline float h2f(const uint8_t* p) {
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 void quantize_oracle_q8_0(const float* x, int n, ActQ& a) {
+    a.bp_pairs = 0;
     a.nchunks = n > 0 ? std::min(n / QKA, MAXC) : 0;
     for (int chunk = 0; chunk < a.nchunks; ++chunk) {
         const float* xb = x + chunk * QKA;
@@ -362,10 +364,11 @@ inline float row_dot(const uint8_t* codes, const uint8_t* scales, const ActQ& a,
 }
 
 inline void act_quant_q8_1_fast(const float* x, int n, ActQ& a) {
+    a.bp_pairs = 0;
     a.nchunks = std::min(n / QKA, MAXC);
     const __m512 half = _mm512_set1_ps(0.5f), mhalf = _mm512_set1_ps(-0.5f), zero = _mm512_setzero_ps();
     const __m512i lo = _mm512_set1_epi32(-127), hi = _mm512_set1_epi32(127);
-    const __m512 absmask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fffffff));
+    const __m512i absmask = _mm512_set1_epi32(0x7fffffff);
     for (int k = 0; k < a.nchunks; ++k) {
         const float* xb = x + k * QKA;
         if (k + 2 < a.nchunks) {
@@ -373,17 +376,10 @@ inline void act_quant_q8_1_fast(const float* x, int n, ActQ& a) {
             _mm_prefetch(reinterpret_cast<const char*>(xb + 2 * QKA + 16), _MM_HINT_T0);
         }
         const __m512 x0 = _mm512_loadu_ps(xb), x1 = _mm512_loadu_ps(xb + 16);
-        const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_and_ps(x0, absmask), _mm512_and_ps(x1, absmask)));
-        const bool valid = std::isfinite(amax) && amax > 0.f;
-        if (!valid) {
-            std::memset(a.q + k * QKA, 0, QKA);
-            a.scale[k] = 0.f;
-            a.sum[k] = 0;
-            a.hx[k] = 0.f;
-            continue;
-        }
-        const float s = amax / 127.f;
-        const float inv = s > 0.f ? 1.f / s : 0.f;
+        const auto m0 = _mm512_and_si512(_mm512_castps_si512(x0), absmask);
+        const auto m1 = _mm512_and_si512(_mm512_castps_si512(x1), absmask);
+        float s, inv;
+        if (!act_q8_block::scale(_mm512_reduce_max_epu32(_mm512_max_epu32(m0,m1)), a, k, s, inv)) continue;
         const __m512 vinv = _mm512_set1_ps(inv);
         const __m512 t0 = _mm512_mul_ps(x0, vinv), t1 = _mm512_mul_ps(x1, vinv);
         const __m512 r0 = _mm512_add_ps(t0, _mm512_mask_blend_ps(_mm512_cmp_ps_mask(t0, zero, _CMP_GE_OQ), mhalf, half));
@@ -467,7 +463,7 @@ void expert_oracle_q8_0(const uint8_t* blob, const ActQ& a1, float* out, ExpertS
 // file is compiled for AVX-512, and the code that finds out whether the CPU has AVX-512 must not be in it (#795).
 void act_quant_q8_1(const float* x, int n, ActQ& a) {
     if (!x || n <= 0) {
-        a.nchunks = 0;
+        a.bp_pairs = 0; a.nchunks = 0;
         return;
     }
     if (expert_oracle_q8_0_enabled()) {

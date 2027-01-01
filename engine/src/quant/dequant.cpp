@@ -12,6 +12,7 @@
 
 #include "strata/quant/dequant.hpp"
 #include "strata/quant/isa.hpp"
+#include "strata/quant/e4m3fn.hpp"
 #include "strata/quant/legacy_block_decode.hpp"
 #include "strata/quant/gguf_wire_layout.hpp"
 
@@ -721,11 +722,17 @@ void dequant_iq4_xs(const block_iq4_xs* STRATA_RESTRICT x, float* STRATA_RESTRIC
 
 #undef STRATA_DEQUANT_GUARD
 
+void expand_e4m3fn_row(const void* src,float* dst,int64_t n) {
+    const auto* codes=static_cast<const uint8_t*>(src);
+    for (int64_t i=0;i<n;++i) dst[i]=kE4m3fnF32[codes[i]];
+}
+
 constexpr size_t kDequantLutSize = 48;
 
 struct DequantLut {
     DequantFn fn[kDequantLutSize]{};
     constexpr DequantLut() noexcept {
+        fn[static_cast<size_t>(Type::F8_E4M3)] = expand_e4m3fn_row;
         fn[static_cast<size_t>(Type::Q1_0)] = &dequant_adapt<Type::Q1_0, block_q1_0, dequant_q1_0>;
         fn[static_cast<size_t>(Type::TQ1_0)] = &dequant_adapt<Type::TQ1_0, block_tq1_0, dequant_tq1_0>;
         fn[static_cast<size_t>(Type::TQ2_0)] = &dequant_adapt<Type::TQ2_0, block_tq2_0, dequant_tq2_0>;

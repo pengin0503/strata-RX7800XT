@@ -96,7 +96,7 @@ int main() {
     CHECK(sq::row_bytes(8, 64) == 68, "q8_0 row of 64");
     CHECK(sq::row_bytes(42, 128) == 36, "q2_0 row of 128");
     CHECK(sq::row_bytes(12, 100) == 0, "not whole blocks");
-    CHECK(sq::type_info(43) == nullptr && sq::type_info(-1) == nullptr && sq::type_info(100) == nullptr && sq::type_info(4) == nullptr, "unknown ids");
+    CHECK(sq::type_info(44) == nullptr && sq::type_info(-1) == nullptr && sq::type_info(100) == nullptr && sq::type_info(4) == nullptr, "unknown ids");
     CHECK(sq::type_info(sq::Type::IQ4_NL)->act == sq::Type::Q8_0, "iq4_nl takes q8_0");
     CHECK(sq::type_info(sq::Type::Q5_1)->act == sq::Type::Q8_1, "q5_1 takes q8_1");
     CHECK(sq::type_info(sq::Type::IQ2_S)->act == sq::Type::Q8_K, "iq2_s takes q8_K");

@@ -3,6 +3,19 @@
 #include <cassert>
 namespace strata::glimmer::tests {
 inline void prefix_admission() {
+    {
+        chunked::ChunkedPrefillConfig cfg{};cfg.max_token_budget_per_step=3;cfg.max_decode_seqs_per_step=1;
+        chunked::ChunkedPrefillScheduler s(cfg); assert(s.effective_token_budget()==3);
+        assert(s.add_decode(1,0,5,3) && s.add_decode(2,0,1,8));
+        auto a=s.schedule_next_step(),b=s.schedule_next_step(),c=s.schedule_next_step();
+        assert(a.decode_seq_ids[0]==1 && b.decode_seq_ids[0]==2 && c.decode_seq_ids[0]==1);
+        assert(a.decode_tokens==3 && b.decode_tokens==1 && c.decode_tokens==2 && !s.has_pending_work());
+        cfg.max_prefill_seqs_per_step=1; chunked::ChunkedPrefillScheduler p(cfg);
+        for (auto id:{1u,2u,3u}) assert(p.add_prefill(id,8,0,id==1?1:5));
+        for(auto id:{2u,3u,2u,3u,2u,3u,1u,1u,1u}) assert(p.schedule_next_step().prefill_slices[0].seq_id==id);
+        const chunked::SimulationRequestSpec spec{.seq_id=9,.is_prefill=true,.total_prompt_tokens=12,.suffix_start_offset=12,.arrival_step=400000,.decode_steps=3,.promote_to_decode=true};
+        auto r=chunked::run_chunked_prefill_simulation(cfg,{&spec,1},400010);assert(r.all_passed() && r.total_scheduled_decode_tokens==3);
+    }
     using namespace cont_batch;
     for (const size_t cap : {2u, 3u}) {
         radix::RadixPrefixCache r({.page_tokens=1, .max_pages=cap, .max_nodes=8});

@@ -210,25 +210,31 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
                                std::string& err) {
     if (next_ != nullptr) return next_->window_logprobs(targets, T, pos0, extra_id, out, err);
     const OnDevice on_device(device_);
-#if defined(STRATA_GPU_METAL)
-    // the head logits are the Metal window's (window_copy_logits, row by row)
-    if (n_vocab_ <= 0 || T <= 0 || targets == nullptr || out == nullptr) {
-        err = "window_logprobs: no head logits for this window";
-        return false;
+    if (n_vocab_ <= 0 || T <= 0 || !targets || !out || pos0 > INT64_MAX - (T-1)
+#if !defined(STRATA_GPU_METAL)
+        || !head_logits_ || T > last_t_ || logit_replay_.poisoned()
+#endif
+    ) { err = "window_logprobs: no valid head logits for this window"; return false; }
+    // Do not materialize, allocate, or transfer head rows whose targets the
+    // scorer cannot consume. One contiguous read retains the existing fence.
+    const auto span = detail::scored_window(targets, T, n_vocab_);
+    if (span.first == span.end) {
+        if (std::fflush(out) == 0 && !std::ferror(out)) return true;
+        err = "window_logprobs: could not write diagnostics"; return false;
     }
-    float* const h = verify_scratch_logits_buf((size_t) T * (size_t) n_vocab_);
+    T = span.end - span.first; targets += span.first; pos0 += span.first;
+    if (size_t(n_vocab_) > (size_t(PTRDIFF_MAX) / sizeof(float)) / size_t(T)) {
+        err = "window_logprobs: diagnostic row size overflow"; return false;
+    }
+    float* const h = verify_scratch_logits_buf(size_t(T) * size_t(n_vocab_));
+#if defined(STRATA_GPU_METAL)
     for (int t = 0; t < T; ++t)
-        if (!strata::metal_engine::window_copy_logits(metal_, t, h + (size_t) t * (size_t) n_vocab_)) {
-            err = "window_logprobs: the head logits copy failed";
-            return false;
+        if (targets[t] >= 0 && targets[t] < n_vocab_ &&
+            !strata::metal_engine::window_copy_logits(metal_, span.first + t, h + size_t(t) * size_t(n_vocab_))) {
+            err = "window_logprobs: the head logits copy failed"; return false;
         }
 #else
-    if (head_logits_ == nullptr || n_vocab_ <= 0 || T <= 0 || T > last_t_ || targets == nullptr || out == nullptr) {
-        err = "window_logprobs: no head logits for this window";
-        return false;
-    }
-    float* const h = verify_scratch_logits_buf((size_t) T * (size_t) n_vocab_);
-    if (!read_logits_host(h, 0, T, err)) return false;
+    if (!read_logits_host(h, span.first, T, err)) return false;
 #endif
     // STRATA_FORCE_FAULT=<m>:<bias> (test only, off by default, no output): adds <bias> to the logit of every token id divisible by <m>
     // before the rows are scored, so the token-forcing checker (tools/force_check.py) can be shown to reject a faulty build
@@ -241,12 +247,14 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
             return std::make_pair((int64_t) 0, 0.0f);
         }();
         if (fault.first > 0)
-            for (int t = 0; t < T; ++t)
+            for (int t = 0; t < T; ++t) {
+                if (targets[t] < 0 || targets[t] >= n_vocab_) continue;
                 for (int64_t v = 0; v < n_vocab_;) {
                     h[(size_t) t * (size_t) n_vocab_ + (size_t) v] += fault.second;
                     if (v > n_vocab_ - fault.first) break;
                     v += fault.first;
                 }
+            }
     }
     // Read once per window. K=1 can reuse the argmax without a vocabulary sort.
     static const int topk = verify_env_int_clamped("STRATA_LOGPOS_TOPK", 0, 0, 256);
@@ -377,7 +385,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
         } else {
             auto& w5 = verify_wave5_state(this);
             const cudaError_t re = cudaEventRecord(commit_done_, cs_);
-            if (re != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: commit event: ") + cudaGetErrorString(re); return false; }
+            if (re != cudaSuccess) { (void) cudaGetLastError(); (void) cudaStreamSynchronize(cs_); err = std::string("verify: commit event: ") + cudaGetErrorString(re); return false; }
 #if defined(_WIN32)
             (void) cudaStreamQuery(cs_);
 #endif
@@ -428,10 +436,10 @@ bool Verifier::wait_commit(std::string& err) {
 #endif
     if (commit_pending_) {
         const OnDevice on_device(device_);
-        commit_pending_ = false;
         cudaError_t se = cudaEventQuery(commit_done_);
         if (se == cudaErrorNotReady) se = cudaEventSynchronize(commit_done_);
         if (se != cudaSuccess) { (void) cudaGetLastError(); err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
+        commit_pending_ = false;
     }
     return next_ == nullptr || next_->wait_commit(err);
 }

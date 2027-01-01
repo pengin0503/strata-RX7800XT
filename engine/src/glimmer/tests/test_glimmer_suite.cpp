@@ -1153,6 +1153,42 @@ void test_phase4_runtime_engine_ar_dflash2_and_stops() {
   // Lossless greedy equivalence: DFlash-2 must produce identical tokens to AR!
   assert(spec_tokens == ar_tokens);
 
+  // The reference scalar backend gets one real target draw per output,
+  // including partial proposals, invalid hints, mid-block cancel and top-p.
+  class PartialDrafter final : public IDFlash2Drafter {
+   public:
+    bool all_match=false;
+    void draft_block(int32_t token,uint32_t n,std::span<const float>,
+                     std::vector<int32_t>& ids,std::vector<float>& scores) override {
+      if (n>0) {ids.push_back(all_match?token:-1);if (n>1) ids.push_back(token);}
+      scores.clear(); // producer cannot supply a normalized distribution
+    }
+  };
+  auto partial=std::make_shared<PartialDrafter>();
+  engine.set_drafter(partial);
+  for (uint64_t seed : {0ULL,3ULL,91ULL}) for(float t : {0.0f,0.83f}) {
+    req.sampling.temperature=t; req.sampling.seed=seed;
+    req.sampling.top_k=5; req.sampling.top_p=0.74f;
+    req.enable_dflash2=false;
+    auto cancel=[](int32_t,uint32_t step) {return step!=3;};
+    assert(engine.generate(req,ar_tokens,ar_stats,cancel));
+    const auto kv=backend->kv_seq_len();
+    req.enable_dflash2=true;
+    assert(engine.generate(req,spec_tokens,spec_stats,cancel));
+    assert(spec_tokens==ar_tokens && spec_tokens.size()==4 && backend->kv_seq_len()==kv);
+    assert(spec_stats.dflash2_steps>0);
+  }
+  // Matched prefixes must stop at exactly the external cancellation boundary.
+  std::vector<int32_t> oracle;
+  req.enable_dflash2=false;
+  assert(engine.generate(req,oracle,ar_stats));
+  oracle.erase(oracle.begin());
+  engine.set_drafter(std::make_shared<MatchingDrafter>(oracle));
+  req.enable_dflash2=true;
+  assert(engine.generate(req,spec_tokens,spec_stats,[](int32_t,uint32_t i){return i<2;}));
+  assert(spec_stats.dflash2_accepted==2 && backend->kv_seq_len()==req.prompt_tokens.size()+2);
+  assert(spec_tokens[1]==oracle[0] && spec_tokens[2]==oracle[1]);
+
   // 3. Stop token semantics: 200001/200008 stop, 200007 (EOM) NEVER stops
   assert(GlimmerInferenceEngine::is_stop_token(GlimmerConfig::kEosTokenId));
   assert(GlimmerInferenceEngine::is_stop_token(GlimmerConfig::kEotTokenId));

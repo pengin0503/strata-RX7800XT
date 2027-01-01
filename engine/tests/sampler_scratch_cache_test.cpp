@@ -102,5 +102,9 @@ int main() {
     original[2][63] = {3, 9};
     CHECK(lookup(nullptr, 64)[63].x == 3);
     CHECK(lookup(nullptr, 256) == grown && allocations == before + 1);
+    const int cold_before = allocations.load();
+    max_entries=1;
+    CHECK(!lookup(streams+7,4096));
+    CHECK(allocations==cold_before+1); // exact-size failure must not issue an identical allocation
     std::puts("sampler scratch: device/stream keys, growth, OOM, eviction and worker reuse passed");
 }

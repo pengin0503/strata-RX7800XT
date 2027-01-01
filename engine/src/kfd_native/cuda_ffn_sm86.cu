@@ -2881,6 +2881,7 @@ struct CudaFfnEngine::Impl {
         uint8_t* d_gate{nullptr};
         uint8_t* d_up{nullptr};
         uint8_t* d_down{nullptr};
+        RelayOwnerSlot gate_owner{},up_owner{},down_owner{};
         bool     uploaded{false};
         ReplayGraph graph[2]; // primary requested rows, optional M=1
 
@@ -2911,7 +2912,6 @@ struct CudaFfnEngine::Impl {
     bool     iq4_nl_ffn{false},q4_1_ffn{false};
     bool     block32_m1_share{false},block32_mma_share{false};
 
-    uint64_t vram_used{0};
     double   repack_ms{0.0};
 
     cudaStream_t stream_h2d{nullptr};
@@ -2966,6 +2966,38 @@ struct CudaFfnEngine::Impl {
     cudaGraphExec_t   lm_graph_m32{nullptr};
 
     std::vector<LayerDev> layers;
+
+    // Owner slots identify actual allocations, never the alias pointer value.
+    // Fixed-size metadata: recording cannot allocate or change admission.
+    struct Charges {
+        RelayOwnerSlot h_x_i8[2],h_x_f16[2],h_y_f32[2],h_y_f16[2];
+        RelayOwnerSlot d_x_i8[2],d_x_f16[2],d_y_f32[2],d_y_f16[2];
+        RelayOwnerSlot d_h_storage,d_h_i8,d_h_sc,d_h_f16,d_g_f32,d_u_f32;
+        RelayOwnerSlot d_repack_tmp,h_upload_stg,d_lm_upload_tmp,h_lm_upload_tmp;
+        RelayOwnerSlot d_lm_w,d_lm_x_f16,d_lm_part_val,d_lm_part_idx,d_lm_out;
+        RelayOwnerSlot h_lm_x_f16,h_lm_out,layers;
+    } charges{};
+    RelayOwnerCounter device,pinned,host;
+    template<class T> cudaError_t alloc_dev(T*& p,size_t bytes,RelayOwnerSlot& slot) noexcept {
+        if(p||slot.bytes)return cudaErrorInvalidValue;
+        T* next=nullptr;
+        auto status=cudaMalloc(&next,bytes);
+        if(status==cudaSuccess){device.acquired(slot,bytes);p=next;}
+        return status;
+    }
+    template<class T> cudaError_t alloc_pin(T*& p,size_t bytes,RelayOwnerSlot& slot) noexcept {
+        if(p||slot.bytes)return cudaErrorInvalidValue;
+        T* next=nullptr;
+        auto status=cudaHostAlloc(&next,bytes,cudaHostAllocDefault);
+        if(status==cudaSuccess){pinned.acquired(slot,bytes);p=next;}
+        return status;
+    }
+    template<class T> cudaError_t free_dev(T*& p,RelayOwnerSlot& slot) noexcept {
+        return retire_relay_owner(p,slot,device,[](T* raw){return cudaFree(raw);});
+    }
+    template<class T> cudaError_t free_pin(T*& p,RelayOwnerSlot& slot) noexcept {
+        return retire_relay_owner(p,slot,pinned,[](T* raw){return cudaFreeHost(raw);});
+    }
 
     float* device_scales(int slot, int32_t rows) const noexcept {
         return I8RelayChunk{rows, H}.scales(d_x_i8[slot]);
@@ -3453,44 +3485,51 @@ struct CudaFfnEngine::Impl {
             return;
         }
         clear_graphs();
+        bool freed=true;
+        const auto dev=[&](auto*& p,RelayOwnerSlot& c){if(free_dev(p,c)!=cudaSuccess)freed=false;};
+        const auto pin=[&](auto*& p,RelayOwnerSlot& c){if(free_pin(p,c)!=cudaSuccess)freed=false;};
         for (auto& lv : layers) {
-            if (lv.d_gate) (void)cudaFree(lv.d_gate);
-            if (lv.d_up)   (void)cudaFree(lv.d_up);
-            if (lv.d_down) (void)cudaFree(lv.d_down);
-            lv = {};
+            dev(lv.d_gate,lv.gate_owner);dev(lv.d_up,lv.up_owner);dev(lv.d_down,lv.down_owner);
+            lv.uploaded=false;
         }
-        layers.clear();
-        auto free_dev = [](auto*& p) { if (p) { (void)cudaFree(p); p = nullptr; } };
-        auto free_pin = [](auto*& p) { if (p) { (void)cudaFreeHost(p); p = nullptr; } };
         for (int s = 0; s < 2; ++s) {
-            free_dev(d_x_i8[s]); free_dev(d_x_f16[s]);
-            free_dev(d_y_f32[s]); free_dev(d_y_f16[s]);
-            free_pin(h_x_i8[s]); free_pin(h_x_f16[s]);
-            free_pin(h_y_f32[s]); free_pin(h_y_f16[s]);
+            dev(d_x_i8[s],charges.d_x_i8[s]); dev(d_x_f16[s],charges.d_x_f16[s]);
+            dev(d_y_f32[s],charges.d_y_f32[s]); dev(d_y_f16[s],charges.d_y_f16[s]);
+            pin(h_x_i8[s],charges.h_x_i8[s]); pin(h_x_f16[s],charges.h_x_f16[s]);
+            pin(h_y_f32[s],charges.h_y_f32[s]); pin(h_y_f16[s],charges.h_y_f16[s]);
             if (ev_h2d_done[s])  { (void)cudaEventDestroy(ev_h2d_done[s]);  ev_h2d_done[s]  = nullptr; }
             if (ev_comp_done[s]) { (void)cudaEventDestroy(ev_comp_done[s]); ev_comp_done[s] = nullptr; }
             if (ev_gu_done[s]) { (void)cudaEventDestroy(ev_gu_done[s]); ev_gu_done[s]=nullptr; }
             if (ev_d2h_done[s])  { (void)cudaEventDestroy(ev_d2h_done[s]);  ev_d2h_done[s]  = nullptr; }
         }
         if (d_h_storage) {
-            free_dev(d_h_storage);
+            dev(d_h_storage,charges.d_h_storage);
             d_h_i8 = nullptr; d_h_sc = nullptr; d_h_f16 = nullptr;
         } else {
-            free_dev(d_h_i8); free_dev(d_h_sc); free_dev(d_h_f16);
+            dev(d_h_i8,charges.d_h_i8); dev(d_h_sc,charges.d_h_sc); dev(d_h_f16,charges.d_h_f16);
         }
-        free_dev(d_g_f32); free_dev(d_u_f32);
-        free_dev(d_repack_tmp);
-        free_pin(h_upload_stg);
+        dev(d_g_f32,charges.d_g_f32); dev(d_u_f32,charges.d_u_f32);
+        dev(d_repack_tmp,charges.d_repack_tmp);
+        pin(h_upload_stg,charges.h_upload_stg);
         clear_lm_graphs();
-        free_dev(d_lm_upload_tmp);
-        free_pin(h_lm_upload_tmp);
-        free_dev(d_lm_w);
-        free_dev(d_lm_x_f16);
-        free_dev(d_lm_part_val);
-        free_dev(d_lm_part_idx);
-        free_dev(d_lm_out);
-        free_pin(h_lm_x_f16);
-        free_pin(h_lm_out);
+        dev(d_lm_upload_tmp,charges.d_lm_upload_tmp);
+        pin(h_lm_upload_tmp,charges.h_lm_upload_tmp);
+        dev(d_lm_w,charges.d_lm_w);
+        dev(d_lm_x_f16,charges.d_lm_x_f16);
+        dev(d_lm_part_val,charges.d_lm_part_val);
+        dev(d_lm_part_idx,charges.d_lm_part_idx);
+        dev(d_lm_out,charges.d_lm_out);
+        pin(h_lm_x_f16,charges.h_lm_x_f16);
+        pin(h_lm_out,charges.h_lm_out);
+        if(!freed){
+            execution_fault.poison();
+            std::fprintf(stderr,"CUDA FFN teardown: unconfirmed allocation release; retained for retry\n");
+            return;
+        }
+        if(charges.layers.bytes){
+            std::vector<LayerDev>().swap(layers); // clear() alone keeps backing storage
+            host.retired(charges.layers);
+        }
         lm_resident_bytes = 0; lm_slice={};
         d_repack_cap = 0;
         repack_ms = 0.0;
@@ -3502,7 +3541,6 @@ struct CudaFfnEngine::Impl {
         if (stream_h2d)  { (void)cudaStreamDestroy(stream_h2d);  stream_h2d  = nullptr; }
         if (stream_comp) { (void)cudaStreamDestroy(stream_comp); stream_comp = nullptr; }
         if (stream_d2h)  { (void)cudaStreamDestroy(stream_d2h);  stream_d2h  = nullptr; }
-        vram_used = 0;
         initialized = false;
         execution_fault.reset();
     }
@@ -3563,12 +3601,19 @@ bool CudaFfnEngine::init(int device_index,uint32_t num_layers,int32_t H,int32_t 
 }
 bool CudaFfnEngine::init(int device_index,uint32_t num_layers,int32_t H,int32_t I_nv,
                          int32_t max_batch,bool use_fp16_d2h,std::string* err,bool preserve_legacy_tail) {
+    return init_impl(device_index,num_layers,H,I_nv,max_batch,use_fp16_d2h,err,preserve_legacy_tail,false);
+}
+bool CudaFfnEngine::init_lm_only(int device_index,int32_t hidden,std::string* err) {
+    return init_impl(device_index,0,hidden,0,0,false,err,false,true);
+}
+bool CudaFfnEngine::init_impl(int device_index,uint32_t num_layers,int32_t H,int32_t I_nv,
+                              int32_t max_batch,bool use_fp16_d2h,std::string* err,bool preserve_legacy_tail,bool lm_only) {
     destroy();
     if(impl_->initialized) {
         if(err)*err="Previous CUDA FFN resources remain in use; cannot reinitialize before teardown fence";
         return false;
     }
-    if(!valid_cuda_ffn_geometry(num_layers,H,I_nv,max_batch)||
+    if((lm_only?!CudaLmSlice::make(H,32,0).valid():!valid_cuda_ffn_geometry(num_layers,H,I_nv,max_batch))||
        (preserve_legacy_tail&&max_batch!=128&&max_batch!=256)) {
         if(err)*err="Invalid CUDA FFN geometry: require aligned H/I, bounded grid and signed kernel indices";
         return false;
@@ -3611,7 +3656,10 @@ bool CudaFfnEngine::init(int device_index,uint32_t num_layers,int32_t H,int32_t 
     d.q4_1_ffn=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_Q4_1_FFN"));
     d.block32_m1_share=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_BLOCK32_M1_SHARE_X"));
     d.block32_mma_share=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_BLOCK32_MMA_SHARE_X"));
-    try {d.layers.assign(num_layers,Impl::LayerDev{});}
+    try {
+        d.layers.assign(num_layers,Impl::LayerDev{});
+        if(d.layers.capacity())d.host.acquired(d.charges.layers,d.layers.capacity()*sizeof(Impl::LayerDev));
+    }
     catch(const std::exception& e){if(err)*err=std::string("CUDA FFN layer table: ")+e.what();return false;}
 
     auto check = [&](cudaError_t e, const char* what) -> bool {
@@ -3624,6 +3672,13 @@ bool CudaFfnEngine::init(int device_index,uint32_t num_layers,int32_t H,int32_t 
         return true;
     };
 
+    if(lm_only) {
+        if(!check(cudaStreamCreateWithFlags(&d.stream_comp,cudaStreamNonBlocking),"LM compute stream"))return false;
+        if(d.lm_upload_pipe)for(auto& event:d.ev_h2d_done)
+            if(!check(cudaEventCreateWithFlags(&event,cudaEventDisableTiming),"LM upload fence"))return false;
+        d.initialized=true;
+        return true;
+    }
     if (!check(cudaStreamCreateWithFlags(&d.stream_h2d,  cudaStreamNonBlocking), "stream_h2d"))  return false;
     if (!check(cudaStreamCreateWithFlags(&d.stream_comp, cudaStreamNonBlocking), "stream_comp")) return false;
     if (!check(cudaStreamCreateWithFlags(&d.stream_d2h,  cudaStreamNonBlocking), "stream_d2h"))  return false;
@@ -3648,35 +3703,34 @@ bool CudaFfnEngine::init(int device_index,uint32_t num_layers,int32_t H,int32_t 
     const size_t y_f32_b  = static_cast<size_t>(max_batch) * H * sizeof(float);
     const size_t y_f16_b  = static_cast<size_t>(max_batch) * H * sizeof(uint16_t);
 
-    auto alloc_d = [&](auto** ptr, size_t bytes, const char* name) -> bool {
-        if (!check(cudaMalloc(ptr, bytes), name)) return false;
-        d.vram_used += bytes;
+    auto alloc_d = [&](auto*& ptr, size_t bytes, RelayOwnerSlot& slot,const char* name) -> bool {
+        if (!check(d.alloc_dev(ptr, bytes,slot), name)) return false;
         return true;
     };
     for (int s = 0; s < 2; ++s) {
-        if (!check(cudaHostAlloc(&d.h_x_i8[s], input_b, cudaHostAllocDefault), "cudaHostAlloc h_x_i8")) return false;
-        if (!check(cudaHostAlloc(&d.h_x_f16[s], x_f16_b, cudaHostAllocDefault), "cudaHostAlloc h_x_f16")) return false;
-        if (!check(cudaHostAlloc(&d.h_y_f32[s], y_f32_b, cudaHostAllocDefault), "cudaHostAlloc h_y_f32")) return false;
-        if (!check(cudaHostAlloc(&d.h_y_f16[s], y_f16_b, cudaHostAllocDefault), "cudaHostAlloc h_y_f16")) return false;
-        if (!alloc_d(&d.d_x_i8[s], input_b, "d_x_i8")) return false;
-        if (!alloc_d(&d.d_x_f16[s], x_f16_b, "d_x_f16")) return false;
-        if (!alloc_d(&d.d_y_f32[s], y_f32_b, "d_y_f32")) return false;
-        if (!alloc_d(&d.d_y_f16[s], y_f16_b, "d_y_f16")) return false;
+        if (!check(d.alloc_pin(d.h_x_i8[s], input_b,d.charges.h_x_i8[s]), "cudaHostAlloc h_x_i8")) return false;
+        if (!check(d.alloc_pin(d.h_x_f16[s], x_f16_b,d.charges.h_x_f16[s]), "cudaHostAlloc h_x_f16")) return false;
+        if (!check(d.alloc_pin(d.h_y_f32[s], y_f32_b,d.charges.h_y_f32[s]), "cudaHostAlloc h_y_f32")) return false;
+        if (!check(d.alloc_pin(d.h_y_f16[s], y_f16_b,d.charges.h_y_f16[s]), "cudaHostAlloc h_y_f16")) return false;
+        if (!alloc_d(d.d_x_i8[s], input_b, d.charges.d_x_i8[s], "d_x_i8")) return false;
+        if (!alloc_d(d.d_x_f16[s], x_f16_b, d.charges.d_x_f16[s], "d_x_f16")) return false;
+        if (!alloc_d(d.d_y_f32[s], y_f32_b, d.charges.d_y_f32[s], "d_y_f32")) return false;
+        if (!alloc_d(d.d_y_f16[s], y_f16_b, d.charges.d_y_f16[s], "d_y_f16")) return false;
     }
     if (d.compact_scratch) {
         const hetero::CudaFfnIntermediateLayout layout{static_cast<uint32_t>(max_batch),
                                                         static_cast<uint32_t>(I_nv)};
-        if (!alloc_d(&d.d_h_storage, layout.compact_bytes(), "d_h_storage")) return false;
+        if (!alloc_d(d.d_h_storage, layout.compact_bytes(), d.charges.d_h_storage, "d_h_storage")) return false;
         d.d_h_i8 = reinterpret_cast<int8_t*>(d.d_h_storage);
         d.d_h_sc = reinterpret_cast<float*>(d.d_h_storage + layout.i8_bytes());
         d.d_h_f16 = reinterpret_cast<uint16_t*>(d.d_h_storage);
         // FP32 Gate/Up planes are allocated only when a layer cannot fuse.
     } else {
-        if (!alloc_d(&d.d_h_i8,  h_i8_b,   "d_h_i8"))  return false;
-        if (!alloc_d(&d.d_h_sc,  h_sc_b,   "d_h_sc"))  return false;
-        if (!alloc_d(&d.d_h_f16, h_f16_b,  "d_h_f16")) return false;
-        if (!alloc_d(&d.d_g_f32, gu_f32_b, "d_g_f32")) return false;
-        if (!alloc_d(&d.d_u_f32, gu_f32_b, "d_u_f32")) return false;
+        if (!alloc_d(d.d_h_i8, h_i8_b, d.charges.d_h_i8, "d_h_i8"))  return false;
+        if (!alloc_d(d.d_h_sc, h_sc_b, d.charges.d_h_sc, "d_h_sc"))  return false;
+        if (!alloc_d(d.d_h_f16, h_f16_b, d.charges.d_h_f16, "d_h_f16")) return false;
+        if (!alloc_d(d.d_g_f32, gu_f32_b, d.charges.d_g_f32, "d_g_f32")) return false;
+        if (!alloc_d(d.d_u_f32, gu_f32_b, d.charges.d_u_f32, "d_u_f32")) return false;
     }
 
     // Request 100 KiB SMEM carveout on Ampere sm_86 for MT=4 (32 KiB SMEM -> 3 CTA/SM vs 1-2)
@@ -3767,7 +3821,7 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
         ampere_needs_generic_gu(d.fuse_mixed_m1,1,desc.qt_gate,desc.qt_up,d.fuse_q6_gu);
     const hetero::CudaFfnIntermediateLayout layout{static_cast<uint32_t>(d.max_batch),
                                                   static_cast<uint32_t>(d.I_nv)};
-    if(!ffn_upload_resident_fits(d.vram_used,plan->bytes,0,0,allocate_gu?2*layout.gu_bytes():0)) {
+    if(!ffn_upload_resident_fits(d.device.live_bytes(),plan->bytes,0,0,allocate_gu?2*layout.gu_bytes():0)) {
         if(err)*err="CUDA FFN cumulative resident bytes overflow";
         return false;
     }
@@ -3775,29 +3829,35 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
     if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "cudaSetDevice"); return false; }
 
     if(allocate_gu) {
-        float *g = nullptr, *u = nullptr;
-        ce = cudaMalloc(&g,layout.gu_bytes());
-        if (ce == cudaSuccess) ce = cudaMalloc(&u,layout.gu_bytes());
+        ce = d.alloc_dev(d.d_g_f32,layout.gu_bytes(),d.charges.d_g_f32);
+        if (ce == cudaSuccess) ce = d.alloc_dev(d.d_u_f32,layout.gu_bytes(),d.charges.d_u_f32);
         if (ce != cudaSuccess) {
-            if (g) (void)cudaFree(g);
-            if (u) (void)cudaFree(u);
+            if(d.free_dev(d.d_g_f32,d.charges.d_g_f32)!=cudaSuccess)d.execution_fault.poison();
             if (err) *err = cuda_err_str(ce,"cudaMalloc generic Gate/Up");
             return false;
         }
-        d.d_g_f32 = g; d.d_u_f32 = u;
-        d.vram_used += 2*layout.gu_bytes();
     }
 
     // Every Tile8 group is independent; a full-matrix raw duplicate is unnecessary.
     const uint64_t max_b = std::min<uint64_t>(Impl::kUploadSlotBytes,
                                               std::max({desc.bytes_gate, desc.bytes_up, desc.bytes_down}));
-    if (!d.h_upload_stg) {
-        ce = cudaHostAlloc(&d.h_upload_stg, 2 * Impl::kUploadSlotBytes, cudaHostAllocDefault);
+    // A fenced single-matrix upload that fits in one slot never accesses
+    // slot 1. Cross-matrix pipelining needs both slots even for tiny roles.
+    // Preserve the explicit LM borrowing reserve used by the placement plan.
+    const uint64_t max_role=std::max({desc.bytes_gate,desc.bytes_up,desc.bytes_down});
+    const uint64_t pin_required=d.borrow_lm_stage ? 2*Impl::kUploadSlotBytes :
+        max_b*((d.layer_upload_pipe || max_role>max_b)?2u:1u);
+    if (d.charges.h_upload_stg.bytes < pin_required) {
+        ce=d.free_pin(d.h_upload_stg,d.charges.h_upload_stg);
+        if(ce!=cudaSuccess){
+            d.execution_fault.poison();if(err)*err=cuda_err_str(ce,"resize pinned FFN upload staging");return false;
+        }
+        ce=d.alloc_pin(d.h_upload_stg,pin_required,d.charges.h_upload_stg);
         if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "cudaHostAlloc upload_stg"); return false; }
     }
     if (max_b > d.d_repack_cap) {
         if(d.d_repack_tmp) {
-            ce=cudaFree(d.d_repack_tmp);
+            ce=d.free_dev(d.d_repack_tmp,d.charges.d_repack_tmp);
             if(ce!=cudaSuccess) {
                 d.execution_fault.poison();
                 if(err)*err=cuda_err_str(ce,"free old upload scratch");
@@ -3806,15 +3866,14 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
             d.d_repack_tmp=nullptr;
         }
         d.d_repack_cap = 0;
-        ce = cudaMalloc(&d.d_repack_tmp, max_b);
+        ce = d.alloc_dev(d.d_repack_tmp, max_b,d.charges.d_repack_tmp);
         if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "cudaMalloc repack_tmp"); return false; }
         d.d_repack_cap = max_b;
     }
 
-    auto allocate_weight=[&](uint8_t*& dst,uint64_t bytes) {
-        ce=cudaMalloc(&dst,bytes);
+    auto allocate_weight=[&](uint8_t*& dst,uint64_t bytes,RelayOwnerSlot& slot) {
+        ce=d.alloc_dev(dst,bytes,slot);
         if(ce!=cudaSuccess){if(err)*err=cuda_err_str(ce,"cudaMalloc layer weight");return false;}
-        d.vram_used+=bytes;
         return true;
     };
     // Publish only after all three tensors complete. On error, keep ownership
@@ -3824,25 +3883,24 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
         if(cudaStreamSynchronize(d.stream_comp)!=cudaSuccess){
             d.execution_fault.poison();return false;
         }
-        auto release=[&](uint8_t*& ptr,uint64_t bytes) {
+        auto release=[&](uint8_t*& ptr,RelayOwnerSlot& slot) {
             if(!ptr)return;
-            if(cudaFree(ptr)==cudaSuccess){ptr=nullptr;d.vram_used-=bytes;}
-            else d.execution_fault.poison();
+            if(d.free_dev(ptr,slot)!=cudaSuccess)d.execution_fault.poison();
         };
-        release(lv.d_gate,desc.bytes_gate);release(lv.d_up,desc.bytes_up);release(lv.d_down,desc.bytes_down);
+        release(lv.d_gate,lv.gate_owner);release(lv.d_up,lv.up_owner);release(lv.d_down,lv.down_owner);
         return false;
     };
     WeightUploadSlots slots;
     if(d.layer_upload_pipe) {
         // Allocate all resident slices before enqueuing any repack, avoiding
         // cudaMalloc's possible implicit synchronization between matrices.
-        if(!allocate_weight(lv.d_gate,desc.bytes_gate)||!allocate_weight(lv.d_up,desc.bytes_up)||
-           !allocate_weight(lv.d_down,desc.bytes_down))return rollback();
+        if(!allocate_weight(lv.d_gate,desc.bytes_gate,lv.gate_owner)||!allocate_weight(lv.d_up,desc.bytes_up,lv.up_owner)||
+           !allocate_weight(lv.d_down,desc.bytes_down,lv.down_owner))return rollback();
     }
     const auto layer_t0=std::chrono::steady_clock::now();
     auto upload_and_repack = [&](const uint8_t* raw, uint64_t bytes, uint32_t qt,
-                                 int32_t N, int32_t K, uint8_t*& dst_dev, uint64_t stride = 0) -> bool {
-        if(!d.layer_upload_pipe&&!allocate_weight(dst_dev,bytes))return false;
+                                 int32_t N, int32_t K, uint8_t*& dst_dev, RelayOwnerSlot& owner,uint64_t stride) -> bool {
+        if(!d.layer_upload_pipe&&!allocate_weight(dst_dev,bytes,owner))return false;
         const auto t0 = std::chrono::steady_clock::now();
         // Inference starts only after finalize_uploads, so the two relay
         // events are available to fence the pinned upload slots here.
@@ -3882,7 +3940,7 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
             ce = cudaGetLastError();
             return ce == cudaSuccess;
         };
-        if (!stage_weight_upload(d.h_upload_stg, Impl::kUploadSlotBytes, raw, N, row_b, stride,
+        if (!stage_weight_upload(d.h_upload_stg, max_b, raw, N, row_b, stride,
                                  wait,submit,8,d.layer_upload_pipe?&slots:nullptr)) {
             if (err) *err = ce == cudaSuccess ? "Invalid CUDA upload row group" : cuda_err_str(ce, "H2D repack_tmp");
             return false; // caller fences the error path before releasing
@@ -3895,12 +3953,12 @@ bool CudaFfnEngine::upload_layer(const LayerUploadDesc& desc, std::string* err) 
         return true;
     };
 
-    const auto upload_projection=[&](const ffn_plan::Projection& p,const uint8_t* raw,uint8_t*& dst,uint64_t stride=0) {
-        return upload_and_repack(raw,p.bytes,p.wire,static_cast<int32_t>(p.n),static_cast<int32_t>(p.k),dst,stride);
+    const auto upload_projection=[&](const ffn_plan::Projection& p,const uint8_t* raw,uint8_t*& dst,RelayOwnerSlot& owner,uint64_t stride=0) {
+        return upload_and_repack(raw,p.bytes,p.wire,static_cast<int32_t>(p.n),static_cast<int32_t>(p.k),dst,owner,stride);
     };
-    if(!upload_projection(plan->gate,desc.raw_gate,lv.d_gate)||
-       !upload_projection(plan->up,desc.raw_up,lv.d_up)||
-       !upload_projection(plan->down,desc.raw_down,lv.d_down,desc.down_stride))
+    if(!upload_projection(plan->gate,desc.raw_gate,lv.d_gate,lv.gate_owner)||
+       !upload_projection(plan->up,desc.raw_up,lv.d_up,lv.up_owner)||
+       !upload_projection(plan->down,desc.raw_down,lv.d_down,lv.down_owner,desc.down_stride))
         return rollback();
     if(d.layer_upload_pipe) {
         ce=cudaStreamSynchronize(d.stream_comp);
@@ -3925,7 +3983,7 @@ bool CudaFfnEngine::upload_lm_head_q6k(const uint8_t* raw_q6k, int32_t V_nv, int
     if (ce != cudaSuccess) { if (err) *err = cuda_err_str(ce, "cudaSetDevice"); return false; }
 
     ce=cudaStreamSynchronize(d.stream_comp);
-    if (ce!=cudaSuccess || d.lm_resident_bytes>d.vram_used || d.d_lm_upload_tmp || d.h_lm_upload_tmp) {
+    if (ce!=cudaSuccess || d.lm_resident_bytes>d.device.live_bytes() || d.d_lm_upload_tmp || d.h_lm_upload_tmp) {
         d.execution_fault.poison();
         if(err)*err="LM-Head prior fence/accounting failed"; return false;
     }
@@ -3934,32 +3992,33 @@ bool CudaFfnEngine::upload_lm_head_q6k(const uint8_t* raw_q6k, int32_t V_nv, int
     const auto layout=hetero::CudaLmUploadLayout::make(static_cast<uint32_t>(V_nv),row_bytes,d.lm_upload_pipe);
     const auto total_bytes=slice.weight_bytes,resident=slice.device_bytes;
     if(!layout.valid() || !weight_upload_span_valid(V_nv,row_bytes,0) ||
-       resident==UINT64_MAX || resident>UINT64_MAX-(d.vram_used-d.lm_resident_bytes)) {
+       resident==UINT64_MAX || resident>UINT64_MAX-(d.device.live_bytes()-d.lm_resident_bytes)) {
         if(err)*err="LM-Head upload/resident geometry exceeds capacity contract"; return false;
     }
     const int32_t n_tiles=slice.tiles;
 
     auto free_lm = [&]() {
         d.clear_lm_graphs();
-        if (d.d_lm_w)        { (void)cudaFree(d.d_lm_w);        d.d_lm_w        = nullptr; }
-        if (d.d_lm_x_f16)    { (void)cudaFree(d.d_lm_x_f16);    d.d_lm_x_f16    = nullptr; }
-        if (d.d_lm_part_val) { (void)cudaFree(d.d_lm_part_val); d.d_lm_part_val = nullptr; }
-        if (d.d_lm_part_idx) { (void)cudaFree(d.d_lm_part_idx); d.d_lm_part_idx = nullptr; }
-        if (d.d_lm_out)      { (void)cudaFree(d.d_lm_out);      d.d_lm_out      = nullptr; }
-        if (d.h_lm_x_f16)    { (void)cudaFreeHost(d.h_lm_x_f16); d.h_lm_x_f16   = nullptr; }
-        if (d.h_lm_out)      { (void)cudaFreeHost(d.h_lm_out);   d.h_lm_out     = nullptr; }
-        d.vram_used-=d.lm_resident_bytes;
+        bool ok=true;
+        const auto dev=[&](auto*& p,RelayOwnerSlot& c){if(d.free_dev(p,c)!=cudaSuccess)ok=false;};
+        const auto pin=[&](auto*& p,RelayOwnerSlot& c){if(d.free_pin(p,c)!=cudaSuccess)ok=false;};
+        dev(d.d_lm_w,d.charges.d_lm_w);dev(d.d_lm_x_f16,d.charges.d_lm_x_f16);
+        dev(d.d_lm_part_val,d.charges.d_lm_part_val);dev(d.d_lm_part_idx,d.charges.d_lm_part_idx);
+        dev(d.d_lm_out,d.charges.d_lm_out);pin(d.h_lm_x_f16,d.charges.h_lm_x_f16);
+        pin(d.h_lm_out,d.charges.h_lm_out);
+        if(!ok){d.execution_fault.poison();return false;}
         d.lm_resident_bytes = 0; d.lm_slice={};
+        return true;
     };
-    free_lm();
+    if(!free_lm()){if(err)*err="LM-Head prior allocation release unconfirmed";return false;}
 
-    if ((ce = cudaMalloc(&d.d_lm_w, total_bytes)) != cudaSuccess ||
-        (ce = cudaMalloc(&d.d_lm_x_f16, static_cast<size_t>(Impl::kLmMaxRows) * d.H * sizeof(uint16_t))) != cudaSuccess ||
-        (ce = cudaMalloc(&d.d_lm_part_val, static_cast<size_t>(Impl::kLmMaxRows) * n_tiles * sizeof(float))) != cudaSuccess ||
-        (ce = cudaMalloc(&d.d_lm_part_idx, static_cast<size_t>(Impl::kLmMaxRows) * n_tiles * sizeof(int32_t))) != cudaSuccess ||
-        (ce = cudaMalloc(&d.d_lm_out, static_cast<size_t>(Impl::kLmMaxRows) * sizeof(LmHeadArgmaxPair))) != cudaSuccess ||
-        (ce = cudaHostAlloc(&d.h_lm_x_f16, static_cast<size_t>(Impl::kLmMaxRows) * d.H * sizeof(uint16_t), cudaHostAllocDefault)) != cudaSuccess ||
-        (ce = cudaHostAlloc(&d.h_lm_out, static_cast<size_t>(Impl::kLmMaxRows) * sizeof(LmHeadArgmaxPair), cudaHostAllocDefault)) != cudaSuccess) {
+    if ((ce = d.alloc_dev(d.d_lm_w, total_bytes,d.charges.d_lm_w)) != cudaSuccess ||
+        (ce = d.alloc_dev(d.d_lm_x_f16, static_cast<size_t>(Impl::kLmMaxRows) * d.H * sizeof(uint16_t),d.charges.d_lm_x_f16)) != cudaSuccess ||
+        (ce = d.alloc_dev(d.d_lm_part_val, static_cast<size_t>(Impl::kLmMaxRows) * n_tiles * sizeof(float),d.charges.d_lm_part_val)) != cudaSuccess ||
+        (ce = d.alloc_dev(d.d_lm_part_idx, static_cast<size_t>(Impl::kLmMaxRows) * n_tiles * sizeof(int32_t),d.charges.d_lm_part_idx)) != cudaSuccess ||
+        (ce = d.alloc_dev(d.d_lm_out, static_cast<size_t>(Impl::kLmMaxRows) * sizeof(LmHeadArgmaxPair),d.charges.d_lm_out)) != cudaSuccess ||
+        (ce = d.alloc_pin(d.h_lm_x_f16, static_cast<size_t>(Impl::kLmMaxRows) * d.H * sizeof(uint16_t),d.charges.h_lm_x_f16)) != cudaSuccess ||
+        (ce = d.alloc_pin(d.h_lm_out, static_cast<size_t>(Impl::kLmMaxRows) * sizeof(LmHeadArgmaxPair),d.charges.h_lm_out)) != cudaSuccess) {
         free_lm();
         if (err) *err = cuda_err_str(ce, "LM-Head alloc");
         return false;
@@ -3967,18 +4026,18 @@ bool CudaFfnEngine::upload_lm_head_q6k(const uint8_t* raw_q6k, int32_t V_nv, int
 
     const size_t chunk_bytes=layout.device_bytes();
     const auto lease=CudaLmStageLease::make(layout,d.borrow_lm_stage,
-        d.h_upload_stg?2*Impl::kUploadSlotBytes:0,d.d_repack_tmp?d.d_repack_cap:0);
+        d.charges.h_upload_stg.bytes,d.charges.d_repack_tmp.bytes);
     // d.*_lm_upload_tmp track only allocations owned by this upload.
     // On an uncertain fence the shared FFN owners remain pinned until teardown.
     auto release_tmp=[&]() {
         bool ok=true;
-        if(auto p=d.d_lm_upload_tmp){if(cudaFree(p)==cudaSuccess)d.d_lm_upload_tmp=nullptr;else ok=false;}
-        if(auto p=d.h_lm_upload_tmp){if(cudaFreeHost(p)==cudaSuccess)d.h_lm_upload_tmp=nullptr;else ok=false;}
+        if(d.free_dev(d.d_lm_upload_tmp,d.charges.d_lm_upload_tmp)!=cudaSuccess)ok=false;
+        if(d.free_pin(d.h_lm_upload_tmp,d.charges.h_lm_upload_tmp)!=cudaSuccess)ok=false;
         if(!ok)d.execution_fault.poison();
         return ok;
     };
-    if((lease.extra_device && (ce=cudaMalloc(&d.d_lm_upload_tmp,lease.extra_device))!=cudaSuccess) ||
-       (lease.extra_pin && (ce=cudaHostAlloc(&d.h_lm_upload_tmp,lease.extra_pin,cudaHostAllocDefault))!=cudaSuccess)) {
+    if((lease.extra_device && (ce=d.alloc_dev(d.d_lm_upload_tmp, lease.extra_device,d.charges.d_lm_upload_tmp))!=cudaSuccess) ||
+       (lease.extra_pin && (ce=d.alloc_pin(d.h_lm_upload_tmp, lease.extra_pin,d.charges.h_lm_upload_tmp))!=cudaSuccess)) {
         (void)release_tmp();
         free_lm(); if(err)*err=cuda_err_str(ce,"LM-Head repack scratch alloc");return false;
     }
@@ -4032,7 +4091,6 @@ bool CudaFfnEngine::upload_lm_head_q6k(const uint8_t* raw_q6k, int32_t V_nv, int
     const auto t1 = std::chrono::steady_clock::now();
     d.repack_ms  += std::chrono::duration<double, std::milli>(t1 - t0).count();
     d.lm_resident_bytes=resident;
-    d.vram_used+=resident;
     d.lm_slice=slice;
     if(d.borrow_lm_stage)std::fprintf(stderr,"[CUDA LM STAGE] borrowed_pin=%d borrowed_device=%d extra_pin=%llu extra_device=%llu\n",
         int(lease.pin_borrowed),int(lease.device_borrowed),static_cast<unsigned long long>(lease.extra_pin),
@@ -4132,7 +4190,7 @@ bool CudaFfnEngine::finalize_uploads(std::string* err, int32_t replay_rows) {
         if(err)*err=cuda_err_str(ce,"FFN upload final fence");return false;
     }
     if(d.d_repack_tmp) {
-        ce=cudaFree(d.d_repack_tmp);
+        ce=d.free_dev(d.d_repack_tmp,d.charges.d_repack_tmp);
         if(ce!=cudaSuccess) {
             d.execution_fault.poison();
             if(err)*err=cuda_err_str(ce,"FFN staging release");return false;
@@ -4140,7 +4198,7 @@ bool CudaFfnEngine::finalize_uploads(std::string* err, int32_t replay_rows) {
         d.d_repack_tmp=nullptr;d.d_repack_cap=0;
     }
     if(d.h_upload_stg) {
-        ce=cudaFreeHost(d.h_upload_stg);
+        ce=d.free_pin(d.h_upload_stg,d.charges.h_upload_stg);
         if(ce!=cudaSuccess) {
             d.execution_fault.poison();
             if(err)*err=cuda_err_str(ce,"FFN pinned staging release");return false;
@@ -4492,13 +4550,19 @@ uint16_t* CudaFfnEngine::pinned_x_f16() noexcept { return impl_->execution_fault
 float*    CudaFfnEngine::pinned_y_f32() noexcept { return impl_->execution_fault.ready()?impl_->h_y_f32[0]:nullptr; }
 uint16_t* CudaFfnEngine::pinned_y_f16() noexcept { return impl_->execution_fault.ready()?impl_->h_y_f16[0]:nullptr; }
 
-uint64_t CudaFfnEngine::vram_used_bytes() const noexcept { return impl_->vram_used; }
+RelayOwnerPhase CudaFfnEngine::finish_owner_phase() noexcept {
+    return {impl_->device.finish(),impl_->pinned.finish(),impl_->host.finish()};
+}
+uint64_t CudaFfnEngine::vram_used_bytes() const noexcept { return impl_->device.live_bytes(); }
 double   CudaFfnEngine::repack_ms() const noexcept       { return impl_->repack_ms; }
 int32_t  CudaFfnEngine::hidden_size() const noexcept     { return impl_->H; }
 int32_t  CudaFfnEngine::inter_nv() const noexcept        { return impl_->I_nv; }
 uint32_t CudaFfnEngine::num_layers() const noexcept      { return impl_->num_layers; }
 bool     CudaFfnEngine::initialized() const noexcept     { return impl_->initialized&&impl_->execution_fault.ready(); }
 
+bool CudaFfnEngine::cleanup_complete() const noexcept {
+    return !impl_||!impl_->initialized;
+}
 void CudaFfnEngine::destroy() noexcept {
     if (impl_) impl_->destroy();
 }

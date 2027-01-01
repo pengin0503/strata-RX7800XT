@@ -39,31 +39,13 @@ namespace strata::nemochonk {
 // GGUF stores whole blocks per row. File type labels such as Q4_K_M and
 // rounded bits-per-weight estimates used in residency plans are not wire types.
 using GgmlBlockLayout = strata::quant::GgufWireLayout;
-// Nemo's existing metadata/legacy registry role. Extending this mask is
-// independent of adding physical geometry and never adds a compute kernel.
-inline constexpr bool nemo_wire_geometry_admitted(uint32_t id) noexcept {
-  return (id <= 30 && id != 4 && id != 5) || (id >= 39 && id <= 42);
-}
-inline constexpr auto kGgmlBlockLayouts = [] {
-  constexpr size_t count = [] {
-    size_t n = 0;
-    for (const auto& r : strata::quant::kGgufWireLayouts)
-      if (nemo_wire_geometry_admitted(r.id)) ++n;
-    return n;
-  }();
-  std::array<GgmlBlockLayout, count> layouts{};
-  size_t i = 0;
-  for (const auto& r : strata::quant::kGgufWireLayouts)
-    if (nemo_wire_geometry_admitted(r.id)) layouts[i++] = r;
-  return layouts;
-}();
-
+// A known wire layout proves byte geometry, never CPU/GPU execution support.
+inline constexpr auto& kGgmlBlockLayouts = strata::quant::kGgufWireLayouts;
 inline constexpr const GgmlBlockLayout* ggml_block_layout(uint32_t id) noexcept {
-  return nemo_wire_geometry_admitted(id) ? strata::quant::gguf_wire_layout(id) : nullptr;
+  return strata::quant::gguf_wire_layout(id);
 }
 inline constexpr const GgmlBlockLayout* ggml_block_layout(std::string_view name) noexcept {
-  const auto* r = strata::quant::gguf_wire_layout(name);
-  return r && nemo_wire_geometry_admitted(r->id) ? r : nullptr;
+  return strata::quant::gguf_wire_layout(name);
 }
 using strata::quant::fixed_block_wire_bytes;
 

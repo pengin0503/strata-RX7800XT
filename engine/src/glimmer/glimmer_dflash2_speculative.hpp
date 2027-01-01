@@ -179,7 +179,7 @@ namespace detail {
   for (uint32_t i = 0; i < eff_draft_len; ++i) {
     const auto& p_row = target_probs[i];
     const uint32_t tok = draft.tokens[i];
-    if (tok >= p_row.size()) {
+    if (params.is_greedy() && tok >= p_row.size()) {
       res.bonus_token = detail::safe_argmax_probs(p_row);
       res.committed_len = base_pos + res.accepted_count + 1U;
       return res;
@@ -197,7 +197,7 @@ namespace detail {
     }
 
     // Wave s11p33: exact FP64 lossless rejection sampling (never accept q==0 or p==0; strict `<`).
-    const double p_tok = (std::isfinite(p_row[tok]) && p_row[tok] > 0.0f) ? static_cast<double>(p_row[tok]) : 0.0;
+    const double p_tok = (tok < p_row.size() && std::isfinite(p_row[tok]) && p_row[tok] > 0.0f) ? static_cast<double>(p_row[tok]) : 0.0;
     const double q_raw = static_cast<double>(draft.proposal_dists[i].prob_of(tok));
     const double accept_prob = (p_tok > 0.0 && std::isfinite(q_raw) && q_raw > 0.0)
                                    ? std::min(1.0, p_tok / q_raw)
@@ -297,17 +297,13 @@ class AdaptiveSpecController {
     SpecRegime regime = SpecRegime::kCoder;
   };
 
-  AdaptiveSpecController() : width_ctrl_(make_common_cfg(cfg_)) {}
+  AdaptiveSpecController() : AdaptiveSpecController(Config{}) {}
   explicit AdaptiveSpecController(Config cfg)
-      : cfg_(sanitize_cfg(cfg)), width_ctrl_(make_common_cfg(cfg_)) {}
+      : requested_(sanitize_cfg(cfg)), cfg_(for_regime(requested_,requested_.regime)),
+        width_ctrl_(make_common_cfg(cfg_)) { reset_on_adapter_change(); }
 
   void set_regime(SpecRegime regime) noexcept {
-    cfg_.regime = regime;
-    if (regime == SpecRegime::kCoder) {
-      cfg_.max_draft_len = DFlash2Config::kMaxDraftTokens;  // 15
-    } else {
-      cfg_.max_draft_len = std::min<uint32_t>(cfg_.max_draft_len, 11U);
-    }
+    cfg_ = for_regime(requested_,regime);
     width_ctrl_ = strata::common::AdaptiveDraftWidthController(make_common_cfg(cfg_));
     reset_on_adapter_change();
   }
@@ -333,6 +329,7 @@ class AdaptiveSpecController {
                           static_cast<int>(std::min(drafted, kMaxInt)));
     }
     if (cooldown_ > 0) {
+      hybrid_ctrl_.observe_neural();
       --cooldown_;
     }
   }
@@ -359,6 +356,7 @@ class AdaptiveSpecController {
     if (est_speedup < 1.0f && ema_acc_ < 0.14f) {
       bypassed_ = true;
       cooldown_ = cfg_.cooldown_steps;
+      hybrid_ctrl_.begin_shadow_pause(cooldown_);
       return 0;
     }
     if (ema_acc_ >= 0.30f || est_speedup >= cfg_.min_speedup_gain * 1.4f) {
@@ -398,6 +396,12 @@ class AdaptiveSpecController {
   }
 
  private:
+  static Config for_regime(Config cfg, SpecRegime r) noexcept {
+    cfg.regime=r;
+    if (r!=SpecRegime::kCoder) cfg.max_draft_len=std::min(cfg.max_draft_len,11u);
+    cfg.probe_draft_len=std::min(cfg.probe_draft_len,cfg.max_draft_len);
+    return cfg;
+  }
   static Config sanitize_cfg(Config c) noexcept {
     // Wave s11p38/s11p56: sanitize ema_alpha, max_draft_len, probe_draft_len, and min_speedup_gain.
     if (!std::isfinite(c.ema_alpha) || c.ema_alpha <= 0.0f || c.ema_alpha > 1.0f) {
@@ -427,7 +431,7 @@ class AdaptiveSpecController {
     return ac;
   }
 
-  Config cfg_;
+  Config requested_, cfg_;
   strata::common::AdaptiveDraftWidthController width_ctrl_;
   float ema_acc_ = 0.25f;
   float ema_tau_ = 4.0f;
@@ -476,13 +480,10 @@ class DFlash2KvCowBridge {
   [[nodiscard]] strata::core::SpecKvCommitSummary commit_verified(
       const VerifyResult& res) {
     const uint32_t acc = std::min<uint32_t>(res.accepted_count, DFlash2Config::kMaxDraftTokens);
-    // Wave s11p34: reuse pre-reserved path_scratch_ (zero per-commit heap allocations).
-    path_scratch_.clear();
-    if (path_scratch_.capacity() < DFlash2Config::kMaxDraftTokens) {
-      path_scratch_.reserve(DFlash2Config::kMaxDraftTokens);
-    }
-    for (uint32_t i = 1u; i <= acc; ++i) path_scratch_.push_back(i);
-    return cow_.commit_accepted_path_detailed(path_scratch_);
+    // Nodes of this bridge are attached in linear depth order. Commit
+    // the low bits directly instead of building and hash-looking-up IDs.
+    static_assert(DFlash2Config::kMaxDraftTokens<64u);
+    return cow_.commit_accepted_bitmask_detailed((uint64_t{1}<<acc)-1u);
   }
 
   [[nodiscard]] bool verify_invariants() const noexcept { return cow_.verify_invariants(); }
@@ -500,7 +501,6 @@ class DFlash2KvCowBridge {
   }
 
   strata::core::SpecKvCowRollbackManager cow_;
-  std::vector<uint32_t> path_scratch_;
 };
 
 // ============================================================================

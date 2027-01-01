@@ -163,6 +163,11 @@ int main() {
         trial({0, 32}, 32, false, {32}, "pool exhausted");
         trial({UINT64_MAX}, 128, false, {}, "required bytes overflow", UINT64_MAX);
     }
+    for (const char* tail:{"file_dirty 17\nfile_dirty 0\n","file_writeback 10 invalid\n","file_dirty\n"}) {
+        const auto c=cache_credit_from_stat(std::string("inactive_file 999\n")+tail,1000,false);
+        check(!c.inactive && !c.lists,"ambiguous dirty/writeback cannot inflate RAM room");
+    }
+    check(!zfs_arc_reclaimable_from_text("size 4 777\nc_min 4 20\nsize 4 999999999\n"),"duplicate ARC extent gives no credit");
     evict_for_ram_cases();
     for (const char* text : {"", "MemFree: 100 kB\n", "MemAvailable: -1 kB\n",
                             "MemAvailable: +1 kB\n", "MemAvailable: 1 MB\n",

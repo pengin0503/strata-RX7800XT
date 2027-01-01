@@ -515,8 +515,7 @@ class GlimmerInferenceEngine {
     // Wave s11p38: hoisted DFlash-2 verify scratch (also removed unused probs alloc).
     std::vector<int32_t> draft_tokens_scratch;
     std::vector<float> draft_probs_scratch;
-    std::vector<float> target_probs_flat_scratch;
-    std::vector<std::span<const float>> target_spans_scratch;
+    size_t draft_cursor = 0;
 
     // 1. Prefill prompt tokens
     uint32_t pos = 0U;
@@ -532,6 +531,7 @@ class GlimmerInferenceEngine {
                                      req.sampling.top_p, rng);
     };
 
+    if (!req.max_new_tokens) return true;
     int32_t next_tok = sample_from_logits(logits);
 
     // 2. Decode loop (AR or DFlash-2 lossless speculative verification)
@@ -556,121 +556,46 @@ class GlimmerInferenceEngine {
 
       // Plan HIP Graph step (tracks zero-recapture adapter state uploads)
       graph::GlimmerGraphStepInput g_in{};
-      g_in.is_dflash2_verify = (req.enable_dflash2 && drafter_ != nullptr);
+      g_in.is_dflash2_verify = false; // IGlimmerBackend executes one target row, including verification.
       g_in.kv_seq_len = pos;
       g_in.pointer_signature = 0x51500001ULL;
       const auto g_plan = graph_planner_.plan_step(g_in, adapter_epoch_.load(std::memory_order_acquire));
       if (g_plan.requires_state_upload) ++stats.hip_graph_state_uploads;
       if (g_plan.requires_recapture) ++stats.hip_graph_recaptures;
 
-      // DFlash-2 lossless speculative verification path
-      if (req.enable_dflash2 && drafter_ != nullptr) {
-        const uint32_t rem = req.max_new_tokens - stats.generated_tokens;
-        const uint32_t draft_len = std::min<uint32_t>(
-            std::min<uint32_t>(rem, DFlash2Config::kMaxDraftTokens), 4U);
-        if (draft_len > 0U) {
-          auto& draft_tokens = draft_tokens_scratch;
-          auto& draft_probs = draft_probs_scratch;
-          draft_tokens.clear();
-          draft_probs.clear();
-          drafter_->draft_block(next_tok, draft_len, backend_->last_hook_features(),
-                                draft_tokens, draft_probs);
-          bool draft_valid = (draft_tokens.size() == draft_len && draft_probs.size() == draft_len);
-          for (uint32_t k = 0; draft_valid && k < draft_len; ++k) {
-            if (draft_tokens[k] < 0 || static_cast<uint32_t>(draft_tokens[k]) >= vocab_size_ ||
-                !std::isfinite(draft_probs[k]) || draft_probs[k] < 0.0f || draft_probs[k] > 1.0f) {
-              draft_valid = false;
-            }
-          }
-          if (draft_valid) {
-            const uint32_t base_pos = pos;
-            auto& target_probs_flat = target_probs_flat_scratch;
-            target_probs_flat.resize(static_cast<size_t>(draft_len + 1U) * vocab_size_);
-            // Verify step 0 (next_tok) + draft_tokens[0..draft_len-1]
-            if (!backend_->forward_token(next_tok, pos, logits, lora_stack_, cvec_rt_)) {
-              return false;
-            }
-            ++pos;
-            cpu::softmax_f32(logits, std::span<float>(target_probs_flat.data(), vocab_size_));
-
-            for (uint32_t k = 0; k < draft_len; ++k) {
-              if (!backend_->forward_token(draft_tokens[k], pos, logits, lora_stack_, cvec_rt_)) {
-                return false;
-              }
-              ++pos;
-              cpu::softmax_f32(
-                  logits,
-                  std::span<float>(target_probs_flat.data() +
-                                       static_cast<size_t>(k + 1U) * vocab_size_,
-                                   vocab_size_));
-            }
-
-            dflash2::DraftBlock draft_blk{};
-            draft_blk.anchor_token = static_cast<uint32_t>(std::max<int32_t>(0, next_tok));
-            draft_blk.draft_len = std::min<uint32_t>(draft_len, DFlash2Config::kMaxDraftTokens);
-            for (uint32_t k = 0; k < draft_blk.draft_len; ++k) {
-              const uint32_t dtok = static_cast<uint32_t>(std::max<int32_t>(0, draft_tokens[k]));
-              draft_blk.tokens[k] = dtok;
-              draft_blk.proposal_dists[k].token_ids[0] = dtok;
-              draft_blk.proposal_dists[k].probs[0] = draft_probs[k];
-              draft_blk.proposal_dists[k].count = 1U;
-            }
-            auto& target_spans = target_spans_scratch;
-            target_spans.clear();
-            target_spans.reserve(static_cast<size_t>(draft_blk.draft_len) + 1U);
-            for (uint32_t k = 0; k <= draft_blk.draft_len; ++k) {
-              target_spans.emplace_back(
-                  target_probs_flat.data() + static_cast<size_t>(k) * vocab_size_, vocab_size_);
-            }
-            dflash2::DraftSamplingParams sp{};
-            sp.temperature = req.sampling.temperature;
-            sp.top_p = req.sampling.top_p;
-            std::mt19937_64 mt_rng(rng);
-            const auto vr = dflash2::verify_block_lossless(
-                base_pos, draft_blk,
-                std::span<const std::span<const float>>(target_spans), sp, mt_rng);
-            rng = mt_rng();
-
-            ++stats.dflash2_steps;
-            stats.dflash2_drafted += draft_len;
-            stats.dflash2_accepted += vr.accepted_count;
-
-            // Rollback KV cache to base_pos + 1 (for next_tok) + vr.accepted_count
-            const uint32_t keep_kv = base_pos + 1U + vr.accepted_count;
-            backend_->rollback_kv_to(keep_kv);
-            pos = keep_kv;
-
-            // Emit accepted draft tokens
-            bool stopped = false;
-            for (uint32_t k = 0; k < vr.accepted_count && stats.generated_tokens < req.max_new_tokens;
-                 ++k) {
-              const int32_t atok = draft_tokens[k];
-              if (atok == GlimmerConfig::kEomTokenId) stats.saw_eom_without_stop = true;
-              if (req.stop_on_eos_eot && is_stop_token(atok)) {
-                stats.stopped_by_eos = (atok == GlimmerConfig::kEosTokenId);
-                stats.stopped_by_eot = (atok == GlimmerConfig::kEotTokenId);
-                stopped = true;
-                break;
-              }
-              out_tokens.push_back(atok);
-              const uint32_t eidx = stats.generated_tokens;
-              ++stats.generated_tokens;
-              if (on_token && !on_token(atok, eidx)) {
-                stopped = true;
-                break;
-              }
-            }
-            if (stopped) break;
-            next_tok = vr.bonus_token;
-            continue;
-          }
+      // IGlimmerBackend has a scalar forward_token entry point and the drafter
+      // supplies only q(sampled_id), not its complete proposal distribution.
+      // Sample the *actual* target policy once per position and match proposals
+      // against it. This is exact even for top-k/top-p, and does not invent a
+      // residual distribution from the single supplied q value. A future batch
+      // backend can verify target rows in parallel behind its own interface.
+      if (req.enable_dflash2 && drafter_ && draft_cursor == draft_tokens_scratch.size()) {
+        const uint32_t draft_len = std::min<uint32_t>(4, req.max_new_tokens - stats.generated_tokens);
+        draft_cursor = 0;
+        draft_tokens_scratch.clear();
+        draft_probs_scratch.clear();
+        drafter_->draft_block(next_tok, draft_len, backend_->last_hook_features(),
+                              draft_tokens_scratch, draft_probs_scratch);
+        // Only proposal IDs participate in this verifier. A shorter block is
+        // valid; never use extra IDs beyond the requested horizon. An invalid
+        // ID is simply a mismatch and is never passed to the target backend.
+        if (draft_tokens_scratch.size() > draft_len) draft_tokens_scratch.resize(draft_len);
+        if (!draft_tokens_scratch.empty()) {
+          ++stats.dflash2_steps;
+          stats.dflash2_drafted += static_cast<uint32_t>(draft_tokens_scratch.size());
         }
       }
-
-      // Standard AR step
       if (!backend_->forward_token(next_tok, pos, logits, lora_stack_, cvec_rt_)) return false;
       ++pos;
       next_tok = sample_from_logits(logits);
+      if (draft_cursor < draft_tokens_scratch.size()) {
+        if (next_tok == draft_tokens_scratch[draft_cursor]) {
+          ++draft_cursor;
+          ++stats.dflash2_accepted;
+        } else {
+          draft_cursor = draft_tokens_scratch.size();
+        }
+      }
     }
 
     return true;

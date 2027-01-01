@@ -207,6 +207,7 @@ struct DraftDynamicTopKPlan {
 struct DraftTileWorkspace {
     std::vector<uint64_t> chosen; // one bit per 16-token tile
     std::vector<int32_t> tiles;
+    std::vector<int32_t> sparse; // distinct prompt tiles for a small live set
 };
 // Fill reusable host scratch. No GPU mapping reads are needed.
 inline void build_draft_tiles(int32_t vocab, int32_t rows,
@@ -224,8 +225,36 @@ inline void build_draft_tiles(int32_t vocab, int32_t rows,
     const auto eligible=[=](int32_t id){return id>=fixed*16 && id<vocab;};
     auto& chosen=ws.chosen;
     const size_t words=(size_t(vocab/16)+63u)/64u;
-    bool initialized=false;
     int32_t left=count-fixed, highest=0;
+    // When every prompt tile fits the dynamic budget, recency cannot evict
+    // a tile. Gather a sparse exact set instead of clearing/scanning a bitmap
+    // proportional to an unrelated vocabulary (e.g. one rare ID near its end).
+    if (prompt.size()<=static_cast<size_t>(left) && prompt.size()<words) {
+        auto& picks=ws.sparse;
+        picks.clear();
+        for (int32_t id:prompt) if(eligible(id)) {
+            const auto tile=id/16;
+            highest=std::max(highest,tile);
+            picks.push_back(tile);
+        }
+        if(highest<count)return;
+        std::sort(picks.begin(),picks.end());
+        picks.erase(std::unique(picks.begin(),picks.end()),picks.end());
+        left-=static_cast<int32_t>(picks.size());
+        size_t j=0;
+        int32_t cursor=fixed;
+        while(left) {
+            if(j<picks.size() && picks[j]==cursor) ++j;
+            else --left;
+            ++cursor;
+        }
+        tiles.reserve(count);
+        tiles.resize(cursor);
+        std::iota(tiles.begin(),tiles.end(),0);
+        tiles.insert(tiles.end(),picks.begin()+static_cast<std::ptrdiff_t>(j),picks.end());
+        return;
+    }
+    bool initialized=false;
     for(size_t end=prompt.size();end && left;) {
         const size_t begin=end>=64?end-64:0;
         // Reduce rather than branching per token: most tokens in a long
@@ -246,9 +275,9 @@ inline void build_draft_tiles(int32_t vocab, int32_t rows,
         end=begin;
     }
     if(highest<count)return; // selection and lowest-ID fill produce identity
+    tiles.reserve(count);
     tiles.resize(fixed);
     std::iota(tiles.begin(),tiles.end(),0);
-    tiles.reserve(count);
     // Fill the lowest unselected dynamic IDs first, then emit the rest by
     // set-bit traversal. No per-tile probes across unused vocabulary gaps.
     int32_t cursor=fixed;
@@ -500,6 +529,7 @@ class OnlineSuffixIndex {
     std::vector<int32_t> tokens_;
     std::vector<uint32_t> prev_;
     std::vector<uint32_t> heads_;
+    size_t request_hint_{}; // useful growth ceiling, never an admission bound
 
 public:
     static constexpr size_t kMaxBuckets = 1u << 20; // 4 MiB host RAM cap at 1M ctx
@@ -515,110 +545,112 @@ public:
         return h;
     }
 
-    void rehash(size_t new_buckets) {
-        heads_.assign(new_buckets, 0u);
-        const uint32_t mask = static_cast<uint32_t>(new_buckets - 1u);
-        const uint32_t n = static_cast<uint32_t>(tokens_.size());
-        for (uint32_t i = 3u; i < n; ++i) {
-            auto& head = heads_[hash4(i+1u) & mask];
-            prev_[i] = head;
-            head = i+1u;
+private:
+    void link_from(size_t first) noexcept {
+        const auto mask = heads_.size() - 1;
+        for (size_t j = std::max<size_t>(3, first); j < tokens_.size(); ++j) {
+            const auto end = static_cast<uint32_t>(j + 1);
+            auto& head = heads_[hash4(end) & mask];
+            prev_[j] = head;
+            head = end;
         }
     }
 
+    // Reserve both arrays and the final bucket directory before changing
+    // any links: even if the second/third reserve throws, old lookups work.
+    void reserve_for(size_t n, size_t buckets, size_t hint) {
+        if (n > UINT32_MAX) throw std::length_error("history link range");
+        const size_t cap = std::min(tokens_.capacity(), prev_.capacity());
+        if (n > cap) {
+            const auto geometric = cap + std::min<size_t>(cap, UINT32_MAX-cap);
+            const auto target = std::max(n, n<=hint ? std::min(geometric,hint) : geometric);
+            tokens_.reserve(target);
+            prev_.reserve(target);
+        }
+        heads_.reserve(buckets);
+    }
+
+public:
     static constexpr size_t bucket_count(size_t capacity) noexcept {
         return std::bit_ceil(std::clamp<size_t>(capacity, 1024u, kMaxBuckets));
     }
 
     explicit OnlineSuffixIndex(size_t capacity = 0)
-        : heads_(bucket_count(capacity)) {
-        tokens_.reserve(capacity);
-        prev_.reserve(capacity);
-    }
+        : heads_(bucket_count(capacity)), request_hint_(std::min<size_t>(capacity,UINT32_MAX)) {}
 
-    // A server request may discard the last predicted token or edit earlier
-    // messages. Rewind links newest-first, only after validating the prefix.
-    // Bucket count affects bounded searches, so match a fresh index exactly.
     size_t prepare_prompt(std::span<const int32_t> prompt, size_t capacity, size_t reuse_hint) {
-        if(prompt.size()>UINT32_MAX)throw std::length_error("history link range");
-        const size_t buckets = bucket_count(capacity);
-        size_t keep = std::min({reuse_hint, prompt.size(), tokens_.size()});
-        if (!keep || buckets != heads_.size() || keep < tokens_.size() / 2 ||
-            std::memcmp(prompt.data(), tokens_.data(), keep * sizeof(int32_t)) != 0) {
-            keep = 0;
-            tokens_.clear();
-            prev_.clear();
-            heads_.assign(buckets, 0u);
-        } else {
-            while (tokens_.size() > keep) {
-                const auto n = static_cast<uint32_t>(tokens_.size());
-                if (n >= 4u) heads_[hash4(n) & (buckets - 1)] = prev_.back();
-                tokens_.pop_back();
-                prev_.pop_back();
+        if(prompt.size()>UINT32_MAX) throw std::length_error("history link range");
+        // Directory geometry is part of the bounded-probe policy. The token
+        // and link storage, however, needs only the actually supplied rows.
+        const size_t buckets = bucket_count(std::max(prompt.size(),capacity));
+        const size_t goal=std::min<size_t>(capacity,UINT32_MAX);
+        // A common 256K prefill + 128 output case must not double both
+        // histories on its very first decode. Reserve a small *possible*
+        // live tail, not every token allowed by a huge generation cap.
+        const size_t tail=goal>prompt.size() ? std::min({goal-prompt.size(),
+            prompt.size()/8+16, size_t{4096}}) : 0;
+        reserve_for(prompt.size()+tail,buckets,goal);
+        request_hint_=goal;
+        const size_t hint = std::min({reuse_hint, prompt.size(), tokens_.size()});
+        // Validate one cache-sized block at a time: an edit near the end
+        // shouldn't trigger a second token-by-token walk of the entire prefix.
+        size_t keep=0;
+        while (keep<hint) {
+            const size_t n=std::min<size_t>(hint-keep,4096);
+            const int32_t* pa=prompt.data()+keep;
+            if (std::memcmp(pa,tokens_.data()+keep,n*sizeof(int32_t))!=0) {
+                keep+=static_cast<size_t>(std::mismatch(pa,pa+n,tokens_.data()+keep).first-pa);
+                break;
             }
+            keep+=n;
         }
-        const size_t reserve_cap = std::max(buckets, capacity);
-        tokens_.reserve(reserve_cap);
-        prev_.reserve(reserve_cap);
-        const size_t add = prompt.size() - keep;
-        if (tokens_.size() + add <= heads_.size() ||
-            heads_.size() >= kMaxBuckets) {
-            const size_t base = tokens_.size();
-            tokens_.insert(tokens_.end(), prompt.begin() + static_cast<std::ptrdiff_t>(keep),
-                           prompt.end());
-            const uint32_t mask = static_cast<uint32_t>(heads_.size() - 1u);
-            for (size_t j = 0u; j < add; ++j) {
-                const uint32_t n = static_cast<uint32_t>(base + j + 1u);
-                if (n < 4u) {
-                    prev_.push_back(0u);
-                    continue;
-                }
-                const uint32_t bucket = hash4(n) & mask;
-                prev_.push_back(heads_[bucket]);
-                heads_[bucket] = n;
-            }
+        // Rewind only the divergent tail. A cold short request should not
+        // clear a million reserved buckets just to remove a handful of links.
+        const bool rebuild=buckets!=heads_.size() ||
+            (tokens_.size()-keep>heads_.size()/8 && tokens_.size()-keep>keep);
+        if (rebuild) {
+            heads_.assign(buckets,0u);
         } else {
-            append_tokens(prompt.subspan(keep));
+            for(size_t end=tokens_.size();end>std::max<size_t>(3,keep);--end)
+                heads_[hash4(static_cast<uint32_t>(end)) & (buckets-1)] = prev_[end-1];
         }
+        if (tokens_.size()!=keep) tokens_.resize(keep);
+        if (keep<prompt.size()) tokens_.insert(tokens_.end(),prompt.begin()+
+            static_cast<std::ptrdiff_t>(keep),prompt.end());
+        prev_.resize(prompt.size());
+        link_from(rebuild ? 0 : keep);
         return keep;
     }
 
-    // Install a contiguous committed block in one pass. For bulk initial
-    // prompts with an underestimated capacity, build the final bucket
-    // directory once rather than rebuilding at every crossed power of two.
     void append_tokens(std::span<const int32_t> block) {
-        if(block.empty())return;
-        const auto base=tokens_.size();
-        if(block.size()>size_t(UINT32_MAX)-base)throw std::length_error("history link range");
-        const auto total=base+block.size();
-        tokens_.insert(tokens_.end(),block.begin(),block.end());
-        if(total>heads_.size()&&heads_.size()<kMaxBuckets) {
-            prev_.resize(total);
-            rehash(bucket_count(total));
-            return;
-        }
-        if(base<3u)prev_.resize(std::min<size_t>(total,3u));
-        const auto mask=static_cast<uint32_t>(heads_.size()-1u);
-        for(size_t j=std::max<size_t>(base,3u);j<total;++j) {
-            const auto n=static_cast<uint32_t>(j+1);
-            auto& head=heads_[hash4(n)&mask];
-            prev_.push_back(head);head=n;
-        }
+        if (block.empty()) return;
+        const size_t base=tokens_.size();
+        if (block.size()>size_t(UINT32_MAX)-base) throw std::length_error("history link range");
+        const size_t total=base+block.size();
+        const auto buckets=std::max(heads_.size(),bucket_count(total));
+        reserve_for(total,buckets,request_hint_);
+        tokens_.insert(tokens_.end(), block.begin(),block.end());
+        prev_.resize(total);
+        const bool rebuild=buckets!=heads_.size();
+        if(rebuild) heads_.assign(buckets,0u);
+        link_from(rebuild ? 0 : base);
     }
 
     void append(int32_t token) {
-        if(tokens_.size()==UINT32_MAX)throw std::length_error("history link range");
-        tokens_.push_back(token);
-        prev_.push_back(0);
-        const auto n = static_cast<uint32_t>(tokens_.size());
-        if (n < 4u) return;
-        if (n > heads_.size() && heads_.size() < kMaxBuckets) {
-            rehash(std::min(heads_.size() * 2u, kMaxBuckets));
-            return;
+        // Keep the amortized common decode path allocation-free. Fall back
+        // to the transactional growth path only at physical boundaries.
+        const size_t n=tokens_.size();
+        if (n>=tokens_.capacity() || n>=prev_.capacity() ||
+            (n==heads_.size() && n<kMaxBuckets)) {
+            append_tokens({&token,1}); return;
         }
-        auto& head = heads_[hash4(n) & static_cast<uint32_t>(heads_.size() - 1u)];
-        prev_.back() = head;
-        head = n;
+        tokens_.push_back(token);
+        prev_.push_back(0u);
+        if(n>=3) {
+            auto& head=heads_[hash4(static_cast<uint32_t>(n+1)) & (heads_.size()-1)];
+            prev_.back()=head;
+            head=static_cast<uint32_t>(n+1);
+        }
     }
 
     [[nodiscard]] HistoryMatch find(const ArbitratorConfig& cfg, uint32_t preferred = 0) const noexcept {

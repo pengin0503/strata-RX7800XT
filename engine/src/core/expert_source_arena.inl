@@ -483,6 +483,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     }
     const int readers=unbuffered?std::max(threads,16):threads;
     std::atomic<int> ready{0};
+    bool registration_failed=false; // lifetime exceeds reg_guard; read only after join
     std::thread reg;
     struct RegJoinGuard {
         std::thread& t;
@@ -494,9 +495,15 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             (void) cudaGetLastError();
             deferred = false;
         } else {
-            reg = std::thread([a, &ready, dev] {
-                if (cudaSetDevice(dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
-                a->register_slices(ready);
+            reg = std::thread([a,&ready,&registration_failed,dev] {
+                try {
+                    if (cudaSetDevice(dev)==cudaSuccess) { a->register_slices(ready); return; }
+                    (void)cudaGetLastError();
+                } catch (...) {}
+                registration_failed=true;
+                // Always wake all readers; the held shared lease is NOT
+                // published after a failed registration worker.
+                ready.store((std::numeric_limits<int>::max)(),std::memory_order_release);
             });
         }
     }
@@ -518,8 +525,12 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
                                      /*drop_behind=*/drop_behind_read);   // integrated gfx11 or an unlocked PLE table under Linux
     }
     if (reg.joinable()) reg.join();
+    if (registration_failed) { err="ArenaExpertSource: deferred registration worker failed"; return false; }
     std::fprintf(stderr, "strata generate: expert arena read %s (%s)\n", unbuffered ? "unbuffered" : "through the file cache",
                  why.c_str());
+    if (st.pad_staging_observed)
+        std::fprintf(stderr,"strata: host_allocation phase=expert_load owner=pad_read_scratch peak_bytes=%llu live_bytes=0\n",
+                     static_cast<unsigned long long>(st.pad_staging_peak_bytes));
     if (!st.ok) {
         // The lease releases on scope exit before the arena_owner unmaps.
 
@@ -537,8 +548,12 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         return false;
     }
     if (std::getenv("STRATA_VERIFY_ARENA") != nullptr) {   // tests: the loaded arena's checksum, any loader
+        uint64_t h=1469598103934665603ull;
+        if (!padded_) h=fnv1a64(a->data(),want,h);
+        else for (int64_t l=0;l<n_layers;++l) for (int64_t e=0;e<n_expert;++e)
+            h=fnv1a64(a->data()+pad_.blob_off(l,e),pad_.blob[static_cast<size_t>(l)],h);
         std::fprintf(stderr, "strata generate: expert arena checksum %016llx (%.2f GiB)\n",
-                     (unsigned long long) fnv1a64(a->data(), want), (double) want / (1ull << 30));
+                     (unsigned long long) h, (double) want / (1ull << 30));
     }
     // the first start: write experts.bin for the mapped starts after this one - only when the drive has room for it
     // and 2 GiB more (a full drive fails other writes too); otherwise this start says so and runs pinned as before.
@@ -578,8 +593,13 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             }
         }
         if (ok && blob > 0) {
-            std::vector<uint8_t> pad((size_t) blob, 0);
-            ok = std::fwrite(pad.data(), 1, pad.size(), f) == pad.size();
+            // Spare slot is all zero; do not allocate another expert-size
+            // host buffer just to append padding to an explicitly opted-in file.
+            static constexpr uint8_t zeros[16384]{};
+            for (uint64_t left=static_cast<uint64_t>(blob);ok && left;) {
+                const auto n=static_cast<size_t>(std::min<uint64_t>(left,sizeof zeros));
+                ok=std::fwrite(zeros,1,n,f)==n; left-=n;
+            }
         }
         if (f) ok = std::fclose(f) == 0 && ok;
         if (ok) ok = std::rename(tmp.c_str(), path.c_str()) == 0;
@@ -595,72 +615,44 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     slice_bytes_ = a->slice_bytes;
     pin_start_.clear(); pin_end_.clear(); pin_dev_.clear(); layer_pcie_.clear();
     ranges_ = false;
-    if (a->by_need) {
-        // device alias of each registered range's start (device_alias adds the blob's distance from it); one
-        // refusal drops the whole table: no PCIe share rather than a wrong pointer
+    if (a->by_need || (a->slice_bytes && a->registered_bytes)) {
+        // Keep driver registration and a usable device alias distinct. Query
+        // each physical registration once; a refused alias affects only that
+        // interval (it is still pinned and usable as a host copy source).
         ranges_ = true;
-        pin_start_.reserve(a->pin_ranges.size());
-        pin_end_.reserve(a->pin_ranges.size());
-        pin_dev_.reserve(a->pin_ranges.size());
-        for (const auto& r : a->pin_ranges) {
-            if (r.second == 0) continue;
-            void* d = nullptr;
-            if (cudaHostGetDevicePointer(&d, (void*) (base_ + r.first), 0) != cudaSuccess) {
-                (void) cudaGetLastError();
-                ranges_ = false;
-                break;
+        const auto count=a->by_need?a->pin_ranges.size():a->slice_starts.size();
+        pin_start_.reserve(count); pin_end_.reserve(count); pin_dev_.reserve(count);
+        for (size_t i=0;i<count;++i) {
+            const uint64_t lo=a->by_need?a->pin_ranges[i].first:a->slice_starts[i];
+            const uint64_t hi=a->by_need?lo+a->pin_ranges[i].second:
+                (i+1<count?a->slice_starts[i+1]:a->registered_bytes);
+            if (hi<=lo) continue;
+            void* d=nullptr;
+            if (cudaHostGetDevicePointer(&d,(void*)(base_+lo),0)!=cudaSuccess) {
+                (void)cudaGetLastError();d=nullptr;
             }
-            pin_start_.push_back(r.first);
-            pin_end_.push_back(r.first + r.second);
-            pin_dev_.push_back((const uint8_t*) d);
+            pin_start_.push_back(lo); pin_end_.push_back(hi);
+            pin_dev_.push_back(static_cast<const uint8_t*>(d));
         }
-        if (!ranges_) {
-            pin_start_.clear(); pin_start_.shrink_to_fit();
-            pin_end_.clear(); pin_end_.shrink_to_fit();
-            pin_dev_.clear(); pin_dev_.shrink_to_fit();
-            pinned_bytes_ = 0;
-        } else {
-            layer_pcie_.assign((size_t) n_layers, 0);
-            n_expert_ = n_expert;   // pinned() reads it; the common tail below sets the same value
-            if (!pin_start_.empty()) {
-                for (int64_t l = 0; l < n_layers; ++l) {
-                    const uint64_t bb = lay.blob_bytes(l);
-                    const uint64_t step = padded_ ? pad_.stride[(size_t) l] : bb;
-                    if (step == 0) continue;
-                    const uint64_t layer_lo = arena_off(l, 0);
-                    const uint64_t layer_hi = layer_lo + step * (uint64_t) n_expert;
-                    const auto it = std::upper_bound(pin_end_.begin(), pin_end_.end(), layer_lo);
-                    if (it == pin_end_.end()) break;
-                    const size_t idx = (size_t) (it - pin_end_.begin());
-                    if (pin_start_[idx] >= layer_hi) continue;
-                    const int64_t e_start = pin_start_[idx] > layer_lo
-                                                ? (int64_t) ((pin_start_[idx] - layer_lo) / step)
-                                                : 0;
-                    for (int64_t e = e_start; e < n_expert && !layer_pcie_[(size_t) l]; ++e) {
-                        const uint64_t off = layer_lo + (uint64_t) e * step;
-                        if (pin_range_of(off, bb) >= 0) {
-                            layer_pcie_[(size_t) l] = 1;
-                            break;
-                        }
-                    }
+        layer_pcie_.assign(static_cast<size_t>(n_layers),0);
+        for (int64_t l=0;l<n_layers;++l) {
+            const uint64_t start=arena_off(l,0), bb=lay.blob_bytes(l);
+            const uint64_t stride=padded_?pad_.stride[static_cast<size_t>(l)]:bb;
+            if (!stride || !bb) continue;
+            const auto first=std::upper_bound(pin_end_.begin(),pin_end_.end(),start);
+            for (size_t i=static_cast<size_t>(first-pin_end_.begin());i<pin_start_.size();++i) {
+                if (pin_start_[i]>=start && (pin_start_[i]-start)/stride>=static_cast<uint64_t>(n_expert)) break;
+                if (pin_dev_[i] && arena_detail::contains_expert(pin_start_[i],pin_end_[i],start,stride,
+                                                                static_cast<uint64_t>(n_expert),bb)) {
+                    layer_pcie_[static_cast<size_t>(l)]=1; break;
                 }
             }
         }
-    } else if (a->registered_bytes > 0) {
-        const uint64_t zero_off = 0;
-        const uint64_t* starts_ptr = a->slice_bytes > 0 ? a->slice_starts.data() : &zero_off;
-        const size_t starts_n = a->slice_bytes > 0 ? a->slice_starts.size() : 1u;
-        dev_slice_.reserve(starts_n);
-        for (size_t si = 0; si < starts_n; ++si) {
-            void* d = nullptr;
-            if (cudaHostGetDevicePointer(&d, (void*) (base_ + starts_ptr[si]), 0) != cudaSuccess) {
-                (void) cudaGetLastError();
-                dev_slice_.clear();
-                dev_slice_.shrink_to_fit();
-                break;
-            }
-            dev_slice_.push_back((const uint8_t*) d);
-        }
+    } else if (a->registered_bytes>0) {
+        void* d=nullptr;
+        if (cudaHostGetDevicePointer(&d,(void*)base_,0)==cudaSuccess && d)
+            dev_slice_.push_back(static_cast<const uint8_t*>(d));
+        else (void)cudaGetLastError();
     }
     blobs_ = n_layers * n_expert;
     n_expert_ = n_expert;
@@ -793,7 +785,7 @@ const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) co
         if (bb == 0) return nullptr;
         const uint64_t off = arena_off(layer, expert);
         const int64_t i = pin_range_of(off, bb);
-        return i < 0 ? nullptr : pin_dev_[(size_t) i] + (off - pin_start_[(size_t) i]);
+        return i < 0 || !pin_dev_[(size_t)i] ? nullptr : pin_dev_[(size_t) i] + (off - pin_start_[(size_t) i]);
     }
     if (dev_slice_.empty() || base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return nullptr;
     const auto& lay = strata::kernels::cpu::expert_layout();
@@ -802,10 +794,7 @@ const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) co
     if (bb == 0) return nullptr;
     const uint64_t boff = lay.blob_offset(layer, expert);
     if (bb > pinned_bytes_ || boff > pinned_bytes_ - bb) return nullptr;
-    if (slice_bytes_ == 0) return dev_slice_[0] + boff;
-    // one registration slice per layer
-    if ((size_t) layer >= dev_slice_.size()) return nullptr;
-    return dev_slice_[(size_t) layer] + (uint64_t) expert * bb;
+    return dev_slice_[0] + boff; // whole-arena registration (slices use the physical directory above)
 }
 
 const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {

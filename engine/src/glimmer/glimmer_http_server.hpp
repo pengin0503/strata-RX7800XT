@@ -52,6 +52,9 @@ struct PosixServerConfig {
   int io_timeout_sec = kDefaultSocketTimeoutSec;
   uint64_t sse_keepalive_interval_ms = 1000ULL;
   int poll_interval_ms = 50;
+  // Transport admission policy, not a context limit. Operators serving long
+  // tool histories can raise it without recompiling the router.
+  size_t max_body_bytes = kMaxBodyBytes;
 };
 
 namespace detail {
@@ -63,6 +66,16 @@ namespace detail {
     out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
   }
   return out;
+}
+
+[[nodiscard]] inline bool ascii_iequal(std::string_view key, std::string_view lower) noexcept {
+  if (key.size() != lower.size()) return false;
+  for (size_t i = 0; i < key.size(); ++i) {
+    char c = key[i];
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a'-'A'));
+    if (c != lower[i]) return false;
+  }
+  return true;
 }
 
 [[nodiscard]] inline std::string_view trim_ows(std::string_view s) noexcept {
@@ -124,10 +137,10 @@ namespace detail {
   return out;
 }
 
-[[nodiscard]] inline std::string serialize_http_response(const HttpResponse& resp) {
+[[nodiscard]] inline std::string response_header(const HttpResponse& resp) {
   const bool is_sse = (resp.content_type == "text/event-stream");
   std::string wire;
-  wire.reserve(256U + resp.body.size());
+  wire.reserve(256U);
   wire += "HTTP/1.1 " + std::to_string(resp.status_code) + " " +
           std::string(http_reason_phrase(resp.status_code)) + "\r\n";
   wire += "Content-Type: " + resp.content_type + "\r\n";
@@ -137,11 +150,15 @@ namespace detail {
     wire += "Cache-Control: no-cache\r\n";
     wire += "X-Accel-Buffering: no\r\n";
     wire += "Transfer-Encoding: chunked\r\n\r\n";
-    wire += format_chunked_sse(resp.body);
   } else {
     wire += "Content-Length: " + std::to_string(resp.body.size()) + "\r\n\r\n";
-    wire += resp.body;
   }
+  return wire;
+}
+[[nodiscard]] inline std::string serialize_http_response(const HttpResponse& resp) {
+  auto wire = response_header(resp);
+  if (resp.content_type == "text/event-stream") wire += format_chunked_sse(resp.body);
+  else wire += resp.body;
   return wire;
 }
 
@@ -249,7 +266,7 @@ class GlimmerPosixHttpServer {
         static constexpr std::string_view kOomResp =
             "HTTP/1.1 503 Service Unavailable\r\n"
             "Content-Type: application/json\r\n"
-            "Content-Length: 26\r\n"
+            "Content-Length: 25\r\n"
             "Connection: close\r\n\r\n"
             "{\"error\":\"out_of_memory\"}";
         (void)send_all(client_fd, kOomResp);
@@ -360,9 +377,12 @@ class GlimmerPosixHttpServer {
         return;
       }
       if (n == 0) return;
+      const size_t prior = raw.size();
       raw.append(buf, static_cast<size_t>(n));
-      header_end = raw.find("\r\n\r\n");
-      if (header_end == std::string::npos && raw.size() > kMaxHeaderBytes) {
+      header_end = raw.find("\r\n\r\n", prior > 3U ? prior - 3U : 0U);
+      // The separator can straddle receives. Only the fields, not a partial
+      // delimiter, count toward the same cap used after finding it.
+      if (header_end == std::string::npos && raw.size() > kMaxHeaderBytes + 3U) {
         (void)send_all(fd, detail::serialize_http_response(
                                {431, "application/json", "{\"error\":\"headers_too_large\"}"}));
         return;
@@ -445,9 +465,9 @@ class GlimmerPosixHttpServer {
                                {400, "application/json", "{\"error\":\"invalid_header_name\"}"}));
         return;
       }
-      const std::string key = detail::to_lower_ascii(raw_key);
+
       const std::string_view val = detail::trim_ows(line.substr(colon + 1U));
-      if (key == "content-length") {
+      if (detail::ascii_iequal(raw_key, "content-length")) {
         uint64_t parsed = 0ULL;
         if (!detail::parse_strict_u64(val, parsed)) {
           (void)send_all(fd, detail::serialize_http_response(
@@ -461,7 +481,7 @@ class GlimmerPosixHttpServer {
         }
         has_cl = true;
         content_length = parsed;
-      } else if (key == "transfer-encoding") {
+      } else if (detail::ascii_iequal(raw_key, "transfer-encoding")) {
         has_te = true;
       }
     }
@@ -473,7 +493,7 @@ class GlimmerPosixHttpServer {
                               "{\"error\":\"transfer_encoding_not_supported\"}"}));
       return;
     }
-    if (content_length > kMaxBodyBytes) {
+    if (content_length > cfg_.max_body_bytes) {
       (void)send_all(fd, detail::serialize_http_response(
                              {413, "application/json", "{\"error\":\"payload_too_large\"}"}));
       return;
@@ -481,12 +501,14 @@ class GlimmerPosixHttpServer {
 
     // 4. Read exact Content-Length body bytes
     const size_t body_start = header_end + 4U;
-    std::string body = raw.substr(body_start);
-    if (body.size() > static_cast<size_t>(content_length)) {
-      body.resize(static_cast<size_t>(content_length));
+    const size_t expected = static_cast<size_t>(content_length);
+    std::string_view body = std::string_view(raw).substr(body_start, expected);
+    std::string assembled;
+    if (body.size() < expected) {
+      assembled.reserve(expected);
+      assembled.assign(body);
     }
-    body.reserve(static_cast<size_t>(content_length));
-    while (body.size() < static_cast<size_t>(content_length)) {
+    while (body.size() < expected) {
       if (std::chrono::steady_clock::now() > req_deadline) {
         (void)send_all(fd, detail::serialize_http_response(
                                {408, "application/json", "{\"error\":\"request_deadline_exceeded\"}"}));
@@ -507,7 +529,8 @@ class GlimmerPosixHttpServer {
                                {400, "application/json", "{\"error\":\"truncated_body\"}"}));
         return;
       }
-      body.append(buf, static_cast<size_t>(n));
+      assembled.append(buf, static_cast<size_t>(n));
+      body = assembled;
     }
 
     // 5. Dispatch through GlimmerHttpRouter and serialize HTTP/1.1 response
@@ -596,7 +619,14 @@ class GlimmerPosixHttpServer {
       return;
     }
     const HttpResponse resp = router_.handle(method, target, body);
-    (void)send_all(fd, detail::serialize_http_response(resp));
+    if (resp.content_type == "text/event-stream") {
+      (void)send_all(fd, detail::serialize_http_response(resp));
+    } else {
+      const std::string hdr = detail::response_header(resp);
+      struct iovec vec[2] = {{const_cast<char*>(hdr.data()),hdr.size()},
+                             {const_cast<char*>(resp.body.data()),resp.body.size()}};
+      (void)send_iov_all(fd, vec, 2);
+    }
   }
 #endif
 

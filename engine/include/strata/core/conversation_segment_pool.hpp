@@ -141,7 +141,7 @@ public:
         if (base_ == nullptr || bytes < min_alloc) return nullptr;
         const size_t need = granules_for(bytes);
         std::lock_guard<std::mutex> lk(mu_);
-        if (need == 0 || need > n_) {++misses_;return nullptr;}
+        if (need == 0 || need > n_ - used_granules_ - filling_) {++misses_;return nullptr;}
         size_t best = n_, best_len = 0;
         if(used_granules_==0&&filling_==0){best=0;best_len=n_;}
         else for (size_t i = 0; i < n_;) {
@@ -156,27 +156,38 @@ public:
         if (best_len == 0) { ++misses_; return nullptr; }
         // Commit cold granules, preserving accurate charge even if only a prefix succeeds.
         for (size_t i = best; i < best + need;) {
-            if (state_[i] != kFreeCold) { ++i; continue; }
+            const uint8_t prior = state_[i];
+            if (prior == kFreeWarm) { ++i; continue; }
+            // A refused commit followed by an unsuccessful discard is still
+            // charged, but not known usable. Retry it before lending the range.
             size_t j = i;
-            while (j < best + need && state_[j] == kFreeCold) ++j;
+            while (j < best + need && state_[j] == prior) ++j;
             bool committed=false;
             try {committed=os_.commit(base_+i*granule,(j-i)*granule);}catch(...){}
             if (!committed) {
                 // A failed commit can have populated a prefix. Only an
                 // affirmative OS discard lets us leave it uncharged.
-                if(!release_confirmed(base_+i*granule,(j-i)*granule)) {
-                    for(size_t k=i;k<j;++k)state_[k]=kFreeWarm;
-                    resident_+=j-i;
+                const bool released = release_confirmed(base_ + i*granule,(j-i)*granule);
+                if (prior == kFreeUncertain) uncertain_ -= j-i;
+                else charge(j-i); // may have committed a prefix before failure
+                if (released) {
+                    resident_ -= j-i;
+                    first_cold_hint_ = std::min(first_cold_hint_,i);
+                } else {
+                    uncertain_ += j-i;
                 }
+                std::fill(state_.begin()+i,state_.begin()+j,released?kFreeCold:kFreeUncertain);
                 ++misses_;return nullptr;
             }
             for(size_t k=i;k<j;++k)state_[k]=kFreeWarm;
-            resident_+=j-i; // also preserve earlier successful cold runs if a later one refuses
+            if (prior == kFreeUncertain) uncertain_ -= j-i;
+            else charge(j-i);
             i = j;
         }
         for (size_t i = best; i < best + need; ++i) state_[i] = kUsed;
         used_granules_+=need;
         live_requested_ += bytes;
+        peak_live_requested_ = std::max(peak_live_requested_,live_requested_);
         ++hits_;
         return base_ + best * granule;
     }
@@ -202,7 +213,7 @@ public:
     /// the OS call; returns the bytes made resident (0: nothing cold and free, or the OS refused).
     size_t populate_step(size_t max_bytes) {
         if (base_ == nullptr) return 0;
-        const size_t want = std::min(std::max<size_t>(max_bytes / granule, 0), populate_step_bytes / granule);
+        const size_t want = std::min(max_bytes / granule, populate_step_bytes / granule);
         if (want == 0) return 0;
         size_t first = n_, count = 0;
         {
@@ -215,7 +226,7 @@ public:
             }
             // Off-lock population may overlap a request's RAM admission.
             // Charge the entire in-flight extent before the OS can fault it.
-            resident_+=count;
+            charge(count);
             filling_+=count;
             if(count)first_cold_hint_=first+count;
         }
@@ -226,9 +237,10 @@ public:
             // error. kFilling keeps this range inaccessible until discarded.
             released=release_confirmed(base_+first*granule,count*granule);
             std::lock_guard<std::mutex> lk(mu_);
-            for(size_t i=first;i<first+count;++i)state_[i]=released?kFreeCold:kFreeWarm;
+            for(size_t i=first;i<first+count;++i)state_[i]=released?kFreeCold:kFreeUncertain;
             filling_-=count;
             if(released){resident_-=count;first_cold_hint_=std::min(first_cold_hint_,first);}
+            if (!released) uncertain_ += count;
             populate_failed_=true;
         };
         bool ok = false;
@@ -247,18 +259,35 @@ public:
         if(resident_==used_granules_+filling_)return 0;
         size_t given = 0;
         for (size_t i = n_; i-- > 0 && given < want;) {   // from the top: the low granules stay warm for the next best fit
-            if (state_[i] != kFreeWarm) continue;
+            const uint8_t prior = state_[i];
+            if (prior != kFreeWarm && prior != kFreeUncertain) continue;
             size_t lo = i;
-            while (lo > 0 && state_[lo - 1] == kFreeWarm && (i + 1 - lo) * granule < want - given) --lo;
+            while (lo > 0 && state_[lo - 1] == prior && (i + 1 - lo) * granule < want - given) --lo;
             if(release_confirmed(base_+lo*granule,(i+1-lo)*granule)) {
                 for(size_t k=lo;k<=i;++k)state_[k]=kFreeCold;
                 resident_-=i+1-lo;
+                if (prior == kFreeUncertain) uncertain_ -= i+1-lo;
                 first_cold_hint_=std::min(first_cold_hint_,lo);
                 given+=(i+1-lo)*granule;
             } // a failed discard is still resident; do not claim freed bytes
             i = lo;
         }
         return given;
+    }
+
+    // Coherent allocator evidence. Charged includes conservative in-flight and
+    // uncertain pages; not a claim that Linux has physically faulted every byte.
+    struct Snapshot {
+        size_t reserved, charged, peak_charged, live_requested, peak_live_requested;
+        size_t occupied, filling, uncertain, reclaimable, rounding;
+        uint64_t hits, misses;
+    };
+    Snapshot snapshot() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return {capacity(), resident_*granule, peak_charged_*granule, live_requested_, peak_live_requested_,
+            used_granules_*granule, filling_*granule, uncertain_*granule,
+            (resident_-used_granules_-filling_-uncertain_)*granule,
+            used_granules_*granule-live_requested_, hits_, misses_};
     }
 
     // ---- figures
@@ -281,8 +310,8 @@ private:
     bool release_confirmed(void* p,size_t n) noexcept {
         try {return os_.release(p,n);}catch(...){return false;}
     }
-    enum : uint8_t { kFreeCold = 0, kFreeWarm = 1, kUsed = 2, kFilling = 3 };
-    static bool is_free(uint8_t s) { return s == kFreeCold || s == kFreeWarm; }
+    enum : uint8_t { kFreeCold = 0, kFreeWarm = 1, kUsed = 2, kFilling = 3, kFreeUncertain = 4 };
+    static bool is_free(uint8_t s) { return s == kFreeCold || s == kFreeWarm || s == kFreeUncertain; }
     static size_t granules_for(size_t bytes) { return (bytes / granule) + (bytes % granule != 0 ? 1u : 0u); }
     [[noreturn]] static void fatal(const char* what) {
         std::fprintf(stderr, "strata: conversation segment pool: %s\n", what);
@@ -295,6 +324,11 @@ private:
     std::vector<uint8_t> state_;
     size_t resident_ = 0;        // charged granules: free warm + used + filling (including uncertain OS failures)
     size_t used_granules_=0,filling_=0,first_cold_hint_=0;
+    size_t uncertain_=0, peak_charged_=0, peak_live_requested_=0;
+    void charge(size_t granules) noexcept {
+        resident_+=granules;
+        peak_charged_=std::max(peak_charged_,resident_);
+    }
     size_t live_requested_ = 0;  // bytes, the sum of the sizes asked for by live segments
     uint64_t hits_ = 0, misses_ = 0;
     bool populate_failed_ = false;

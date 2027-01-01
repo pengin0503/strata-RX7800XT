@@ -8,6 +8,7 @@
 // rows are not routed here: q2_native_kernels() is false when cpu_avx2_ok() is, so they use ggml-cpu too.
 // Local port of the approach in https://github.com/Niko1221/Strata/pull/1077 onto main e8ca9af.
 #include "strata/kernels/cpu/expert.hpp"
+#include "act_q8_block.hpp"
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/iq_avx512.hpp"
 #include "strata/kernels/cpu/kq_avx1.hpp"
@@ -16,6 +17,7 @@
 #include "strata/kernels/cpu/nvfp4_avx2.hpp"
 #include "strata/kernels/cpu/nvfp4_avx512.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -75,11 +77,10 @@ void act_quant_q8_1_zen5(const float* x, ActQ& a) noexcept {
         if (k + 2 < a.nchunks) _mm_prefetch(reinterpret_cast<const char*>(xb + 2 * QKA), _MM_HINT_T0);
         const __m512 v0 = _mm512_loadu_ps(xb);
         const __m512 v1 = _mm512_loadu_ps(xb + 16);
-        const __m512 a0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v0), absmask));
-        const __m512 a1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v1), absmask));
-        const float amax = _mm512_reduce_max_ps(_mm512_max_ps(a0, a1));
-        const float s = amax > 0.f ? amax / 127.f : 0.f;
-        const float inv = s > 0.f ? 1.f / s : 0.f;
+        const auto m0 = _mm512_and_si512(_mm512_castps_si512(v0), absmask);
+        const auto m1 = _mm512_and_si512(_mm512_castps_si512(v1), absmask);
+        float s, inv;
+        if (!act_q8_block::scale(_mm512_reduce_max_epu32(_mm512_max_epu32(m0,m1)), a, k, s, inv)) continue;
         const __m512 vinv = _mm512_set1_ps(inv);
         const __m512 t0 = _mm512_mul_ps(v0, vinv);
         const __m512 t1 = _mm512_mul_ps(v1, vinv);
@@ -133,12 +134,13 @@ void act_quant_q8_1(const float* x, int n, ActQ& a) {
     // The Q8_0 oracle contract (expert.cpp's quantize_oracle_q8_0) is an AVX rounding.  The legacy scalar loop
     // below is what the engine uses; the oracle flag would silently quantize differently here.
     if (expert_oracle_q8_0_enabled()) unsupported("the Q8_0 oracle activation quantizer");
+    a.bp_pairs = 0;  // freshly quantized, no paired bit-plane image
     if (!x || n <= 0) {
         a.nchunks = 0;
         return;
     }
     // expert.cpp's scalar loop: round half away from zero, clamp to +-127.
-    a.nchunks = n / QKA;
+    a.nchunks = (std::min)(n / QKA, MAXC);
 #if defined(STRATA_PORTABLE_ZEN5)
     if (portable_avx512_ok()) {
         act_quant_q8_1_zen5(x, a);

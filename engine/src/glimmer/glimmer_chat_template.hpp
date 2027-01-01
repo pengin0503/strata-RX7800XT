@@ -92,24 +92,24 @@ enum class ReasoningEffort : uint16_t {
 // ============================================================================
 // Escaping & Reasoning-Keyword Normalization
 // ============================================================================
+inline void append_escaped_text(std::string& out, std::string_view input) {
+  size_t start=0, pos=0;
+  while ((pos=input.find('<',pos))!=std::string_view::npos) {
+    const auto tail=input.substr(pos);
+    if (tail.starts_with("<|") || tail.starts_with("<image>") || tail.starts_with("<video>")) {
+      out.append(input.substr(start,pos+1-start));
+      out.push_back(' ');
+      start=pos+1;
+    }
+    ++pos;
+  }
+  out.append(input.substr(start));
+}
+
 [[nodiscard]] inline std::string escape_text(std::string_view input) {
   std::string out;
-  out.reserve(input.size() + 16);
-  for (size_t i = 0; i < input.size();) {
-    if (i + 1 < input.size() && input[i] == '<' && input[i + 1] == '|') {
-      out += "< |";
-      i += 2;
-    } else if (input.substr(i).starts_with("<image>")) {
-      out += "< image>";
-      i += 7;
-    } else if (input.substr(i).starts_with("<video>")) {
-      out += "< video>";
-      i += 7;
-    } else {
-      out.push_back(input[i]);
-      ++i;
-    }
-  }
+  out.reserve(input.size());
+  append_escaped_text(out,input);
   return out;
 }
 
@@ -153,19 +153,30 @@ enum class ReasoningEffort : uint16_t {
 }
 
 // Case-insensitive replacement of "reasoning effort" -> "reasoning strength" preserving leading case.
+// Compare ASCII template keywords only; no temporary lowercase copy of an
+// arbitrarily long caller-supplied system prompt and no locale dependency.
+inline size_t find_reasoning_keyword(std::string_view s, std::string_view needle, size_t pos=0) {
+  while ((pos=s.find_first_of("rR",pos))!=std::string_view::npos) {
+    if (needle.size()>s.size()-pos) break;
+    size_t i=1;
+    for (;i<needle.size();++i) {
+      char c=s[pos+i];
+      if (c>='A' && c<='Z') c=static_cast<char>(c+('a'-'A'));
+      if (c!=needle[i]) break;
+    }
+    if (i==needle.size()) return pos;
+    ++pos;
+  }
+  return std::string_view::npos;
+}
+
 [[nodiscard]] inline std::string normalize_reasoning_keyword(std::string_view sys_text) {
   static constexpr std::string_view kNeedle = "reasoning effort";
-  std::string lower;
-  lower.reserve(sys_text.size());
-  for (unsigned char c : sys_text) {
-    lower.push_back(static_cast<char>(std::tolower(c)));
-  }
-
   std::string out;
   out.reserve(sys_text.size() + 16);
   size_t pos = 0;
   while (pos < sys_text.size()) {
-    const size_t hit = lower.find(kNeedle, pos);
+    const size_t hit = find_reasoning_keyword(sys_text,kNeedle,pos);
     if (hit == std::string::npos) {
       out.append(sys_text.substr(pos));
       break;
@@ -191,12 +202,7 @@ enum class ReasoningEffort : uint16_t {
 }
 
 [[nodiscard]] inline bool contains_reasoning_strength_ci(std::string_view s) {
-  std::string lower;
-  lower.reserve(s.size());
-  for (unsigned char c : s) {
-    lower.push_back(static_cast<char>(std::tolower(c)));
-  }
-  return lower.find("reasoning strength:") != std::string::npos;
+  return find_reasoning_keyword(s,"reasoning strength:") != std::string_view::npos;
 }
 
 // ============================================================================
@@ -241,15 +247,19 @@ struct TemplateRenderOptions {
   bool preserve_tool_ids = false;
 };
 
-[[nodiscard]] inline std::string render_content_parts(const std::vector<ContentPart>& parts) {
-  std::string out;
+inline void append_content_parts(std::string& out, const std::vector<ContentPart>& parts) {
   for (const auto& p : parts) {
     switch (p.type) {
-      case ContentPart::Type::kText:  out += escape_text(p.text); break;
+      case ContentPart::Type::kText:  append_escaped_text(out, p.text); break;
       case ContentPart::Type::kImage: out += SpecialTokens::kPatchStr; break;
       case ContentPart::Type::kVideo: out += SpecialTokens::kVideoStr; break;
     }
   }
+}
+
+[[nodiscard]] inline std::string render_content_parts(const std::vector<ContentPart>& parts) {
+  std::string out;
+  append_content_parts(out, parts);
   return out;
 }
 
@@ -287,12 +297,13 @@ struct TemplateRenderOptions {
   }
 
   size_t msg_start = 0;
-  std::string normalized_caller_sys;
+  bool caller_sets_strength=false;
   if (!messages.empty() &&
       (messages[0].role == "system" || messages[0].role == "developer")) {
-    normalized_caller_sys = normalize_reasoning_keyword(render_content_parts(messages[0].content));
+    auto normalized_caller_sys = normalize_reasoning_keyword(render_content_parts(messages[0].content));
     if (!normalized_caller_sys.empty()) {
-      sys_sections.push_back(normalized_caller_sys);
+      caller_sets_strength=contains_reasoning_strength_ci(normalized_caller_sys);
+      sys_sections.push_back(std::move(normalized_caller_sys));
     }
     msg_start = 1;
   }
@@ -316,7 +327,7 @@ struct TemplateRenderOptions {
     sys_sections.push_back("Respond with JSON matching schema: " + escape_text(*opts.json_schema));
   }
 
-  if (!contains_reasoning_strength_ci(normalized_caller_sys)) {
+  if (!caller_sets_strength) {
     sys_sections.push_back("Reasoning strength: " +
                            std::to_string(to_reasoning_strength(opts.reasoning_effort)) + ".");
   }
@@ -332,7 +343,7 @@ struct TemplateRenderOptions {
   out += SpecialTokens::kEotStr;
 
   // Map tool_call_id -> tool name for tool response resolution
-  std::unordered_map<std::string, std::string> call_id_to_name;
+  std::unordered_map<std::string_view, std::string_view> call_id_to_name;
 
   for (size_t idx = msg_start; idx < messages.size(); ++idx) {
     const auto& m = messages[idx];
@@ -340,13 +351,13 @@ struct TemplateRenderOptions {
       out += SpecialTokens::kStartStr;
       out += "user";
       out += SpecialTokens::kMessageStr;
-      out += render_content_parts(m.content);
+      append_content_parts(out,m.content);
       out += SpecialTokens::kEotStr;
     } else if (opts.preserve_tool_ids && (m.role == "system" || m.role == "developer")) {
       out += SpecialTokens::kStartStr;
       out += m.role;
       out += SpecialTokens::kMessageStr;
-      out += render_content_parts(m.content);
+      append_content_parts(out,m.content);
       out += SpecialTokens::kEotStr;
     } else if (m.role == "assistant") {
       if (m.reasoning.has_value() && !m.reasoning->empty()) {
@@ -356,13 +367,14 @@ struct TemplateRenderOptions {
         out += escape_text(*m.reasoning);
         out += SpecialTokens::kEomStr;
       }
-      const std::string body = render_content_parts(m.content);
-      if (!body.empty() || m.tool_calls.empty()) {
+      const bool has_body = m.tool_calls.empty() || std::any_of(m.content.begin(), m.content.end(),
+          [](const ContentPart& part){return part.type!=ContentPart::Type::kText || !part.text.empty();});
+      if (has_body) {
         const std::string rec = m.recipient.has_value() ? escape_header(*m.recipient) : "user";
         out += SpecialTokens::kStartStr;
         out += "assistant to=" + rec;
         out += SpecialTokens::kMessageStr;
-        out += body;
+        append_content_parts(out,m.content);
         const bool terminate_turn = m.end_turn.value_or(m.tool_calls.empty());
         out += terminate_turn ? SpecialTokens::kEotStr : SpecialTokens::kEomStr;
       }
@@ -379,7 +391,7 @@ struct TemplateRenderOptions {
         out += is_last ? SpecialTokens::kEotStr : SpecialTokens::kEomStr;
       }
     } else if (m.role == "tool") {
-      std::string tname;
+      std::string_view tname;
       if (m.name.has_value() && !m.name->empty()) {
         tname = *m.name;
       } else if (m.tool_call_id.has_value() && !m.tool_call_id->empty()) {
@@ -395,7 +407,7 @@ struct TemplateRenderOptions {
       if (opts.preserve_tool_ids && m.tool_call_id.has_value())
         out += "\" tool_call_id=\"" + escape_attr(*m.tool_call_id);
       out += "\">\n";
-      out += render_content_parts(m.content);
+      append_content_parts(out,m.content);
       out += "\n</tool_output>";
       out += SpecialTokens::kEotStr;
     }

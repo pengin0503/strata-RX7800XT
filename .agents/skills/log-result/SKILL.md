@@ -29,45 +29,10 @@ Record all of the following fields concisely:
 - **Verdict & Scope**: `WIN`, `NEUTRAL`, `REGRESSION`, or `DEAD-END`
   - For `REGRESSION` or `DEAD-END`, explicitly label scope as **`OS-agnostic (permanent)`** or **`OS-specific (<OS tag> only)`** so `dead-end-audit` knows whether cross-OS A/B re-testing is valid.
 
-### 2. Update `docs/NEXT_ACTION.md`
-- Remove or mark complete the experiment you just logged.
-- Update the current best verified baseline for the relevant OS tag without overwriting the other OS's baseline.
-- State the single next concrete action and target branch.
+### 2. Advance the canonical queue
 
-### 3. Regenerate the Zero-History Handoff Pack
-Run immediately after updating the ledger and `docs/NEXT_ACTION.md`:
-```bash
-python3 tools/agy_context_pack.py --write-handoff
-```
-This guarantees the next zero-history chat boots with the exact latest measured state.
+Read `AGENTS.md` and the existing `docs/NEXT_ACTION.md`. Replace the matching ID, not the whole queue from memory: record the outcome, evidence and remaining board-only work; promote the next executable row. Use `python3 tools/next_action.py --apply CANDIDATE --expect BASE_SHA256` with the digest from `python3 tools/next_action.py`. It validates before replacing and refuses a stale base. Every previously active ID stays in the queue or moves once to HOST/MEASURED/DONE with evidence. Superseded/discarded work closes as DONE with its reason, not a silent removal. When a record ages out, --apply writes its append-only evidence in `docs/history/next-action/<ID>.md` before replacing the live page. Stage that receipt with the queue. Cold starts look up only queued IDs and changed receipts; these historical files do not feed the active prompt. Use the original ID for the same experiment, not a new spelling. To reopen a recorded ID, prefix the gate with `REOPEN: ` and explain the changed condition.
 
-### 4. Run Hardware-Free Pre-Commit CI
-Run before staging or committing any changes:
-```bash
-python3 tools/ci_hardware_free_all.py --quick
-```
-Fix any failures before committing. Do not commit on a red quick-CI run.
+### 3. Verify and publish
 
-### 5. Commit and Push (Ubuntu 24.04.5 LTS)
-Check the active branch first (`git branch --show-current`):
-- **Primary optimization branch**: `rx7800xt-opt`
-- **Active experiment**: current task branch
-
-Commit only the intended ledger, handoff, and code files with an OS-tagged summary message, then push using the OS-appropriate command:
-
-- **Ubuntu 24.04.5 LTS (Linux)**:
-  ```bash
-  git push origin <branch>
-  ```
-- **Windows 11** (OpenSSL backend required):
-  ```powershell
-  git -c http.sslBackend=openssl push origin <branch>
-  ```
-
-## Completion Gate
-Do not mark the task done until all 5 checks pass:
-- [ ] `docs/RX7800XT_MEASURED_LEDGER.md` updated with exact OS tag and scope
-- [ ] `docs/NEXT_ACTION.md` updated with next step
-- [ ] `python3 tools/agy_context_pack.py --write-handoff` executed cleanly
-- [ ] `python3 tools/ci_hardware_free_all.py --quick` passed (exit 0)
-- [ ] Committed and pushed to the intended branch (`rx7800xt-opt` or current task branch)
+Run focused checks for the changed path, not a full build for a handoff-only edit. Keep real hardware/quality gates for adopting a new default. Check the intended diff on `rx7800xt-opt`; do not publish measurements for unexecuted paths. For an optional local snapshot use `python3 tools/agy_context_pack.py --write-handoff`; never use an exported snapshot as a queue.

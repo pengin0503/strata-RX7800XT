@@ -20,7 +20,7 @@ class TestAgyPr24ReadinessReport(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             rules = root / ".agents" / "rules" / "dual-os-invariants.md"
-            history = root / "docs" / "NEXT_ACTION.md"
+            history = root / "docs" / "NEXT_ACTION_ARCHIVE_2027_01_01.md"
             rules.parent.mkdir(parents=True)
             history.parent.mkdir()
 

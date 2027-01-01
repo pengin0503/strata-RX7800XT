@@ -38,7 +38,7 @@ Options:
   --home-dir <dir>         Target home directory for ~/.gemini/AGENTS.md pointer
                            (default: $HOME; overrideable for safe testing).
   --handoff-path <path>    Destination path for cold-start handoff Markdown
-                           (default: <repo-dir>/docs/AGY_LAST_HANDOFF.md).
+                           (default: <repo-dir>/.strata-local/AGY_LAST_HANDOFF.md).
   -h, --help               Show this help message and exit.
 EOF
 }
@@ -140,7 +140,7 @@ parse_args() {
   REPO_DIR="$(cd "$REPO_DIR" && pwd)"
 
   if [[ -z "$HANDOFF_PATH" ]]; then
-    HANDOFF_PATH="${REPO_DIR}/docs/AGY_LAST_HANDOFF.md"
+    HANDOFF_PATH="${REPO_DIR}/.strata-local/AGY_LAST_HANDOFF.md"
   fi
 }
 

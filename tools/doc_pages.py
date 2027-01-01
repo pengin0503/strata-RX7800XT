@@ -15,6 +15,7 @@ SKIP_DIRS = {".git", "node_modules", "third_party", "dist", "target", "build", "
 # the links they had when they were written.  (Folders end in "/"; "docs/release-notes-" is a file-name prefix.)
 ARCHIVE_PREFIXES = (
     "docs/history/",
+    "docs/NEXT_ACTION_ARCHIVE_",  # same directory keeps original relative links intact
     "docs/bench-results/",
     "phaseA-tests/",
     "docs/release-notes-",

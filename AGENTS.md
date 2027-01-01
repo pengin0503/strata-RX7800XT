@@ -26,10 +26,9 @@ Stock RX 7800 XT (`gfx1101`, 60 CUs, Wave32, LDS <= 32,768 B, 64 MiB MALL, 16 GB
 
 ## Cold start and workflow
 
-1. Read this guide. In a local checkout run `python3 tools/agy_context_pack.py --compact` (`/session-resume`).
-2. Read [next actions](docs/NEXT_ACTION.md) for priorities and the [measured ledger](docs/RX7800XT_MEASURED_LEDGER.md) for evidence. Follow the [experiment protocol][protocol].
-3. Choose experiments from current profiling evidence; don't repeat identical failures.
-4. Check KLD, Needle and zero unintended spill with `tools/agy_kld_regression_guard.py`; record via `tools/agy_session_logger.py`. Remote agents: run hardware-free verification, leave hardware reproduction commands, and never fabricate hardware measurements.
+1. Read this file and [the live queue](docs/NEXT_ACTION.md). Start its NOW row; BOARD needs the owner’s hardware. No chat, full CI, archive, or other document is required to choose.
+2. `python3 tools/next_action.py` prints the validated first row and base digest offline; `python3 tools/agy_context_pack.py --compact` adds optional host context. Read linked evidence only for the selected row.
+3. Replace rows by ID, never append a session log. Save measurements in the [ledger](docs/RX7800XT_MEASURED_LEDGER.md) under the [experiment protocol][protocol]. Keep completion gates, board waits, and evidence distinct. For concurrent edits use `python3 tools/next_action.py --apply CANDIDATE --expect BASE_SHA256`; check before publishing.
 
 ## Hard invariants
 

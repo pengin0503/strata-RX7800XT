@@ -123,8 +123,8 @@ def evaluate_repo(repo_root: Path) -> dict[str, Any]:
         f"All {len(REQUIRED_TOOLS)} Wave 1-6 tools present" if not missing_tools else f"Missing: {missing_tools}",
     )
 
-    # 5. Win11 2026-12-07 anchors preserved in docs/NEXT_ACTION.md
-    next_action = repo_root / "docs" / "NEXT_ACTION.md"
+    # 5. Win11 2026-12-07 anchors preserved in the immutable pre-R20-history snapshot
+    next_action = repo_root / "docs" / "NEXT_ACTION_ARCHIVE_2027_01_01.md"
     if next_action.is_file():
         ntxt = next_action.read_text(encoding="utf-8")
         anchors = ("2026-12-07", "126.42", "161.03", "3,904.19", "STRATA_HIP_SAFE_CAP_MIB=14848")
@@ -135,7 +135,7 @@ def evaluate_repo(repo_root: Path) -> dict[str, Any]:
             "Win11 2026-12-07 anchors preserved" if not missing_anchors else f"Missing: {missing_anchors}",
         )
     else:
-        _record("win11_anchors_preserved", False, "docs/NEXT_ACTION.md missing")
+        _record("win11_anchors_preserved", False, "NEXT_ACTION archive missing")
 
     # 6. Zero [span_N](start_span) artifacts across core agy docs
     dirty_docs: list[str] = []

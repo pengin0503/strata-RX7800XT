@@ -76,12 +76,18 @@ _anchor_cache = {}
 def anchors(path):
     if path in _anchor_cache:
         return _anchor_cache[path]
-    seen, out = {}, set()
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             text = fh.read()
     except OSError:
         text = ""
+    out = anchors_text(text)
+    _anchor_cache[path] = out
+    return out
+
+
+def anchors_text(text):
+    seen, out = {}, set()
     for line in strip_code(text, inline=False):
         m = re.match(r"^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$", line)
         if m:
@@ -91,7 +97,6 @@ def anchors(path):
             out.add(s if k == 0 else "%s-%d" % (s, k))
     for m in re.finditer(r"""<a\s+[^>]*?(?:id|name)\s*=\s*["']([^"']+)["']""", text, re.I):
         out.add(m.group(1))
-    _anchor_cache[path] = out
     return out
 
 

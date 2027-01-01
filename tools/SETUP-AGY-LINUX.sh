@@ -290,33 +290,10 @@ run_check_only() {
 }
 
 run_print_prompt() {
-  local context_pack=""
-  if command -v python3 >/dev/null 2>&1 && [[ -f "${REPO_DIR}/tools/agy_context_pack.py" ]]; then
-    context_pack="$(cd "$REPO_DIR" && python3 "${REPO_DIR}/tools/agy_context_pack.py" --compact 2>/dev/null || true)"
-  fi
-
   cat <<EOF
-あなたは Ubuntu 24.04.5 LTS 上で起動した Google Antigravity (agy) の新規セッションです。過去のチャット履歴はゼロの状態からコールドスタートします。
-
-まず最初に以下を実行・確認してください:
-1. /session-resume を実行し、リポジトリ直下の AGENTS.md を必ず全文確認する。
-2. .agents/rules/dual-os-invariants.md と .agents/rules/gfx1101-kernels.md、および .agents/skills/ 配下の関連スキルを読み込む。
-3. ローカルリポジトリパス: ${REPO_DIR}
-
-厳守すべき Linux (Ubuntu 24.04.5 LTS / AMD Radeon RX 7800 XT / gfx1101) 不変条件:
-- ROCm 10.2 は apt パッケージ (amdrocm10.2-gfx1101) 経由で管理する。amdgpu-install は絶対に使用しない。
-- Windows NTFS 共有モデル (/mnt/win-k-models) は必ず読み取り専用 (ro) でマウントし、書き込みを行わない (未マウント時は tools/MOUNT-WIN-K-MODELS-RO-LINUX.sh を参照)。
-- 厳格な 0-SSD 不変条件を守る (vm.swappiness=0、アクティブスワップ 0、SSD オフロードや不要なディスク書き込みを避ける)。
-- Windows 11 プロファイルと Linux プロファイルの数値設定・パラメータを混在させない。
-
-確認が完了したら、現在のブランチ・最新コミット・環境ステータス (tools/SETUP-AGY-LINUX.sh --check-only の結果) を簡潔に報告し、次の作業指示を待ってください。
+${REPO_DIR} の最新の rx7800xt-opt で AGENTS.md と docs/NEXT_ACTION.md を確認し、NOW の作業を完了条件まで進めてください。/session-resume は同じ入口です。実機専用の行は実機がある場合だけ進めてください。
 EOF
-
-  if [[ -n "$context_pack" ]]; then
-    printf '\n--- BEGIN COMPACT CONTEXT PACK (tools/agy_context_pack.py --compact) ---\n'
-    printf '%s\n' "$context_pack"
-    printf -- '--- END COMPACT CONTEXT PACK ---\n'
-  fi
+  python3 "${REPO_DIR}/tools/next_action.py" --repo "${REPO_DIR}"
 }
 
 build_pointer_block() {
@@ -325,7 +302,7 @@ ${POINTER_START}
 ## Strata (RX 7800 XT / gfx1101) — Ubuntu 24.04.5 LTS Local Repo Pointer
 
 - **Local Repository**: \`${REPO_DIR}\`
-- **Primary Entrypoint**: Read \`${REPO_DIR}/AGENTS.md\` and run \`/session-resume\` on every fresh session.
+- **Primary Entrypoint**: Read \`${REPO_DIR}/AGENTS.md\` and run \`/session-resume\` or read \`docs/NEXT_ACTION.md\` on a fresh session; only its live NOW is authoritative.
 - **Rules**:
   - \`${REPO_DIR}/.agents/rules/dual-os-invariants.md\`
   - \`${REPO_DIR}/.agents/rules/gfx1101-kernels.md\`

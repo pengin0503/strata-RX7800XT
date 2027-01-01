@@ -51,4 +51,4 @@ After inspecting the KLD (`<= 0.005` target / `<= 0.006` hard cap), Needle (`3/3
 python3 tools/agy_session_logger.py --os-profile "[Linux-ROCm10.2-headless]" --summary "Day-1 Priority 1-5 run"
 ```
 
-Never overwrite or delete preserved Windows 11 `2026-12-07` records in `docs/NEXT_ACTION.md` or `docs/RX7800XT_MEASURED_LEDGER.md`.
+Never overwrite or delete preserved Windows 11 `2026-12-07` records in `docs/NEXT_ACTION_ARCHIVE_2027_01_01.md` or `docs/RX7800XT_MEASURED_LEDGER.md`.

@@ -210,6 +210,9 @@ def main() -> int:
     check_no_stray_progress(errors)
     check_active_rules_and_skills(errors)
     check_relative_links(errors)
+    queue = subprocess.run([sys.executable, str(ROOT / "tools/next_action.py"), "--links"], cwd=ROOT, capture_output=True, text=True)
+    if queue.returncode:
+        errors.append(queue.stderr.strip() or "invalid active queue")
     check_context_pack_output(errors)
 
     if errors:

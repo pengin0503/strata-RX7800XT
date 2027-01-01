@@ -124,3 +124,6 @@ node_modules/
 /build-vision-spark/
 /terminal/.venv-build/
 /.venv-build/
+
+# Machine-specific, optional handoff exports; never a second live queue
+/.strata-local/

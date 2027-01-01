@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import sys
 import shutil
 import stat
 import subprocess
@@ -104,7 +105,10 @@ class TestAgyOneclickBootstrap(unittest.TestCase):
             repo = tmp_path / "isolated clone"
             tools = repo / "tools"
             tools.mkdir(parents=True)
-            for filename in ("SETUP-AGY-LINUX.sh", "agy_context_pack.py"):
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from next_action_fixture import make
+            make(repo)
+            for filename in ("SETUP-AGY-LINUX.sh", "agy_context_pack.py", "next_action.py", "check_links.py", "doc_pages.py"):
                 shutil.copyfile(REPO_ROOT / "tools" / filename, tools / filename)
             probe = tools / "AGY-VERIFY-RX7800XT-LINUX.sh"
             probe.touch(mode=0o644)

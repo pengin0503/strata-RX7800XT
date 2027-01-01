@@ -8,7 +8,11 @@ if [[ -z "${STAGED}" ]]; then
   exit 0
 fi
 
-if echo "${STAGED}" | grep -Eq '^(AGENTS\.md|CLAUDE\.md|GEMINI\.md|README.*\.md|SUMMARY\.md|PROGRESS\.md|opencode\.json|\.agents/|\.opencode/|docs/|tools/check_context_ssot\.py|tools/agy_context_pack\.py|tools/agy_session_logger\.py|repo/.*PROGRESS\.md)'; then
+# The evidence file can change even when the queue does not. Check the index
+# so an unstaged correction cannot mask a broken staged handoff. No full build.
+python3 tools/next_action.py --staged >/dev/null
+
+if echo "${STAGED}" | grep -Eq '^(AGENTS\.md|CLAUDE\.md|GEMINI\.md|README.*\.md|SUMMARY\.md|PROGRESS\.md|opencode\.json|\.agents/|\.opencode/|docs/|tools/next_action\.py|tools/check_context_ssot\.py|tools/agy_context_pack\.py|tools/agy_session_logger\.py|repo/.*PROGRESS\.md)'; then
   echo "[pre-commit] Running Context SSOT drift guard..."
   python3 tools/check_context_ssot.py
 fi

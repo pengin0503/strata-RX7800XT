@@ -13,6 +13,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = REPO_ROOT / "tools" / "agy_context_pack.py"
 
 sys.path.insert(0, str(REPO_ROOT / "tools"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from next_action_fixture import make
 import agy_context_pack as acp  # noqa: E402
 
 
@@ -84,20 +86,9 @@ class TestAgyContextPack(unittest.TestCase):
     def test_parse_synthetic_repo_docs_and_skills(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             fake_repo = Path(tmpdir)
-            (fake_repo / "docs").mkdir(parents=True)
-            (fake_repo / "docs" / "NEXT_ACTION.md").write_text(
-                "# Next Action\n"
-                "## Current Records\n"
-                "- 32K decode ja: 126.42 tok/s\n"
-                "## Next Action Queue\n"
-                "- Test STRATA_HIP_GRAPH=1 on Linux KFD\n"
-                "## History\n"
-                "## Current records — previous week\n"
-                "- Old record\n"
-                "## Active Priority — previous week\n"
-                "- Superseded task\n",
-                encoding="utf-8",
-            )
+            make(fake_repo)
+            (fake_repo / "docs" / "NEXT_ACTION_ARCHIVE_old.md").write_text(
+                "## Next Action Queue\n- Superseded task\n")
             (fake_repo / "docs" / "RX7800XT_MEASURED_LEDGER.md").write_text(
                 "# Ledger\n"
                 "## Dead Ends\n"
@@ -116,11 +107,10 @@ class TestAgyContextPack(unittest.TestCase):
 
             pack = acp.build_context_pack(fake_repo, simulate_os="linux-display")
             self.assertTrue(pack["next_actions"]["found"])
-            self.assertEqual(pack["next_actions"]["current_records"], ["32K decode ja: 126.42 tok/s"])
-            self.assertEqual(
-                pack["next_actions"]["next_action_queue"],
-                ["Test STRATA_HIP_GRAPH=1 on Linux KFD"],
-            )
+            self.assertIn("Fix already shipped", pack["next_actions"]["current_records"][0])
+            self.assertEqual([x.split(":")[0] for x in pack["next_actions"]["next_action_queue"]],
+                             ["[NOW] PLAN", "[NEXT] YIELD", "[BOARD] AB"])
+            self.assertNotIn("Superseded task", acp.render_compact_markdown(pack))
             self.assertEqual(
                 pack["dead_ends"]["items"],
                 ["GPU_MAX_HW_QUEUES=1 (permanent regression)"],
@@ -152,16 +142,15 @@ class TestAgyContextPack(unittest.TestCase):
             self.assertEqual(prof["profile_id"], "linux-headless")
             self.assertEqual(prof["safe_cap_mib"], 15872)
 
-    def test_graceful_fallback_when_docs_and_git_missing(self) -> None:
+    def test_missing_queue_cannot_silently_produce_a_handoff(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             empty_repo = Path(tmpdir)
-            pack = acp.build_context_pack(empty_repo, simulate_os="linux-display")
-            self.assertFalse(pack["git"]["available"])
-            self.assertFalse(pack["next_actions"]["found"])
-            self.assertFalse(pack["dead_ends"]["found"])
-            self.assertEqual(pack["skills"], [])
-            rendered = acp.render_compact_markdown(pack)
-            self.assertIn("# Strata Cold-Start Context Pack", rendered)
+            with self.assertRaises(FileNotFoundError):
+                acp.build_context_pack(empty_repo, simulate_os="linux-display")
+            p = self._run_cli("--repo", str(empty_repo), "--compact")
+            self.assertNotEqual(p.returncode, 0)
+            self.assertEqual(p.stdout, "")
+
 
 
 if __name__ == "__main__":

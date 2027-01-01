@@ -480,43 +480,19 @@ def _extract_section_bullets(
 
 
 def parse_next_action(repo_root: Path) -> dict[str, Any]:
-    """Parse Current Records and Next Action Queue bullets from docs/NEXT_ACTION.md."""
-    text = _read_doc_text(repo_root / "docs" / "NEXT_ACTION.md")
-    if text is None:
-        return {
-            "found": False,
-            "path": "docs/NEXT_ACTION.md",
-            "current_records": [],
-            "next_action_queue": [],
-        }
+    """Read only the canonical page. Invalid active state is not a usable handoff."""
+    if __package__:
+        from . import next_action as na
+    else:
+        import next_action as na
 
-    # The dated archive retains its original "Current records" and queue
-    # headings. Keep those entries out of the active session handoff.
-    text = text.partition("\n## History\n")[0]
-    current_records = _extract_section_bullets(
-        text,
-        ("current records", "measured records", "verified records", "records"),
-        limit=8,
-    )
-    next_action_queue = _extract_section_bullets(
-        text,
-        (
-            "移植順",
-            "移植設計",
-            "next action queue",
-            "priority optimization queue",
-            "next actions",
-            "action queue",
-            "priority ",
-        ),
-        limit=8,
-    )
-
+    data = (repo_root / na.REL).read_bytes()
+    rows = na.validate_live(data, repo_root)
     return {
-        "found": True,
-        "path": "docs/NEXT_ACTION.md",
-        "current_records": current_records,
-        "next_action_queue": next_action_queue,
+        "found": True, "path": na.REL,
+        "current_records": [na.view(row) for row in rows[na.RECORDS]],
+        "next_action_queue": [na.view(row) for row in rows[na.QUEUE]],
+        "base_sha256": na.digest(data),
     }
 
 
@@ -681,9 +657,11 @@ def build_context_pack(
     repo_root: Path,
     *,
     simulate_os: str = "auto",
+    detailed: bool = True,
 ) -> dict[str, Any]:
     """Assemble the complete structured context pack dictionary."""
     resolved_root = repo_root.resolve()
+    next_actions = parse_next_action(resolved_root)
     now_utc = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
     return {
         "generated_at": now_utc,
@@ -692,9 +670,9 @@ def build_context_pack(
         "linux_probes": collect_linux_probes(simulate_os=simulate_os),
         "git": collect_git_state(resolved_root),
         "invariants": [dict(item) for item in HARD_INVARIANTS],
-        "next_actions": parse_next_action(resolved_root),
-        "dead_ends": parse_dead_ends(resolved_root),
-        "skills": collect_skills(resolved_root),
+        "next_actions": next_actions,
+        "dead_ends": parse_dead_ends(resolved_root) if detailed else {"items": []},
+        "skills": collect_skills(resolved_root) if detailed else [],
     }
 
 
@@ -772,21 +750,14 @@ def render_compact_markdown(pack: dict[str, Any]) -> str:
 
     _append_bullet_section(
         lines, "Current Records", next_actions.get("current_records", []),
-        "_(none found in docs/NEXT_ACTION.md)_", limit=MAX_COMPACT_BULLETS, max_len=115,
+        "_(none found in docs/NEXT_ACTION.md)_",
     )
     _append_bullet_section(
         lines, "Next Action Queue", next_actions.get("next_action_queue", []),
-        "_(none found in docs/NEXT_ACTION.md)_", limit=MAX_COMPACT_BULLETS, max_len=115,
+        "_(none found in docs/NEXT_ACTION.md)_",
     )
-    _append_bullet_section(
-        lines, "Historical Failures (Avoid Unchanged Retries)", dead_ends.get("items", []),
-        "_(none found in docs/RX7800XT_MEASURED_LEDGER.md)_", limit=MAX_COMPACT_BULLETS, max_len=115,
-    )
-    _append_bullet_section(
-        lines, "Available Skills",
-        [f"`{s['name']}`: {_truncate(s['description'], 95)}" for s in skills[:MAX_COMPACT_SKILLS]],
-        "_(no .agents/skills/* found)_",
-    )
+    lines.extend(["", "## Available Skills", "See .agents/skills/ only for the selected task.",
+                  "Historical failures: docs/RX7800XT_REJECTED_EXPERIMENTS_SSOT.md (lookup only)."])
     _append_bullet_section(
         lines, "Recent Commits", git.get("recent_commits", []),
         "_(git history unavailable)_", limit=5, max_len=100, as_code=True,
@@ -809,6 +780,8 @@ def render_handoff_markdown(pack: dict[str, Any]) -> str:
         "",
         f"- **Timestamp (UTC)**: `{pack['generated_at']}`",
         f"- **Repository**: `{pack['repo_root']}`",
+        "",
+        "Snapshot only. Read AGENTS.md and docs/NEXT_ACTION.md at the current HEAD before acting.",
         "",
         "## Git State",
         f"- **Available**: `{git['available']}`",
@@ -888,7 +861,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--write-handoff",
         action="store_true",
-        help="Write/refresh docs/AGY_LAST_HANDOFF.md (or --handoff-path).",
+        help="Write a local snapshot under .strata-local/ (or --handoff-path).",
     )
     parser.add_argument(
         "--handoff-path",
@@ -936,14 +909,23 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint."""
     args = parse_args(argv)
     repo_root = (args.repo or default_repo_root()).resolve()
-    pack = build_context_pack(repo_root, simulate_os=args.simulate_os)
+    try:
+        pack = build_context_pack(repo_root, simulate_os=args.simulate_os, detailed=args.json or args.write_handoff)
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        print(f"Cannot resume: {exc}", file=sys.stderr)
+        return 1
 
     if args.write_handoff:
         dest = (
             args.handoff_path.resolve()
             if args.handoff_path is not None
-            else repo_root / "docs" / "AGY_LAST_HANDOFF.md"
+            else repo_root / ".strata-local" / "AGY_LAST_HANDOFF.md"
         )
+        if dest.is_relative_to(repo_root) and (dest.relative_to(repo_root).as_posix() in {
+            "AGENTS.md", "docs/AGY_LAST_HANDOFF.md", "docs/NEXT_ACTION.md"
+        } or _run_cmd(["git", "ls-files", "--error-unmatch", "--", dest.relative_to(repo_root).as_posix()], cwd=repo_root)[0] == 0):
+            print("Refusing to overwrite a tracked source with a handoff snapshot", file=sys.stderr)
+            return 1
         _atomic_write_text(dest, render_handoff_markdown(pack))
         if not args.json and not args.compact:
             print(f"Wrote handoff to {dest}")

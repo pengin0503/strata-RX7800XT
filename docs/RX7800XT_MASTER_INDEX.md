@@ -34,7 +34,7 @@
 | **XeStrata Wave 4 移植マニフェスト（PR #27）** | `docs/XESTRATA_XE0223_PORT_MANIFEST.md` | `XeStrata xe0.2.23-3` 選定 5 機能（外部ブロックドラフタ・Parked K/V `mlock`・サーバー UX/安全パック・Dynamic Vision Loan・`ConversationDisk`）の移植正本 |
 | **XeStrata Wave 5 移植マニフェスト（PR #27）** | `docs/XESTRATA_XE0223_WAVE5_PORT_MANIFEST.md` | `XeStrata xe0.2.23-3` 全 10 レーン（3-Phase Sampling/EDT・75% 圧縮・Online Draft Calibration・3-Tier Elastic Context・各種ガード/安全基盤）の移植正本 |
 | **Hardware-Free Track 1–4 ハンドオフ（PR #27）** | `docs/agy/HARDWARE_FREE_TRACK1_4_HANDOFF_2026_12_10.md` | Track 1–4 全 10 レーンのハードウェア非依存実装・統合ファサード・テスト・実機 A/B ランブック正本 |
-| **直近ハンドオフ / 残件** | `docs/AGY_LAST_HANDOFF.md` / `docs/PR24_CI_FIX_AND_FINDINGS.md` | 直近の環境状態、`server.py` `import random` 欠落などの即時修正メモ |
+| **再開 / 残件** | [現行キュー](NEXT_ACTION.md) | NOW から着手。履歴や生成スナップショットは別のキューとして使わない。 |
 
 ### 不変条件（全タスク共通・再確認用）
 - **0-SSD**: `pswpin_delta == 0 && pswpout_delta == 0`、`STRATA_DRIVE_TEMP` 未設定

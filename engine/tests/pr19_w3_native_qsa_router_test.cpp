@@ -313,7 +313,7 @@ void test_source_contracts_all_5_files() {
         CHECK(src.find("__AMDGCN_WAVEFRONT_SIZE == 32") != std::string::npos,
               ("missing Wave32 static_assert in " + f).c_str());
         const bool arch = src.find("__gfx1101__") != std::string::npos ||
-            (f == files[1] && src.find("#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)") != std::string::npos);
+            (f == files[1] && src.find("p.warpSize == 32 && gfx_arch_is(p.gcnArchName, \"gfx1101\")") != std::string::npos);
         CHECK(arch && src.find("__launch_bounds__") != std::string::npos,
               ("missing gfx1101 __launch_bounds__ in " + f).c_str());
         CHECK(src.find("std::atomic<bool> enabled{false};") != std::string::npos,

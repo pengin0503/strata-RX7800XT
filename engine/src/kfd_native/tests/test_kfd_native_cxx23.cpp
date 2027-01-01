@@ -2025,6 +2025,71 @@ static void test_generic_lm_partition() {
         }
       }
 
+    // Native selection: retain the measured route even when a roofline
+    // calculation prefers a different k or prefix.
+    NativeLmResources b{ff,base,amd,nv,128*MiB,202048*row};
+    for(bool joint:{false,true}) {
+        const auto m=native_lm_decision(19968,26,false,true,shape,b,202048,131328,true,10*MiB,true,0,joint);
+        KFD_CHECK(m.ffn.enabled && m.ffn.split_blocks==26 && m.legacy_geometry && m.amd_rows==131328);
+        KFD_CHECK(m.nv_rows==70720 && m.lm_pin==shape.lm_host_bytes(70720,row) && !m.head_screen);
+    }
+    // The CUDA LM's staging pins do not fit. The FFN-only route still
+    // fits, and its optional screen must not be disabled by the failed LM.
+    b.lm_pin_free=0;
+    const auto no_lm=native_lm_decision(19968,26,false,true,shape,b,202048,131328,true,10*MiB,true,0,true);
+    KFD_CHECK(no_lm.ffn.enabled && no_lm.ffn.split_blocks==26 && !no_lm.nv_rows &&
+              !no_lm.lm_pin && !no_lm.lm_cuda && no_lm.head_screen);
+    // Neither measured 131328 AMD rows nor unsplit 202048 rows fit the
+    // AMD budget. A smaller prefix fits the same explicit FFN split. The
+    // opt-in must use actual CUDA weight+stage bytes, not a spare 2 GiB.
+    const NativeLmResources tight{small_ff,small_base,1080*MiB+65536*small_row,850*MiB,64*MiB,202048*small_row};
+    const auto rescued=native_lm_decision(inter,4,false,true,small,tight,202048,131328,false,0,true,0,true);
+    KFD_CHECK(rescued.ffn.enabled && rescued.ffn.split_blocks==4 && rescued.amd_rows<=65536 &&
+              rescued.amd_rows+rescued.nv_rows==202048 && !rescued.legacy_geometry);
+    KFD_CHECK(!native_lm_decision(inter,4,true,true,small,tight,202048,131328,false,0,true,0,true).ffn.enabled);
+    KFD_CHECK(!native_lm_decision(inter,4,false,true,small,tight,202048,131328,false,0,false,0,false).ffn.enabled);
+    // A malformed/truncated row layout never grants a split or undercounts
+    // the full unsplit head when deciding the FFN-only fallback.
+    auto odd=tight; odd.lm_bytes++;
+    KFD_CHECK(!native_lm_decision(inter,4,false,true,small,odd,202048,131328,false,0,true,0,true).ffn.enabled);
+
+    // End-to-end AR objective oracle: enumerate *all* valid FFN block /
+    // vocabulary prefix pairs and the unsplit fallback. Do not test only
+    // the candidate's own feasibility or assume its chosen k is optimal.
+    unsigned joint_cases=0,changed=0;
+    for(uint64_t weight:{32*MiB,128*MiB,1024*MiB}) for(int v:{4096,32768,202048})
+      for(uint64_t ac:{500*MiB,900*MiB,1500*MiB}) for(uint64_t nc:{520*MiB,900*MiB,1400*MiB}) {
+        auto sh=small; sh.transfer=HeteroTransferProfile::gen3x4();
+        sh.transfer.nv_d2h_us=4.7; sh.transfer.nv_h2d_us=7.1;
+        const uint64_t per=weight/16;
+        auto ffn_time=[&](uint32_t k) {return std::max(double(16-k)*double(per)/624.e9,
+            double(k)*double(per)/360.e9+sh.relay_ms(1,false)*1e-3);};
+        const auto bp=HeteroSplitPlan::compute(inter,0,false,weight,small_base+uint64_t(v)*small_row,ac,nc,true,sh);
+        const auto got=GenericLmPartition::compute(inter,0,0,weight,small_base,ac,nc,64*MiB,v,small_row,true,sh,bp,true);
+        const auto old=GenericLmPartition::compute(inter,0,0,weight,small_base,ac,nc,64*MiB,v,small_row,true,sh,bp);
+        double min=bp.enabled?ffn_time(bp.split_blocks)+double(v)*double(small_row)/624.e9:
+                                 std::numeric_limits<double>::infinity();
+        bool found=false;
+        for(uint32_t k=1;k<=12;++k)for(int a=128;a<=v-32;a+=128) {
+            const uint32_t n=v-a;
+            const auto reserve=GenericLmPartition::reserve_nv(sh,n,small_row);
+            if(reserve>nc || sh.lm_host_bytes(n,small_row)>64*MiB ||
+               !HeteroSplitPlan::compute(inter,k,false,weight,small_base+uint64_t(a)*small_row,ac,nc-reserve,true,sh).enabled)continue;
+            const double step=ffn_time(k)+std::max(double(a)*double(small_row)/624.e9,
+                                           double(n)*double(small_row)/360.e9+sh.lm_wire_seconds());
+            if(step<min){found=true;min=step;}
+        }
+        KFD_CHECK(got.ffn.enabled==found);
+        if(found) {
+            KFD_CHECK(ffn_time(got.ffn.split_blocks)+got.estimated_seconds==min);
+            ++joint_cases;
+            if(!old.ffn.enabled || ffn_time(old.ffn.split_blocks)+old.estimated_seconds>min)++changed;
+        }
+    }
+    KFD_CHECK(joint_cases && changed);
+    std::cout<<"Joint AR oracle: "<<joint_cases<<" split optima, "<<changed
+             <<" improve over distance-first selection (host estimates only)\n";
+
 }
 
 static void test_df2_sm86_work_plan() {

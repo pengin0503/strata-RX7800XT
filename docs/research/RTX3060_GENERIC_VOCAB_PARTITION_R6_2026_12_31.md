@@ -36,6 +36,37 @@ all legal k/prefix pairs in 54 asymmetric small-capacity fixtures. The
 CUDA-enabled native KFD translation unit is syntax-checked on Linux;
 existing acceleration kernels are reused without changing their arithmetic.
 
+## R20: joint native FFN + vocabulary planning
+
+Set `STRATA_KFD_HETERO_JOINT_PLAN=1` to compare joint placements during
+native two-GPU AR decode. Default OFF. A feasible legacy 202048-row
+placement remains first choice. The planner now reserves its actual CUDA
+head weights, staging, scratch and pin-safe RAM **before** committing the
+FFN geometry. If the historical LM split is impossible, a fully AMD LM
+head can still be paired with CUDA FFN; a rejected LM route no longer
+disables its optional head screen. The opt-in can additionally try other
+aligned vocabulary partitions that fit both GPUs and the remaining
+pin-safe host budget, without the historical fixed 2 GiB proxy. DFlash2
+still cannot select an arbitrary new vocabulary partition, and a logits
+dump or explicit no-LM-split never uses the split-head path.
+
+For each feasible FFN block count, minimize the nominal LM stage time as
+above, then compare the **sum** of FFN and LM stage times against the
+actual unsplit-head baseline. A closer FFN seed is not necessarily the
+faster complete step. The FFN estimate is the larger of AMD weight-read
+time and CUDA weight-read time plus Gen3 relay time. These are placement
+estimates only, not measured overlap or tok/s. No automatic SSD/swap
+path or model-name veto is added.
+
+A host exhaustive oracle over 81 combinations of budgets and geometries
+found 45 split-head optima; 9 had a better nominal objective than the
+older distance-first choice. A separate tight-capacity fixture preserves
+an explicit 4-block FFN partition by using at most 65536 AMD LM rows
+instead of an infeasible 131328. Neither result is a GPU speed claim.
+On hardware, compare OFF/ON with identical GGUF and prompt, stable
+placement/pin limits, hashes/quality, wall time and zero swap; qualify
+short decode, long prefill and late decode separately before promotion.
+
 ## Successful production CUDA launch receipts
 
 Set `STRATA_CUDA_SM86_RECEIPTS=1` in **both** sides of controlled A/B.

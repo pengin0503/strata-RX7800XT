@@ -80,8 +80,10 @@ class StubEngine:
     def alive(self):
         return True
 
-    def sampling_keys(self, *args, **kwargs):
-        return ""
+    # Use the production sampling wire contract; the queue stub replaces only
+    # transport, not the capability negotiation.
+    sampling_keys = staticmethod(S.StrataEngine.sampling_keys)
+    _negotiated_sampling_keys = S.StrataEngine._negotiated_sampling_keys
 
     def pen_from_key(self, *args, **kwargs):
         return ""

@@ -364,7 +364,7 @@ void launch_moe_combine_impl(const float* parts, const float* weights, const flo
 #if defined(__HIP_PLATFORM_AMD__) && defined(__HIPCC__)
     if constexpr (!ZADD && !GATED) {
         if (k == w7b::kTopK && n_tok == 1 && shared == nullptr && n_embd <= INT32_MAX &&
-            w7b::try_launch_moe_down_top8_reduce_w7(parts, weights, output, static_cast<int>(n_embd), cs)) {
+            w7b::try_launch_moe_down_top8_reduce_w7(parts, weights, output, static_cast<int>(n_embd), cs, skip_zero)) {
             check_moe_launch();
             return;
         }

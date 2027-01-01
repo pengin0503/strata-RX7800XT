@@ -5,6 +5,7 @@ import { basename, dirname, extname, isAbsolute, join,resolve } from 'node:path'
 import { homedir } from 'node:os';
 import { ggufStatIdentity, readGGUF } from './gguf.mjs';
 import { modelFileTypes as QUANTS } from './gguf-wire-registry.mjs';
+import { attentionGeometry } from './gguf-attention-geometry.mjs';
 import { inspectInWorker } from './gguf-inspection-service.mjs';
 
 const STRATA_MAGIC = Buffer.from([0x53, 0x54, 0x52, 0x41, 0x54, 0x41, 0x00, 0x01]);
@@ -226,7 +227,7 @@ export function inspectGgufSet(file,{cache=true}={}) {
   const files = [], names = [], tensorTypes = new Set(), nativeRoles = new Map();
   let totalTensors = 0, parameters = 0, otherWireBytes=0, knownWire=true;
   const layerCount=m[arch+'.block_count'];
-  const layerWireBytes=Number.isSafeInteger(layerCount)&&layerCount>0&&layerCount<=4096?Array(layerCount).fill(0):[];
+  const observedLayers=new Map();
   for (let i = 0; i < count; i++) {
     const {alias:path,path:realShard,identity}=shardPaths[i];
     let info;
@@ -252,8 +253,8 @@ export function inspectGgufSet(file,{cache=true}={}) {
     knownWire=knownWire&&!info.unknownTypes.length;
     otherWireBytes+=info.otherWireBytes;
     for(const [l,n] of info.layerWireBytes){
-      if(l>=layerWireBytes.length)knownWire=false;
-      else layerWireBytes[l]+=n;
+      if(!Number.isSafeInteger(l)||l>=layerCount)knownWire=false;
+      else observedLayers.set(l,(observedLayers.get(l)??0)+n);
     }
     for (const [name, role] of info.nativeRoles) nativeRoles.set(name,role);
     const shardBytes = safeNonNeg(info.size);
@@ -278,6 +279,9 @@ export function inspectGgufSet(file,{cache=true}={}) {
   const launchFile = split || extname(file).toLowerCase()!=='.gguf' ? firstAlias : file;
   const name = clean(m['general.name']) || basename(launchFile).replace(/-00001-of-\d{5}/, '').replace(/\.gguf$/i, '');
   const quant = QUANTS[m['general.file_type']] ?? 'GGUF';
+  // A dense result needs one observed tensor per declared layer. No allocation
+  // or loop proportional to an untrusted scalar layer count.
+  const layerWireBytes=knownWire&&observedLayers.size===layerCount?Array.from({length:layerCount},(_,i)=>observedLayers.get(i)):[];
   knownWire=knownWire&&layerWireBytes.length>0&&layerWireBytes.every(n=>Number.isSafeInteger(n)&&n>0)&&Number.isSafeInteger(otherWireBytes)&&
     Number.isSafeInteger(layerWireBytes.reduce((total,n)=>total+n,otherWireBytes));
   const result={ file:launchFile, arch, m, version:selected.version, count, files, names, parameters, bytes, name, quant, layerWireBytes, otherWireBytes, knownWire, tensorTypes:[...tensorTypes].sort((a,b)=>a-b), nativeRoles };
@@ -335,33 +339,13 @@ function inspectLocalGgufModel({ file, arch, m, count, files, names, parameters,
     return value;
   };
   const context = integer(`${arch}.context_length`, 1, Number.MAX_SAFE_INTEGER, 32768);
-  const layers = integer(`${arch}.block_count`, 1, 4096, 1);
-  const embedding = integer(`${arch}.embedding_length`, 1, 1_000_000, 1024);
-  // Hybrid/sparse models may describe attention by layer. Scalar metadata
-  // still broadcasts as before; an explicit array must cover every layer.
-  // Zero KV heads represent a non-attention/recurrent layer, not a claim
-  // that its other state requires no memory.
-  const layerValues=(role,max,fallback)=>{
-    const key=`${arch}.attention.${role}`, value=m[key];
-    const values=value===undefined ? (Array.isArray(fallback)?fallback:Array(layers).fill(fallback))
-      : Number.isInteger(value) ? Array(layers).fill(value) : value?.values;
-    if(!Array.isArray(values)||values.length!==layers||!values.every(n=>Number.isInteger(n)&&n>=0&&n<=max))
-      throw new Error(`Missing or invalid ${key} metadata. This model cannot be configured safely.`);
-    return values;
-  };
-  const heads=layerValues('head_count',8192,8);
-  const kvHeads=layerValues('head_count_kv',1_000_000,heads);
-  const keyLength=layerValues('key_length',1_000_000,heads.map(h=>h?Math.max(1,Math.floor(embedding/h)):0));
-  const valueLength=layerValues('value_length',1_000_000,keyLength);
-  const experts=m[`${arch}.expert_count`]??0;
-  if (kvHeads.some((k,l)=>k>0&&(!heads[l]||!keyLength[l]||!valueLength[l])) || !Number.isInteger(experts) || experts<0 || experts>100_000)
-    throw new Error('This model has invalid attention or expert metadata.');
-  const kvBytesPerToken=kvHeads.reduce((n,k,l)=>n+k*(keyLength[l]+valueLength[l]),0);
-  if(!Number.isSafeInteger(kvBytesPerToken))throw new Error('This model has an oversized KV layout.');
+  const layers=integer(arch+'.block_count',1,Number.MAX_SAFE_INTEGER,1);
+  const attention=attentionGeometry({m,arch},{strict:true});
+  const experts=integer(arch+'.expert_count',0,Number.MAX_SAFE_INTEGER,0);
   const id = `local-${createHash('sha256').update(file).digest('hex').slice(0, 24)}`;
   const gb = bytes / 1024 ** 3;
   const contextDeclared=m[arch+'.context_length']!==undefined;
-  const kvEstimateKnown=[arch+'.block_count',arch+'.embedding_length',arch+'.attention.head_count'].every(k=>m[k]!==undefined);
+  const kvEstimateKnown=attention!==null;
   const local = { path: file, files, architecture: arch, contextDeclared,kvEstimateKnown,hasChatTemplate: !!m['tokenizer.chat_template'], contextLength: context, shards: count, metadataSignature: createHash('sha256').update(JSON.stringify(m)).digest('hex') };
   const variant = {
     id, name, family: 'Local models', quant, label: `${name} · ${quant}`,
@@ -369,7 +353,7 @@ function inspectLocalGgufModel({ file, arch, m, count, files, names, parameters,
     blurb: 'Local model. Engine compatibility is checked when loading.', role: 'option', tier: 'local',
     ramClass: { minGb: gb + 2, maxGb: gb + 6, label: 'From GGUF metadata' }, diskGb: gb, downloadGb: 0,
     contextMax: context, layerCount: layers, experts,
-    kvKbPerToken: kvBytesPerToken / 1024,
+    ...(kvEstimateKnown?{kvKbPerToken:attention.cellsPerToken/1024}:{}),
     hasDraft: false, kvModes: ['INT8', 'FP16'], tags: ['local'], source: { repo: 'local', file: basename(file), bytes }, local,
   };
   return {
@@ -380,7 +364,7 @@ function inspectLocalGgufModel({ file, arch, m, count, files, names, parameters,
       ...(local.hasChatTemplate ? [] : ['No chat template was declared. Response formatting depends on the engine.']),
       ...(!contextDeclared?['No context limit was declared; the selected engine must validate the requested context.']:[]),
       ...(!kvEstimateKnown?['Attention geometry is incomplete; capacity is unverified.']:[]),
-      ...(kvHeads.some(h=>h===0)?['KV estimate covers attention layers only; recurrent state and other runtime memory are not measured.']:[]),
+      ...(attention?.recurrent?['KV estimate covers attention layers only; recurrent state and other runtime memory are not measured.']:[]),
       'Memory is estimated from metadata; engine support and actual allocation are checked when loading.',
     ],
   };

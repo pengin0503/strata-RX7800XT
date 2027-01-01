@@ -55,8 +55,10 @@ class TestS11P54Optimizations(unittest.TestCase):
             hs.clean_shared_defaults({"reasoning_budget_tokens": huge_int})
         with self.assertRaises(SystemExit):
             hs.sampling_defaults_from_config({"sampling": {"penalty_last_n": huge_int}})
+        for seed in (huge_int, (1 << 64) - 1):
+            self.assertEqual(hs.sampling_defaults_from_config({"sampling": {"seed": seed}})["seed"], seed)
         with self.assertRaises(SystemExit):
-            hs.sampling_defaults_from_config({"sampling": {"seed": huge_int}})
+            hs.sampling_defaults_from_config({"sampling": {"seed": 1 << 64}})
         with self.assertRaises(SystemExit):
             hs.sampling_defaults_from_config({"sampling": {"temperature": 1e300}})
         with self.assertRaises(ValueError):

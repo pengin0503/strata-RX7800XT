@@ -8,7 +8,7 @@ import threading
 import unittest
 from unittest import mock
 from serve import server,runconfig
-from serve.server_parts.http_sampling import clean_shared_defaults,sampling_defaults_from_config
+from serve.server_parts.http_sampling import clean_shared_defaults,sampling_defaults_from_config,check_request_sampling
 
 class SamplingCapability(unittest.TestCase):
     def test_actual_capability_value_not_model_name(self):
@@ -40,6 +40,18 @@ class SamplingCapability(unittest.TestCase):
         self.assertEqual(clean_shared_defaults({"seed":2**64-1})["seed"],2**64-1)
         for v in (-1,2**31,True,3.5):
             with self.assertRaises(ValueError):clean_shared_defaults({"top_k":v})
+
+    def test_http_seed_preserves_uint64_exactly(self):
+        for seed in (2**63, 2**64-1):
+            for raw in (seed, str(seed)):
+                request={"seed":raw}
+                check_request_sampling(request)
+                self.assertEqual(request["seed"],seed)
+                self.assertIn(f" seed={seed}",server.StrataEngine.sampling_keys(request,unsigned_seed=True))
+                self.assertNotIn(" seed=",server.StrataEngine.sampling_keys(request))
+        for raw in (2**64,str(2**64),True):
+            with self.assertRaises(ValueError):check_request_sampling({"seed":raw})
+        with self.assertRaises(ValueError):check_request_sampling({"penalty_last_n":2**63})
 
     def test_real_subprocess_ready_receipt_drives_native_gen(self):
         with tempfile.TemporaryDirectory() as td:

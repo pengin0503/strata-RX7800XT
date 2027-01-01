@@ -55,6 +55,30 @@ class CompareReportsTest(unittest.TestCase):
                          {"relay_receipts":{"batch":{**cand["relay_receipts"]["batch"],"output_tokens":7}}}):
             self.assertIsNone(bench.compare_ab_reports(base,{**cand,**mismatch})["logical_nv_h2d_bytes_per_output_token"]["delta_pct"])
 
+    def test_round_work_distinguishes_acceptance_from_round_time(self):
+        # Wave 4E/4F numbers, used only as a deterministic arithmetic test.
+        a = {**self.report["fixed"][0], "prefill_tok": 247999,
+             "prefill_ms": 64508.0, "prefill_tok_s": 3844.47,
+             "decode_tok": 256, "decode_ms": 1408.8, "decode_tok_s": 181.72,
+             "spec_rounds": 79, "finish_reason": "length"}
+        b = {**a, "decode_ms": 2023.8, "decode_tok_s": 126.49, "spec_rounds": 117}
+        ra, rb = bench.aggregate_reported_round_work([a]), bench.aggregate_reported_round_work([b])
+        self.assertGreater(ra["decode_tokens_per_reported_round"], rb["decode_tokens_per_reported_round"])
+        self.assertGreater(ra["decode_wall_ms_per_reported_round"], rb["decode_wall_ms_per_reported_round"])
+        self.assertAlmostEqual(rb["decode_tokens_per_reported_round"] * 1000 /
+                               rb["decode_wall_ms_per_reported_round"], 126.49, places=2)
+        base = {**self.report, "fixed": [a], "execution_mode": "single_load"}
+        cand = {**base, "fixed": [b]}
+        diff = bench.compare_ab_reports(base, cand)
+        self.assertTrue(diff["fixed_round_work"]["comparable"])
+        self.assertIn("reported round", bench.format_ab_markdown(diff))
+        for mod in ({"finish_reason": "stop"}, {"decode_tok": 34}, {"spec_rounds": 0},
+                    {"spec_rounds": True}, {"spec_rounds": None}, {"decode_ms": float("nan")}):
+            with self.subTest(mod=mod):
+                altered = {**cand, "fixed": [{**b, **mod}]}
+                self.assertFalse(bench.compare_ab_reports(base, altered)["fixed_round_work"]["comparable"])
+        self.assertIsNone(bench.aggregate_reported_round_work([a, {**b, "spec_rounds": None}]))
+
     def test_gpu2_plan_uses_only_startup_log(self):
         log = ("[HETERO 2GPU] Primary=RX 7800 XT (gfx1101) | Secondary=RTX 3060 sm_86 "
                "| FFN split: I_amd=14336 (71.8%) / I_nv=5632 (28.2%, 22/78 blks) | verify_d2h=fp16\n")

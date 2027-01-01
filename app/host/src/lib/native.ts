@@ -3,7 +3,7 @@ import { useEffect, useSyncExternalStore } from 'react';
 import { api } from './client';
 import { createNativeStateStore } from './native-state-store.ts';
 import type { Hardware, RuntimeModels } from './types';
-import {nativeGpuIndex} from './monitor-hardware';
+import {gpuId,nativeGpuIndex} from './monitor-hardware';
 export interface GpuChoiceOption {key:string;cards:number[];label:string;verdict:'fits'|'tight'|'spills'|'unknown';words:string;notes:string[];recommended:boolean}
 export interface GpuChoice {options:GpuChoiceOption[];recommended:string|null;ignored:{name?:string;why_ignored:string}[];cards:number}
 export interface NativeSize {/** The first engine that reads this size's files (the catalog), and whether the installed engine is older: the screen then says "needs a newer engine" and offers the update. */engine_min?:string|null;needsNewerEngine?:boolean;id:string;model:string;about:string;download_gb:number;ram_needed_gb:number;experts_gb:number;on_this_pc:string|null;/** The files without the lookup table (the download minus the n-gram / PLE / Engram file): what the fit label and the "Needs" figure use. */fit_gb?:number|null;format?:string;/** Qwen3.6: its own context rule (strata_control/own_path_fit.py via the catalog, #5715). */context_fit?:import('./native-fit').ContextFit|null;/** Tencent Hy4-Flash: where the build's experts go on this PC (strata_control/hy4_fit.py via the catalog). */hy4?:{placement:{vram_gb:number;ram_gb:number;ssd_gb:number};mode:'ram_vram_zero_ssd'|'near_resident_ssd'|'cross_tier_ssd';recommended:boolean;unified:boolean;engram_gb:number}|null;/** Inkling-2-Mini: hardware placement & auto-selection (strata_control/inkling_fit.py via the catalog). */inkling?:{placement:{vram_gb:number;ram_gb:number;ssd_gb:number;full_vram?:boolean};mode:'full_vram'|'ram_vram_zero_ssd'|'near_resident_ssd'|'cross_tier_ssd';recommended:boolean;unified:boolean;context:number;kv_gb:number;parallel_choices?:number[]}|null;installed:boolean;/** Model files are already present on disk in the models folder even before a run config is created (#7216 / SQv2-20). */files_on_disk?:boolean;/** Path to the discovered local .strata/.gguf weight file on disk when unregistered. */local_files_path?:string;/** Remaining download size in GB when primary model files are already on disk. */remaining_download_gb?:number;/** Inkling-2-Mini: false for a quant 0.2.23 no longer offers (listed only while it is installed; never recommended, never downloaded). */offered?:boolean;/** The line of credit shown with the version (GSQ-RCO: GSQ + RCO by IST Austria DASLab, Apache-2.0). */credit?:string;/** Installed, but the file is an older one than the one offered now (SQ-20 of 0.2.22): the list says so; the old file keeps working and is never deleted. */update_available?:boolean;gpu_options?:GpuChoice|null;images?:boolean;imagesCapable?:boolean;/** A custom build (the person's own .strata or .gguf, used in place): its id is its own run config; `model` is the closest official build. */custom?:boolean;displayName?:string;customBytes?:number;}
@@ -129,9 +129,32 @@ export const installedListPending=(value:Pick<NativeState,'available'|'installed
 export const catalogLoading=(value:Pick<NativeState,'available'|'catalog'|'error'|'checking'>|null|undefined):boolean=>!value||value.checking===true||(value.available===true&&!value.catalog&&!value.error);
 /** Connection-list projection only; memory reservations are not inferred. */
 const finNum=(v:unknown)=>typeof v==='number'&&Number.isFinite(v)?v:0;
+// Prefer the engine's complete physical receipt to config ordinals. The
+// legacy single-vendor report has only numeric IDs: accept a unique index
+// there, never a host sort position or one of two equal mixed-backend IDs.
+function routedGpuIds(instance:NativeInstance,native:NativeState,hardware:Hardware|null):string[] {
+ const devices=hardware?.gpus??[],control=native.hardware?.gpus;
+ const received=instance.metrics?.hardware?.gpus;
+ const reports=Array.isArray(received)&&received.length?received:null;
+ const rows=reports??(Array.isArray(instance.gpus)?instance.gpus.map(index=>({index})):[]);
+ const result=new Set<string>();
+ for(const row of rows){
+  const index=row?.index;
+  if(!Number.isInteger(index)||index<0)return [];
+  const hasHint=!!(row.bus||row.pci_bus_id||row.uuid||row.name||row.vendor||row.backend);
+  let g=(hasHint||control?.length)?nativeGpuIndex(index,control,devices,row):undefined;
+  if(!g&&!hasHint&&!control?.length&&devices.length&&devices.every(d=>d.vendor===devices[0].vendor)){
+   const matches=devices.filter(d=>d.index===index);
+   if(matches.length===1)g=matches[0];
+  }
+  if(!g)return []; // unverified assignment: show all, not incomplete totals
+  result.add(gpuId(g));
+ }
+ return [...result];
+}
 export function nativeRouting(native:NativeState|null,hardware:Hardware|null):RuntimeModels|null{
  if(!native?.instances?.length)return null;
- return {revision:Date.now(),mode:'real',capabilities:{multipleModels:true,deviceAssignment:true},defaultId:native.defaultId,instances:native.instances.filter(i=>i.status==='ready').map(i=>{const maxCtx=finNum(i.metrics?.engine?.max_context??i.context);const rawGpus=Array.isArray(i.gpus)&&i.gpus.length?i.gpus:(i.metrics?.hardware?.gpus??[]).map((g:{index:number})=>g.index);return {id:i.id,apiModelId:i.apiModelId,variantId:i.model,family:i.label,name:i.model,quant:i.model,loadedAt:i.loadedAt,status:'ready',phase:i.phase as RuntimeModels['instances'][number]['phase'],active:finNum(i.metrics?.live?.running),queued:finNum(i.metrics?.live?.queued),prompt:{done:0,total:0,pct:0},outputTps:finNum(i.metrics?.live?.tok_s),promptTps:finNum(i.metrics?.live?.prefill_tok_s_mean),context:{usedTokens:0,maxTokens:maxCtx,pct:0},gpuIds:/* Automatic placement names no card in the config: the cards the engine reports (or the only card) are the ones it runs on. */rawGpus.filter((n:unknown):n is number=>typeof n==='number'&&Number.isFinite(n)).map((index:number)=>{const g=nativeGpuIndex(index,native.hardware?.gpus,hardware?.gpus);return g?.id??`${g?.vendor??'native'}:${index}`;}),memory:{context:maxCtx,ramGb:0,gpuGb:0,spillGb:0,reserveGb:0,totalGb:0,devices:[]}}; }),memory:{ramGb:0,budgetGb:0,reserveGb:0,totalGb:0,fits:true,devices:[]}};
+ return {revision:Date.now(),mode:'real',capabilities:{multipleModels:true,deviceAssignment:true},defaultId:native.defaultId,instances:native.instances.filter(i=>i.status==='ready').map(i=>{const maxCtx=finNum(i.metrics?.engine?.max_context??i.context);return {id:i.id,apiModelId:i.apiModelId,variantId:i.model,family:i.label,name:i.model,quant:i.model,loadedAt:i.loadedAt,status:'ready',phase:i.phase as RuntimeModels['instances'][number]['phase'],active:finNum(i.metrics?.live?.running),queued:finNum(i.metrics?.live?.queued),prompt:{done:0,total:0,pct:0},outputTps:finNum(i.metrics?.live?.tok_s),promptTps:finNum(i.metrics?.live?.prefill_tok_s_mean),context:{usedTokens:0,maxTokens:maxCtx,pct:0},gpuIds:routedGpuIds(i,native,hardware),memory:{context:maxCtx,ramGb:0,gpuGb:0,spillGb:0,reserveGb:0,totalGb:0,devices:[]}}; }),memory:{ramGb:0,budgetGb:0,reserveGb:0,totalGb:0,fits:true,devices:[]}};
 }
 /** X19 (upstream files.ts downloadAction): share one in-flight POST for identical path+body clicks.
  *  A double-click on Start/Select/Cancel must not send two overlapping engine operations — Control

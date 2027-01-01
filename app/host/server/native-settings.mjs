@@ -115,10 +115,13 @@ export function withoutPromptCacheSpread(args){
 }
 // Shared by the interactive controls and preflight of hand-edited run configs.
 // Number.MIN_VALUE is the smallest positive number; zero is not a valid top_p.
+// The native capability receipt determines the effective top-k and history
+// window. Numeric Desktop inputs must remain exactly representable in JS.
+const FLOAT32_MAX = 3.4028234663852886e38;
 export const NATIVE_SAMPLING_LIMITS = Object.freeze({
- temperature: [0, 10], top_p: [Number.MIN_VALUE, 1], top_k: [1, 64], min_p: [0, 1],
- repetition_penalty: [Number.MIN_VALUE, 10], presence_penalty: [0, 10], frequency_penalty: [0, 10],
- penalty_last_n: [0, 1048576], seed: [1, 2147483647],
+ temperature: [0, FLOAT32_MAX], top_p: [Number.MIN_VALUE, 1], top_k: [0, 2147483647], min_p: [0, 1],
+ repetition_penalty: [Number.MIN_VALUE, FLOAT32_MAX], presence_penalty: [0, FLOAT32_MAX], frequency_penalty: [0, FLOAT32_MAX],
+ penalty_last_n: [-1, Number.MAX_SAFE_INTEGER], seed: [1, Number.MAX_SAFE_INTEGER],
 });
 export const wholeSamplingField = name => name === 'top_k' || name === 'seed' || name === 'penalty_last_n';
 

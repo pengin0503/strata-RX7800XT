@@ -37,8 +37,8 @@ const BOOLS = new Set(['open_browser', 'prevent_sleep', 'elastic', 'env_to_user'
 const NUMBERS = { port: [1, 65535], max_queue: [0, 4096], queue_timeout: [0.1, 600], threads: [1, 4096], elastic_idle_s: [0, 1e7], min_free_vram_mib: [0, 1e7], inkling_thinking_budget: [0, 1e7], conversation_cache_mib: [0, 1e7] };
 const REASONING = ['low', 'medium', 'high', 'none', 'off'];
 const HY4_REASONING = ['none', 'off', 'high', 'max'];
-// The hand-edited file additionally accepts llama.cpp aliases and unsigned 32-bit seeds.
-const SAMPLING = { ...NATIVE_SAMPLING_LIMITS, seed: [1, 4294967295] };
+// The hand-edited file accepts llama.cpp aliases and the same exact JS numeric ranges.
+const SAMPLING = NATIVE_SAMPLING_LIMITS;
 const SAMPLING_ALIASES = { repeat_penalty: 'repetition_penalty', repeat_last_n: 'penalty_last_n' };
 const TRUTHY_ENV_RE = /^(?:1|true|on|yes)$/i;
 const SAFE_CAP_KEYS = new Set(['elastic_mib', 'vram_segment_mib']);

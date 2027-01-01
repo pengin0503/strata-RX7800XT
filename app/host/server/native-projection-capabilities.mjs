@@ -25,14 +25,18 @@ export function projectionFlagsEnabled(wires,env=process.env,{mixed=false,mixedW
 export function validateProjectionCapabilities(receipt,wires,env,{mixed=false,mixedWires=wires}={}) {
  if(!receipt||receipt.schema!==1||receipt.scope!=='compiled_native_projection_adapter'||
     receipt.runtime_verified!==false||receipt.model_graph_verified!==false||
-    !Array.isArray(wires)||new Set(wires).size!==wires.length||!Array.isArray(receipt.formats)||receipt.formats.length>32||
-    new Set(receipt.formats.map(f=>f?.wire)).size!==receipt.formats.length||
+    !Array.isArray(wires)||new Set(wires).size!==wires.length||!Array.isArray(receipt.formats)||
     !Array.isArray(mixedWires)||mixedWires.some(w=>!wires.includes(w))||!projectionFlagsEnabled(wires,env,{mixed,mixedWires}))throw new Error('Native projection capability is not enabled or verified at compile time.');
+ const formats=new Map();
+ for(const f of receipt.formats){
+   if(!Number.isSafeInteger(f?.wire)||f.wire<0||f.wire>0xffffffff||formats.has(f.wire))throw new Error('Malformed or duplicated native projection wire.');
+   formats.set(f.wire,f);
+ }
  const modules=new Set();
  for(const w of wires){
-   const spec=specs.get(w),f=receipt.formats.find(f=>f?.wire===w);
+   const spec=specs.get(w),f=formats.get(w);
    if(!f||f.name!==spec.name||f.compiled_adapter!==true||f.enable_env!==spec.enable_env||
-      f.requires_repack!==true||f.enable_value!=='1'||!Array.isArray(f.required_symbols)||f.required_symbols.length!==3||new Set(f.required_symbols).size!==3||!spec.required_symbols.every(n=>f.required_symbols.includes(n))||f.cuda_enable_env!==spec.cuda_enable_env||
+      f.requires_repack!==true||f.enable_value!=='1'||!Array.isArray(f.required_symbols)||f.required_symbols.length!==spec.required_symbols.length||new Set(f.required_symbols).size!==spec.required_symbols.length||!spec.required_symbols.every(n=>f.required_symbols.includes(n))||f.cuda_enable_env!==spec.cuda_enable_env||
       (mixed&&mixedWires.includes(w)&&f.cuda_ffn_compiled!==true)||!Array.isArray(f.required_hsaco)||
       f.required_hsaco.length!==spec.required_hsaco.length||
       new Set(f.required_hsaco).size!==spec.required_hsaco.length||
@@ -67,7 +71,7 @@ export async function probeNativeProjectionCapabilities(bin,kernelDir,wires,env,
  signal.throwIfAborted();
  let receipt=capabilityCache.get(key);
  if(!receipt){
-   const {stdout}=await run(bin,['--native-projection-capabilities'],{env,signal,timeout:2000,maxBuffer:16384});
+   const {stdout}=await run(bin,['--native-projection-capabilities'],{env,signal,timeout:2000,maxBuffer:1024*1024});
    receipt=JSON.parse(stdout);
  }
  const modules=validateProjectionCapabilities(receipt,wires,env,{mixed,mixedWires});

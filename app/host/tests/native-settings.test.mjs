@@ -21,3 +21,10 @@ test('chat accepts bounded attached images and rejects remote or oversized image
  const photo={name:'photo.png',url:'data:image/png;base64,aGVsbG8='};assert.deepEqual(validateChatImages([photo]),[photo]);
  assert.throws(()=>validateChatImages([{url:'https://private.test/image.png'}]));assert.throws(()=>validateChatImages(Array(5).fill(photo)));assert.throws(()=>validateChatImages([{url:'data:image/png;base64,'+Buffer.alloc(6*1024*1024+1).toString('base64')}]));
 });
+
+test('native sampling settings preserve new engine capabilities without lossy JS integer coercion',()=>{
+ for(const sampling of [{top_k:0,penalty_last_n:-1},{top_k:200048,penalty_last_n:2**24,seed:Number.MAX_SAFE_INTEGER}])
+  assert.deepEqual(validateNativeSettings({sampling}),{sampling});
+ for(const sampling of [{top_k:-1},{top_k:2**31},{penalty_last_n:-2},{seed:Number.MAX_SAFE_INTEGER+1}])
+  assert.throws(()=>validateNativeSettings({sampling}));
+});

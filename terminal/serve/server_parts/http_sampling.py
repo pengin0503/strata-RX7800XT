@@ -368,7 +368,11 @@ def check_request_sampling(req) -> None:
             value = num
         if not _is_finite_number(value) or (integer and not isinstance(value, int)):
             raise ValueError(f"{source}: {'an integer' if integer else 'a number'}")
-        if integer and (value < -(1 << 63) or value > _INT64_MAX):
+        # Seed is unsigned on engines advertising seed_u641. Keep the
+        # established negative/unset sentinel semantics on legacy clients,
+        # but do not truncate or reject the newly representable positive IDs.
+        integer_max = (1 << 64) - 1 if key == "seed" else _INT64_MAX
+        if integer and (value < -(1 << 63) or value > integer_max):
             raise ValueError(f"{source}: integer out of range")
         if not integer and abs(float(value)) > _FLOAT32_MAX:
             raise ValueError(f"{source}: float out of range")

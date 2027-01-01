@@ -60,14 +60,23 @@ export function readGGUF(file, names = new Set()) {
       bounded(n);p+=n;
     }
   }
+  // Limit aggregate decoded JS array storage, not model depth. Descriptors
+  // exceeding the preview budget remain importable with an unknown estimate.
+  let remainingGeometry=limits.MAX_ARRAY_ITEMS;
   function value(type,keep,depth=0,layerKey=''){
    if(type===8)return string(keep);
    if(type===9){if(depth>0)throw new Error('GGUF metadata nested arrays are not supported.');const element=u32(),count=u64();if(element===9)throw new Error('GGUF metadata nested arrays are not supported.');if(element!==8&&!Object.hasOwn(widths,element))throw new Error('GGUF metadata uses an unsupported array element type.');if(count>limits.MAX_ARRAY_ITEMS)throw new Error('GGUF metadata array is too large.');const ew=Object.hasOwn(widths,element)?widths[element]:0;
     // A sliding-window map is a BOOL array, not a vector of head counts.
     const slidingMap=layerKey.endsWith('.sliding_window_pattern');
-    if(slidingMap && element===7 && count<=4096)
+    const numericLayer=layerKey&&!slidingMap&&[0,1,2,3,4,5,10,11].includes(element);
+    if((slidingMap&&element===7)||numericLayer){
+      bounded(count*ew);
+      if(count>remainingGeometry){p+=count*ew;return {count,geometryOmitted:true};}
+      remainingGeometry-=count;
+    }
+    if(slidingMap && element===7)
       return {count,values:Array.from(bytes(count))};
-    if(layerKey && !slidingMap && count<=4096&&[0,1,2,3,4,5,10,11].includes(element)){
+    if(numericLayer){
       bounded(count*ew);const values=[];for(let i=0;i<count;i++)values.push(value(element,true,depth+1));
       return {count,values};
     }
@@ -132,7 +141,7 @@ export function readGGUF(file, names = new Set()) {
    if(block){
     // Record compact on-wire bytes by GGUF logical block, not a GPU
     // allocation estimate. No second tensor-directory pass or weight read.
-    const layer=name.match(/^blk\.(\d{1,4})\./);
+    const layer=name.match(/^blk\.(\d+)\./);
     const n=end-offset;
     if(layer){const l=Number(layer[1]);layerWireBytes.set(l,(layerWireBytes.get(l)??0)+n);}
     else otherWireBytes+=n;

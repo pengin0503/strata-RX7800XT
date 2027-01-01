@@ -362,6 +362,12 @@ def profile_env(report, visible_bdfs):
     if (not isinstance(bdf,str) or not BDF.fullmatch(bdf) or
             list(visible_bdfs)!=[bdf]):
         raise ValueError("calibration device does not uniquely match this KFD relay's visible RTX device")
+    # wall-clock fenced_us already includes the sample's DMA. The native
+    # model separately charges payload bytes / directional GB/s on every
+    # transfer. Pass only the residual setup+completion time, not both.
+    packet=profile.get("fenced_bytes")
+    if type(packet) is not int or not 0<packet<=2**64-1:
+        raise ValueError("calibration missing valid fenced_bytes for its latency sample")
     values={}
     for key,env in (("h2d_gbps","STRATA_KFD_HETERO_NV_H2D_GBS"),
                     ("d2h_gbps","STRATA_KFD_HETERO_NV_D2H_GBS"),
@@ -370,6 +376,9 @@ def profile_env(report, visible_bdfs):
         value=profile.get(key)
         if type(value) not in (int,float) or not math.isfinite(value) or value<=0:
             raise ValueError(f"calibration {key} must be a measured positive finite value")
+        if key.endswith("_fenced_us"):
+            gbs=profile[key.split("_",1)[0]+"_gbps"]
+            value=max(0.0, value - packet / gbs / 1000.0)
         values[env]=repr(float(value))
     values["STRATA_KFD_HETERO_GEN3_COST"]="1"
     return values

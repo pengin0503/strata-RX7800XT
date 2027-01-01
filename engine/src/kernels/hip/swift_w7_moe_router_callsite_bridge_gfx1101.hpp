@@ -7,11 +7,9 @@
 // Live callsite bridge wiring Wave 5 RDNA3 gfx1101 inline-ASM headers:
 //   - swift_rdna3_asm_moe_iq3s_w5_gfx1101.hpp  (moe_gu 1,837.0 us/r, moe_down 978.2 us/r)
 //   - swift_rdna3_asm_bf16_router_w5_gfx1101.hpp (bf16_mmvf 801.1 us/r, router 486.5 us/r)
-// PLUS a new Wave 7 RDNA3 gfx1101 `moe_down` Top-8 expert weighted reduction
-// microkernel using:
-//   - `v_dot4_i32_iu8` (exact signed/unsigned IQ3_S 4-element dot, no overflow on -128)
-//   - `v_dual_fmac_f32` (paired FP32 FMA accumulation for Top-8 experts)
-//   - zero-LDS `ds_bpermute_b32` + `v_permlanex16_b32` + `v_readlane_b32` Wave32 reduction
+// The native Wave 7 moe_down Top-8 weighted reduction runs one column per lane
+// with expert-order FP32 FMAs. Separate helpers below emulate IQ3_S dot and
+// wave reductions; the native combiner does not perform a cross-lane sum.
 //
 // Runtime switch (default ON):
 //   STRATA_SWIFT_W7_MOE_ROUTER_WIRE (default 1; exact "0" disables).
@@ -291,32 +289,29 @@ inline void moe_down_top8_weighted_reduce_fp64_ref_host(
     }
 }
 
-/// Exact host emulation of Wave 7 `moe_down` Top-8 weighted reduction using paired
-/// `v_dual_fmac_f32` accumulators and zero-LDS `ds_bpermute_b32`/`v_permlanex16_b32`
-/// butterfly reduction across Wave32.
-inline void moe_down_top8_weighted_reduce_w7_emulate_host(
-    const float* expert_out_8xN,
-    const float* router_w_8,
-    float* out_N,
-    int n_cols) noexcept {
-    // Each Wave32 processes 4 output columns across 8 experts (4 cols * 8 experts = 32 lanes),
-    // reducing each column's 8 expert contributions via paired dual_fmac + bpermute butterfly.
-    for (int col = 0; col < n_cols; ++col) {
-        float acc0 = 0.0f;
-        float acc1 = 0.0f;
-        for (int pair = 0; pair < kTopK; pair += 2) {
-            const float x0 = expert_out_8xN[static_cast<std::size_t>(pair + 0) * static_cast<std::size_t>(n_cols) +
-                                            static_cast<std::size_t>(col)];
-            const float x1 = expert_out_8xN[static_cast<std::size_t>(pair + 1) * static_cast<std::size_t>(n_cols) +
-                                            static_cast<std::size_t>(col)];
-            rdna3_dual_fmac_f32(acc0, x0, router_w_8[pair + 0],
-                                acc1, x1, router_w_8[pair + 1]);
+/// Match the native combiner exactly: first product rounded, then one FMA per
+/// expert in ascending order. In decoupled mode zero-weight parts are unread.
+template<bool SkipZero>
+[[nodiscard]] STRATA_W7_BR_HD float moe_down_top8_column(
+    const float* parts, const float* weights, int n_cols, int col) noexcept {
+    float sum = 0.0f;
+    if (!SkipZero || weights[0] != 0.0f) sum = parts[col] * weights[0];
+    for (int e = 1; e < kTopK; ++e) {
+        const float w = weights[e];
+        if constexpr (SkipZero) {
+            if (w == 0.0f) continue;
         }
-        std::array<float, kWaveSize> wave_lanes{};
-        wave_lanes[0] = acc0;
-        wave_lanes[16] = acc1;
-        out_N[col] = rdna3_wave32_bpermute_sum_f32_host(wave_lanes);
+        sum = fmaf(parts[static_cast<int64_t>(e) * n_cols + col], w, sum);
     }
+    return sum;
+}
+
+inline void moe_down_top8_weighted_reduce_w7_emulate_host(
+    const float* parts, const float* weights, float* out, int n_cols,
+    bool skip_zero = false) noexcept {
+    for (int col = 0; col < n_cols; ++col)
+        out[col] = skip_zero ? moe_down_top8_column<true>(parts, weights, n_cols, col)
+                             : moe_down_top8_column<false>(parts, weights, n_cols, col);
 }
 
 /// Combined IQ3_S partial-dot (`v_dot4_i32_iu8`) + Top-8 `v_dual_fmac_f32` + zero-LDS
@@ -358,36 +353,15 @@ inline void moe_down_top8_weighted_reduce_w7_emulate_host(
 
 /// Wave 7 RDNA3 gfx1101 `moe_down` Top-8 expert weighted reduction kernel.
 /// Zero LDS (0 B), SCR = 0 B, no static mutable scratch pointers.
-/// Launch geometry:
-///   grid  = dim3(n_cols, 1, 1)
-///   block = dim3(kWaveSize, 1, 1)   // 1 Wave32 per output column
+/// Adjacent lanes own adjacent columns for coalesced reads and writes.
+template<bool SkipZero>
 static __global__ __launch_bounds__(kWaveSize)
 inline void swift_moe_down_top8_reduce_w7_kernel(
-    const float* __restrict__ expert_out_8xN,
-    const float* __restrict__ router_w_8,
-    float* __restrict__ out_N,
-    int n_cols) {
-    const int col = static_cast<int>(blockIdx.x);
-    if (col >= n_cols) return;
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-
-    float contrib = 0.0f;
-    if (lane == 0) {
-        float acc0 = 0.0f;
-        float acc1 = 0.0f;
-        #pragma unroll
-        for (int pair = 0; pair < kTopK; pair += 2) {
-            const float x0 = expert_out_8xN[static_cast<int64_t>(pair + 0) * n_cols + col];
-            const float x1 = expert_out_8xN[static_cast<int64_t>(pair + 1) * n_cols + col];
-            rdna3_dual_fmac_f32(acc0, x0, router_w_8[pair + 0],
-                                acc1, x1, router_w_8[pair + 1]);
-        }
-        contrib = acc0 + acc1;
-    }
-    const float reduced = rdna3_wave32_bpermute_sum_f32(contrib, lane);
-    if (lane == 0) {
-        out_N[col] = reduced;
-    }
+    const float* __restrict__ parts, const float* __restrict__ weights,
+    float* __restrict__ out, int n_cols) {
+    const unsigned col = blockIdx.x * kWaveSize + threadIdx.x;
+    if (col < static_cast<unsigned>(n_cols))
+        out[col] = moe_down_top8_column<SkipZero>(parts, weights, n_cols, static_cast<int>(col));
 }
 
 /// Zero-overhead inline bridge: Wave 7 moe_down Top-8 weighted reduction.
@@ -396,13 +370,16 @@ inline void swift_moe_down_top8_reduce_w7_kernel(
     const float* router_w_8,
     float* out_N,
     int n_cols,
-    hipStream_t stream) noexcept {
+    hipStream_t stream, bool skip_zero = false) noexcept {
     if (!swift_w7_moe_router_wire_enabled() ||
         !expert_out_8xN || !router_w_8 || !out_N || n_cols <= 0) {
         return false;
     }
-    swift_moe_down_top8_reduce_w7_kernel<<<static_cast<unsigned>(n_cols), kWaveSize, 0, stream>>>(
-        expert_out_8xN, router_w_8, out_N, n_cols);
+    const unsigned blocks = (static_cast<unsigned>(n_cols) + kWaveSize - 1u) / kWaveSize;
+    if (skip_zero)
+        swift_moe_down_top8_reduce_w7_kernel<true><<<blocks, kWaveSize, 0, stream>>>(expert_out_8xN, router_w_8, out_N, n_cols);
+    else
+        swift_moe_down_top8_reduce_w7_kernel<false><<<blocks, kWaveSize, 0, stream>>>(expert_out_8xN, router_w_8, out_N, n_cols);
     return true;
 }
 

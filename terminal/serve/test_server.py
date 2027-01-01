@@ -3824,9 +3824,17 @@ class LoadSharedSettings(unittest.TestCase):
         self.assertIn("top_p", said[0])
 
     def test_several_bad_keys_are_each_named(self):
-        got, said = self.load('{"reasoning_effort": "medium", "nope": 1, "top_k": 900}')
+        got, said = self.load('{"reasoning_effort": "medium", "nope": 1, "top_k": -1}')
         self.assertEqual(got, {"reasoning_effort": "medium"})
         self.assertEqual(len(said), 2)
+        self.assertTrue(any("nope" in message for message in said))
+        self.assertTrue(any("top_k" in message for message in said))
+
+    def test_wide_top_k_is_preserved_for_capability_negotiation(self):
+        for k in (0, 900):
+            got, said = self.load(f'{{"top_k": {k}}}')
+            self.assertEqual(got, {"top_k": k})
+            self.assertEqual(said, [])
 
     def test_an_unreadable_file_is_ignored_whole_and_says_so(self):
         got, said = self.load('{not json')

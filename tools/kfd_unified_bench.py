@@ -708,6 +708,7 @@ def _parse_batch_lines(
         }
         rec["timings_ok"] = complete_timings(row)
         rec["spec_rounds"] = row.get("rounds") if type(row.get("rounds")) is int and row["rounds"] >= 0 else None
+        rec["finish_reason"] = row.get("finish_reason") if isinstance(row.get("finish_reason"), str) else None
         if cid == WRAP_ID:
             rec["wrap_ok"] = check_wrap(rec["prefill_tok"], text)
         if cid in expect_substr_by_id:
@@ -807,6 +808,32 @@ class BatchEarlyGuard:
                 self.baseline_hashes.get(cid),hash_output_text(text)) is not True:
             raise ValueError(f"output hash mismatch: {cid}")
         self.seen += 1
+
+
+def aggregate_reported_round_work(records: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Decompose wall throughput using the *reported* round count.
+
+    This is not draft acceptance: regular decode/tail work may also be in
+    the timed region, and a returned round count is not a hardware receipt.
+    Never synthesize counts from rounded ms/r or avg_accept.
+    """
+    if not records:
+        return None
+    rounds = tokens = 0
+    wall_ms = 0.0
+    for row in records:
+        r, t, ms = row.get("spec_rounds"), row.get("decode_tok"), row.get("decode_ms")
+        if (type(r) is not int or r <= 0 or type(t) is not int or t < 0
+                or not complete_timings(row) or not positive_finite(ms)):
+            return None
+        rounds += r
+        tokens += t
+        wall_ms += ms
+    if not tokens or not positive_finite(wall_ms):
+        return None
+    return dict(reported_rounds=rounds, decode_tokens=tokens, decode_wall_ms=wall_ms,
+                decode_tokens_per_reported_round=tokens/rounds,
+                decode_wall_ms_per_reported_round=wall_ms/rounds)
 
 
 def aggregate_rates(records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1131,7 +1158,26 @@ def compare_ab_reports(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, 
         delta = pct(b,c) if same_mode and parity and b is not None and c is not None else None
         return {"base":b, "cand":c, "delta_pct":delta}
 
+    def round_work(suite: str) -> dict[str, Any]:
+        br, cr = base.get(suite, []), cand.get(suite, [])
+        b, c = aggregate_reported_round_work(br), aggregate_reported_round_work(cr)
+        def termination(rows):
+            # A stable output hash alone does not prove equal timed decode
+            # scope (e.g. continuation after EOS or different token counts).
+            result = {}
+            for row in rows:
+                reason, cid = row.get("finish_reason"), row.get("id")
+                if not isinstance(reason, str) or not reason or not isinstance(cid, str) or cid in result:
+                    return None
+                result[cid] = (reason, row.get("decode_tok"), row.get("prefill_tok"))
+            return result or None
+        bt, ct = termination(br), termination(cr)
+        comparable = bool(b is not None and c is not None and same_mode and parity and bt is not None and bt == ct)
+        return {"base": b, "cand": c, "comparable": comparable}
+
     return {
+        "fixed_round_work": round_work("fixed"),
+        "chat_round_work": round_work("chat"),
         "base_label": label(base, "base"),
         "cand_label": label(cand, "cand"),
         "execution_mode_match": same_mode,
@@ -1232,6 +1278,25 @@ def format_ab_markdown(diff: dict[str, Any]) -> str:
         f"Workloads {match_status[diff['workload_match']]}. Model hashes {match_status[diff['model_hashes_match']]}.",
         f"Gates recorded in the candidate report `{diff['cand_gates']}`",
     ]
+    for name in ("fixed", "chat"):
+        metrics = diff.get(f"{name}_round_work", {})
+        b, c = metrics.get("base"), metrics.get("cand")
+        if b is None and c is None:
+            continue
+        lines.extend(["", f"{name.title()} decode decomposition "
+                      "(wall time and tokens per *reported round*, not draft acceptance):",
+                      "| Metric | Baseline | Candidate | Comparable delta |",
+                      "|---|---:|---:|---:|"])
+        for key, title in (("decode_wall_ms_per_reported_round", "Wall ms / reported round"),
+                           ("decode_tokens_per_reported_round", "Decoded tokens / reported round")):
+            bv = b[key] if b is not None else None
+            cv = c[key] if c is not None else None
+            delta = ((cv / bv - 1.0) * 100.0) if metrics.get("comparable") and bv else None
+            lines.append(f"| {title} | " + (f"{bv:.3f}" if bv is not None else "-") +
+                         " | " + (f"{cv:.3f}" if cv is not None else "-") +
+                         " | " + (f"{delta:+.2f}%" if delta is not None else "-") + " |")
+        if not metrics.get("comparable"):
+            lines.append("Different or unverified workload/termination; do not attribute a speed change to kernels.")
     return "\n".join(lines)
 
 

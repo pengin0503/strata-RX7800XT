@@ -109,3 +109,12 @@ test('external LoRA setup validates explicit scale support, duplicate files and 
  const plan=planExternalLoras([{path:adapter,scale:0.4}],help+' --lora-scaled');assert.deepEqual(plan.args,['--lora-scaled',adapter,'0.4']);plan.assertCurrent();
  writeFileSync(adapter,'changed');assert.throws(plan.assertCurrent,/changed/);
 });
+
+test('explicit K/V widths need no embedding assumption in a deep GGUF layer plan',()=>{
+ const d=parseLocalDevices(devices),n=4192;
+ const g={arch:'future',bytes:n*MiB,knownWire:true,otherWireBytes:0,layerWireBytes:Array(n).fill(MiB),
+  m:{'future.block_count':n,'future.attention.head_count':16384,'future.attention.head_count_kv':1,'future.attention.key_length':24,'future.attention.value_length':8}};
+ const p=planTargetGpu({devices:d,help,model:g,ctx:16384,mode:'cuda',amdCapMib:14336});
+ assert.ok(p.partition);assert.ok(p.capacityEstimate);
+ assert.equal(p.capacityEstimate.amdOnlyMaxContext,Math.floor(((Math.min(15200,14336)-1024)*MiB-n*MiB)/(2*n*32)));
+});

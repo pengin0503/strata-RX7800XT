@@ -139,13 +139,22 @@ class Gen3Probe(unittest.TestCase):
         report = {"schema_version":1, "qualified":True, "zero_swap_passed":True,
                   "identity":{"pci_bdf":dev},
                   "profile":{"transport":"pinned_host_cuda", "h2d_gbps":3.19, "d2h_gbps":3.38,
-                             "h2d_fenced_us":8, "d2h_fenced_us":11}}
+                             "h2d_fenced_us":8, "d2h_fenced_us":11,"fenced_bytes":4096}}
         opts = p.profile_env(report,[dev])
         self.assertEqual(opts, {"STRATA_KFD_HETERO_GEN3_COST":"1",
                                "STRATA_KFD_HETERO_NV_H2D_GBS":"3.19",
                                "STRATA_KFD_HETERO_NV_D2H_GBS":"3.38",
-                               "STRATA_KFD_HETERO_NV_H2D_US":"8.0",
-                               "STRATA_KFD_HETERO_NV_D2H_US":"11.0"})
+                               "STRATA_KFD_HETERO_NV_H2D_US":repr(8-4096/3.19/1000),
+                               "STRATA_KFD_HETERO_NV_D2H_US":repr(11-4096/3.38/1000)})
+        for d in ("h2d","d2h"):
+            rate=report["profile"][d+"_gbps"]
+            overhead=float(opts["STRATA_KFD_HETERO_NV_"+d.upper()+"_US"])
+            self.assertAlmostEqual(overhead+4096/rate/1000,report["profile"][d+"_fenced_us"])
+        noisy={**report, "profile":{**report["profile"],"h2d_fenced_us":0.1}}
+        self.assertEqual(p.profile_env(noisy,[dev])["STRATA_KFD_HETERO_NV_H2D_US"],"0.0")
+        for n in (None,False,0,-1,1.5,2**64):
+            with self.assertRaises(ValueError):
+                p.profile_env({**report,"profile":{**report["profile"],"fenced_bytes":n}},[dev])
         for ids in ([],[dev, "0000:04:00.0"],["0000:04:00.0"]):
             with self.assertRaises(ValueError): p.profile_env(report,ids)
         for value in (0,-1,True,None,float("inf"),float("nan")):

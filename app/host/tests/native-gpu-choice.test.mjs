@@ -92,6 +92,18 @@ test('#3211: automatic placement names no card in the config; the cards the engi
   assert.deepEqual(routed(instance([], null)), [], 'nothing known: no assigned cards, so the Monitor shows all');
 });
 
+test('native routing keeps mixed-backend ordinal zero distinct by physical identity', async()=>{
+  const mod=await import(`data:text/javascript;base64,${Buffer.from(native.outputFiles[0].text).toString('base64')}`);
+  const inventory=[{id:'amd',index:0,vendor:'amd',busId:'0000:23:00.0'},
+    {id:'nv',index:1,vendor:'nvidia',busId:'0000:0b:00.0'}];
+  const control={gpus:[{index:0,bus:'0000:23:00.0'},{index:0,bus:'0000:0b:00.0'}]};
+  const reported=[{index:0,bus:'0000:23:00.0'},{index:0,bus:'00000000:0b:00.0'}];
+  const route=rows=>mod.nativeRouting({hardware:control,instances:[{id:'a',apiModelId:'a',model:'m',label:'M',status:'ready',gpus:[],metrics:{hardware:{gpus:rows}}}]},{gpus:inventory}).instances[0].gpuIds;
+  assert.deepEqual(route(reported),['amd','nv']);
+  assert.deepEqual(route([{index:0}]),[], 'ambiguous devices are not guessed');
+  assert.deepEqual(route([{index:0,bus:'0000:ff:00.0'}]),[], 'asserted wrong bus never falls back');
+});
+
 test('#3211 #3221: the Monitor opens on the model\'s assigned cards and the dropdown rows grow with their text', async () => {
   const monitor = await readFile(new URL('../src/screens/Monitor.tsx', import.meta.url), 'utf8');
   assert.match(monitor, /useKept<string \| null>\('monitor\.gpu', null\)/, 'unchosen until the person picks, and the pick is kept');

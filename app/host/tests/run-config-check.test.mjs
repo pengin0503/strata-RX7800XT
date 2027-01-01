@@ -295,3 +295,10 @@ test('saferStart does not needlessly downgrade healthy Linux RX 7800 XT launches
   assert.equal(saferStart(cfg, hw, { arenaGb: 24 }, 'server_exited'), null);
   assert.ok(saferStart(cfg, hw, { arenaGb: 24 }, 'server_exited: out of memory'), 'real OOM still gets saferStart recovery');
 });
+
+test('hand-edited native sampler configuration uses the same representable contract',()=>{
+ for(const sampling of [{top_k:0,penalty_last_n:-1},{top_k:200048,penalty_last_n:2**24,seed:Number.MAX_SAFE_INTEGER}])
+  assert.equal(checkRunConfig(JSON.stringify({sampling})).ok,true);
+ for(const sampling of [{top_k:-1},{top_k:2**31},{penalty_last_n:-2},{seed:Number.MAX_SAFE_INTEGER+1}])
+  assert.equal(checkRunConfig(JSON.stringify({sampling})).ok,false);
+});

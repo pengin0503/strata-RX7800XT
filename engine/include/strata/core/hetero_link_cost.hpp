@@ -28,7 +28,7 @@ struct HeteroTransferProfile {
     double amd_d2h_gbs=0;
     double amd_h2d_gbs=0;
     double nv_copy_us=0;    // Optional common per-copy additive setup.
-    double nv_h2d_us=0;     // Optional direction-specific measured small fenced latency.
+    double nv_h2d_us=0;     // Directional fixed overhead, excluding the calibration packet's payload.
     double nv_d2h_us=0;
     double relay_fence_us=0; // One synchronization for a layer handoff.
     double amd_memory_gbs=624;

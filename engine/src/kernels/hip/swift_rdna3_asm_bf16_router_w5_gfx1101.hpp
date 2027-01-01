@@ -231,6 +231,13 @@ STRATA_W5_T4_D float rdna3_wave32_dpp_sum_f32(float v) noexcept {
     const float peer = std::bit_cast<float>(rdna3_permlanex16_b32(std::bit_cast<uint32_t>(v)));
     v += peer;
     return std::bit_cast<float>(rdna3_readlane0_b32(std::bit_cast<uint32_t>(v)));
+#elif defined(__HIP_DEVICE_COMPILE__)
+    // The host scalar stub is not a device fallback: all lanes need the same winner.
+    #pragma unroll
+    for (int off = 1; off < kWaveSize; off <<= 1) {
+        v += __shfl_xor(v, off, kWaveSize);
+    }
+    return __shfl(v, 0, kWaveSize);
 #else
     return v;
 #endif
@@ -255,6 +262,13 @@ STRATA_W5_T4_D float rdna3_wave32_dpp_max_f32(float v) noexcept {
     const float peer = std::bit_cast<float>(rdna3_permlanex16_b32(std::bit_cast<uint32_t>(v)));
     v = (peer > v || std::isnan(v)) ? peer : v;
     return std::bit_cast<float>(rdna3_readlane0_b32(std::bit_cast<uint32_t>(v)));
+#elif defined(__HIP_DEVICE_COMPILE__)
+    // The host scalar stub is not a device fallback: all lanes need the same winner.
+    #pragma unroll
+    for (int off = 1; off < kWaveSize; off <<= 1) {
+        v = fmaxf(v, __shfl_xor(v, off, kWaveSize));
+    }
+    return __shfl(v, 0, kWaveSize);
 #else
     return v;
 #endif
@@ -280,6 +294,14 @@ STRATA_W5_T4_D uint32_t rdna3_wave32_dpp_min_u32(uint32_t v) noexcept {
     const uint32_t peer = rdna3_permlanex16_b32(v);
     v = (peer < v) ? peer : v;
     return rdna3_readlane0_b32(v);
+#elif defined(__HIP_DEVICE_COMPILE__)
+    // The host scalar stub is not a device fallback: all lanes need the same winner.
+    #pragma unroll
+    for (int off = 1; off < kWaveSize; off <<= 1) {
+        const auto peer = __shfl_xor(v, off, kWaveSize);
+        v = peer < v ? peer : v;
+    }
+    return __shfl(v, 0, kWaveSize);
 #else
     return v;
 #endif

@@ -42,7 +42,7 @@ const configIdentity=st=>[st.dev,st.ino,st.size,st.mtimeNs,st.ctimeNs].join(':')
 function currentConfigStamp(path){
  try{return configIdentity(statSync(path,{bigint:true}));}catch(err){if(err.code==='ENOENT')return null;throw err;}
 }
-export function readOwnedConfig(path,{missing=false}={}){
+export function readOwnedConfig(path,{missing=false,rawOnly=false}={}){
  let fd;
  try{
   try{fd=openSync(path,constants.O_RDONLY|constants.O_NONBLOCK);}catch(err){
@@ -51,9 +51,12 @@ export function readOwnedConfig(path,{missing=false}={}){
   const before=fstatSync(fd,{bigint:true}),stamp=configIdentity(before);
   if(!before.isFile())throw new Error('Settings must be a regular file.');
   const raw=readFileSync(fd,'utf8');
+  if(configIdentity(fstatSync(fd,{bigint:true}))!==stamp||currentConfigStamp(path)!==stamp)throw new Error('Settings changed during reading. Reload and retry.');
+  // Diagnostic readers must be able to examine malformed JSON, while
+  // mutation paths still require a parsed object and the same bound revision.
+  if(rawOnly)return {raw,stamp};
   const value=JSON.parse(raw.charCodeAt(0)===0xFEFF?raw.slice(1):raw);
   if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Settings must be a JSON object.');
-  if(configIdentity(fstatSync(fd,{bigint:true}))!==stamp||currentConfigStamp(path)!==stamp)throw new Error('Settings changed during reading. Reload and retry.');
   return {value,raw,stamp};
  }catch(err){throw new Error('Cannot read model settings: '+err.message);}finally{if(fd!==undefined)closeSync(fd);}
 }
@@ -547,7 +550,7 @@ export function createModelConfigManager({
 
   function settingsFile(model) {
     const { path } = recordFile(model);
-    return { model, path, name: basename(path), ...checkRunConfig(readOwnedConfig(path).raw,{hardware:getSnapshot().hardware}), note: 'Changes you make in the file apply the next time the model starts.' };
+    return { model, path, name: basename(path), ...checkRunConfig(readOwnedConfig(path,{rawOnly:true}).raw,{hardware:getSnapshot().hardware}), note: 'Changes you make in the file apply the next time the model starts.' };
   }
 
   async function openSettingsFile(model, options = {}) {

@@ -1740,11 +1740,12 @@ int main(int argc, char** argv) {
 #else
         const bool q4_1_hetero_ready=false;
 #endif
+        using Shape=hetero::HeteroExecutionShape;
         uint64_t sum_ffn_bytes = 0;
         uint64_t sum_non_ffn_bytes = tok_embd_buf->size;
         for (uint32_t l = 0; l < L; ++l) {
             const auto& weights=(*target_layers)[l];
-            for(size_t r=0;r<kLayerFfnGate;++r)sum_non_ffn_bytes+=weights[r]->byte_size;
+            for(size_t r=0;r<kLayerFfnGate;++r)sum_non_ffn_bytes=Shape::sat_add(sum_non_ffn_bytes,weights[r]->byte_size);
             // Validate the complete model before allocating/uploading any CUDA FFN slices:
             // an unsupported late layer must not spend a full load on earlier layers.
             auto account_ffn = [&](size_t role, int32_t rows, int32_t cols, uint32_t* type = nullptr) {
@@ -1769,7 +1770,7 @@ int main(int argc, char** argv) {
                 !account_ffn(kLayerFfnDown,H,I)) return 1;
             generic_gu |= cuda_ffn::ampere_needs_generic_gu(fuse_mixed_m1,1,gate_type,up_type,fuse_q6_gu);
         }
-        sum_non_ffn_bytes += t_out_norm->byte_size;
+        sum_non_ffn_bytes=Shape::sat_add(sum_non_ffn_bytes,t_out_norm->byte_size);
         // Pillar 2C: 65/35 Vocab-Parallel 202K Q6_K LM-Head split (reclaims 368.2 MiB on RX 7800 XT, KL = 0)
         const char* no_lm_split_env = std::getenv("STRATA_KFD_NO_LM_SPLIT");
         const bool force_no_lm_split = no_lm_split_env && no_lm_split_env[0] == '1';
@@ -1801,40 +1802,6 @@ int main(int argc, char** argv) {
         const hetero::HeteroExecutionShape exec_shape{
             static_cast<uint32_t>(H),static_cast<uint32_t>(L),static_cast<uint32_t>(cuda_batch),
             compact_scratch,generic_gu,lm_stage_pipe,transfer};
-        uint64_t nv_lm_host_bytes = 0;
-        uint64_t nv_lm_reserve_bytes = 0ull;
-        if (!force_no_lm_split && dump_logits_path.empty() &&
-            k_lm_red_pair && k_lm_red_pair->private_segment_fixed_size == 0u &&
-            t_out_w && t_out_w->ggml_type == mckp::GgmlType::kQ6_K && V == 202048) {
-            constexpr int32_t kVTotal = 202048;
-            int32_t kVAmd = 131328; // Lean 4 proved: 65.00% RX 7800 XT / 35.00% RTX 3060 hardware equilibrium (multiple of 128 & 16)
-            if (const char* v_amd_env = std::getenv("STRATA_KFD_LM_V_AMD")) {
-                const int32_t req = std::atoi(v_amd_env);
-                if (req >= 65536 && req < kVTotal && (req % 128) == 0 && ((kVTotal - req) % 32) == 0) {
-                    kVAmd = req;
-                }
-            }
-            const int32_t kVNv = kVTotal - kVAmd; // multiple of 32
-            const uint64_t lm_row_b = static_cast<uint64_t>(H / 256) * cuda_ffn::raw_block_bytes(cuda_ffn::kGgmlQ6K);
-            const uint64_t nv_lm_b  = static_cast<uint64_t>(kVNv) * lm_row_b;
-            if (t_out_w->byte_size == static_cast<uint64_t>(kVTotal) * lm_row_b &&
-                nv_dev.free_vram_bytes > nv_lm_b + (2048ull << 20)) {
-                lm_split_on = true;
-                lm_v_amd = kVAmd;
-                lm_v_nv  = kVNv;
-                nv_lm_reserve_bytes = hetero::HeteroExecutionShape::sat_add(nv_lm_b,std::max<uint64_t>(32ull << 20,
-                    exec_shape.lm_device_extra_bytes(kVNv, lm_row_b)));
-                nv_lm_host_bytes = exec_shape.lm_host_bytes(kVNv, lm_row_b);
-                // 70/30 exact split supersedes the 502 MiB 3-bit screen on RX 7800 XT.
-                disable_head_screen = true;
-                sum_non_ffn_bytes += static_cast<uint64_t>(lm_v_amd) * lm_row_b;
-            }
-        }
-        if (!lm_split_on) {
-            if (const auto* tv = wmap.find("output.weight")) sum_non_ffn_bytes += tv->byte_size;
-        }
-        const uint64_t nv_free_for_ffn = (nv_dev.free_vram_bytes > nv_lm_reserve_bytes)
-            ? (nv_dev.free_vram_bytes - nv_lm_reserve_bytes) : 0ull;
         const uint64_t est_swa_kv = 39ull * 2ull * static_cast<uint64_t>(swa_cap) * static_cast<uint64_t>(KV) * 2ull;
         // Experimental port 46 (default OFF): pass the selected codec's actual
         // slab bytes (or aligned FP16 rows) to the hetero 2-GPU split planner.
@@ -1861,15 +1828,8 @@ int main(int argc, char** argv) {
         // Keep the optional screen only if it fits at the same split, including explicit k.
         const uint64_t hs_reserve = (dflash2_on || bench_v16) ? (502ull << 20) : 0ull;
         const uint64_t est_scratch = 260ull << 20;
-        using Shape=hetero::HeteroExecutionShape;
-        const uint64_t amd_base=Shape::sat_add(Shape::sat_add(sum_non_ffn_bytes,est_swa_kv),
+        const uint64_t amd_without_lm=Shape::sat_add(Shape::sat_add(sum_non_ffn_bytes,est_swa_kv),
             Shape::sat_add(est_glob_kv,Shape::sat_add(est_df2,est_scratch)));
-        const auto plan_hs = hetero::compute_hetero_split_with_optional_head_screen(
-            I, gpu2_split_blocks, dflash2_on, sum_ffn_bytes,amd_base,
-            hs_reserve, !disable_head_screen,
-            amd_cap, nv_free_for_ffn, gpu2_fp16_d2h, exec_shape);
-        hetero_plan = plan_hs.plan;
-        if (!plan_hs.use_head_screen) disable_head_screen = true;
         const bool compact_relay = gpu2_fp16_d2h && has_wmma_pf_kernels &&
             cuda_ffn::ampere_opt_in(std::getenv("STRATA_KFD_HETERO_COMPACT_GTT"));
         hetero_trim_causal_tail = cuda_ffn::ampere_opt_in(std::getenv("STRATA_KFD_HETERO_TRIM_CAUSAL_TAIL"));
@@ -1877,52 +1837,51 @@ int main(int argc, char** argv) {
         const auto relay_layout=hetero::HeteroGttLayout::compute(H,32,std::max<int32_t>(max_prefill_m,64),compact_relay);
         const auto host_budget=probe_host_ram_budget();
         const uint64_t host_base=Shape::sat_add(exec_shape.cuda_host_bytes(),relay_layout.total_bytes);
-        // Other vocab sizes reuse the Q6_K argmax primitive with exact physical
-        // capacities rather than inheriting the measured 202048-row split.
-        // Do not truncate a drafter's candidate vocabulary: the legacy
-        // 202048 path is untouched, other speculative routes are excluded.
-        if (!lm_split_on && !force_no_lm_split && !dflash2_on && V!=202048 &&
-            dump_logits_path.empty() && k_lm_red_pair && k_lm_red_pair->private_segment_fixed_size==0u &&
-            t_out_w && t_out_w->ggml_type==mckp::GgmlType::kQ6_K &&
-            cuda_ffn::ampere_opt_in(std::getenv("STRATA_CUDA_SM86_GENERIC_LM_SPLIT")) &&
-            hetero::valid_split_weight(t_out_w->dims,t_out_w->byte_size,static_cast<uint32_t>(t_out_w->ggml_type),V,H) &&
-            amd_base>=t_out_w->byte_size && host_budget.safe_pin_ceiling_bytes>=host_base) {
-            int32_t requested_amd=0;
-            bool valid_override=true;
-            if(const char* raw=std::getenv("STRATA_KFD_LM_V_AMD")) {
-                const std::string_view value(raw);
-                const auto parsed=std::from_chars(value.data(),value.data()+value.size(),requested_amd);
-                valid_override=parsed.ec==std::errc{} && parsed.ptr==value.data()+value.size() && requested_amd>=0;
-            }
-            if(valid_override) {
-                const uint64_t row=t_out_w->byte_size/static_cast<uint64_t>(V);
-                const auto lm=hetero::GenericLmPartition::compute(I,gpu2_split_blocks,requested_amd,
-                    sum_ffn_bytes,amd_base-t_out_w->byte_size,amd_cap,nv_dev.free_vram_bytes,
-                    host_budget.safe_pin_ceiling_bytes-host_base,V,row,gpu2_fp16_d2h,exec_shape,hetero_plan);
-                if(lm.ffn.enabled) {
-                    hetero_plan=lm.ffn;
-                    lm_split_on=true; lm_v_amd=lm.amd_rows; lm_v_nv=lm.nv_rows;
-                    nv_lm_reserve_bytes=lm.nv_reserve; nv_lm_host_bytes=lm.host_bytes;
-                    disable_head_screen=true;
-                    std::cout<<"[HETERO GENERIC LM] AMD="<<lm_v_amd<<" NV="<<lm_v_nv
-                             <<" predicted LM="<<lm.estimated_seconds*1000<<" ms (nominal bandwidth, not measured)"
-                             <<" CUDA resident+scratch="<<lm.nv_reserve<<" B\n";
-                }
-            }
+        if(host_base>host_budget.safe_pin_ceiling_bytes) {
+            std::cerr<<"[FAIL] Mandatory heterogeneous relay needs "<<host_base<<" pinned bytes, safe budget "
+                     <<host_budget.safe_pin_ceiling_bytes<<"\n";
+            return 1;
         }
+        const bool split_capable=!force_no_lm_split && dump_logits_path.empty() && k_lm_red_pair &&
+            k_lm_red_pair->private_segment_fixed_size==0u && t_out_w->ggml_type==mckp::GgmlType::kQ6_K &&
+            hetero::valid_split_weight(t_out_w->dims,t_out_w->byte_size,static_cast<uint32_t>(t_out_w->ggml_type),V,H);
+        const bool joint=cuda_ffn::ampere_opt_in(std::getenv("STRATA_KFD_HETERO_JOINT_PLAN"));
+        int32_t requested_amd=0;
+        bool valid_override=true;
+        if(const char* raw=std::getenv("STRATA_KFD_LM_V_AMD")) {
+            const std::string_view value(raw);
+            const auto parsed=std::from_chars(value.data(),value.data()+value.size(),requested_amd);
+            valid_override=parsed.ec==std::errc{} && parsed.ptr==value.data()+value.size() && requested_amd>=0;
+        }
+        int32_t legacy_rows=0;
+        if(split_capable && V==202048)
+            legacy_rows=valid_override && requested_amd>=65536 && requested_amd<V && requested_amd%128==0
+                ? requested_amd : 131328;
+        const bool generic=split_capable && valid_override && (joint ||
+            (V!=202048 && cuda_ffn::ampere_opt_in(std::getenv("STRATA_CUDA_SM86_GENERIC_LM_SPLIT"))));
+        const auto choice=hetero::native_lm_decision(I,gpu2_split_blocks,dflash2_on,gpu2_fp16_d2h,exec_shape,
+            {sum_ffn_bytes,amd_without_lm,amd_cap,nv_dev.free_vram_bytes,host_budget.safe_pin_ceiling_bytes-host_base,t_out_w->byte_size},
+            V,legacy_rows,!disable_head_screen,hs_reserve,generic,requested_amd,joint);
+        hetero_plan=choice.ffn;
+        lm_split_on=choice.nv_rows>0;
+        lm_v_amd=choice.amd_rows; lm_v_nv=choice.nv_rows;
+        disable_head_screen=!choice.head_screen;
+        if(lm_split_on)std::cout<<"[HETERO LM] AMD="<<lm_v_amd<<" NV="<<lm_v_nv
+            <<" route="<<(choice.legacy_geometry?"legacy":"generic")<<" predicted LM="<<choice.lm_seconds*1000
+            <<" ms (nominal bandwidth, not measured); CUDA resident+scratch="<<choice.lm_cuda<<" B\n";
         if (kv_est.used_codec_bytes) {
             std::cout << "[PORT46] est_glob_kv=" << kv_est.bytes
                       << " compressed=" << cold
                       << (cold ? (use_rotg4 ? " codec=rotg4:k5v4" : " codec=2bit") : " codec=fp16")
                       << " fp16_rows=" << glob_fp16_cap
                       << " split_blocks=" << hetero_plan.split_blocks
-                      << " head_screen=" << (plan_hs.use_head_screen ? 1 : 0) << "\n";
+                      << " head_screen=" << (choice.head_screen ? 1 : 0) << "\n";
         }
         if (!hetero_plan.enabled) {
             std::cerr << "[FAIL] Unable to compute valid heterogeneous 2-GPU split plan\n";
             return 1;
         }
-        const uint64_t additional_pin=Shape::sat_add(host_base,nv_lm_host_bytes);
+        const uint64_t additional_pin=Shape::sat_add(host_base,choice.lm_pin);
         // Existing system/cgroup pin policy; no pageable/SSD fallback when
         // these mandatory CUDA and KFD relay allocations cannot fit.
         if (additional_pin > host_budget.safe_pin_ceiling_bytes) {

@@ -173,6 +173,6 @@ test('experience.ts, tune-outcome.ts, usage-dashboard.ts, deliverables.ts, monit
   assert.match(readLib('usage-dashboard.ts'), /if \(!Number\.isFinite\(start\.getTime\(\)\) \|\| !Number\.isFinite\(end\.getTime\(\)\)\) return \[\];/);
   assert.match(readLib('usage-dashboard.ts'), /typeof message\.content !== 'string'/);
   assert.match(readLib('deliverables.ts'), /if \(!Number\.isFinite\(bytes\) \|\| bytes < 0\) return '0 B';/);
-  assert.match(readLib('monitor-hardware.ts'), /const valid=\(g:GpuInfo\)=>hasReading\(g\.vramGb\)&&g\.vramGb>=0;/);
+  assert.match(readLib('monitor-hardware.ts'), /hasReading\(g\.vramTotalGb\)&&g\.vramTotalGb>=0\?g\.vramTotalGb:hasReading\(g\.vramGb\)&&g\.vramGb>=0\?g\.vramGb:0/);
   assert.match(readLib('run-profiles.ts'), /typeof rawCores === 'number' && Number\.isFinite\(rawCores\)/);
 });

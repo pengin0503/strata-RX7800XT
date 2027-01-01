@@ -57,24 +57,7 @@ export function parseLocalDevices(output,{explicitIds=null}={}) {
   return {amd:prefer(amd,/^(?:ROCm|HIP)\d+$/i),nvidia:prefer(nvidia,/^CUDA\d+$/i)};
 }
 
-// FP16 attention cache geometry for the external server's default cache.
-// Recurrent state, backend padding, tied weights and scratch remain unknown.
-function layerAttentionBytes(model,ctx) {
-  const n=model.m[model.arch+'.block_count'];
-  if(!Number.isSafeInteger(n)||n<1||n>4096||!Number.isSafeInteger(ctx)||ctx<1)return null;
-  const get=(key)=>model.m[model.arch+'.'+key];
-  const expand=(v)=>Number.isSafeInteger(v)?Array(n).fill(v):v?.values;
-  const heads=expand(get('attention.head_count')),kv=get('attention.head_count_kv')===undefined?heads:expand(get('attention.head_count_kv'));
-  const safe=a=>Array.isArray(a)&&a.length===n&&a.every(x=>Number.isSafeInteger(x)&&x>=0&&x<=1000000);
-  if(!safe(heads)||!safe(kv))return null;
-  const emb=get('embedding_length');
-  const defaultKey=Number.isSafeInteger(emb)?heads.map(h=>h&&emb%h===0?emb/h:0):null;
-  const k=expand(get('attention.key_length'))??defaultKey,v=expand(get('attention.value_length'))??k;
-  if(!safe(k)||!safe(v))return null;
-  const bytes=kv.map((h,i)=>2*ctx*h*(k[i]+v[i]));
-  if(kv.some((h,i)=>h>0&&(!heads[i]||!k[i]||!v[i]))||!bytes.every(Number.isSafeInteger))return null;
-  return bytes;
-}
+import { attentionGeometry } from './gguf-attention-geometry.mjs';
 // Capacity envelope for a new artifact before any model load. This is
 // explicitly advisory: backend allocation, recurrent state, padding and
 // scratch cannot be inferred from GGUF layer bytes.
@@ -163,10 +146,11 @@ export function planTargetGpu({devices,help,model,mode='auto',replacing=false,re
   // For long/unknown contexts, let a two-card candidate share the load even
   // when the weights alone would fit the RX. Do not infer KV geometry from
   // the filename or reduce context silently.
-  const kvPerToken=layerAttentionBytes(model,1);
+  const geometry=attentionGeometry(model,{perLayer:true});
+  const kvPerToken=geometry?.layerCells?.map(n=>n*2)??null;
   const scaled=Number.isSafeInteger(ctx)&&ctx>0?kvPerToken?.map(n=>n*ctx):null;
   const kv=scaled?.every(Number.isSafeInteger)?scaled:null;
-  const kvTotal=kv?.reduce((a,b)=>a+b,0);
+  const kvTotal=geometry&&Number.isSafeInteger(ctx)&&ctx>0?geometry.cellsPerToken*2*ctx:null;
   const wireBytes=model.knownWire&&Array.isArray(model.layerWireBytes)&&model.layerWireBytes.every(n=>Number.isSafeInteger(n)&&n>0)&&
     Number.isSafeInteger(model.otherWireBytes)&&model.otherWireBytes>=0
     ?model.layerWireBytes.reduce((sum,n)=>sum+n,model.otherWireBytes):null;

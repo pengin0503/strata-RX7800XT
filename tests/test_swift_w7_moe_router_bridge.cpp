@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -164,6 +165,39 @@ void test_moe_down_top8_weighted_reduce_parity() {
     check(max_err <= 1e-5, "moe_down Top-8 weighted reduction max_abs_err <= 1e-5");
 }
 
+void test_native_combine_order_and_zero_policy() {
+    constexpr int cols = 65; // two full waves plus the final lane
+    std::array<float, cols * br::kTopK> parts{};
+    std::array<float, br::kTopK> weights{};
+    weights.fill(0.125f);
+    std::array<float, cols> out{};
+    for (int c = 0; c < cols; ++c) {
+        parts[c] = 0x1p25f;
+        parts[cols + c] = 1.f;
+        parts[2 * cols + c] = -0x1p25f;
+        parts[7 * cols + c] = static_cast<float>(c);
+    }
+    br::moe_down_top8_weighted_reduce_w7_emulate_host(parts.data(), weights.data(), out.data(), cols);
+    bool ordered = true;
+    for (int c = 0; c < cols; ++c)
+        ordered &= out[c] == static_cast<float>(c) * 0.125f;
+    check(ordered, "cancellation matches native expert order across wave edges");
+
+    weights[0] = -0.f;
+    weights[3] = 0.f;
+    parts[0] = std::numeric_limits<float>::quiet_NaN();
+    parts[3 * cols + 1] = std::numeric_limits<float>::infinity();
+    br::moe_down_top8_weighted_reduce_w7_emulate_host(parts.data(), weights.data(), out.data(), cols);
+    check(std::isnan(out[0]) && std::isnan(out[1]), "ordinary zero weights retain IEEE multiplication");
+    br::moe_down_top8_weighted_reduce_w7_emulate_host(parts.data(), weights.data(), out.data(), cols, true);
+    check(std::isfinite(out[0]) && std::isfinite(out[1]), "decoupled skips zero-weight NaN/Inf experts");
+    weights.fill(-0.f);
+    br::moe_down_top8_weighted_reduce_w7_emulate_host(parts.data(), weights.data(), out.data(), cols, true);
+    bool positive_zero = true;
+    for (float x : out) positive_zero &= x == 0.f && !std::signbit(x);
+    check(positive_zero, "all decoupled zeros produce +0");
+}
+
 void test_iq3s_dot4_iu8_and_fused_top8_parity() {
     // Explicit int8(-128) boundary check
     const uint32_t grid = 0x05030701u;  // {1, 7, 3, 5}
@@ -233,6 +267,7 @@ int main() {
     test_env_kill_switch_and_eligibility();
     test_wave32_bpermute_sum_parity();
     test_moe_down_top8_weighted_reduce_parity();
+    test_native_combine_order_and_zero_policy();
     test_iq3s_dot4_iu8_and_fused_top8_parity();
 
     std::printf("RESULT: %d passed, %d failed\n", g_passed, g_failed);

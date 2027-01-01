@@ -432,3 +432,38 @@ test('opaque or metadata-incomplete containers do not manufacture a maximum cont
  const p=inspectLocalModel(g);assert.equal(p.variant.local.contextDeclared,false);assert.equal(p.variant.local.kvEstimateKnown,false);assert.ok(p.warnings.some(w=>w.includes('No context limit')));
  const m=join(root,'opaque.mix');writeFileSync(m,Buffer.alloc(32));assert.equal(inspectLocalModel(m).variant.local.contextDeclared,false);
 });
+
+test('deep GGUF wire ledger and full layer vectors follow the on-disk directory, not decimal width',t=>{
+ const file=join(fixture(t),'deep.gguf'), n=10001;
+ const entries=[['general.architecture',8,'new'],['new.block_count',4,n],['new.attention.head_count',9,{elem:4,values:Array(n).fill(16384)}],
+   ['new.attention.head_count_kv',4,2],['new.attention.key_length',4,32],['new.attention.value_length',4,16],['new.expert_count',4,100001]];
+ const tensors=Array.from({length:n},(_,i)=>({name:'blk.'+i+'.w',dims:[1],type:0,offset:i*32}));
+ writeRawGGUF(file,{entries,tensors,payloadBytes:32*n});
+ const preview=inspectLocalModel(file).variant,set=inspectGgufSet(file);
+ assert.equal(preview.layerCount,n);assert.equal(preview.experts,100001);
+ assert.equal(preview.local.kvEstimateKnown,true);assert.equal(preview.kvKbPerToken,96*n/1024);
+ assert.equal(set.knownWire,true);assert.equal(set.layerWireBytes.at(-1),4);assert.equal(set.otherWireBytes,0);
+});
+
+test('huge declared block count never sizes the physical ledger or broadcasts a scalar into a giant array',t=>{
+ const f=join(fixture(t),'scalar.gguf'),n=0xffffffff;
+ writeRawGGUF(f,{entries:[['general.architecture',8,'day0'],['day0.block_count',4,n],['day0.embedding_length',4,256],['day0.attention.head_count',4,2]],
+   tensors:[{name:'blk.300000.w',dims:[1],type:0,offset:0}]});
+ const v=inspectLocalModel(f).variant,set=inspectGgufSet(f);
+ assert.equal(v.layerCount,n);assert.equal(v.kvKbPerToken,n/2);
+ assert.equal(set.knownWire,false);assert.deepEqual(set.layerWireBytes,[]);
+});
+
+test('missing, non-divisible or unrepresentable KV is unknown, not a synthetic estimate or import veto',t=>{
+ const root=fixture(t);
+ for(const [i,fields] of [
+   [['block_count',8],['embedding_length',512]],
+   [['block_count',8],['embedding_length',1025],['attention.head_count',8]],
+   [['block_count',4294967295],['attention.head_count',4294967295],['attention.key_length',4294967295]],
+ ].entries()){
+   const f=join(root,i+'.gguf');
+   writeRawGGUF(f,{entries:[['general.architecture',8,'new'],...fields.map(([k,n])=>['new.'+k,4,n])],tensors:[{name:'w',dims:[1],offset:0,type:0}]});
+   const p=inspectLocalModel(f);assert.equal(p.variant.local.kvEstimateKnown,false);
+   assert.equal(p.variant.kvKbPerToken,undefined);assert.ok(p.warnings.some(w=>w.includes('unverified')));
+ }
+});

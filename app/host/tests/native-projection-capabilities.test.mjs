@@ -129,3 +129,12 @@ test('Auto selects the checked experimental KFD binary and refusal preserves a r
    for(const [k,v] of Object.entries(before)){if(v===undefined)delete process.env[k];else process.env[k]=v;}
  }
 });
+
+test('newer binaries can advertise extra adapters without granting them local execution',()=>{
+ const extras=Array.from({length:80},(_,i)=>({wire:100+i}));
+ const newer={...receipt,formats:[...extras,...receipt.formats]};
+ assert.deepEqual(validateProjectionCapabilities(newer,[2],env),q4.required_hsaco);
+ assert.throws(()=>validateProjectionCapabilities(newer,[100],env));
+ for(const f of [null,{wire:2},{wire:NaN},{wire:0x100000000}])
+   assert.throws(()=>validateProjectionCapabilities({...newer,formats:[...newer.formats,f]},[2],env));
+});

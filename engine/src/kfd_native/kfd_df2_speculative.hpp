@@ -346,6 +346,7 @@ public:
         }
         const auto enabled=[](const char* n){const char* v=std::getenv(n);return v&&std::string_view(v)=="1";};
         const bool convert_bf16=enabled("STRATA_KFD_DF2_BF16_CONVERSION");
+        const bool q6_value_down=enabled("STRATA_KFD_DF2_Q6_VALUE_DOWN");
         const bool generated_staging=enabled("STRATA_KFD_DF2_GENERATED_STAGING")&&!direct_vram_load;
         using Kind = Df2MatrixLayout::Kind;
         using Upload = Df2MatrixLayout::Upload;
@@ -357,7 +358,7 @@ public:
         };
         std::vector<PlanEntry> plan;
         plan.reserve(6 + 15 * kNumLayers);
-        uint64_t slab_sz = 0;
+        Df2SlabLayout slab;
         auto add_t = [&](const std::string& n, uint64_t* out_va, Df2MatrixLayout layout,
                          uint32_t* out_qt = nullptr, uint32_t fused_gate_qt = 0) -> bool {
             const auto* tv = wmap.find(n);
@@ -366,7 +367,7 @@ public:
                 return false;
             }
             const uint32_t qt = static_cast<uint32_t>(tv->ggml_type);
-            const auto upload = layout.upload(tv->dims, qt, fused_gate_qt,convert_bf16);
+            const auto upload = layout.upload(tv->dims, qt, fused_gate_qt,convert_bf16,q6_value_down);
             if (upload == Upload::Invalid) {
                 std::cerr << "[FAIL] Df2 incompatible tensor " << n << " (ggml_type=" << qt;
                 if (layout.kind == Kind::F32) std::cerr << ", expected " << layout.rows * layout.cols << " floats";
@@ -376,18 +377,9 @@ public:
                 return false;
             }
             if (out_qt) *out_qt = upload == Upload::ExpandBf16 ? 30u : qt;
-            uint64_t bytes=tv->byte_size;
-            if (upload == Upload::ExpandBf16) {
-                const auto wire=df2_bf16_wire(qt);
-                const auto expanded=wire?wire->expanded(bytes):std::nullopt;
-                if(!expanded)return false;
-                bytes=*expanded;
-            }
-            if(slab_sz>UINT64_MAX-255)return false;
-            slab_sz = abi::align_up(slab_sz, 256ull);
-            if(bytes>UINT64_MAX-slab_sz)return false;
-            *out_va = slab_sz;
-            slab_sz += bytes;
+            const auto off=slab.append(qt,tv->byte_size,upload);
+            if(!off)return false;
+            *out_va=*off;
             plan.push_back({tv, out_va, layout, upload});
             return true;
         };
@@ -409,11 +401,11 @@ public:
             auto& lv = layers_[static_cast<size_t>(l)];
             if (!add_t(p + "attn_q.weight", &lv.wq, {4096, H}, &lv.qt_wq) ||
                 !add_t(p + "attn_k.weight", &lv.wk, {1024, H}, &lv.qt_wk) ||
-                !add_t(p + "attn_v.weight", &lv.wv, {1024, H}, &lv.qt_wv) ||
+                !add_t(p + "attn_v.weight", &lv.wv, {1024, H, Kind::ValueOrDown}, &lv.qt_wv) ||
                 !add_t(p + "attn_output.weight", &lv.wo, {H, 4096}, &lv.qt_wo) ||
                 !add_t(p + "ffn_gate.weight", &lv.ffn_gate, {kFfnInter, H}, &lv.qt_ffn_gate) ||
                 !add_t(p + "ffn_up.weight", &lv.ffn_up, {kFfnInter, H}, &lv.qt_ffn_up, lv.qt_ffn_gate) ||
-                !add_t(p + "ffn_down.weight", &lv.ffn_down, {H, kFfnInter}, &lv.qt_ffn_down) ||
+                !add_t(p + "ffn_down.weight", &lv.ffn_down, {H, kFfnInter, Kind::ValueOrDown}, &lv.qt_ffn_down) ||
                 !add_t(p + "attn_norm.weight", &lv.attn_norm, norm) ||
                 !add_t(p + "ffn_norm.weight", &lv.ffn_norm, norm) ||
                 !add_t(p + "attn_q_norm.weight", &lv.q_norm, head_norm) ||
@@ -429,6 +421,7 @@ public:
         // through the host mapping before repack; otherwise the SDMA path
         // writes the GPU-only slab. No initial zero fill is needed because
         // every payload byte is overwritten before use.
+        const auto slab_sz=slab.bytes;
         auto wslab = drv.alloc_buffer(MemoryDomain::VramData, slab_sz,
                                       /*cpu_map=*/direct_vram_load,
                                       abi::kGpuPageSize, false,
@@ -568,7 +561,7 @@ public:
                    uint64_t tap_bytes = 0, uint32_t target_slack = 0,
                    const KfdBuffer* prefill_workspace = nullptr, int prefill_rows = 0,
                    bool zero_init_ib = true,
-                   std::string_view hsaco_dir = {}) {
+                   std::string_view hsaco_dir = {},bool single_tap_lease=false) {
         KfdDriver& drv = *drv_;
         const int32_t V_out = V_out_w_;
         const int32_t V_draft=effective_draft_vocab(V_out,draft_vocab_limit);
@@ -623,6 +616,7 @@ public:
         const auto* k_q8_0_gu   = reg.find("df2_gemm_wmma_q8_0_tile16_fused_gu_silu_kernel");
         const auto* k_bf16      = reg.find("21gemm_wmma_bf16_kernelEPKtS4_Pfiii.kd");
         const auto* k_q6k       = reg.find("df2_q6k_sliced_kernel");
+        const auto* k_q6_vd     = reg.find("31gemm_wmma_q6k_tile16_f16_kernelILi1E");
         const auto* k_conv_s0   = reg.find("27df2_conv_s0_vec4_f16_kernelEPKfS3_S3_Ptii.kd");
         const auto* k_conv_s0_sk4 = reg.find("34df2_conv_s0_vec4_f16_splitk_kernelILi4E");
         const auto* k_conv_s1   = reg.find("34df2_conv_s1_res_rmsnorm_f16_kernelEPKfS3_S3_PfS3_S4_Ptiif.kd");
@@ -659,6 +653,19 @@ public:
         auto pick_lin = [&](uint32_t qt) -> const elf::ResolvedKernel* {
             return qt == 8u ? k_q8_0 : (qt==12u ? k_q4k : nullptr);
         };
+        auto pick_vd=[&](uint32_t qt) {
+            if(qt!=14u)return pick_lin(qt);
+            return native_repacker_compatible(k_q6_vd,offsetof(gfx1101::GemmWmmaTile16Args,K)+sizeof(int32_t))
+                ? k_q6_vd : nullptr;
+        };
+        auto emit_vd=[&](pm4::StaticIB& ib,uint32_t qt,uint64_t w,uint64_t x,uint64_t y,
+                         int32_t m,int32_t n,int32_t k,uint32_t planes) {
+            const auto* kernel=pick_vd(qt);
+            return kernel && df2_emit_value_or_down(qt,w,x,y,m,n,k,planes,[&](const auto& args) {
+                return bool(HsacoRegistry::emit_kernel(ib,arena,drv,*kernel,uint32_t((n+63)/64),
+                    1u,planes,128u,1u,1u,args));
+            });
+        };
         auto pick_projection = [&](uint32_t qt) {
             return qt==30u?k_bf16:pick_lin(qt);
         };
@@ -684,9 +691,9 @@ public:
         }
         for(const auto& lv:layers_) {
             if(!pick_projection(lv.qt_attn_conv_proj)||!pick_projection(lv.qt_ffn_conv_proj)||
-               !pick_lin(lv.qt_wo)||!pick_lin(lv.qt_ffn_down)||!pick_gu(lv)||
-               (!pick_kv2(lv)&&(!pick_lin(lv.qt_wk)||!pick_lin(lv.qt_wv)))||
-               (!pick_qkv4(lv)&&(!pick_lin(lv.qt_wq)||!pick_lin(lv.qt_wk)||!pick_lin(lv.qt_wv)))) {
+               !pick_lin(lv.qt_wo)||!pick_vd(lv.qt_ffn_down)||(lv.qt_ffn_down==14u&&!k_conv_s1)||!pick_gu(lv)||
+               (!pick_kv2(lv)&&(!pick_lin(lv.qt_wk)||!pick_vd(lv.qt_wv)))||
+               (!pick_qkv4(lv)&&(!pick_lin(lv.qt_wq)||!pick_lin(lv.qt_wk)||!pick_vd(lv.qt_wv)))) {
                 std::cerr<<"[FAIL] Df2 .hsaco missing decoder for selected physical projection\n";
                 return false;
             }
@@ -777,7 +784,10 @@ public:
         // previous answer can be regenerated without a full prefill.
         const uint64_t reclaimed=reuse?(4ull*kBlockSize*1664*4+4ull*kBlockSize*H*4+
             phase.attention_phase+phase.ffn-phase.phase_bytes-phase.proj_bytes):0;
-        ring_ = plan_window_kv(live_bound, kSwaWindow, workspace.slack(target_slack,reclaimed));
+        // Single-shot leasing is a capacity win only. Keep the existing
+        // ring geometry, also when the independent scratch-reuse flag is on.
+        const auto slack_owner=single_tap_lease?Df2DraftWorkspace{}:workspace;
+        ring_ = plan_window_kv(live_bound, kSwaWindow, slack_owner.slack(target_slack,reclaimed));
         const auto ring = ring_;
         const uint64_t per_kv = static_cast<uint64_t>(ring.capacity) * 8 * 128 * sizeof(uint16_t);
         auto kv = drv.alloc_buffer(MemoryDomain::VramData, per_kv * 2ull * kNumLayers, false);
@@ -862,9 +872,7 @@ public:
                     if (!HsacoRegistry::emit_kernel(
                         ib, arena, drv, *pick_lin(lv.qt_wk), static_cast<uint32_t>((1024 + 63) / 64), 1u, 1u, 128u, 1u, 1u,
                         Df2GemmWmmaQ4kArgs{lv.wk, d_g_f16, kl, L, 1024, H, 1.0f, 0.0f})) return false;
-                    if (!HsacoRegistry::emit_kernel(
-                        ib, arena, drv, *pick_lin(lv.qt_wv), static_cast<uint32_t>((1024 + 63) / 64), 1u, 1u, 128u, 1u, 1u,
-                        Df2GemmWmmaQ4kArgs{lv.wv, d_g_f16, vl, L, 1024, H, 1.0f, 0.0f})) return false;
+                    if (!emit_vd(ib,lv.qt_wv,lv.wv,norm,vl,L,1024,H,1))return false;
                 }
                 pod.k_in[l]   = kl;
                 pod.v_in[l]   = vl;
@@ -1033,9 +1041,7 @@ public:
                 if (!HsacoRegistry::emit_kernel(
                     ib_draft_, arena, drv, *pick_lin(lv.qt_wk), static_cast<uint32_t>((1024 + 63) / 64), 1u, 1u, 128u, 1u, 1u,
                     Df2GemmWmmaQ4kArgs{lv.wk, d_conv_f16, d_k, kBlockSize, 1024, H, 1.0f, 0.0f})) return false;
-                if (!HsacoRegistry::emit_kernel(
-                    ib_draft_, arena, drv, *pick_lin(lv.qt_wv), static_cast<uint32_t>((1024 + 63) / 64), 1u, 1u, 128u, 1u, 1u,
-                    Df2GemmWmmaQ4kArgs{lv.wv, d_conv_f16, d_v, kBlockSize, 1024, H, 1.0f, 0.0f})) return false;
+                if (!emit_vd(ib_draft_,lv.qt_wv,lv.wv,d_conv_f16,d_v,kBlockSize,1024,H,1))return false;
             }
             ib_draft_.emit_intra_chain_barrier();
             { uint32_t t1 = dp_mark(); dp_rec(lv.qt_wq == 8u ? "qkv_q8_0" : "qkv_q4k", dp_cur, t1); dp_cur = t1; }
@@ -1110,12 +1116,10 @@ public:
             { uint32_t t1 = dp_mark(); dp_rec(lv.qt_ffn_gate == 8u ? "ffn_gu_q8_0" : "ffn_gu_q4k", dp_cur, t1); dp_cur = t1; }
 
             // FFN Down (Q4_K or Q8_0, Split-K=4 -> 416 WGs) + fused conv_s1 + residual + next layer norm (or output_norm)
-            const uint32_t df2_sk_dn = k_conv_s1_sk4 ? 4u : 1u;
-            if (!HsacoRegistry::emit_kernel(
-                ib_draft_, arena, drv, *pick_lin(lv.qt_ffn_down), static_cast<uint32_t>((H + 63) / 64), 1u, df2_sk_dn, 128u, 1u, 1u,
-                Df2GemmWmmaQ4kArgs{lv.ffn_down, d_ffn_f16, d_proj, kBlockSize, H, kFfnInter, 1.0f, 0.0f})) return false;
+            const uint32_t df2_sk_dn=df2_down_planes(lv.qt_ffn_down,k_conv_s1_sk4!=nullptr);
+            if(!emit_vd(ib_draft_,lv.qt_ffn_down,lv.ffn_down,d_ffn_f16,d_proj,kBlockSize,H,kFfnInter,df2_sk_dn))return false;
             ib_draft_.emit_intra_chain_barrier();
-            { uint32_t t1 = dp_mark(); dp_rec(lv.qt_ffn_down == 8u ? "ffn_down_q8_0" : "ffn_down_q4k", dp_cur, t1); dp_cur = t1; }
+            { uint32_t t1 = dp_mark(); dp_rec(lv.qt_ffn_down==14u?"ffn_down_q6k":lv.qt_ffn_down == 8u ? "ffn_down_q8_0" : "ffn_down_q4k", dp_cur, t1); dp_cur = t1; }
             const bool has_next = (l + 1 < kNumLayers);
             const uint64_t next_norm_va = has_next ? layers_[static_cast<size_t>(l + 1)].attn_norm : w_out_norm_;
             const uint64_t next_norm_f32 = has_next ? d_norm : 0ull;

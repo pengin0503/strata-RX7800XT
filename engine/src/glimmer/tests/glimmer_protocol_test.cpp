@@ -1,6 +1,9 @@
 #undef NDEBUG
 
 #include "glimmer_protocol.hpp"
+#include "glimmer_openai_request.hpp"
+#include "glimmer_chat_prompt.hpp"
+#include "glimmer_generation_integrity.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -240,6 +243,97 @@ void test_batch_slot_scheduler() {
     assert(sched.active_count() == 0);
 }
 
+void test_http_request_boundaries() {
+  openai::ParsedChatReq req;
+  assert(openai::parse_openai_chat_request(R"({"messages":[{"role":"user","content":"hi"}],"temperature":0.7,"tools":[]})",req));
+  assert(!openai::has_tool_metadata(req)&&req.sampling.supplied&&req.sampling.temperature==0.7);
+  assert(openai::parse_openai_chat_request(R"({"messages":[{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"weather","arguments":"{\"city\":\"Tokyo\",\"days\":2}"}}]},{"role":"tool","content":"sun","tool_call_id":"a"},{"role":"user","content":"thanks"}],"tools":[{"type":"function","function":{"name":"weather","description":"temperature","parameters":{"type":"object"}}}]})",req));
+  assert(req.tool_history.size()==2&&req.messages.size()==3);
+  auto conv=openai::structured_conversation(req);
+  assert(conv && conv->messages[0].tool_calls[0].args.size()==2);
+  auto tok=tokenizer::GlimmerBpeTokenizer::make_synthetic();
+  ChatPromptCache cache(tok,"user","assistant to=user");
+  const auto ids_a=cache.encode_request(req);
+  assert(!ids_a.empty()&&ids_a.front()==SpecialTokens::kBos&&ids_a.back()==SpecialTokens::kMessage);
+  auto other=req;
+  other.tool_history[1].call_id="b";
+  const auto ids_b=cache.encode_request(other);
+  assert(ids_a!=ids_b);
+  assert(cache.encode_request(req)==ids_a);
+  openai::ParsedChatReq ordinary;
+  assert(openai::parse_openai_chat_request(R"({"messages":[{"role":"user","content":"hello"}],"tools":[]})",ordinary));
+  const auto ordinary_ids=cache.encode(ordinary.messages);
+  assert(cache.encode_request(ordinary)==ordinary_ids);
+
+  assert(conv->messages[0].tool_calls[0].args[0].first=="city");
+  assert(conv->messages[0].tool_calls[0].args[0].second=="\"Tokyo\"");
+  assert(conv->tools[0].parameters_json==R"({"type":"object"})");
+  TemplateRenderOptions opt;
+  opt.preserve_tool_ids=true;
+  auto a=render_chat_template(conv->messages,conv->tools,opt);
+  assert(a.find("id=\"a\"")!=a.npos&&a.find("tool_call_id=\"a\"")!=a.npos);
+  conv->messages[1].tool_call_id="b";
+  assert(a!=render_chat_template(conv->messages,conv->tools,opt));
+  assert(openai::parse_openai_chat_request(R"({"messages":[{"role":"assistant","tool_calls":[{"id":"x"}]}]})",req));
+  assert(openai::has_tool_metadata(req)&&!openai::structured_conversation(req));
+  openai::ParsedCompletionReq completion;
+  assert(openai::parse_openai_completion_request(R"({"prompt":"x","temperature":0,"temperature":0.7})",completion));
+  assert(completion.sampling.temperature==0);
+  assert(openai::parse_openai_completion_request(R"({"prompt":"x"})",completion)&&!completion.sampling.supplied);
+  using namespace serve_sse;
+  StreamingStopMatcher m(StopSequenceConfig{{"END"}});
+  const std::vector<int32_t> ids{0,1,2,3,4};
+  const std::vector<std::string> text{"P","A","EN","D","B"};
+  auto decode=[&](std::span<const int32_t> v){std::string s; for(auto id:v)s+=text[id];return s;};
+  std::string sent;
+  auto emit=[&](std::string_view s){sent+=s;return true;};
+  auto d=deliver_token_chunk(std::span(ids).first(3),true,m,decode,emit);
+  assert(d.consumed==3&&d.keep_going&&sent=="PA");
+  d=deliver_token_chunk(std::span(ids).subspan(3),true,m,decode,emit);
+  assert(d.consumed==1&&!d.keep_going&&sent=="PA");
+  StreamingStopMatcher empty;
+  sent.clear();
+  int decodes=0;
+  d=deliver_token_chunk(ids,false,empty,[&](auto x){++decodes;return decode(x);},emit);
+  assert(d.consumed==5&&d.keep_going&&sent=="PAENDB"&&decodes==1);
+  assert(generation_error_json("error").find("generation_failed")!=std::string_view::npos);
+  assert(generation_error_json("length").empty());
+  size_t index=9; float scale=9;
+  assert(openai::parse_lora_update(R"({"index":2,"scale":-0.5})",index,scale));
+  assert(index==2&&scale==-0.5f);
+  for (auto bad : {R"({"index":2.3,"scale":1})", R"({"index":0,"scale":1e999})",
+                   R"({"index":-1,"scale":0})", R"({"index":2,"scale":2} junk)"})
+    assert(!openai::parse_lora_update(bad,index,scale));
+}
+
+void test_generation_boundaries() {
+  using namespace generation_integrity;
+  assert(generation_limit(4064,4096,32)==32);
+  assert(generation_limit(4095,4096,1)==1);
+  assert(generation_limit(4096,4096,1)==0);
+  assert(generation_limit(4095,4096,100)==1);
+  assert(generation_limit(4097,4096,1)==0);
+  assert(growth_capacity(0,1,4096)==1);
+  assert(growth_capacity(32768,32769,65536)==65536);
+  assert(growth_capacity(65536,100000,100000)==100000);
+  assert(growth_capacity(1,100,99)==0);
+  int calls=0; std::vector<unsigned> attempts;
+  assert(ensure_capacity(32768,32769,65536,[&](unsigned n){attempts.push_back(n);return ++calls==2;}));
+  assert((attempts==std::vector<unsigned>{65536,32769}));
+  assert(!ensure_capacity(1,2,4,[](unsigned){return false;}));
+  assert(ensure_capacity(4,4,4,[](unsigned){assert(false);return false;}));
+  assert(verify_width(16,16,32)==16);
+  assert(verify_width(16,15,32)==8);
+  assert(verify_width(16,7,32)==0);
+  assert(verify_width(8,16,7)==0);
+  int copied=0, retired=0;
+  assert(!copy_rows(4,[&](size_t){return ++copied<2;},[&]{++retired;return true;}));
+  assert(copied==2&&retired==1);
+  copied=retired=0;
+  assert(copy_rows(4,[&](size_t){++copied;return true;},[&]{++retired;return true;}));
+  assert(copied==4&&retired==0);
+}
+
 } // namespace
 
 int main() {
@@ -249,6 +343,8 @@ int main() {
     test_patch_segment_planner();
     test_cli_option_arity();
     test_batch_slot_scheduler();
+    test_http_request_boundaries();
+    test_generation_boundaries();
     std::puts("glimmer_protocol_test passed");
     return 0;
 }

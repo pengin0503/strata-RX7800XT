@@ -15,6 +15,39 @@
 
 namespace strata::kfd::hetero {
 
+// Physical allocation contract: one shared FP16 BO (each K/V plane is
+// aligned inside the BO), plus one optional compressed BO that already
+// includes its own hot FP16 window. Neither BO owns the other's padding.
+struct NativeKvOwners {
+    uint64_t swa_payload{}, global_payload{}, swa_stride{}, global_stride{};
+    uint64_t fp16_payload{}, codec_payload{}, fp16_physical{}, codec_physical{};
+    bool valid{};
+    constexpr uint64_t physical_bytes() const noexcept {return fp16_physical+codec_physical;}
+    static constexpr NativeKvOwners make(uint32_t swa_layers,uint32_t global_layers,
+            uint32_t swa_rows,uint32_t global_rows,uint32_t width,bool cold,
+            uint64_t codec,uint64_t page) noexcept {
+        NativeKvOwners p{};
+        if(!width||!page||(page&(page-1))||cold!=(codec!=0))return p;
+        auto plane=[&](uint32_t rows,uint32_t layers,uint64_t& payload,uint64_t& stride) {
+            uint64_t e=uint64_t(rows)*width;
+            if(e>(UINT64_MAX-255)/2)return false;
+            payload=e*2;stride=(payload+255)&~uint64_t(255);
+            const uint64_t planes=2ull*layers;
+            if(planes && stride>(UINT64_MAX-p.fp16_payload)/planes)return false;
+            p.fp16_payload+=planes*stride;return true;
+        };
+        if(!plane(swa_rows,swa_layers,p.swa_payload,p.swa_stride)||
+           !plane(cold?0:global_rows,global_layers,p.global_payload,p.global_stride)||
+           p.fp16_payload>UINT64_MAX-(page-1)||codec>UINT64_MAX-(page-1))return {};
+        p.codec_payload=codec;
+        p.fp16_physical=(p.fp16_payload+page-1)&~(page-1);
+        p.codec_physical=(codec+page-1)&~(page-1);
+        if(p.fp16_physical>UINT64_MAX-p.codec_physical)return {};
+        p.valid=true;return p;
+    }
+};
+
+// Historical Port46 counterfactuals retained only for regression comparisons.
 // Pre-port46 startup estimate in strata_glimmer_kfd.cpp:
 //   cold ? RotG4KvLayout::bytes_for(ctx)
 //        : 13 * 2 * glob_fp16_cap * kv_width * sizeof(uint16_t)

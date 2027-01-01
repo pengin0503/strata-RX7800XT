@@ -54,6 +54,10 @@ struct GgufExpertView {
     size_t dn_bytes = 0;
     uint32_t dn_offset = 0;        ///< where an assembled body puts `dn`
     uint32_t body_bytes = 0;
+    // Host-only companion to the legacy on-disk single-tag header. F32 is wire ID zero.
+    uint32_t up_type = UINT32_MAX;
+    uint32_t up_wire() const noexcept { return up_type == UINT32_MAX ? hdr.gu_type : up_type; }
+    bool mixed_gate_up() const noexcept { return up && up_wire() != hdr.gu_type; }
     bool valid() const noexcept { return gu != nullptr && dn != nullptr; }
 };
 

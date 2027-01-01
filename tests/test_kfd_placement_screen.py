@@ -13,7 +13,7 @@ def report():
                driver="amdgpu", bridges=[], speed="16.0 GT/s PCIe", width=16)
     nv = dict(bdf="0000:06:00.0", vendor="0x10de", device="0x2504",
               driver="nvidia", bridges=[], speed="8.0 GT/s PCIe", width=4)
-    r = dict(id="1", prefill_tok=4, prefill_ms=10, prefill_tok_s=400,
+    r = dict(id="1", finish_reason="length", prefill_tok=4, prefill_ms=10, prefill_tok_s=400,
              decode_tok=4, decode_ms=50, decode_tok_s=80, output_sha256=h,
              peak_vram_mib=100, swap_delta=0)
     return dict(placement_context=dict(amd=dev,nvidia=[nv],kernel="Linux-test",env_sha256=h,

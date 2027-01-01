@@ -1,6 +1,7 @@
 #pragma once
 
 #include "glimmer_chat_template.hpp"
+#include "glimmer_openai_request.hpp"
 #include "glimmer_tokenizer.hpp"
 #include <array>
 
@@ -71,6 +72,61 @@ class ChatPromptCache {
     return ids_;
   }
 
+  // Structured requests take the existing full ATEM renderer. They must not
+  // share text-only message caches; downstream KV reuse still compares all
+  // rendered token IDs. Empty/unsupported metadata preserves legacy behavior.
+  [[nodiscard]] const std::vector<int32_t>& encode_request(const openai::ParsedChatReq& request) {
+    if (!openai::has_tool_metadata(request)) return encode(std::span<const Message>(request.messages));
+    auto conversation=openai::structured_conversation(request);
+    if (!conversation) {
+      std::fprintf(stderr,"[glimmer HTTP] unsupported tool metadata; legacy text-only template used\n");
+      // Do not reuse unrelated semantic state as a structured cache hit.
+      previous_.clear();
+      ids_.clear();
+      return encode(std::span<const Message>(request.messages));
+    }
+    TemplateRenderOptions opts;
+    opts.add_generation_prompt=false;
+    opts.preserve_tool_ids=true;
+    std::string prompt=render_chat_template(conversation->messages,conversation->tools,opts);
+    prompt += SpecialTokens::kStartStr;
+    prompt += assistant_header_;
+    prompt += SpecialTokens::kMessageStr;
+    // Encode ordinary segments independently at trusted template markers,
+    // just as the incremental text path does. A valid multi-message prompt
+    // need not fit inside the tokenizer's single-segment input workspace.
+    using T=SpecialTokens;
+    static constexpr std::array<std::pair<std::string_view,int32_t>,5> markers{{
+      {T::kBosStr,T::kBos},{T::kStartStr,T::kStart},{T::kMessageStr,T::kMessage},
+      {T::kEomStr,T::kEom},{T::kEotStr,T::kEot}}};
+    structured_ids_.clear();
+    const std::string_view text(prompt);
+    size_t begin=0,scan=0;
+    auto append_segment=[&](std::string_view segment) {
+      if (segment.empty()) return true;
+      if (!tok_.encode_with_workspace(segment,part_,false,nullptr,encode_workspace_)) {
+        structured_ids_.clear(); return false;
+      }
+      structured_ids_.insert(structured_ids_.end(),part_.begin(),part_.end());
+      return true;
+    };
+    while ((scan=text.find("<|",scan))!=std::string_view::npos) {
+      bool matched=false;
+      for (const auto& [marker,id]:markers) {
+        if (!text.substr(scan).starts_with(marker)) continue;
+        if (!append_segment(text.substr(begin,scan-begin))) return structured_ids_;
+        structured_ids_.push_back(id);
+        scan+=marker.size();
+        begin=scan;
+        matched=true;
+        break;
+      }
+      if (!matched) scan+=2;
+    }
+    (void)append_segment(text.substr(begin));
+    return structured_ids_;
+  }
+
  private:
   struct Entry {
     Message message;
@@ -85,6 +141,7 @@ class ChatPromptCache {
   std::vector<int32_t> ids_;
   tokenizer::GlimmerBpeTokenizer::EncodeWorkspace encode_workspace_;
   std::vector<int32_t> part_;
+  std::vector<int32_t> structured_ids_;
 };
 
 }  // namespace strata::glimmer

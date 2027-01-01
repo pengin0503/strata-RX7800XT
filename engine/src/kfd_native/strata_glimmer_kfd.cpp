@@ -658,7 +658,8 @@ int main(int argc, char** argv) {
     std::string serve_host = "127.0.0.1";
     uint16_t serve_port    = 8088u;
     bool dflash2_mode_explicit = false;
-    bool skip_repack = false;
+    bool skip_repack = false, probe_l0 = false;
+    std::vector<std::filesystem::path> prompt_sources;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view a(argv[i]);
@@ -691,7 +692,7 @@ int main(int argc, char** argv) {
             }
         } else if ((a == "--dflash2-model" || a == "--dflash-model") && i + 1 < argc) {
             df2_path = argv[++i];
-            dflash2_on = true;
+            if (!dflash2_mode_explicit) dflash2_on = true;
         } else if (a == "--df2-shortlist") {
             df2_shortlist = number;
         } else if (a == "--serve") {
@@ -756,12 +757,14 @@ int main(int argc, char** argv) {
         else if (a == "--hsaco-dir" && i + 1 < argc) hsaco_dir = argv[++i];
         else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
         else if (a == "--prompt-file" && i + 1 < argc) {
-            std::ifstream pfs(argv[++i], std::ios::binary);
+            prompt_sources.emplace_back(argv[++i]);
+            std::ifstream pfs(prompt_sources.back(), std::ios::binary);
             if (!pfs) { std::cerr << "[FAIL] Cannot open --prompt-file\n"; return 1; }
             prompt.assign(std::istreambuf_iterator<char>(pfs), std::istreambuf_iterator<char>());
         }
         else if (a == "--max-tokens") max_tokens = number;
         else if (a == "--ctx") ctx_len = number;
+        else if (a == "--probe-layer0") probe_l0 = true;
         else if (a == "--skip-repack") skip_repack = true;
         else {
             std::cerr << "[FAIL] Unknown or incomplete option: " << a << "\n";
@@ -782,32 +785,29 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    const auto aliases_input = [&](const std::filesystem::path& out, const char* option) {
+        auto aliases=[&](const std::filesystem::path& in) {
+            std::error_code ec;
+            if(in.empty() || !std::filesystem::equivalent(in,out,ec))return false;
+            std::cerr<<"[FAIL] "<<option<<" aliases input: "<<in<<"\n";
+            return true;
+        };
+        return aliases(model_path)||aliases(df2_path)||aliases(batch_jsonl_path)||
+            std::any_of(prompt_sources.begin(),prompt_sources.end(),aliases);
+    };
     if (!dump_logits_path.empty()) {
         if (multi_req_mode) {
             std::cerr << "[FAIL] --dump-logits requires single-prompt mode\n";
             return 1;
         }
-        for (const auto* in : {&model_path, &df2_path}) {
-            std::error_code ec;
-            if (std::filesystem::equivalent(*in, dump_logits_path, ec)) {
-                std::cerr << "[FAIL] --dump-logits aliases input: " << *in << "\n";
-                return 1;
-            }
-        }
+        if(aliases_input(dump_logits_path,"--dump-logits"))return 1;
     }
     if (!batch_out_path.empty()) {
         if (serve_mode || batch_jsonl_path.empty()) {
             std::cerr << "[FAIL] --batch-out requires --batch-jsonl without --serve\n";
             return 1;
         }
-        // Detect aliases (including hard links) before opening output with truncation.
-        for (const auto* in : {&batch_jsonl_path, &model_path, &df2_path}) {
-            std::error_code ec;
-            if (std::filesystem::equivalent(*in, batch_out_path, ec)) {
-                std::cerr << "[FAIL] --batch-out aliases input: " << *in << "\n";
-                return 1;
-            }
-        }
+        if(aliases_input(batch_out_path,"--batch-out"))return 1;
     }
     if (fit_batch_kv && (serve_mode || batch_jsonl_path.empty() || kv_2bit)) {
         std::cerr << "[FAIL] --fit-batch-kv requires --batch-jsonl with FP16 KV and no --serve\n";
@@ -849,7 +849,7 @@ int main(int argc, char** argv) {
     }
     auto t_start = std::chrono::steady_clock::now();
 #if !STRATA_HAS_LINUX_KFD_IOCTL_H
-    (void)vram_kernargs; (void)t_start; (void)row_prefill; (void)max_prefill_m; (void)kv_2bit; (void)disable_head_screen; (void)hs_hot;
+    (void)probe_l0; (void)vram_kernargs; (void)t_start; (void)row_prefill; (void)max_prefill_m; (void)kv_2bit; (void)disable_head_screen; (void)hs_hot;
     (void)no_reasoning_guard; (void)reasoning_guard_tools; (void)reasoning_guard_reserve;
     (void)chat; (void)bench_v16; (void)profile_v16; (void)profile_pf; (void)profile_df2; (void)v16_sk_down; (void)v16_sk_o; (void)tree_mode; (void)tree32_mode; (void)linear_tree;
     (void)dflash2_on; (void)df2_shortlist; (void)model_path; (void)df2_path;
@@ -1482,6 +1482,8 @@ int main(int argc, char** argv) {
         enable_rotg4_fp16_budget, !multi_req_mode, amd_cap);
     const auto fp16_limit = fp16_budget.fp16_limit;
     const bool cold = live_bound > fp16_limit;
+    const uint32_t cold_layout_ctx=kv2bit::cold_layout_rows(static_cast<uint32_t>(ctx_len),live_bound,
+        !multi_req_mode,cold && strata::src_common::env_eq1("STRATA_KFD_FIT_COLD_KV"));
     if (kv_2bit && !KvLayout::bytes_for(ctx_len)) {
         std::cerr << "[FAIL] --kv-2bit requires --ctx <= " << KvLayout::Config::kMaxCtx << "\n";
         return 1;
@@ -1552,8 +1554,12 @@ int main(int argc, char** argv) {
     // layers, embedding or CUDA slices already occupied VRAM.
     const auto layer_specs=native_layer_role_specs(H,Q,KV,I,GlimmerConfig::kHeadDim);
     std::string layer_error;
+    // Deferred and streaming repack both produce Tile16. An unconverted
+    // projection remains raw GGUF (embedding/norm readers have separate ABIs).
+    const auto target_layout=skip_repack?strata::gfx1101::WeightLayout::RawGguf:
+                                         strata::gfx1101::WeightLayout::Tile16;
     const auto target_layers=bind_native_layer_views<loader::LoadedTensorView>(
-        L,layer_specs,block32_caps,[&](const std::string& name){return wmap.find(name);},layer_error);
+        L,layer_specs,block32_caps,[&](const std::string& name){return wmap.find(name);},layer_error,target_layout);
     const auto* t_out_norm=wmap.find("output_norm.weight");
     if(!target_layers||!valid_native_norm(t_out_norm,H)){
         std::cerr<<"[FAIL] "<<(!target_layers?layer_error:"Incompatible F32 norm vector: output_norm.weight")<<"\n";
@@ -1587,6 +1593,10 @@ int main(int argc, char** argv) {
     const int32_t swa_cap = bench_v16 && max_tokens >= 17
         ? verify_replay_capacity(swa.capacity, swa_ar, prompt_bound, static_cast<int32_t>(live_bound))
         : swa.capacity;
+    const auto kv_owner=hetero::NativeKvOwners::make(GlimmerConfig::kNumSwaLayers,
+        GlimmerConfig::kNumGlobalLayers,swa_cap,glob_fp16_cap,KV,cold,
+        cold?kv2bit::codec_slab_bytes(cold_layout_ctx,use_rotg4):0,abi::kGpuPageSize);
+    if(!kv_owner.valid){std::cerr<<"[FAIL] KV owner extent overflow or unavailable codec layout\n";return 1;}
     const float neg_log2_theta_div64 = -std::log2(GlimmerConfig::kRopeThetaLocal) * (1.0f / 64.0f);
 
     // Allocate GTT control slot, SDMA queue, and 2 x 16 MiB staging ring for pipelined weight uploads
@@ -1662,6 +1672,19 @@ int main(int argc, char** argv) {
     bool    lm_split_on = false;
     int32_t lm_v_amd    = V;
     int32_t lm_v_nv     = 0;
+    const bool report_memory=std::getenv("STRATA_KFD_MEMORY_PHASES")&&
+        std::string_view(std::getenv("STRATA_KFD_MEMORY_PHASES"))=="1";
+    auto finish_memory_phase=[&](const char* phase){
+        if(!report_memory)return;
+        const auto m=drv.finish_owner_phase();
+        if(!m.vram.known||!m.gtt.known){
+            std::cerr<<"[KFD OWNER PHASE] phase="<<phase<<" scope=unknown reason=inconsistent_ledger\n";return;
+        }
+        std::cerr<<"[KFD OWNER PHASE] phase="<<phase<<" rx_live="<<m.vram.live
+                 <<" rx_peak="<<m.vram.phase_peak<<" gtt_live="<<m.gtt.live
+                 <<" gtt_peak="<<m.gtt.phase_peak<<" scope=kfd_owned_BO_bytes\n";
+    };
+    finish_memory_phase("setup_embedding");
 #ifdef STRATA_KFD_HAS_CUDA_SM86
     hetero::Hetero2GpuRuntime hetero_rt{};
     cuda_ffn::DeviceInfo nv_dev{};
@@ -1724,6 +1747,7 @@ int main(int argc, char** argv) {
         const bool q4_1_hetero_ready=false;
 #endif
         using Shape=hetero::HeteroExecutionShape;
+        hetero::NativeFfnLayerCosts ffn_layer_costs;
         uint64_t sum_ffn_bytes = 0;
         uint64_t sum_non_ffn_bytes = tok_embd_buf->size;
         for (uint32_t l = 0; l < L; ++l) {
@@ -1745,10 +1769,11 @@ int main(int argc, char** argv) {
                 if (type) *type = static_cast<uint32_t>(tv->ggml_type);
                 return true;
             };
-            uint32_t gate_type=0, up_type=0;
+            uint32_t gate_type=0, up_type=0, down_type=0;
             if (!account_ffn(kLayerFfnGate,I,H,&gate_type) ||
                 !account_ffn(kLayerFfnUp,I,H,&up_type) ||
-                !account_ffn(kLayerFfnDown,H,I)) return 1;
+                !account_ffn(kLayerFfnDown,H,I,&down_type)) return 1;
+            ffn_layer_costs.add(gate_type,up_type,down_type,H,I);
             generic_gu |= cuda_ffn::ampere_needs_generic_gu(fuse_mixed_m1,1,gate_type,up_type,fuse_q6_gu);
         }
         sum_non_ffn_bytes=Shape::sat_add(sum_non_ffn_bytes,t_out_norm->byte_size);
@@ -1780,24 +1805,13 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        const hetero::HeteroExecutionShape exec_shape{
+        hetero::HeteroExecutionShape exec_shape{
             static_cast<uint32_t>(H),static_cast<uint32_t>(L),static_cast<uint32_t>(cuda_batch),
             compact_scratch,generic_gu,lm_stage_pipe,transfer};
-        const uint64_t est_swa_kv = 39ull * 2ull * static_cast<uint64_t>(swa_cap) * static_cast<uint64_t>(KV) * 2ull;
-        // Experimental port 46 (default OFF): pass the selected codec's actual
-        // slab bytes (or aligned FP16 rows) to the hetero 2-GPU split planner.
-        const auto kv_est = hetero::hetero_codec_kv_estimate(
-            static_cast<uint32_t>(ctx_len), cold, use_rotg4,
-            static_cast<uint32_t>(glob_fp16_cap), static_cast<uint32_t>(KV),
-            enable_hetero_codec_kv_estimate, amd_cap);
-        if (kv_est.rejected_codec_bytes) {
-            std::cerr << "[FAIL] Heterogeneous split cannot allocate selected Global KV codec slab="
-                      << hetero::selected_codec_slab_bytes(static_cast<uint32_t>(ctx_len), use_rotg4)
-                      << " B for ctx=" << ctx_len
-                      << " (0 or exceeds Global KV VRAM budget)\n";
-            return 1;
+        if(ffn_layer_costs.complete(exec_shape,sum_ffn_bytes)) {
+            exec_shape.max_role_bytes_per_block=ffn_layer_costs.largest_role;
+            exec_shape.borrow_lm_stage=cuda_ffn::ampere_opt_in(std::getenv("STRATA_CUDA_SM86_LM_BORROW_STAGE"));
         }
-        const uint64_t est_glob_kv = kv_est.bytes;
         uint64_t est_df2 = 0ull;
         if (dflash2_on) {
             std::error_code ec;
@@ -1809,8 +1823,8 @@ int main(int argc, char** argv) {
         // Keep the optional screen only if it fits at the same split, including explicit k.
         const uint64_t hs_reserve = (dflash2_on || bench_v16) ? (502ull << 20) : 0ull;
         const uint64_t est_scratch = 260ull << 20;
-        const uint64_t amd_without_lm=Shape::sat_add(Shape::sat_add(sum_non_ffn_bytes,est_swa_kv),
-            Shape::sat_add(est_glob_kv,Shape::sat_add(est_df2,est_scratch)));
+        const uint64_t amd_without_lm=Shape::sat_add(Shape::sat_add(sum_non_ffn_bytes,kv_owner.physical_bytes()),
+            Shape::sat_add(est_df2,est_scratch));
         const bool compact_relay = gpu2_fp16_d2h && has_wmma_pf_kernels &&
             cuda_ffn::ampere_opt_in(std::getenv("STRATA_KFD_HETERO_COMPACT_GTT"));
         hetero_trim_causal_tail = cuda_ffn::ampere_opt_in(std::getenv("STRATA_KFD_HETERO_TRIM_CAUSAL_TAIL"));
@@ -1834,24 +1848,39 @@ int main(int argc, char** argv) {
             const auto parsed=std::from_chars(value.data(),value.data()+value.size(),requested_amd);
             valid_override=parsed.ec==std::errc{} && parsed.ptr==value.data()+value.size() && requested_amd>=0;
         }
-        int32_t legacy_rows=0;
-        if(split_capable && V==202048)
-            legacy_rows=valid_override && requested_amd>=65536 && requested_amd<V && requested_amd%128==0
-                ? requested_amd : 131328;
-        const bool generic=split_capable && valid_override && (joint ||
+        const int32_t legacy_rows=split_capable && V==202048 ? 131328 : 0;
+        if(!valid_override && !force_no_lm_split) {
+            std::cerr<<"[FAIL] STRATA_KFD_LM_V_AMD must be a nonnegative integer\n";
+            return 1;
+        }
+        const bool explicit_cut=!force_no_lm_split && requested_amd>0;
+        if(explicit_cut && !split_capable) {
+            std::cerr<<"[FAIL] STRATA_KFD_LM_V_AMD="<<requested_amd<<" requires a compatible split LM output route\n";
+            return 1;
+        }
+        const bool generic=split_capable && (joint ||
             (V!=202048 && cuda_ffn::ampere_opt_in(std::getenv("STRATA_CUDA_SM86_GENERIC_LM_SPLIT"))));
         const auto choice=hetero::native_lm_decision(I,gpu2_split_blocks,dflash2_on,gpu2_fp16_d2h,exec_shape,
             {sum_ffn_bytes,amd_without_lm,amd_cap,nv_dev.free_vram_bytes,host_budget.safe_pin_ceiling_bytes-host_base,t_out_w->byte_size},
-            V,legacy_rows,!disable_head_screen,hs_reserve,generic,requested_amd,joint);
+            V,legacy_rows,!disable_head_screen,hs_reserve,generic,explicit_cut?requested_amd:0,joint,&ffn_layer_costs);
+        if(explicit_cut && !choice.nv_rows) {
+            std::cerr<<"[FAIL] STRATA_KFD_LM_V_AMD="<<requested_amd<<" does not fit split geometry or GPU/pinned capacity (V="<<V<<")\n";
+            return 1;
+        }
         hetero_plan=choice.ffn;
         lm_split_on=choice.nv_rows>0;
         lm_v_amd=choice.amd_rows; lm_v_nv=choice.nv_rows;
         disable_head_screen=!choice.head_screen;
         if(lm_split_on)std::cout<<"[HETERO LM] AMD="<<lm_v_amd<<" NV="<<lm_v_nv
-            <<" route="<<(choice.legacy_geometry?"legacy":"generic")<<" predicted LM="<<choice.lm_seconds*1000
+            <<" route="<<(explicit_cut?"explicit":choice.legacy_geometry?"legacy":"generic")<<" predicted LM="<<choice.lm_seconds*1000
             <<" ms (nominal bandwidth, not measured); CUDA resident+scratch="<<choice.lm_cuda<<" B\n";
-        if (kv_est.used_codec_bytes) {
-            std::cout << "[PORT46] est_glob_kv=" << kv_est.bytes
+        if (joint && choice.ffn.enabled && ffn_layer_costs.complete(exec_shape,sum_ffn_bytes))
+            std::cout<<"[HETERO FFN COST] k="<<choice.ffn.split_blocks<<" AR layer-join estimate="
+                     <<ffn_layer_costs.ar_seconds(choice.ffn.split_blocks,exec_shape)*1e3
+                     <<" ms (M=1 memory + wire model only; not measured)\n";
+        if (enable_hetero_codec_kv_estimate) {
+            std::cout << "[PORT46] fp16_owner_bytes=" << kv_owner.fp16_physical
+                      << " codec_owner_bytes=" << kv_owner.codec_physical
                       << " compressed=" << cold
                       << (cold ? (use_rotg4 ? " codec=rotg4:k5v4" : " codec=2bit") : " codec=fp16")
                       << " fp16_rows=" << glob_fp16_cap
@@ -1889,14 +1918,14 @@ int main(int argc, char** argv) {
             const auto wire=exec_shape.wire_cost(static_cast<uint32_t>(max_prefill_m),gpu2_fp16_d2h);
             std::cout<<"[HETERO GEN3 COST] NV H2D/D2H rate="<<transfer.nv_h2d_gbs<<"/"<<transfer.nv_d2h_gbs
                 <<" GB/s, AMD D2H/H2D rate="<<transfer.amd_d2h_gbs<<"/"<<transfer.amd_h2d_gbs
-                <<" GB/s (0=unmeasured), live PF NV bytes H2D/D2H="<<wire.nv_h2d_bytes<<"/"<<wire.nv_d2h_bytes
+                <<" GB/s (0=unmeasured), maximum tile, predicted PF NV bytes H2D/D2H="<<wire.nv_h2d_bytes<<"/"<<wire.nv_d2h_bytes
                 <<", calls="<<wire.nv_h2d_calls<<"/"<<wire.nv_d2h_calls
                 <<", estimate="<<wire.ms(transfer)<<" ms (not GPU benchmark)\n";
         }
         std::string herr;
         if (!hetero_rt.init(drv, nv_dev.device_index, L, H, hetero_plan.I_nv, /*max_i8_m=*/32,
                             std::max<int32_t>(max_prefill_m, 64), hetero_plan.verify_fp16_d2h,
-                            &herr,zero_init,cuda_batch,compact_relay)) {
+                            &herr,zero_init,cuda_batch,compact_relay,exec_shape.profile_usable())) {
             std::cerr << "[FAIL] Hetero2GpuRuntime init: " << herr << "\n";
             return 1;
         }
@@ -2336,6 +2365,7 @@ int main(int argc, char** argv) {
     }
     total_weight_bytes += out_norm_buf->size + out_w_buf->size;
 
+    finish_memory_phase("target_lm_upload");
     // 5. Plan KV caches. Defer allocation until the weight repack has finished.
     if (kv_2bit) {
         std::cout << "  Global KV budget=" << KvLayout::bytes_for(ctx_len)
@@ -2347,16 +2377,11 @@ int main(int argc, char** argv) {
         }
         if (cold) std::cout << "  [EXPERIMENTAL] Lossy global KV beyond the FP16 budget. Long-context KL gate pending.\n";
     }
-    const uint64_t swa_kv_bytes  = static_cast<uint64_t>(swa_cap) * KV * sizeof(uint16_t);
-    const uint64_t glob_kv_bytes = cold ? 0ull : (static_cast<uint64_t>(glob_fp16_cap) * KV * sizeof(uint16_t));
-    uint64_t total_kv_bytes = 0;
-    for (uint32_t l = 0; l < L; ++l) {
-        const uint64_t per = GlimmerConfig::is_global_layer(l) ? glob_kv_bytes : swa_kv_bytes;
-        total_kv_bytes += abi::align_up(per, 256ull) * 2ull;
-    }
+    const uint64_t swa_kv_bytes = kv_owner.swa_payload, glob_kv_bytes = kv_owner.global_payload;
+    uint64_t total_kv_bytes = kv_owner.fp16_payload;
     kv2bit::GlobalKvPool2BitLayout kv2bit_layout{};
     KfdBuffer kv2bit_slab{};
-    const uint64_t compressed_kv_bytes=kv2bit::codec_slab_bytes(static_cast<uint32_t>(ctx_len),use_rotg4);
+    const uint64_t compressed_kv_bytes=kv_owner.codec_payload;
     if(cold&&!kv2bit::fits_live_kv_budget(drv.vram_used_bytes(),amd_cap,total_kv_bytes,
                                          compressed_kv_bytes,abi::kGpuPageSize)){
         std::cerr<<"[FAIL] Actual allocated weights + required KV slabs exceed this GPU VRAM cap\n";
@@ -2486,7 +2511,9 @@ int main(int argc, char** argv) {
     // target prefill retires. Overlapped verification keeps separate scratch.
     const auto sr = has_shared_row_kernels ? shared_row_scratch_bytes(row_prefill, swa_ar, ctx_len, cold)
                                            : SharedRowScratchBytes{};
-    const auto layout=layer_scratch_layout(scratch,Q,KV,H,ffn,sr.total,scalar_scratch?1u:16u);
+    const bool borrow_wide_up=row_prefill&&has_wmma_pf_kernels&&max_prefill_m>=64&&
+        std::getenv("STRATA_KFD_WIDE_PROJ_BORROW_UP")&&std::string_view(std::getenv("STRATA_KFD_WIDE_PROJ_BORROW_UP"))=="1";
+    const auto layout=layer_scratch_layout(scratch,Q,KV,H,ffn,sr.total,scalar_scratch?1u:16u,borrow_wide_up);
     auto layer_buf = drv.alloc_buffer(MemoryDomain::VramData, layout.total, false);
     if (!layer_buf && layout.total > layout.required) {
         // As before, lack of space for optional split attention is nonfatal.
@@ -2704,6 +2731,7 @@ int main(int argc, char** argv) {
               << " completed_copyback_bytes="<<sdma_snap.copyback_bytes_completed
               <<" completed_copyback_packets="<<sdma_snap.copyback_packets_completed<<"\n";
 
+    finish_memory_phase("workspace_draft_repack");
     // Neither target nor draft weight repacking uses the target KV addresses.
     // Allocate both caches after releasing kRepackBytes, before any attention
     // dispatch or StaticIB captures the layer pointers.
@@ -2716,7 +2744,7 @@ int main(int argc, char** argv) {
         uint64_t ko = 0;
         for (uint32_t l = 0; l < L; ++l) {
             if (cold && GlimmerConfig::is_global_layer(l)) continue;
-            const uint64_t per = abi::align_up(GlimmerConfig::is_global_layer(l) ? glob_kv_bytes : swa_kv_bytes, 256ull);
+            const uint64_t per = GlimmerConfig::is_global_layer(l) ? kv_owner.global_stride : kv_owner.swa_stride;
             layers[l].k_cache = kv_slab->gpu_va + ko; ko += per;
             layers[l].v_cache = kv_slab->gpu_va + ko; ko += per;
         }
@@ -2731,8 +2759,8 @@ int main(int argc, char** argv) {
         }
         kv2bit_slab = *s_res;
         kv2bit_layout = use_rotg4
-            ? kv2bit::init_global_kv_rotg4_layout(kv2bit_slab.gpu_va, ctx_len)
-            : kv2bit::init_global_kv_2bit_layout(kv2bit_slab.gpu_va, ctx_len);
+            ? kv2bit::init_global_kv_rotg4_layout(kv2bit_slab.gpu_va, cold_layout_ctx)
+            : kv2bit::init_global_kv_2bit_layout(kv2bit_slab.gpu_va, cold_layout_ctx);
         if(kv2bit_layout.slab_bytes!=compressed_kv_bytes)return 1;
         std::cout << "  Global KV slab bytes=" << kv2bit_layout.slab_bytes
                   << " cold_stream=" << cold << (use_rotg4 ? " codec=rotg4:k5v4" : " codec=2bit") << "\n";
@@ -2746,6 +2774,7 @@ int main(int argc, char** argv) {
         total_kv_bytes += compressed_kv_bytes;
     }
 
+    finish_memory_phase("kv");
     // Reserve the aligned prefix for read-only per-layer KV addresses.
     // Keep it outside all executable IB ranges, including profiling streams.
     static_assert(GlimmerConfig::kNumLayers == 52 && GlimmerConfig::kGlobalPeriod == 4 &&
@@ -2767,10 +2796,6 @@ int main(int argc, char** argv) {
     uint32_t total_kernels = 0;
 
     // Debug helper: if --probe-layer0 is passed, run layer 0 kernels one by one to isolate any fault
-    const bool probe_l0 = [&]() {
-        for (int i = 1; i < argc; ++i) if (std::string_view(argv[i]) == "--probe-layer0") return true;
-        return false;
-    }();
     const strata::gfx1101::KernelBank<const elf::ResolvedKernel*> scalar_bank{
         k_gemv_q4k_single,k_gemv_q5k_single,k_wmma_q6k,k_gemv_xxs_single,k_gemv_iq3s_single,
         block32_m16_bank.q8,block32_m16_bank.q4_0,block32_m16_bank.iq4_nl,block32_m16_bank.q4_1};
@@ -2818,7 +2843,7 @@ int main(int argc, char** argv) {
         };
         const auto project=[&](const char* label,const attention_plan::Matrix& weight,uint64_t out){
             using namespace strata::gfx1101;
-            const auto binding=bind_row_projection(weight.wire,WeightLayout::Tile16,weight.n,weight.k,
+            const auto binding=bind_row_projection(weight.wire,target_layout,weight.n,weight.k,
                 1,block32_caps,scalar_bank,block32_m1_bank,block32_m1_requested,weight.va,d_xf16->gpu_va,out);
             if(!binding)return false;
             const auto& d=binding->dispatch;
@@ -3176,7 +3201,7 @@ int main(int argc, char** argv) {
         // selected shape/layout and projection kernel. Unknown remains live.
         const auto bound_row=[&](uint32_t qt,int32_t N) {
             return strata::gfx1101::bind_row_projection(qt,
-                strata::gfx1101::WeightLayout::Tile16,N,H,rows,block32_caps,row_kernels);
+                target_layout,N,H,rows,block32_caps,row_kernels);
         };
         const auto row_projection_ready=[&](uint32_t qt,int32_t N) {
             return bound_row(qt,N).has_value();
@@ -3208,7 +3233,7 @@ int main(int argc, char** argv) {
         auto emit_row_proj = [&](uint64_t w_va, uint32_t qt, uint64_t x_f16_va, uint64_t x_i8_va, uint64_t x_sc_va,
                                 uint64_t y_f32_va, int32_t N, int32_t K) -> bool {
             using namespace strata::gfx1101;
-            const auto plan=bind_row_projection(qt,WeightLayout::Tile16,N,K,rows,block32_caps,
+            const auto plan=bind_row_projection(qt,target_layout,N,K,rows,block32_caps,
                 row_kernels,block32_m1_bank,block32_m1_requested,w_va,x_f16_va,y_f32_va);
             if(!plan) {
                 std::cerr<<"[FAIL] Unsupported row projection: qtype="<<qt
@@ -3372,7 +3397,7 @@ int main(int argc, char** argv) {
             const bool shared_route = use_shared_row && rows <= 16 && !(cold && is_global);
             const auto* combine_kernel=sr_wave4_ready?k_sr_wave4:k_sr_combine;
             const auto o_plan=strata::gfx1101::bind_row_projection(lv.attn.o.wire,
-                strata::gfx1101::WeightLayout::Tile16,lv.attn.o.n,lv.attn.o.k,rows,block32_caps,
+                target_layout,lv.attn.o.n,lv.attn.o.k,rows,block32_caps,
                 row_kernels,block32_m1_bank,block32_m1_requested,lv.attn.o.va,d_xf16->gpu_va,d_proj_out_va);
             if(!o_plan||!o_plan->kernel->wave32){std::cerr<<"[FAIL] Missing row O binding at layer "<<l<<"\n";return 1;}
             const bool packed_o=o_plan->dispatch.family==strata::gfx1101::RowFamily::IQ3I8;
@@ -3535,7 +3560,7 @@ int main(int argc, char** argv) {
                 if (!emit_row_proj(lv.w_ffn_up, lv.ffn.up.wire, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_ffn_up_va, static_cast<int32_t>(lv.ffn.up.n), static_cast<int32_t>(lv.ffn.up.k))) return 1;
                 ib.emit_intra_chain_barrier();
                 const auto dn_plan=strata::gfx1101::row_projection(lv.ffn.down.wire,
-                    strata::gfx1101::WeightLayout::Tile16,H,I_amd,rows);
+                    target_layout,H,I_amd,rows);
                 const auto packed=silu_pack_plan(m,down.needs_quantize()&&dn_plan&&
                     dn_plan->family==strata::gfx1101::RowFamily::IQ3I8&&row_kernels.get(dn_plan->slot));
                 if(packed){
@@ -3656,10 +3681,12 @@ int main(int argc, char** argv) {
     // pointer. Change it only after the preceding request has retired.
     const bool combine_tail = (hetero_on || wmma_tail) && tree_mode && !tree32_mode && row_prefill &&
         has_wmma_pf_kernels && !cold && !k_lm_q6k->kernarg_preload;
+    const bool wrap_tail=combine_tail && hetero_on && strata::src_common::env_eq1("STRATA_KFD_WRAP_TAIL");
     const char* pf_receipt_flag = std::getenv("STRATA_BENCH_FLAG_RECEIPT");
     const bool pf_receipt_on = pf_receipt_flag && (std::strcmp(pf_receipt_flag,"STRATA_KFD_PF_CU_TAIL")==0 || std::strcmp(pf_receipt_flag,"all")==0);
     PrefillSelectionReceipt pf_receipt;
     auto build_wmma_prefill = [&](pm4::StaticIB& ib, uint32_t rows, pm4::StaticIB* kv_out, uint32_t& dispatches, bool compressed = false) -> int {
+        const auto wide_proj_va=d_ffn_gate_va+layout.wide_proj;
         const bool do_pf_prof = profile_pf && !compressed && rows == static_cast<uint32_t>(max_prefill_m) && pf_prof_spans.empty();
         auto pf_mark = [&]() -> uint32_t {
             if (!do_pf_prof || pf_prof_slot >= 4090u) return 0u;
@@ -3696,7 +3723,7 @@ int main(int argc, char** argv) {
         };
         auto emit_wmma_proj = [&](uint64_t w_va, uint32_t qt, uint64_t x_f16_va, uint64_t y_f32_va, int32_t N, int32_t K) -> bool {
             const auto bank=pf_kernels.get(quant_op(qt).slot);
-            auto plan=prefill_projection(qt,WeightLayout::Tile16,InputPrecision::F16,N,K,rows,bank,block32_caps);
+            auto plan=prefill_projection(qt,target_layout,InputPrecision::F16,N,K,rows,bank,block32_caps);
             bool receipt_eligible=false;
             if((tune_tail || (pf_receipt_on && cu_count==60)) && plan) {
                 const auto alternative=tune_prefill_cu_tail(*plan,bank,cu_count,
@@ -3832,7 +3859,7 @@ int main(int argc, char** argv) {
             ib.emit_intra_chain_barrier();
             { uint32_t t1 = pf_mark(); pf_rec(is_global ? "attn_global" : "attn_swa", pf_cur, t1); pf_cur = t1; }
 
-            if (!emit_attention_pf(lv.attn.o,d_proj_out_va)) return 1;
+            if (!emit_attention_pf(lv.attn.o,wide_proj_va)) return 1;
             ib.emit_intra_chain_barrier();
             { uint32_t t1 = pf_mark(); pf_rec(lv.attn.o.wire==12u?"o_proj_q4k":lv.attn.o.wire==21u?"o_proj_iq3s":"o_proj_other", pf_cur, t1); pf_cur = t1; }
 
@@ -3841,7 +3868,7 @@ int main(int argc, char** argv) {
                 if (!HsacoRegistry::emit_kernel(
                     ib, arena, drv, *k_post_b_f16_h, rows, 1u, 1u, 256u, 1u, 1u,
                     hetero::PostNormResNextNormBatchedF16HeteroArgs{
-                        d_x->gpu_va, d_proj_out_va, 0ull, 0ull, lv.post_attn_norm, lv.ffn_norm,
+                        d_x->gpu_va, wide_proj_va, 0ull, 0ull, lv.post_attn_norm, lv.ffn_norm,
                         0ull, d_xf16->gpu_va, 0ull, hetero_rt.x_i8_va(l), hetero_rt.x_sc_va(l),
                         H, eps_post, eps_pre})) return 1;
                 ++dispatches;
@@ -3854,13 +3881,13 @@ int main(int argc, char** argv) {
                     if (!HsacoRegistry::emit_kernel(
                         ib, arena, drv, *k_post_b_f16, rows, 1u, 1u, 256u, 1u, 1u,
                         PostNormResNextNormBatchedF16Args{
-                            d_x->gpu_va, d_proj_out_va, lv.post_attn_norm, lv.ffn_norm,
+                            d_x->gpu_va, wide_proj_va, lv.post_attn_norm, lv.ffn_norm,
                             0ull, d_xf16->gpu_va, H, eps_post, eps_pre})) return 1;
                 } else {
                     if (!HsacoRegistry::emit_kernel(
                         ib, arena, drv, *k_post_f16_i8, rows, 1u, 1u, 1024u, 1u, 1u,
                         PostNormResNextNormF16I8Args{
-                            d_x->gpu_va, d_proj_out_va, lv.post_attn_norm, lv.ffn_norm,
+                            d_x->gpu_va, wide_proj_va, lv.post_attn_norm, lv.ffn_norm,
                             0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
                             m, H, eps_post, eps_pre})) return 1;
                 }
@@ -3948,7 +3975,7 @@ int main(int argc, char** argv) {
                 { uint32_t t1 = pf_mark(); pf_rec("ffn_silu_sep", pf_cur, t1); pf_cur = t1; }
             }
 
-            if (!emit_wmma_proj(lv.w_ffn_down, lv.ffn.down.wire, down_x_f16_va, d_proj_out_va, static_cast<int32_t>(lv.ffn.down.n), static_cast<int32_t>(lv.ffn.down.k))) return 1;
+            if (!emit_wmma_proj(lv.w_ffn_down, lv.ffn.down.wire, down_x_f16_va, wide_proj_va, static_cast<int32_t>(lv.ffn.down.n), static_cast<int32_t>(lv.ffn.down.k))) return 1;
             ib.emit_intra_chain_barrier();
             {
                 const char* dn_lbl = lv.ffn.down.wire == 21u ? "ffn_down_iq3s" :
@@ -3969,7 +3996,7 @@ int main(int argc, char** argv) {
                 if (!HsacoRegistry::emit_kernel(
                     ib, arena, drv, *k_post_b_f16_h, rows, 1u, 1u, 256u, 1u, 1u,
                     hetero::PostNormResNextNormBatchedF16HeteroArgs{
-                        d_x->gpu_va, d_proj_out_va, ext_f32, ext_f16, lv.post_ffw_norm, next_norm_va,
+                        d_x->gpu_va, wide_proj_va, ext_f32, ext_f16, lv.post_ffw_norm, next_norm_va,
                         0ull, d_xf16->gpu_va, mir_f16, 0ull, 0ull, H, eps_post, eps_pre})) return 1;
                 if (mir_f16) {
                     ib.emit_intra_chain_barrier();
@@ -3981,13 +4008,13 @@ int main(int argc, char** argv) {
                 if (!HsacoRegistry::emit_kernel(
                     ib, arena, drv, *k_post_b_f16, rows, 1u, 1u, 256u, 1u, 1u,
                     PostNormResNextNormBatchedF16Args{
-                        d_x->gpu_va, d_proj_out_va, lv.post_ffw_norm, next_norm_va,
+                        d_x->gpu_va, wide_proj_va, lv.post_ffw_norm, next_norm_va,
                         0ull, d_xf16->gpu_va, H, eps_post, eps_pre})) return 1;
             } else {
                 if (!HsacoRegistry::emit_kernel(
                     ib, arena, drv, *k_post_f16_i8, rows, 1u, 1u, 1024u, 1u, 1u,
                     PostNormResNextNormF16I8Args{
-                        d_x->gpu_va, d_proj_out_va, lv.post_ffw_norm, next_norm_va,
+                        d_x->gpu_va, wide_proj_va, lv.post_ffw_norm, next_norm_va,
                         0ull, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va,
                         m, H, eps_post, eps_pre})) return 1;
             }
@@ -4165,7 +4192,7 @@ int main(int argc, char** argv) {
         q4_1_native_ready?(verify_m<=16?k_q4_1_m16:k_q4_1_m32):nullptr};
     const auto bind_verify=[&](uint32_t qt,int32_t n,int32_t k,int32_t m,uint32_t split) {
         using namespace strata::gfx1101;
-        return verify_projection(qt,WeightLayout::Tile16,
+        return verify_projection(qt,target_layout,
             needs_iq3_input(qt)?InputPrecision::I8BlockScale:InputPrecision::F16,n,k,
             static_cast<uint32_t>(m),split,verify_kernels,block32_caps);
     };
@@ -4553,7 +4580,7 @@ int main(int argc, char** argv) {
                 if (!emit_proj_m16(cur_ib, lv.w_ffn_up, lv.ffn.up.wire, d_xf16->gpu_va, d_xi8->gpu_va, d_xscale->gpu_va, d_ffn_up_va, static_cast<int32_t>(lv.ffn.up.n), static_cast<int32_t>(lv.ffn.up.k), verify_m)) return 1;
                 cur_ib.emit_intra_chain_barrier();
                 const auto dn_plan=strata::gfx1101::verify_projection(lv.ffn.down.wire,
-                    strata::gfx1101::WeightLayout::Tile16,strata::gfx1101::InputPrecision::I8BlockScale,
+                    target_layout,strata::gfx1101::InputPrecision::I8BlockScale,
                     H,I_amd,verify_mu,1u,verify_kernels);
                 const auto packed=silu_pack_plan(verify_m,down.needs_quantize()&&dn_plan&&dn_plan->kernel->wave32);
                 if(packed){
@@ -4712,12 +4739,15 @@ int main(int argc, char** argv) {
             target_commit = commit.finalized_prefix();
             commit.emit_intra_chain_barrier();
         }
+        const bool single_tap_lease=Df2DraftWorkspace::single_shot_eligible(
+            cuda_ffn::ampere_opt_in(std::getenv("STRATA_KFD_DF2_SINGLE_TAP_LEASE")),
+            multi_req_mode,row_prefill,tree_mode,tree32_mode,linear_tree,cold,bench_v16);
         if (!df2_engine.build_ibs(reg, arena, attn_threads, df2_shortlist, prompt_ids,
                                   static_cast<uint32_t>(live_bound), tree_mode ? &commit : nullptr,
-                                  profile_df2, tree32_mode, keep_swa ? d_btaps_f16->size : 0,
+                                  profile_df2, tree32_mode, (keep_swa||single_tap_lease) ? d_btaps_f16->size : 0,
                                   static_cast<uint32_t>(swa_cap - swa_ar),
                                   row_prefill ? &*layer_buf : nullptr, max_prefill_m,
-                                  /*zero_init_ib=*/false,hsaco_dir)) return 1;
+                                  /*zero_init_ib=*/false,hsaco_dir,single_tap_lease)) return 1;
         if (tree_mode) commit.finalize();
     }
 
@@ -4827,6 +4857,7 @@ int main(int argc, char** argv) {
     }
     if (tree_mode) std::cout << "[KFD] Target KV commit dispatches=" << (batch_commit ? 1u : L) << "\n";
     auto t_ready = std::chrono::steady_clock::now();
+    finish_memory_phase("ib_and_draft");
     std::cout << "[KFD NATIVE] 0 HIP / 0 ROCr | load+repack+IB="
               << std::chrono::duration<double>(t_ready - t_start).count() << "s"
               << " | weights=" << (static_cast<double>(total_weight_bytes) / (1024.0 * 1024.0)) << " MiB"
@@ -4866,7 +4897,7 @@ int main(int argc, char** argv) {
         if (!cold) return true;
         const auto needed = KvLayout::blocks_for(end);
         if (needed <= kv2b_cold_blocks) return true;
-        if (needed > KvLayout::blocks_for(ctx_len) || needed != kv2b_cold_blocks + 1u) return false;
+        if (needed > KvLayout::blocks_for(cold_layout_ctx) || needed != kv2b_cold_blocks + 1u) return false;
         if (batch_block) {
             *batch_block = kv2b_cold_blocks;
         } else {
@@ -4910,17 +4941,19 @@ int main(int argc, char** argv) {
 #endif
         return true;
     };
-    auto hetero_wait = [&](int32_t* lm_merge_ids = nullptr, int32_t lm_rows = 0) -> bool {
+    auto hetero_wait = [&](PublishedIds result) -> bool {
 #ifdef STRATA_KFD_HAS_CUDA_SM86
         if (hetero_on) {
             if (!hetero_rt.wait_step_done()) return false;
-            if (lm_split_on && lm_merge_ids && lm_rows > 0) {
-                if (!hetero_rt.merge_lm_argmax_checked(lm_merge_ids, lm_rows)) return false;
+            if (lm_split_on && result.ids) {
+                if (!hetero_rt.merge_lm_argmax_checked(result.ids,result.rows,result.first,result.count)) return false;
             }
         }
-#else
-        (void)lm_merge_ids; (void)lm_rows;
 #endif
+        if(result.ids && !result.valid(V)) {
+            std::cerr<<"[FAIL] Unpublished or out-of-vocabulary projection result\n";
+            return false;
+        }
         return true;
     };
     const hetero::HeteroStepMode verify_hetero_mode =
@@ -4934,7 +4967,8 @@ int main(int argc, char** argv) {
         if (!prepare_store(pos + 1, eviction)) return -1;
         slot->token_id = token_id;
         slot->pos      = pos;
-        if(logits)slot->argmax[0]=-1; // Require this submission to publish a valid winning token.
+        const PublishedIds result=logits?PublishedIds{slot->argmax,1,0,1}:PublishedIds{};
+        if(logits&&!result.arm())return -1;
         std::atomic_thread_fence(std::memory_order_release);
         const uint32_t target = ++step_seq;
         if (!hetero_arm(hetero::HeteroStepMode::I8_F32, 1, logits ? L : (L - 1u), logits ? 1 : 0, 0)) return -1;
@@ -4942,11 +4976,11 @@ int main(int argc, char** argv) {
             std::span<const pm4::IbRange>(prompt_taps[prompt_ib_slot(1)]) : std::span<const pm4::IbRange>{};
         if (!submit_store(eviction, logits ? ib : kv1, fence_va, target,skips)) return -1;
         if (!spin_wait_gtt_seq(&slot->seq_verify_done, target, 500'000'000u) ||
-            !hetero_wait(logits ? slot->argmax : nullptr, logits ? 1 : 0)) {
+            !hetero_wait(result)) {
             std::cerr << "[FAIL] Step timeout at pos=" << pos << "\n";
             return -1;
         }
-        if(logits&&slot->argmax[0]>=0&&slot->argmax[0]<V)++completed_m1_ffn_steps;
+        if(logits)++completed_m1_ffn_steps;
         return logits ? slot->argmax[0] : 0;
     };
 
@@ -5197,7 +5231,13 @@ int main(int argc, char** argv) {
         return sdma_ring.submit_dwords(commands->words.data(),commands->count)&&spin_wait_gtt_seq(&slot->seq_ckpt_done, seq, 500'000'000u);
     };
 
+    const char* trace_ids_env = std::getenv("STRATA_BENCH_GENERATED_IDS");
+    const bool bench_ids = trace_ids_env && std::string_view(trace_ids_env) == "1";
+    const char* trace_rounds_env = std::getenv("STRATA_BENCH_ROUND_BINS");
+    const bool bench_rounds = trace_rounds_env && std::string_view(trace_rounds_env) == "1";
     struct GenerationOutput {
+        bench::RoundTrace trace;
+
         std::vector<int32_t> gen_ids;
         size_t committed_gen_n{}; // prefix of gen_ids actually written into KV
         int32_t verify_start_pos{0};
@@ -5235,6 +5275,20 @@ int main(int argc, char** argv) {
             kv2b_cold_blocks = 0u;
         }
 
+        finish_memory_phase("before_request");
+#ifdef STRATA_KFD_HAS_CUDA_SM86
+        const bool trace_relay=hetero_on&&std::getenv("STRATA_KFD_RELAY_PHASES")&&
+            std::string_view(std::getenv("STRATA_KFD_RELAY_PHASES"))=="1";
+        auto relay_mark=trace_relay?hetero_rt.completed_payload():hetero::RelayPhaseBytes{};
+        auto finish_relay_phase=[&](const char* phase){
+            if(!trace_relay)return;
+            const auto now=hetero_rt.completed_payload(),d=now.since(relay_mark);relay_mark=now;
+            std::cerr<<"[KFD RELAY PHASE] phase="<<phase<<" jobs="<<d.jobs
+                     <<" ffn_nv_h2d="<<d.ffn_h2d(H)<<" ffn_nv_d2h="<<d.ffn_d2h()
+                     <<" lm_nv_h2d="<<d.lm_h2d(H)<<" lm_nv_d2h="<<d.lm_d2h()
+                     <<" scope=completed_logical_bytes\n";
+        };
+#endif
         const auto tp0 = std::chrono::steady_clock::now();
         int32_t next_tok = 0;
         int32_t pos = static_cast<int32_t>(reuse_len);
@@ -5248,7 +5302,7 @@ int main(int argc, char** argv) {
         bool prefix_captured = false;
         while (pos < prompt_n) {
             const int remaining = prompt_n - pos;
-            const int room = std::min(glob_fp16_cap, swa_cap) - pos;
+            const int room = tail_room(pos,glob_fp16_cap,{swa_ar,swa_cap},max_prefill_m,wrap_tail);
             const bool hot_pf128_ok = hot_pf128_eligible(HotPf128Gate{
                 .opt_in = enable_pf128_hot,
                 .cold = cold,
@@ -5323,6 +5377,9 @@ int main(int argc, char** argv) {
                 // Restore the address for full tiles too. The same stream
                 // may have served a shorter final tile in a previous turn.
                 const auto lm_plan=terminal_prefill_lm(tile,rows,compact_short_lm,combine_tail&&tile>=64);
+                const PublishedIds result=last?PublishedIds{tile<=16?slot->argmax:slot->pf64_argmax,
+                    lm_plan.rows,lm_plan.result_row,1}:PublishedIds{};
+                if(last&&!result.arm())return out;
                 if(last && ((compact_short_lm && tile<=16) || (combine_tail && tile>=64))) {
                     const uint64_t addr=d_xf16->gpu_va+uint64_t(lm_plan.input_first)*H*sizeof(uint16_t);
                     std::memcpy(lm_input[prompt_ib_slot(tile)],&addr,sizeof(addr));
@@ -5356,9 +5413,8 @@ int main(int argc, char** argv) {
                 if (!submit_store(eviction, stream, tap_fva, tap_seq, skips,
                                   pf_receipt_on ? &actual_skips : nullptr)) return out;
                 const auto ctx = (project && tile <= 16) ? df2_engine.launch_prefill_rows_async(tap_seq, pos, 0) : 0u;
-                int32_t* pf_lm_ids = !last ? nullptr : (tile <= 16 ? slot->argmax : slot->pf64_argmax);
                 if (!spin_wait_gtt_seq(&slot->seq_tap_done, tap_seq, 500'000'000u) ||
-                    !hetero_wait(pf_lm_ids, pf_lm_rows) ||
+                    !hetero_wait(result) ||
                     (project && tile <= 16 && !df2_engine.wait_ctx_done(ctx))) {
                     std::cerr << "[FAIL] Row prefill timeout at pos=" << pos << "\n";
                     return out;
@@ -5450,6 +5506,9 @@ int main(int argc, char** argv) {
                 } else {
                     std::copy_n(tokens, 16, slot->btoks);
                 }
+                const PublishedIds result=last?PublishedIds{tree32_mode?tree32_slot->argmax:slot->argmax,
+                    verify_m,rows-1,1}:PublishedIds{};
+                if(last&&!result.arm())return out;
                 slot->pos = pos;
                 std::atomic_thread_fence(std::memory_order_release);
                 if (!hetero_arm(verify_hetero_mode, verify_m, last ? L : (L - 1u), last ? verify_m : 0, 0)) return out;
@@ -5461,8 +5520,7 @@ int main(int argc, char** argv) {
                 }
                 const auto ctx = project ? df2_engine.launch_ctx16_async(tap_seq, pos) : 0u;
                 if (!spin_wait_gtt_seq(&slot->seq_verify_done, step_seq, 500'000'000u) ||
-                    !hetero_wait(last ? (tree32_mode ? tree32_slot->argmax : slot->argmax) : nullptr,
-                                 last ? verify_m : 0) ||
+                    !hetero_wait(result) ||
                     (project && !df2_engine.wait_ctx_done(ctx))) {
                     std::cerr << "[FAIL] Prefill block timeout at pos=" << pos << "\n";
                     return out;
@@ -5474,7 +5532,7 @@ int main(int argc, char** argv) {
                         return out;
                     }
                 }
-                if (last) next_tok = slot->argmax[rows - 1];
+                if (last) next_tok = result.ids[result.first];
                 ++blocks;
             }
             // Port 34: the SSE callback receives an empty progress slice after
@@ -5506,6 +5564,10 @@ int main(int argc, char** argv) {
             return out;
         }
         const auto tp1 = std::chrono::steady_clock::now();
+        finish_memory_phase("prefill");
+#ifdef STRATA_KFD_HAS_CUDA_SM86
+        finish_relay_phase("prefill");
+#endif
         out.pre_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
         out.last_pf_rows = last_pf_rows;
         out.blocks = blocks;
@@ -5525,6 +5587,7 @@ int main(int argc, char** argv) {
         auto& gen_ids = out.gen_ids;
         gen_ids.reserve(static_cast<size_t>(req_max_tokens) + 16u);
         gen_ids.push_back(next_tok);
+        if (bench_rounds) out.trace.first();
 
         tokenizer::Utf8StreamDecoder utf8_dec;
         std::string piece;
@@ -5581,6 +5644,7 @@ int main(int argc, char** argv) {
             int branch_hits = 0;
             double sum_draft_ms = 0.0;
             double sum_verify_ms = 0.0;
+            int forced_count=0;
             double sum_commit_ms = 0.0;
 
             while (static_cast<int>(gen_ids.size()) < req_max_tokens && !finished()) {
@@ -5590,11 +5654,14 @@ int main(int argc, char** argv) {
                     last_ctx_seq = 0u;
                     if (!reasoning_guard.advance_forced(anchor_tok, commit_pending)) return out;
                     gen_ids.push_back(anchor_tok);
+                    ++forced_count;
+                    if (bench_rounds) out.trace.forced();
                     history.append(anchor_tok);
                     (void)emit_token_delta(anchor_tok);
                     continue;
                 }
                 // 1. Wave C Hybrid Arbitration (CopyOnly / HybridMerge / NeuralOnly, zero input-name checks)
+                const auto round_start = bench_rounds ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 const ArbitratorDecision dec = arb.decide(history);
                 const bool copy_only = (dec.mode == DraftMode::CopyOnly);
                 double round_draft_ms = 0.0;
@@ -5656,6 +5723,10 @@ int main(int argc, char** argv) {
                     }
                 }
 
+                const int32_t live=tree32_mode?int32_t(adaptive_tree32.num_nodes):
+                                   tree_mode?int32_t(tree.num_nodes):verify_m;
+                const PublishedIds result{tree32_mode?tree32_slot->argmax:slot->argmax,verify_m,0,live};
+                if(!result.arm())return out;
                 // 2. Submit Split-Tap Verify + ACE Async Context Overlap!
                 slot->pos = pos;
                 std::atomic_thread_fence(std::memory_order_release);
@@ -5674,7 +5745,7 @@ int main(int argc, char** argv) {
                 last_ctx_seq = df2_engine.launch_ctx16_async(t_tap, pos);
 
                 if (!spin_wait_gtt_seq(&slot->seq_verify_done, t_ver, 500'000'000u) ||
-                    !hetero_wait(tree32_mode ? tree32_slot->argmax : slot->argmax, verify_m)) {
+                    !hetero_wait(result)) {
                     std::cerr << "[FAIL] DFlash2 verify timeout at round=" << rounds << "\n";
                     return out;
                 }
@@ -5691,6 +5762,8 @@ int main(int argc, char** argv) {
                 bool round_branch_hit = false;
                 bool followed_copy_branch = false;
                 double round_commit_ms = 0.0;
+                int matched_before_clip=0;
+                bool overridden=false;
                 const auto committed_count = [&](int count) {
                     count = std::min(count, req_max_tokens - static_cast<int>(gen_ids.size()));
                     count = std::min(count, ctx_len - pos);
@@ -5698,6 +5771,7 @@ int main(int argc, char** argv) {
                     if (!req_chat) return count;
                     const auto ids = std::span(output, static_cast<size_t>(count));
                     const auto kept = reasoning_guard.accept_predictions(ids.first(SpecialTokens::through_stop(ids)));
+                    overridden = kept.data() != ids.data();
                     output = kept.data();
                     return static_cast<int>(kept.size());
                 };
@@ -5707,6 +5781,7 @@ int main(int argc, char** argv) {
                             adaptive_tree32, std::span<const int32_t>(tree32_slot->argmax, 32u));
                         output = path32.accepted_tokens.data();
                         // The draft ring injector accepts at most one 16-row path.
+                        matched_before_clip=static_cast<int>(path32.accepted_len)-1;
                         acc = committed_count(static_cast<int>(std::min<size_t>(
                             path32.accepted_len, std::size(slot->accepted))));
                         for (int i = 0; i < acc; ++i) {
@@ -5729,6 +5804,7 @@ int main(int argc, char** argv) {
                     } else {
                         path = df2_tree::verify_zero_entropy_tree16_greedy(tree, slot->argmax);
                         output = path.accepted_tokens.data();
+                        matched_before_clip=static_cast<int>(path.accepted_len)-1;
                         acc = committed_count(static_cast<int>(path.accepted_len));
                         for (int i = 0; i < acc; ++i)
                             slot->accepted[i] = path.accepted_node_indices[static_cast<size_t>(i)];
@@ -5764,6 +5840,7 @@ int main(int argc, char** argv) {
                     sum_commit_ms += round_commit_ms;
                 } else {
                     while (acc < verify_m && slot->argmax[acc - 1] == slot->btoks[acc]) ++acc;
+                    matched_before_clip=acc-1;
                     acc = committed_count(acc);
                     // Compressed KV requires tree mode for speculative decode.
                 }
@@ -5789,11 +5866,19 @@ int main(int argc, char** argv) {
                 }
                 pos += acc;
                 anchor_tok = output[acc - 1];
+                forced_count += overridden ? acc : 0;
+                if (bench_rounds) {
+                    const int matched=overridden ? 0 : std::min(matched_before_clip,acc);
+                    // The anchor is input, not a proposal. Verify dispatch still uses its full width.
+                    const int nodes=tree_mode ? (tree32_mode ? adaptive_tree32.num_nodes : tree.num_nodes) : verify_m;
+                    out.trace.round(nodes-1,verify_m,matched,overridden ? 0 : acc-matched,overridden ? acc : 0,
+                                    std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-round_start).count());
+                }
             }
             if (!df2_engine.wait_ctx_done(last_ctx_seq)) return out;
             const auto td1_sp = std::chrono::steady_clock::now();
             const auto& as = arb.stats();
-            const int sp_n = static_cast<int>(gen_ids.size()) - 1;
+            const int sp_n = static_cast<int>(gen_ids.size()) - 1 - forced_count;
             out.rounds = rounds;
             out.avg_accept = (rounds > 0) ? (static_cast<double>(sp_n) / static_cast<double>(rounds)) : 0.0;
             if (verbose_cli) {
@@ -5816,13 +5901,16 @@ int main(int argc, char** argv) {
                 if (reasoning_guard.has_forced_tokens()) {
                     if (!reasoning_guard.advance_forced(next_tok, commit_pending)) return out;
                     gen_ids.push_back(next_tok);
+                    if (bench_rounds) out.trace.forced();
                     (void)emit_token_delta(next_tok);
                     continue;
                 }
                 next_tok = run_step(next_tok, pos++);
                 if (next_tok < 0) return out;
                 if (verbose_cli && !dump_logits_path.empty() && !dump_logits_rows(d_xf16->gpu_va, 1)) return out;
-                next_tok = reasoning_guard.accept_predictions({&next_tok, 1}).front();
+                const auto guarded = reasoning_guard.accept_predictions({&next_tok, 1});
+                if (bench_rounds) { if (guarded.data() == &next_tok) out.trace.ordinary(); else out.trace.forced(); }
+                next_tok = guarded.front();
                 gen_ids.push_back(next_tok);
                 (void)emit_token_delta(next_tok);
             }
@@ -5832,6 +5920,10 @@ int main(int argc, char** argv) {
             const std::string tail = utf8_dec.flush();
             if (!tail.empty()) (void)on_delta(tail);
         }
+        finish_memory_phase("decode");
+#ifdef STRATA_KFD_HAS_CUDA_SM86
+        finish_relay_phase("decode");
+#endif
         out.dec_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
         out.stopped_eos = req_chat && !gen_ids.empty() && SpecialTokens::is_stop_token(gen_ids.back());
         out.committed_gen_n = (pos > prompt_n)
@@ -5873,6 +5965,7 @@ int main(int argc, char** argv) {
         LiveSwaReuse retained{track_swa ? static_cast<size_t>(swa_cap) : 0u,
                               static_cast<size_t>(draft_ring.window),
                               static_cast<size_t>(draft_ring.capacity)};
+        retained.exact_target_start=strata::src_common::env_eq1("STRATA_KFD_EXACT_SWA_START");
         swa_ckpt_live = &retained;
         ParkedChat parked;
         // Port 44 host-side guard/planner only (default OFF). No snapshot is
@@ -6026,13 +6119,16 @@ int main(int argc, char** argv) {
                           const std::string& raw_prompt,
                           int32_t req_max_tokens,
                           const std::function<bool(std::string_view)>& on_text_delta,
-                          serve_sse::StreamMetrics& metrics) -> std::string {
+                          serve_sse::StreamMetrics& metrics,
+                          const strata::glimmer::openai::ParsedChatReq* chat_request) -> std::string {
             std::vector<int32_t> raw_ids;
             if (!is_chat) {
                 if (!tok.encode(raw_prompt, raw_ids, /*allow_special=*/false)) return "error";
                 raw_ids.insert(raw_ids.begin(), SpecialTokens::kBos);
             }
-            const auto& req_ids = is_chat ? chat_prompts.encode(messages) : raw_ids;
+            const auto& req_ids = is_chat
+                ? (chat_request ? chat_prompts.encode_request(*chat_request) : chat_prompts.encode(messages))
+                : raw_ids;
             if (req_ids.empty()) return "error";
             const int32_t eff_max_tokens = serve_generation_limit(req_ids.size(),
                 static_cast<size_t>(ctx_len), req_max_tokens, dflash2_on && !tree_mode);
@@ -6257,6 +6353,8 @@ int main(int argc, char** argv) {
             rec.rounds        = gen.rounds;
             rec.amd_vram_mib  = amd_vram_mib;
             rec.nv_vram_mib   = nv_vram_mib;
+            if (bench_ids) rec.generated_ids=gen.gen_ids;
+            if (bench_rounds) rec.round_bins=gen.trace.bins();
             rec.finish_reason = gen.stopped_eos ? "stop" : "length";
             rec.output_text   = tok.decode(gen.gen_ids, /*include_special=*/false);
             const std::string jline = http_serve::format_batch_result_jsonl(rec);
@@ -6297,6 +6395,9 @@ int main(int argc, char** argv) {
             std::atomic_thread_fence(std::memory_order_release);
 
             auto run_verify16 = [&]() -> double {
+                const PublishedIds result{tree32_mode?tree32_slot->argmax:slot->argmax,verify_m,0,16};
+                if(!result.arm())return -1.0;
+                std::atomic_thread_fence(std::memory_order_release);
                 const uint32_t t_tap = ++tap_seq;
                 const uint32_t t_ver = ++step_seq;
                 auto tv0 = std::chrono::steady_clock::now();
@@ -6305,7 +6406,7 @@ int main(int argc, char** argv) {
                     ib_pre, tap_fva, t_tap, /*flush_gl2_a=*/false,
                     ib_post, fence_va, t_ver, /*flush_gl2_b=*/step_exit_gl2_flush)) return -1.0;
                 if (!spin_wait_gtt_seq(&slot->seq_verify_done, t_ver, 500'000'000u) ||
-                    !hetero_wait(tree32_mode ? tree32_slot->argmax : slot->argmax, verify_m)) {
+                    !hetero_wait(result)) {
                     std::cerr << "[FAIL] Verify16 timeout (tap=" << slot->seq_tap_done
                               << "/" << t_tap << " ver=" << slot->seq_verify_done << "/" << t_ver << ")\n";
                     return -1.0;
@@ -6400,6 +6501,8 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < std::min<size_t>(gen_ids.size(), 24); ++i) std::cout << " " << gen_ids[i];
         std::cout << "\n";
 
+        if (bench_ids) { std::cout << "[BENCH GENERATED IDS] "; bench::write_ids(std::cout,gen_ids); std::cout << '\n'; }
+        if (bench_rounds) { std::cout << "[BENCH ROUND BINS] "; bench::write_bins(std::cout,gen.trace.bins()); std::cout << '\n'; }
         if (chat) std::cout << "  Finish : " << (gen.stopped_eos ? "stop" : "length") << "\n";
         const std::string decoded = tok.decode(gen_ids, /*include_special=*/false);
         std::cout << "  Output : " << decoded << "\n";
@@ -6470,6 +6573,10 @@ int main(int argc, char** argv) {
                  <<" completed_nv_d2h_bytes="<<hetero_rt.nv_d2h_bytes_completed()
                  <<" omitted_tail_layers="<<hetero_rt.omitted_relay_layers_completed()
                  <<" omitted_relay_bytes="<<hetero_rt.omitted_relay_bytes_completed()<<"\n";
+        if (hetero_on && cuda_ffn::ampere_opt_in(std::getenv("STRATA_KFD_HETERO_GEN3_COST")))
+            std::cout<<"[HETERO FFN LOGICAL] completed_rx_mirror_bytes="<<hetero_rt.amd_ffn_mirror_bytes_completed()
+                     <<" completed_rx_read_bytes="<<hetero_rt.amd_ffn_read_bytes_completed()
+                     <<" (logical FFN row ranges, not PCIe counters)\n";
     }
 #endif
     if(!skip_repack&&!park_error&&!drv.cleanup_failed()&&completed_m1_ffn_steps&&

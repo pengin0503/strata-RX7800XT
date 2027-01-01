@@ -7,6 +7,56 @@
 
 namespace strata::glimmer::generation_integrity {
 
+// The pending output token occupies logical context, but is not yet a KV
+// input. Distinguish that capacity from the physical verify allocation.
+constexpr uint32_t generation_limit(size_t prompt, uint32_t capacity,
+                                    uint32_t requested) noexcept {
+  return prompt < capacity ? std::min(requested, capacity - static_cast<uint32_t>(prompt)) : 0U;
+}
+
+// Keep the existing amortized grow schedule; retry the exact necessary size
+// when the enlarged slab cannot fit. Geometry, not a fixed reserve, is the bound.
+constexpr uint32_t growth_capacity(uint32_t current, uint32_t needed,
+                                   uint32_t maximum) noexcept {
+  if (needed > maximum) return 0;
+  if (current >= needed) return current;
+  uint32_t cap = std::max(current, 1U);
+  while (cap < needed) {
+    const uint32_t step = std::min(cap, 65536U);
+    cap += std::min(step, maximum - cap);
+  }
+  return cap;
+}
+template<class Grow>
+bool ensure_capacity(uint32_t current, uint32_t needed, uint32_t maximum, Grow grow) {
+  if (needed > maximum) return false;
+  if (needed <= current) return true;
+  const auto preferred = growth_capacity(current, needed, maximum);
+  return grow(preferred) || (preferred != needed && grow(needed));
+}
+
+// Preserve supported 16/8-row verify shapes. At the physical context tail
+// use the narrower existing shape, then ordinary AR, not an unmeasured width.
+constexpr int verify_width(int preferred, size_t available_rows, size_t remaining_outputs) noexcept {
+  const auto room = std::min(available_rows, remaining_outputs);
+  if (preferred >= 2 && static_cast<size_t>(preferred) <= room) return preferred;
+  if (preferred >= 8 && room >= 8) return 8;
+  return 0;
+}
+
+// Never publish a partially submitted tap copy; retire already-enqueued
+// work before the caller attempts to reuse the source or destination.
+template<class Copy, class Retire>
+bool copy_rows(size_t count, Copy copy, Retire retire) {
+  for (size_t i=0; i<count; ++i) {
+    if (!copy(i)) {
+      (void)retire();
+      return false;
+    }
+  }
+  return true;
+}
+
 // #12315: retain the original [M,5,H] coordinates, but do not pack prompt
 // rows older than the draft attention window. Verification still uses all taps.
 struct TapPackSlice {

@@ -111,7 +111,7 @@ struct HeteroSplitPlan {
         HeteroSplitPlan plan{};
         if (I_total <= 0 || (I_total % 256) != 0) return plan;
         const uint32_t total_blocks = static_cast<uint32_t>(I_total / 256);
-        if (total_blocks < 8u) return plan;
+        if (!max_split_blocks(total_blocks,UINT32_MAX)) return plan;
 
         // Ceil each side independently; actual well-formed FFN tensors divide
         // exactly. Subtract reserves before arithmetic and intersect with the
@@ -126,7 +126,7 @@ struct HeteroSplitPlan {
         const auto amd_fit = static_cast<uint32_t>(std::min<uint64_t>(total_blocks, amd_budget / bytes_per_blk));
         const auto min_blocks_for_vram = std::max(1u, total_blocks - amd_fit);
         auto max_blocks_for_nv = static_cast<uint32_t>(std::min<uint64_t>(
-            total_blocks - 4u, (nv_free_vram_bytes - nv_reserve) / bytes_per_blk));
+            max_split_blocks(total_blocks,UINT32_MAX), (nv_free_vram_bytes - nv_reserve) / bytes_per_blk));
 
         if ((execution.hidden || execution.layers || execution.cuda_batch) && !execution.valid())
             return plan;
@@ -314,6 +314,25 @@ static_assert(sizeof(GttHeteroSyncBlock) == (kMaxHeteroLayers + 1) * 128);
 // relay selects a single stream or pipelined chunks from the live row count.
 enum class HeteroStepMode : uint8_t { I8_F32, I8_F16 };
 
+// Snapshot only at completed-job boundaries. These are logical CUDA transfer
+// payloads, not link-level bytes. The LM result returns to host, not GPU 0.
+struct RelayPhaseBytes {
+    uint64_t h2d{}, d2h{}, lm_rows{}, jobs{};
+    constexpr RelayPhaseBytes since(RelayPhaseBytes before) const noexcept {
+        return {h2d-before.h2d,d2h-before.d2h,lm_rows-before.lm_rows,jobs-before.jobs};
+    }
+    constexpr uint64_t lm_h2d(uint32_t hidden) const noexcept {return lm_rows*hidden*2;}
+    constexpr uint64_t lm_d2h() const noexcept {return lm_rows*8;}
+    constexpr uint64_t ffn_h2d(uint32_t hidden) const noexcept {return h2d-lm_h2d(hidden);}
+    constexpr uint64_t ffn_d2h() const noexcept {return d2h-lm_d2h();}
+    static constexpr RelayPhaseBytes completed(uint32_t hidden,uint32_t layers,uint32_t live_rows,
+                                               uint32_t lm,HeteroStepMode mode) noexcept {
+        const uint64_t elements=uint64_t(layers)*live_rows*hidden;
+        return {elements+elements/8+uint64_t(lm)*hidden*2,
+                elements*(mode==HeteroStepMode::I8_F16?2:4)+uint64_t(lm)*8,lm,1};
+    }
+};
+
 // Only whole suffix chunks containing no live prompt rows may be omitted.
 // Both old and new calls stay on the same multi-stream CUDA recipe; there
 // is no switch to single-chunk graph capture and no changed GEMM shape.
@@ -321,17 +340,19 @@ enum class HeteroStepMode : uint8_t { I8_F32, I8_F16 };
     int32_t physical, int32_t live, int32_t cuda_batch, bool preserve_tail) noexcept {
     const CudaRelayChunkPlan full(physical,cuda_batch,preserve_tail);
     if (!full.valid() || live <= 0 || live >= physical || full.count() < 3) return physical;
-    int32_t last = 0;
-    while (last < full.count() && full.chunk(last).offset + full.chunk(last).rows < live) ++last;
-    if (last < 1 || last >= full.count()-1) return physical;
-    const auto c = full.chunk(last);
-    const int32_t trimmed = c.offset+c.rows;
+    // All chunks before the optional short tail start at i*batch.
+    // The tail starts at full_rows (possibly not a batch boundary), but
+    // if the live row is in it nothing can be trimmed.
+    if(live>full.full_rows())return physical;
+    const int32_t last=(live-1)/cuda_batch;
+    if(last<1||last>=full.count()-1)return physical;
+    const auto c=full.chunk(last);
+    const int32_t trimmed=c.offset+c.rows;
     const CudaRelayChunkPlan prefix(trimmed,cuda_batch,preserve_tail);
-    if (!prefix.valid() || prefix.count() != last+1) return physical;
-    for (int32_t i=0;i<prefix.count();++i) {
-        const auto a=prefix.chunk(i), b=full.chunk(i);
-        if (a.offset!=b.offset || a.rows!=b.rows) return physical;
-    }
+    // Earlier pieces in either plan are full batches; only the final
+    // kept piece can differ. This also preserves M=1 recipe isolation.
+    const auto t=prefix.chunk(last);
+    if(prefix.count()!=last+1||t.offset!=c.offset||t.rows!=c.rows)return physical;
     return trimmed;
 }
 
@@ -477,7 +498,7 @@ public:
     bool init(KfdDriver& drv, int cuda_dev, uint32_t num_layers, int32_t H, int32_t I_nv,
               int32_t max_i8_m, int32_t max_pf_m, bool verify_fp16_d2h,
               std::string* err = nullptr,bool zero_init=true,int32_t cuda_batch=kCudaFfnBatch,
-              bool compact_fp16_return=false) {
+              bool compact_fp16_return=false,bool report_logical_ranges=false) {
         destroy();
         if (!num_layers || num_layers > kMaxHeteroLayers || max_pf_m <= 0 || max_i8_m <= 0 ||
             cuda_batch<=0||effective_cuda_relay_batch(cuda_batch,max_pf_m)!=cuda_batch) {
@@ -490,12 +511,16 @@ public:
         H_          = H;
         I_nv_       = I_nv;
         cuda_batch_ = cuda_batch;
+        report_logical_ranges_=report_logical_ranges;
         layout_     = HeteroGttLayout::compute(H,max_i8_m,max_pf_m,compact_fp16_return);
         omitted_bytes_.store(0,std::memory_order_relaxed);
         omitted_layers_.store(0,std::memory_order_relaxed);
+        amd_mirror_bytes_.store(0,std::memory_order_relaxed);
+        amd_read_bytes_.store(0,std::memory_order_relaxed);
         nv_h2d_bytes_.store(0,std::memory_order_relaxed);
         nv_d2h_bytes_.store(0,std::memory_order_relaxed);
         completed_jobs_.store(0,std::memory_order_relaxed);
+        completed_lm_rows_.store(0,std::memory_order_relaxed);
         if(!layout_.total_bytes){if(err)*err="Invalid or overflowing GTT relay layout";return false;}
         total_layers_run_.store(0,std::memory_order_relaxed);
         total_nv_ms_.store(0,std::memory_order_relaxed);
@@ -599,6 +624,14 @@ public:
         const bool run_lm = (lm_rows > 0) && (n_layers == num_layers_) && cuda_eng_.lm_head_ready();
         // A split head owns the line immediately after the last FFN.
         // Include it in the single ordered reset/fence, not after the fence.
+        if(run_lm) {
+            // Prior job finished; an unmodified AMD score must not win against
+            // a fresh NVIDIA pair using the preceding round's bits.
+            auto* vals=reinterpret_cast<float*>(static_cast<uint8_t*>(gtt_buf_.host_ptr)+layout_.off_amd_lm_val);
+            std::fill_n(vals,lm_rows,std::numeric_limits<float>::quiet_NaN());
+            std::fill_n(nv_lm_out_.begin(),lm_rows,
+                        cuda_ffn::LmHeadArgmaxPair{std::numeric_limits<float>::quiet_NaN(),-1});
+        }
         sync_->reset_round(n_layers+unsigned(run_lm));
         pending_mode_          = mode;
         pending_m_             = M;
@@ -618,19 +651,22 @@ public:
 
     // Validate completed job and both physical vocabulary slices before
     // mutating any token ID. A stale/failing job cannot masquerade as AMD-only.
-    [[nodiscard]] bool merge_lm_argmax_checked(int32_t* amd_ids,int32_t lm_rows) const noexcept {
+    [[nodiscard]] bool merge_lm_argmax_checked(int32_t* amd_ids,int32_t lm_rows,
+                                                int32_t first=0,int32_t count_live=-1) const noexcept {
+        if(count_live==-1)count_live=lm_rows;
+        if(first<0||count_live<=0||first>lm_rows||count_live>lm_rows-first)return false;
         const auto seq=job_seq_.load(std::memory_order_relaxed);
         if(!lm_head_active()||!amd_ids||lm_rows<=0||lm_rows>kCudaLmMaxRows||
            !seq||done_seq_.load(std::memory_order_acquire)!=seq||!pending_ok_||
            pending_lm_rows_!=lm_rows)return false;
         const auto* amd_vals=amd_lm_val_host();
         const int32_t offset=cuda_eng_.lm_head_v_offset(),count=cuda_eng_.lm_head_v_nv();
-        for(int32_t m=0;m<lm_rows;++m) {
+        for(int32_t m=first;m<first+count_live;++m) {
             const auto nv=nv_lm_out_[size_t(m)];
             if(!valid_hetero_lm_pair(amd_vals[m],amd_ids[m],0,offset)||
                !valid_hetero_lm_pair(nv.val,nv.idx,offset,count))return false;
         }
-        for(int32_t m=0;m<lm_rows;++m) {
+        for(int32_t m=first;m<first+count_live;++m) {
             const auto nv=nv_lm_out_[size_t(m)];
             if(nv_wins_hetero_lm(nv.val,nv.idx,amd_vals[m],amd_ids[m]))amd_ids[m]=nv.idx;
         }
@@ -680,8 +716,15 @@ public:
     [[nodiscard]] double   nv_repack_ms() const noexcept       { return cuda_eng_.repack_ms(); }
     // Logical accepted-step CUDA payloads, not link counters or throughput.
     [[nodiscard]] uint64_t completed_jobs() const noexcept {return completed_jobs_.load(std::memory_order_relaxed);}
+    // Logical FFN activation mirrors/reads from completed submissions, not PCIe counters.
+    [[nodiscard]] uint64_t amd_ffn_mirror_bytes_completed() const noexcept {return amd_mirror_bytes_.load(std::memory_order_relaxed);}
+    [[nodiscard]] uint64_t amd_ffn_read_bytes_completed() const noexcept {return amd_read_bytes_.load(std::memory_order_relaxed);}
     [[nodiscard]] uint64_t nv_h2d_bytes_completed() const noexcept {return nv_h2d_bytes_.load(std::memory_order_relaxed);}
     [[nodiscard]] uint64_t nv_d2h_bytes_completed() const noexcept {return nv_d2h_bytes_.load(std::memory_order_relaxed);}
+    [[nodiscard]] RelayPhaseBytes completed_payload() const noexcept {
+        return {nv_h2d_bytes_completed(),nv_d2h_bytes_completed(),
+            completed_lm_rows_.load(std::memory_order_relaxed),completed_jobs()};
+    }
     [[nodiscard]] uint64_t omitted_relay_bytes_completed() const noexcept { return omitted_bytes_.load(std::memory_order_relaxed); }
     [[nodiscard]] uint64_t omitted_relay_layers_completed() const noexcept { return omitted_layers_.load(std::memory_order_relaxed); }
     [[nodiscard]] uint64_t total_layers_run() const noexcept   { return total_layers_run_.load(std::memory_order_relaxed); }
@@ -841,11 +884,18 @@ private:
             // handoff critical path. An unsuccessful job has no speed receipt.
             if (ok) {
                 completed_jobs_.fetch_add(1,std::memory_order_relaxed);
-                const uint64_t elements=layers_done*uint64_t(relay_m)*uint64_t(H_);
-                const uint64_t lm_elements=uint64_t(lm_rows)*uint64_t(H_);
-                nv_h2d_bytes_.fetch_add(elements+elements/8+lm_elements*2,std::memory_order_relaxed);
-                nv_d2h_bytes_.fetch_add(elements*(mode==HeteroStepMode::I8_F16?2:4)+
-                    uint64_t(lm_rows)*sizeof(cuda_ffn::LmHeadArgmaxPair),std::memory_order_relaxed);
+                static_assert(sizeof(cuda_ffn::LmHeadArgmaxPair)==8);
+                const auto wire=RelayPhaseBytes::completed(uint32_t(H_),uint32_t(layers_done),
+                    uint32_t(relay_m),uint32_t(lm_rows),mode);
+                nv_h2d_bytes_.fetch_add(wire.h2d,std::memory_order_relaxed);
+                nv_d2h_bytes_.fetch_add(wire.d2h,std::memory_order_relaxed);
+                if(lm_rows)completed_lm_rows_.fetch_add(wire.lm_rows,std::memory_order_relaxed);
+                if(report_logical_ranges_) {
+                    const HeteroExecutionShape job{uint32_t(H_),uint32_t(layers_done),uint32_t(cuda_batch_)};
+                    const auto ffn=job.ffn_wire_cost(uint32_t(M),uint32_t(relay_m),uint32_t(M),mode==HeteroStepMode::I8_F16);
+                    amd_mirror_bytes_.fetch_add(ffn.amd_d2h_bytes,std::memory_order_relaxed);
+                    amd_read_bytes_.fetch_add(ffn.amd_h2d_bytes,std::memory_order_relaxed);
+                }
                 if (relay_m<M) {
                     omitted_bytes_.fetch_add(layers_done*omitted_relay_bytes(H_,M,relay_m,mode),std::memory_order_relaxed);
                     omitted_layers_.fetch_add(layers_done,std::memory_order_relaxed);
@@ -871,7 +921,7 @@ private:
     int32_t  H_{0};
     int32_t  I_nv_{0};
     int32_t  cuda_batch_{kCudaFfnBatch};
-    bool     active_{false};
+    bool     active_{false},report_logical_ranges_{false};
 
     std::thread             worker_;
     std::mutex              mu_;
@@ -891,7 +941,8 @@ private:
     std::array<cuda_ffn::LmHeadArgmaxPair, 32> nv_lm_out_{};
 
     std::atomic<uint64_t> omitted_bytes_{0},omitted_layers_{0};
-    std::atomic<uint64_t> nv_h2d_bytes_{0},nv_d2h_bytes_{0},completed_jobs_{0};
+    std::atomic<uint64_t> amd_mirror_bytes_{0},amd_read_bytes_{0};
+    std::atomic<uint64_t> nv_h2d_bytes_{0},nv_d2h_bytes_{0},completed_jobs_{0},completed_lm_rows_{0};
     std::atomic<uint64_t> total_layers_run_{0};
     std::atomic<double> total_nv_ms_{0.0};
     std::atomic<double> total_wait_in_ms_{0.0};

@@ -960,6 +960,17 @@ void malformed_ple_is_not_published(const std::string& dir) {
     test({good, misaligned}, "alignment");
     test({too_short, good}, "overlap");
     test({previous, q8}, "overlap");
+    // A recognised physical-only type is valid adjacent storage, but not an excuse
+    // to skip the previous tensor when it crosses into the embedding payload.
+    test({{"previous_f8", {33}, 43, 32}, q8}, "overlap");
+    const auto adjacent_path = write_fixture_gguf(dir + "/ple-adjacent-f8.gguf", "strata-ple",
+                                                  {{"previous_f8", {32}, 43, 32}, q8});
+    {
+        k::PleIoOptions io; io.mode = k::PleIo::Mmap; io.cache_rows = 0;
+        CHECK(table.open(adjacent_path, err, io), "adjacent F8 wire-only tensor: %s", err.c_str());
+        table.close();
+    }
+    std::filesystem::remove(adjacent_path);
     const double overflow = 1e250, underflow = 1e-250;
     test({i8, good}, "FP32", &overflow);
     test({i8, good}, "FP32", &underflow);

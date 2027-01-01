@@ -54,8 +54,8 @@ struct Model {
     const float* out_norm = nullptr;
     Mat head;
     const uint8_t* embd = nullptr;
+    K::EmbeddingRowPlan embd_plan;
     int embd_type = -1;
-    size_t embd_row = 0;
 };
 
 constexpr size_t kMmqTail = 4096;
@@ -66,10 +66,32 @@ size_t block_bytes(int type) {
     return strata::block_geometry((uint32_t) type, be, bb) ? (size_t) bb : 1;
 }   // zeroed bytes after the last expert (MMQ reads a little past a matrix)
 
-size_t row_bytes(int type, int64_t n) {
-    int be = 0, bb = 0;
-    if (!strata::block_geometry((uint32_t) type, be, bb) || be <= 0 || bb < 0 || n < 0) return 0;
-    return (size_t) (n / be) * (size_t) bb;
+template<bool Half>
+__global__ void q36_typed_embedding_rows(const uint8_t* table, size_t pitch, const int32_t* tokens,
+                                         int cols, int64_t vocab, float* out) {
+    const size_t col = size_t(blockIdx.x)*blockDim.x + threadIdx.x;
+    const int tok = tokens[blockIdx.y];
+    if (col < size_t(cols)) out[size_t(blockIdx.y)*cols+col] = (tok>=0 && tok<vocab)
+        ? K::typed_embedding_value(table+size_t(tok)*pitch,col,Half) : 0.0f;
+}
+void q36_gather_rows(const Model& m, const int32_t* tokens, int64_t rows, int cols, float* out,
+                     cudaStream_t stream) {
+    if (m.embd_plan.route == K::EmbeddingRowRoute::QuantBlock) {
+        K::iq_embed_rows(m.embd_type, m.embd, m.embd_plan.pitch, tokens, rows, cols, out, stream);
+        return;
+    }
+    // All physical types are bound before any CUDA allocation; retain device-token
+    // lookup during graph replay instead of a host token readback.
+    for (int64_t start=0; start<rows;) {
+        const unsigned count=unsigned(std::min<int64_t>(rows-start,65535)); // grid.y dimension
+        const dim3 grid((unsigned(cols)+255)/256,count);
+        if (m.embd_plan.route==K::EmbeddingRowRoute::F32)
+            q36_typed_embedding_rows<false><<<grid,256,0,stream>>>(m.embd,m.embd_plan.pitch,tokens+start,cols,m.g.n_vocab,out+size_t(start)*cols);
+        else
+            q36_typed_embedding_rows<true><<<grid,256,0,stream>>>(m.embd,m.embd_plan.pitch,tokens+start,cols,m.g.n_vocab,out+size_t(start)*cols);
+        CK(cudaGetLastError());
+        start+=count;
+    }
 }
 
 inline float bf16_to_f32(uint16_t b) { return ::strata::kernels::f32_from_bf16(b); }
@@ -173,6 +195,13 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
     const auto& g = m.g;
     if (g.head_dim != 256 || g.ssm_state_size != 128 || g.ssm_d_conv != 4 || g.n_expert > 512 || m.top_k > 15) {
         err = "a geometry this driver's kernels do not take (head 256, state 128, conv 4, <= 512 experts, top-k <= 15)";
+        return false;
+    }
+    size_t embedding_shard=0;
+    const auto* embedding=gm.find("token_embd.weight",&embedding_shard);
+    if (!embedding || !(m.embd_plan=K::resolve_embedding_rows(int(embedding->type),g.n_embd,g.n_vocab,
+                                                              strata::tensor_wire_payload_bytes(*embedding)))) {
+        err="token_embd.weight has no compatible row reader on the Q36 GPU path";
         return false;
     }
     const std::string p = "qwen35moe.";
@@ -301,10 +330,9 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
     m.out_norm = f32("output_norm.weight");
     m.head = mat("output.weight");
     {
-        size_t s = 0;
-        const strata::TensorInfo* t = find("token_embd.weight", s);
+        const auto s = embedding_shard;
+        const auto* t = embedding;
         m.embd_type = (int) t->type;
-        m.embd_row = row_bytes(m.embd_type, (int64_t) t->shape[0]);
         const uint64_t nb = strata::tensor_payload_bytes(*t);
         uint8_t* d = nullptr;
         CK(cudaMalloc(&d, nb));

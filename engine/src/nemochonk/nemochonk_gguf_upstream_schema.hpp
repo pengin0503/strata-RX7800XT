@@ -1,6 +1,7 @@
 #pragma once
 
 #include "nemochonk_config.hpp"
+#include "strata/common/model_recipe.hpp"
 #include "nemochonk_gguf_reader.hpp"
 
 #include <array>
@@ -81,20 +82,9 @@ inline constexpr uint32_t kUpstreamIndexerTopK = 2048U;
 inline constexpr std::string_view kRouterBiasSpaceLogit = "logit";
 inline constexpr std::string_view kRouterBiasSpaceScore = "score";
 
-enum class RouterBiasSpace : uint8_t { Invalid = 0, Logit = 1, Score = 2 };
-
-inline RouterBiasSpace parse_router_bias_space(std::string_view value) noexcept {
-  if (value == kRouterBiasSpaceLogit) return RouterBiasSpace::Logit;
-  if (value == kRouterBiasSpaceScore) return RouterBiasSpace::Score;
-  return RouterBiasSpace::Invalid;
-}
-
-inline std::string_view router_bias_space_name(RouterBiasSpace space) noexcept {
-  static constexpr std::array<std::string_view, 3> kNames = {
-      "invalid", kRouterBiasSpaceLogit, kRouterBiasSpaceScore};
-  const size_t idx = static_cast<size_t>(space);
-  return (idx < kNames.size()) ? kNames[idx] : kNames[0];
-}
+using common::RouterBiasSpace;
+using common::parse_router_bias_space;
+using common::router_bias_space_name;
 
 // 72-sublayer -> 40-trunk-block folding ([M*][-E]? semantics) + optional blk.40 MTP.
 enum class UpstreamMixerKind : uint8_t { GdpLinear = 0, DsaSparse = 1 };

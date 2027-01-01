@@ -11,6 +11,7 @@
 //   - POST /v1/completions               (raw completion streaming SSE + non-streaming JSON)
 //   - OPTIONS *                          (CORS preflight)
 
+#include "kfd_bench_trace.hpp"
 #include "../glimmer/glimmer_openai_request.hpp"
 #include "../glimmer/glimmer_serve_prefix_reuse.hpp"
 #include "../glimmer/glimmer_serve_sse_utils.hpp"
@@ -405,13 +406,7 @@ private:
 // Stream one OpenAI SSE response (chat or text). Shared between the chat and
 // completion endpoints; with async_sse=false it keeps the original synchronous
 // send path byte-for-byte.
-inline std::string_view generation_error_json(std::string_view finish) {
-    if (finish == "context_length_exceeded")
-        return R"({"error":{"message":"Prompt exceeds context capacity","code":"context_length_exceeded"}})";
-    if (finish == "error")
-        return R"({"error":{"message":"Native generation failed","code":"generation_failed"}})";
-    return {};
-}
+using serve_sse::generation_error_json;
 
 template <typename GenerateFn>
 std::string stream_sse_response(
@@ -598,7 +593,8 @@ struct ServerCallbacks {
         const std::string& raw_prompt,
         int32_t max_tokens,
         const std::function<bool(std::string_view)>& on_text_delta,
-        serve_sse::StreamMetrics& metrics)> generate;
+        serve_sse::StreamMetrics& metrics,
+        const ParsedChatReq* chat_request)> generate;
 };
 
 class KfdHttpServer {
@@ -812,6 +808,8 @@ private:
                 send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid messages payload\"}}");
                 return;
             }
+            req.sampling.diagnose_greedy();
+            const auto model_id = cb.get_status ? cb.get_status().model_id : KfdServeStatus{}.model_id;
             const std::string cid = "chatcmpl-kfd-" + std::to_string(++req_seq_);
             serve_sse::StreamMetrics metrics{};
 
@@ -823,14 +821,14 @@ private:
 
             if (req.stream) {
                 (void)stream_sse_response(
-                    cfd, cid, req.model, serve_sse::CompletionKind::Chat, req.stop,
+                    cfd, cid, model_id, serve_sse::CompletionKind::Chat, req.stop,
                     req.include_usage, cb.keepalive_interval_ms,
                     sse_async_enabled(std::getenv("STRATA_KFD_SSE_ASYNC")), metrics,
                     [&](const std::function<bool(std::string_view)>& on_delta,
                         serve_sse::StreamMetrics& m) -> std::string {
                         if (!cb.generate) return "error";
                         return cb.generate(/*is_chat=*/true, req.messages, std::string{},
-                                           req.max_tokens, on_delta, m);
+                                           req.max_tokens, on_delta, m, &req);
                     }, {}, fast_sse);
             } else {
                 serve_sse::StreamingStopMatcher stop_matcher(req.stop, fast_sse);
@@ -845,7 +843,7 @@ private:
                               full_text += step.emit;
                               return !step.stopped;
                           },
-                          metrics)
+                          metrics, &req)
                     : "error";
                 if (auto error = generation_error_json(finish); !error.empty()) {
                     if (finish == "context_length_exceeded") send_json(cfd, 400, "Bad Request", error);
@@ -858,7 +856,7 @@ private:
                     full_text += stop_matcher.flush();
                 }
                 send_json(cfd, 200, "OK", format_chat_completion_json(
-                    cid, req.model, full_text, finish, metrics, fast_sse));
+                    cid, model_id, full_text, finish, metrics, fast_sse));
             }
             return;
         }
@@ -872,6 +870,8 @@ private:
                 send_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid prompt payload\"}}");
                 return;
             }
+            req.sampling.diagnose_greedy();
+            const auto model_id = cb.get_status ? cb.get_status().model_id : KfdServeStatus{}.model_id;
             const std::string cid = "cmpl-kfd-" + std::to_string(++req_seq_);
             serve_sse::StreamMetrics metrics{};
             const std::vector<std::pair<std::string, std::string>> no_msgs;
@@ -884,14 +884,14 @@ private:
 
             if (req.stream) {
                 (void)stream_sse_response(
-                    cfd, cid, req.model, serve_sse::CompletionKind::Text, req.stop,
+                    cfd, cid, model_id, serve_sse::CompletionKind::Text, req.stop,
                     req.include_usage, cb.keepalive_interval_ms,
                     sse_async_enabled(std::getenv("STRATA_KFD_SSE_ASYNC")), metrics,
                     [&](const std::function<bool(std::string_view)>& on_delta,
                         serve_sse::StreamMetrics& m) -> std::string {
                         if (!cb.generate) return "error";
                         return cb.generate(/*is_chat=*/false, no_msgs, req.prompt,
-                                           req.max_tokens, on_delta, m);
+                                           req.max_tokens, on_delta, m, nullptr);
                     }, {}, fast_sse);
             } else {
                 serve_sse::StreamingStopMatcher stop_matcher(req.stop, fast_sse);
@@ -906,7 +906,7 @@ private:
                               full_text += step.emit;
                               return !step.stopped;
                           },
-                          metrics)
+                          metrics, nullptr)
                     : "error";
                 if (auto error = generation_error_json(finish); !error.empty()) {
                     if (finish == "context_length_exceeded") send_json(cfd, 400, "Bad Request", error);
@@ -916,7 +916,7 @@ private:
                 if (stop_matcher.stopped()) finish = "stop";
                 else full_text += stop_matcher.flush();
                 send_json(cfd, 200, "OK", format_text_completion_json(
-                    cid, req.model, full_text, finish, metrics, fast_sse));
+                    cid, model_id, full_text, finish, metrics, fast_sse));
             }
             return;
         }
@@ -948,6 +948,8 @@ struct BatchResultRecord {
     double      nv_vram_mib{0.0};
     std::string finish_reason{"length"};
     std::string output_text;
+    std::span<const int32_t> generated_ids{};
+    std::span<const bench::Bin> round_bins{};
 };
 
 inline bool parse_batch_prompt_jsonl_line(std::string_view line, BatchPromptItem& out) {
@@ -981,8 +983,16 @@ inline std::string format_batch_result_jsonl(const BatchResultRecord& r) {
         << "\"hetero_amd_vram_mib\":" << std::setprecision(2) << serve_sse::finite_or_zero(r.amd_vram_mib) << ","
         << "\"hetero_nv_vram_mib\":" << serve_sse::finite_or_zero(r.nv_vram_mib) << ","
         << "\"finish_reason\":\"" << serve_sse::json_escape(r.finish_reason) << "\","
-        << "\"output_text\":\"" << serve_sse::json_escape(r.output_text) << "\""
-        << "}";
+        << "\"output_text\":\"" << serve_sse::json_escape(r.output_text) << "\"";
+    if (!r.generated_ids.empty()) {
+        oss << ",\"generated_ids\":";
+        bench::write_ids(oss,r.generated_ids);
+    }
+    if (!r.round_bins.empty()) {
+        oss << ",\"round_bins\":";
+        bench::write_bins(oss,r.round_bins);
+    }
+    oss << '}';
     return oss.str();
 }
 

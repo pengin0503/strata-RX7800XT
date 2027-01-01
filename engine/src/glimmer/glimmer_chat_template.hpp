@@ -238,6 +238,7 @@ struct TemplateRenderOptions {
   std::optional<std::string> current_date;
   std::optional<std::string> json_schema;
   bool add_generation_prompt = true;
+  bool preserve_tool_ids = false;
 };
 
 [[nodiscard]] inline std::string render_content_parts(const std::vector<ContentPart>& parts) {
@@ -252,9 +253,10 @@ struct TemplateRenderOptions {
   return out;
 }
 
-[[nodiscard]] inline std::string render_atem_tool_call(const ToolCallSpec& tc) {
+[[nodiscard]] inline std::string render_atem_tool_call(const ToolCallSpec& tc, bool preserve_id=false) {
   std::string out = "<atem:function_calls>\n<atem:invoke name=\"";
   out += escape_attr(tc.name);
+  if (preserve_id && !tc.id.empty()) out += "\" id=\"" + escape_attr(tc.id);
   out += "\">\n";
   for (const auto& [k, v] : tc.args) {
     out += "<atem:parameter name=\"";
@@ -340,6 +342,12 @@ struct TemplateRenderOptions {
       out += SpecialTokens::kMessageStr;
       out += render_content_parts(m.content);
       out += SpecialTokens::kEotStr;
+    } else if (opts.preserve_tool_ids && (m.role == "system" || m.role == "developer")) {
+      out += SpecialTokens::kStartStr;
+      out += m.role;
+      out += SpecialTokens::kMessageStr;
+      out += render_content_parts(m.content);
+      out += SpecialTokens::kEotStr;
     } else if (m.role == "assistant") {
       if (m.reasoning.has_value() && !m.reasoning->empty()) {
         out += SpecialTokens::kStartStr;
@@ -366,7 +374,7 @@ struct TemplateRenderOptions {
         out += SpecialTokens::kStartStr;
         out += "assistant to=" + escape_header(tc.name);
         out += SpecialTokens::kMessageStr;
-        out += render_atem_tool_call(tc);
+        out += render_atem_tool_call(tc,opts.preserve_tool_ids);
         const bool is_last = (tc_i + 1 == m.tool_calls.size());
         out += is_last ? SpecialTokens::kEotStr : SpecialTokens::kEomStr;
       }
@@ -383,7 +391,10 @@ struct TemplateRenderOptions {
       out += SpecialTokens::kStartStr;
       out += "tool " + escape_header(tname);
       out += SpecialTokens::kMessageStr;
-      out += "<tool_output name=\"" + escape_attr(tname) + "\">\n";
+      out += "<tool_output name=\"" + escape_attr(tname);
+      if (opts.preserve_tool_ids && m.tool_call_id.has_value())
+        out += "\" tool_call_id=\"" + escape_attr(*m.tool_call_id);
+      out += "\">\n";
       out += render_content_parts(m.content);
       out += "\n</tool_output>";
       out += SpecialTokens::kEotStr;

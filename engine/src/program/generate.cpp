@@ -16146,6 +16146,14 @@ int main(int argc, char** argv) {
                              src.ids.size(), (long long) o.conversation_cache_min_tokens, conversations.size());
                 return true;
             }
+            // An idle slot checks this before synchronize; a main-session
+            // switch can present the same strict extension with a shorter
+            // checkpoint chain. Keep the reusable donor instead of deleting
+            // its root before a capture that cannot reproduce it.
+            if (src.with_reuse && conversations.supersedes_richer(src.ids, src.imgs, src.checks, src.cvec)) {
+                std::fprintf(stderr, "strata serve: conversation cache: keep richer parked checkpoint chain; skip outgoing park\n");
+                return true; // deliberate no-park, like the RAM-floor and min-token paths
+            }
             // With a park pool, no pool memory is given back (shrink, eviction) while device work could still be pending: the GPU is
             // idle at a park, so this costs nothing
             if (segpool != nullptr || ckpt_pool.on()) (void) cudaDeviceSynchronize();

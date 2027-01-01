@@ -1,6 +1,7 @@
 #pragma once
 
 #include "nemochonk_config.hpp"
+#include "strata/common/model_recipe.hpp"
 
 #include <algorithm>
 #include <array>
@@ -181,13 +182,12 @@ inline bool write_from_logits(WideResidualState& state, const float* retention_l
 }
 
 // Top-10 MoE Router (router_bias_space: "logit" vs "score")
-enum class RouterBiasSpace : uint8_t { Logit = 0, Score = 1 };
-
+using common::RouterBiasSpace;
 inline bool parse_router_bias_space(std::string_view space, RouterBiasSpace* out) noexcept {
-  if (!out) return false;
-  if (space == "logit") { *out = RouterBiasSpace::Logit; return true; }
-  if (space == "score") { *out = RouterBiasSpace::Score; return true; }
-  return false;
+  const auto d=common::parse_router_bias_space(space);
+  if (!out || d==RouterBiasSpace::Invalid) return false;
+  *out=d;
+  return true;
 }
 
 struct UpstreamRouterConfig {
@@ -212,7 +212,8 @@ inline RouteTop10Result route_top10_upstream(const float* logits, const float* b
                                              const UpstreamRouterConfig& cfg = {}) {
   RouteTop10Result res{};
   if (!logits || num_experts == 0U || cfg.top_k == 0U || cfg.top_k > kMoeTopK ||
-      cfg.top_k > num_experts || !std::isfinite(cfg.routed_scale)) {
+      cfg.top_k > num_experts || !std::isfinite(cfg.routed_scale) ||
+      (cfg.bias_space != RouterBiasSpace::Score && cfg.bias_space != RouterBiasSpace::Logit)) {
     return res;
   }
 

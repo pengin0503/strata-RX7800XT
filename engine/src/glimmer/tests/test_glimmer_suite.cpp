@@ -36,6 +36,7 @@
 #include "glimmer_async_pipeline.hpp"
 #include "glimmer_fused_down_residual.hpp"
 #include "glimmer_prefix_radix_cache.hpp"
+#include "test_prefix_admission.hpp"
 #include "glimmer_mtp_tree_spec.hpp"
 #include "glimmer_splitk_gemv_autotuner.hpp"
 #include "glimmer_vocab_shortlist_lmhead.hpp"
@@ -14273,6 +14274,7 @@ int main() {
   test_phase6_dispatch_ledger_and_routes();
   p7_fused_down::test_phase7_fused_down_residual();
   p7_radix::test_phase7_radix_prefix_cache();
+  strata::glimmer::tests::prefix_admission();
   p7_tree::test_phase7_tree_speculative_verify();
   p7_splitk::test_phase7_splitk_autotuner();
   test_phase7_dispatch_ledger_and_routes();

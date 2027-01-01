@@ -413,9 +413,9 @@ public:
     // diagnostic sample. Stop immediately if the consumer rejects a value.
     // A cached header never retains a pointer into a prior mapping.
     template<class Visit>
-    bool visit_integer_array(std::string_view key, Visit&& visit, uint64_t limit=UINT64_MAX) const {
+    bool visit_integer_array(std::string_view key, Visit&& visit, uint64_t limit=UINT64_MAX, bool allow_bool=false) const {
         const MetaValue* a = get(key);
-        if (!a || a->type!=MetaType::ARRAY || !meta_is_int_type(a->elem)) return false;
+        if (!a || a->type!=MetaType::ARRAY || (!meta_is_int_type(a->elem) && !(allow_bool && a->elem==MetaType::BOOL))) return false;
         const uint64_t count=std::min(limit,a->count);
         if (count<=a->items.size()) {
             for (size_t i=0;i<count;++i) if (!visit(i,a->items[i].u)) return false;
@@ -434,7 +434,7 @@ public:
             }
             return true;
         };
-        return gguf_visit_integer_type(a->elem,walk);
+        return a->elem == MetaType::BOOL ? walk(uint8_t{}) : gguf_visit_integer_type(a->elem,walk);
     }
     bool payload_range_in_bounds(uint64_t offset,uint64_t bytes) const noexcept {
         if (!bytes || header_->data_start>size_) return false;
@@ -731,7 +731,7 @@ class GgufSplitValidation {
 // shard renamed into the family), a split model whose tensor directories do not add up to split.tensors.count,
 // and a tensor name present in two shards (GGUF has no index to say which one is meant).
 class GgufModel {
-    enum class Use { Full, NativePreflight, NativeWeights };
+    enum class Use { Full, Headers, NativePreflight, NativeWeights };
     GgufModel(const std::vector<std::string>& paths, Use use, const GgufSplitValidation* prior) {
         if (paths.empty()) throw std::runtime_error("GGUF: a model needs at least one shard");
         shards_.reserve(paths.size());
@@ -789,6 +789,8 @@ class GgufModel {
     }
 public:
     explicit GgufModel(const std::vector<std::string>& paths) : GgufModel(paths, Use::Full, nullptr) {}
+    // Inspect all shard directories without faulting weight payloads or applying a backend family gate.
+    static GgufModel headers(const std::vector<std::string>& paths) { return GgufModel(paths, Use::Headers, nullptr); }
     static GgufModel native_preflight(const std::vector<std::string>& paths) {
         return GgufModel(paths, Use::NativePreflight, nullptr);
     }
@@ -842,7 +844,7 @@ public:
     bool in_bounds(const TensorInfo& t, size_t s) const {
         if (s >= shards_.size()) return false;
         const GgufFile& g = *shards_[s];
-        const uint64_t bytes = tensor_payload_bytes(t);
+        const uint64_t bytes = tensor_wire_payload_bytes(t);
         return t.offset%g.alignment()==0 && g.payload_range_in_bounds(t.offset,bytes);
     }
 
@@ -865,7 +867,7 @@ private:
                 throw std::runtime_error("GGUF: " + shards_[0]->path() + " is part of a split model of " + std::to_string(count0->u) + " shards" +
                                          ", but it was opened as a whole model");
             if ((count0 && count0->u != 1) || (no && no->u != 0) ||
-                (total && total->u != shards_[0]->tensors().size()))
+                !artifact::split_full_set_tensors_ok(total ? total->u : 0, total != nullptr, shards_[0]->tensors().size(), true))
                 throw std::runtime_error("GGUF: inconsistent split metadata on " + shards_[0]->path());
             return;
         }
@@ -890,7 +892,7 @@ private:
                                          "split.tensors.count)");
             tensors += g.tensors().size();
         }
-        if (total && tensors != total->u)
+        if (!artifact::split_full_set_tensors_ok(total ? total->u : 0, total != nullptr, tensors, true))
             throw std::runtime_error("GGUF: the " + std::to_string(n) + " shards hold " + std::to_string(tensors) +
                                      " tensors, but split.tensors.count is " + std::to_string(total->u));
     }
@@ -1260,8 +1262,9 @@ inline std::string read_geometry_plamo3(const GgufFile& f, core::ModelGeometry& 
     auto req_i64 = [&](const char* key, int64_t& dst) -> std::string {
         const MetaValue* v = f.get(key);
         if (!v) return std::string("missing ") + key;
-        const int64_t val = static_cast<int64_t>(v->num());
-        if (val <= 0) return std::string("invalid ") + key;
+        if (!meta_is_int_type(v->type) || v->u == 0 || v->u > INT64_MAX)
+            return std::string("invalid positive integer ") + key;
+        const int64_t val = static_cast<int64_t>(v->u);
         dst = val;
         return {};
     };
@@ -1286,15 +1289,17 @@ inline std::string read_geometry_plamo3(const GgufFile& f, core::ModelGeometry& 
     if (g.n_head % g.n_head_kv != 0)
         return "plamo3.attention.head_count must be a multiple of head_count_kv";
 
-    if (const MetaValue* v = f.get("plamo3.attention.key_length")) {
-        g.head_dim = static_cast<int64_t>(v->num());
+    if (f.get("plamo3.attention.key_length")) {
+        if (!(err = req_i64("plamo3.attention.key_length", g.head_dim)).empty()) return err;
     } else {
         g.head_dim = 128;
     }
-    if (g.head_dim <= 0) return "invalid plamo3.attention.key_length";
+    if (g.n_head_kv > INT64_MAX / 2 || g.n_head > INT64_MAX - g.n_head_kv * 2 ||
+        g.n_head + g.n_head_kv * 2 > INT64_MAX / g.head_dim || g.n_ff_dense > INT64_MAX / 2)
+        return "plamo3 QKV or packed FFN output width overflows";
 
-    if (const MetaValue* v = f.get("plamo3.rope.dimension_count")) {
-        g.n_rot = static_cast<int64_t>(v->num());
+    if (f.get("plamo3.rope.dimension_count")) {
+        if (!(err = req_i64("plamo3.rope.dimension_count",g.n_rot)).empty()) return err;
     } else {
         g.n_rot = g.head_dim;
     }
@@ -1304,16 +1309,24 @@ inline std::string read_geometry_plamo3(const GgufFile& f, core::ModelGeometry& 
         g.rms_eps = 1e-6;
     }
     if (const MetaValue* v = f.get("plamo3.attention.sliding_window")) {
-        g.sliding_window = static_cast<int64_t>(v->num());
+        if (!meta_is_int_type(v->type) || v->u > INT64_MAX) return "invalid plamo3 sliding-window length";
+        g.sliding_window = static_cast<int64_t>(v->u);
     } else {
-        g.sliding_window = 2048;
+        g.sliding_window = 0; // upstream: absent n_swa selects dense attention
     }
     if (const MetaValue* v = f.get("plamo3.attention.sliding_window_pattern")) {
-        g.swa_pattern = static_cast<int64_t>(v->num());
+        if (v->type == MetaType::ARRAY) {
+            if (v->count != uint64_t(g.n_layers) || (v->elem != MetaType::BOOL && !meta_is_int_type(v->elem)))
+                return "plamo3 sliding-window pattern must describe one bit per layer";
+            g.swa_pattern = -1; // actual bits owned by the adapter, not a fictitious period
+        } else {
+            if (!meta_is_int_type(v->type) || v->u > INT64_MAX) return "invalid plamo3 sliding-window period";
+            g.swa_pattern = static_cast<int64_t>(v->u);
+        }
     } else {
         g.swa_pattern = 8;
     }
-    g.qsa_interval = g.swa_pattern > 0 ? g.swa_pattern : 8;
+    g.qsa_interval = 0; // no GDN / QSA alternation
     if (const MetaValue* v = f.get("plamo3.rope.freq_base")) {
         g.rope_freq_base = v->num();
     } else {
@@ -1328,8 +1341,8 @@ inline std::string read_geometry_plamo3(const GgufFile& f, core::ModelGeometry& 
         if (v->type != MetaType::ARRAY || v->elem != MetaType::STRING || v->count == 0)
             return "tokenizer.ggml.tokens is not a list of tokens";
         g.n_vocab = static_cast<int64_t>(v->count);
-    } else if (const MetaValue* v = f.get("plamo3.vocab_size")) {
-        g.n_vocab = static_cast<int64_t>(v->num());
+    } else if (f.get("plamo3.vocab_size")) {
+        if (!(err = req_i64("plamo3.vocab_size",g.n_vocab)).empty()) return err;
     } else {
         g.n_vocab = 107520;
     }

@@ -59,6 +59,22 @@ def check(binary: Path) -> None:
                               ("--port", "80abc"), ("--ffn-split-nv", "oops"),
                               ("--ctx", "9999999999999999999")]:
             reject(option, value, message="Invalid integer")
+        prompt = Path(tmp) / "p"
+        prompt.write_bytes(b"hello")
+        symlink = Path(tmp) / "p.sym"
+        symlink.symlink_to(prompt)
+        hard = Path(tmp) / "p.hard"
+        os.link(prompt, hard)
+        for out in (prompt, hard, symlink):
+            reject("--prompt-file", prompt, "--prompt-file", source, "--dump-logits", out, message="aliases input")
+            reject("--prompt-file", prompt, "--batch-jsonl", source, "--batch-out", out, message="aliases input")
+        limit = ["--skip-repack", "--ctx", "1", "--max-tokens", "2"]
+        for opt in ("--dflash2-model", "--dflash-model"):
+            reject("--dflash2", "off", opt, "none", *limit, message="Require 1")
+            reject(opt, "none", "--dflash2", "off", *limit, message="Require 1")
+            reject(opt, "none", *limit, message="would skip loading")
+        reject("--probe-layer0", "--ctx", "1", "--max-tokens", "2", message="Require 1")
+        assert prompt.read_bytes() == b"hello"
         assert source.read_bytes() == b'{"prompt":"untouched"}\n'
 
 

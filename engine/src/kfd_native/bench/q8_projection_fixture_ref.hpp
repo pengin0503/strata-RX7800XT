@@ -3,6 +3,7 @@
 #pragma once
 #include "strata/quant/iq4nl_codebook.h"
 #include <bit>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstddef>
@@ -61,6 +62,57 @@ inline void fill_fixture_inputs(uint8_t* raw,uint16_t* a,Block32Format fmt) {
     for(int m=0;m<q8_max_m;++m)for(int k=0;k<q8_k;++k)
         a[size_t(m)*q8_k+k]=std::bit_cast<uint16_t>(static_cast<_Float16>(float((m*11+k*5)%9-4)*.125f));
 }
+// Board V1 repro without gdb or line-number breakpoints. Unit dot is
+// exactly +0.125; only the bit sign of the selected zero input changes.
+// All rows are initialized, so M/S/direct comparisons use the same data.
+inline void signed_zero_q4_inputs(uint8_t* raw,uint16_t* a,int flip_k) {
+    for(int n=0;n<q8_n;++n){
+        const int i=n%16;
+        auto negative=[&](int k){
+            if(!k)return true;
+            switch(n/16){
+            case 0:return k<=i; case 1:return k>=16&&k<16+i;
+            case 2:return k>=32&&k<32+i;case 3:return k>=q8_k-i;
+            default:return k==i;
+            }
+        };
+        for(int b=0;b<q8_k/32;++b){
+            auto* block=raw+(size_t(n)*(q8_k/32)+b)*18;
+            block[0]=0;block[1]=0x34;
+            for(int j=0;j<16;++j)block[2+j]=uint8_t((negative(b*32+j)?7:8)|
+                                                      ((negative(b*32+16+j)?7:8)<<4));
+        }
+    }
+    for(int r=0;r<q8_max_m;++r){
+        auto* row=a+size_t(r)*q8_k;
+        std::fill_n(row,q8_k,uint16_t(0));
+        row[0]=0xb800;
+        if(flip_k>0&&flip_k<q8_k)row[flip_k]=0x8000;
+    }
+}
+
+// Deliberately use a distinct sentinel per output. Never reinterpret an
+// unwritten/nonfinite value as agreement. Numeric CPU and bitwise device
+// comparisons are separate; a shared wrong result is not a passing fixture.
+inline constexpr uint32_t old_poison=0x7fc0a16a,new_poison=0x7fc0a32a;
+struct ProjectionDiff {
+    struct Example {int row{-1},col{-1},split{-1};uint32_t old{},fresh{},cpu{};} first{};
+    uint64_t compared{},bit_diff{},old_cpu{},new_cpu{},nonfinite{},unwritten{};
+    long double e2{},r2{}; double max_abs{};
+    void add(float old,float fresh,float cpu,int row,int col,int split) noexcept {
+        auto ob=std::bit_cast<uint32_t>(old),nb=std::bit_cast<uint32_t>(fresh),cb=std::bit_cast<uint32_t>(cpu);
+        const bool undef=ob==old_poison||nb==new_poison;
+        const bool invalid=(ob&0x7fffffff)>=0x7f800000||(nb&0x7fffffff)>=0x7f800000;
+        ++compared;bit_diff+=ob!=nb;unwritten+=undef;nonfinite+=invalid;
+        old_cpu+=old!=cpu;new_cpu+=fresh!=cpu;
+        if(!invalid){
+            const double de=double(fresh)-cpu;max_abs=std::max(max_abs,std::abs(de));
+            e2+=de*de;r2+=double(cpu)*cpu;
+        }
+        if(first.row<0&&(invalid||ob!=nb||old!=cpu||fresh!=cpu))first={row,col,split,ob,nb,cb};
+    }
+    bool passed() const noexcept {return compared && first.row<0;}
+};
 class Block32ProjectionReference {
     std::vector<int32_t> partials_;
     explicit Block32ProjectionReference(std::vector<int32_t>&& p):partials_(std::move(p)) {}

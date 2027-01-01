@@ -584,6 +584,27 @@ int main() {
         pool.bytes=0;
         check(cache.put_exchanged(std::move(incoming)),"same exchange succeeds once idle RAM really releases");
     }
+    {
+        struct Idle : SegmentPoolBudget {
+            size_t bytes=0, grant=0;
+            size_t idle_bytes() const override {return bytes;}
+            size_t shrink(size_t wanted) override {
+                auto n=std::min({grant,bytes,wanted}); bytes-=n; grant-=n; return n;
+            }
+        } pool;
+        auto pin=image({10,11}), old=image({1,2,3}), ext=image({1,2,3,4});
+        ConversationCheckpoint cp;cp.ids={10};cp.pinned=true;pin.checkpoints.push_back(cp);
+        size_t budget=pin.bytes()+ext.bytes()+16;
+        ConversationCache cache(budget,4);
+        check(cache.put(std::move(pin)) && cache.put(std::move(old)), "install pin and evictable prefix");
+        pool.bytes=17;cache.set_pool(&pool);
+        check(!cache.put(std::move(ext)) && cache.size()==2 && !cache.superseded() && !cache.evictions() &&
+              cache.best(std::vector<int>{1,2,3,90},{},true).tokens==3,
+              "protected bytes plus unreclaimable idle preserve the old prefix on rejection");
+        pool.grant=1;
+        check(cache.put(std::move(ext)) && cache.size()==2 && cache.superseded()==1 &&
+              cache.resident_bytes()==budget, "one reclaimed byte enables the exact replacement");
+    }
     simd_lcp_and_prefilter_parity();
     checked_prefix_lookup();
     publication_allocation_failures();
@@ -1643,9 +1664,14 @@ int main() {
         check(cache.size() == 1 && cache.superseded() == 0, "the predicate changes nothing");
         const auto sib = cache.best(std::vector<int64_t>{1, 2, 3, 4, 40}, {}, true);
         check(sib.tokens == 4 && cache.borrows(sib), "a sibling still borrows the root");
-        // what drop_superseded does with the slot's chain (the park this rule prevents): the root goes
-        check(cache.drop_superseded(slot_ids, {}, slot_chain, true) == 1 && cache.size() == 0,
-              "the slot's chain supersedes the richer copy");
+        check(cache.supersedes_richer(slot_ids, {}, {}, true),
+              "strict live extension without a checkpoint still threatens the richer donor");
+        if (!cache.supersedes_richer(slot_ids,{}, {},true))
+            cache.drop_superseded(slot_ids,{}, {},true);
+        check(cache.size()==1 && cache.best(std::vector<int32_t>{1,2,3,4,40},{},true).tokens==4,
+              "missing checkpoint veto keeps the useful root available");
+        check(cache.drop_superseded(slot_ids, {}, full_chain, true) == 1 && cache.size() == 0,
+              "exact full coverage permits replacement");
     }
     {
         // STRATA_PARK_SEGPOOL_MIB: the segment pool's idle bytes count against the budget beside the images, are given back

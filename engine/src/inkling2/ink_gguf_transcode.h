@@ -100,21 +100,22 @@ inline strata::quant::sk::SkCode choose_sk_code_for_ggml(uint32_t ggml_type) noe
 //   [0 .. 2*inter - 1]                  : sq_xd_dn[inter] (FP16 1.0h = 0x3C00)
 //   [2*inter .. 2*inter + w13_bytes -1] : w13 [2*inter, hidden] interleaved (even=gate, odd=up)
 //   [dn_offset .. dn_offset + w2_bytes) : w2  [hidden, inter] paired 2-row (SB_0..SB_8 per pair)
-inline void transcoded_sk_expert_layout(
-    strata::quant::sk::SkCode gu_code,
-    strata::quant::sk::SkCode dn_code,
-    size_t hidden,
-    size_t inter,
-    uint32_t& out_dn_off,
-    uint32_t& out_body_bytes) noexcept {
-    const size_t sb_gu = strata::quant::sk::superblock_bytes(gu_code);
-    const size_t sb_dn = strata::quant::sk::superblock_bytes(dn_code);
-    const size_t sq_bytes  = inter * 2u;
-    const size_t w13_bytes = (2u * inter) * (hidden / 256u) * sb_gu;
-    const size_t dn_off    = ((sq_bytes + w13_bytes) + 63u) & ~size_t(63u);
-    const size_t w2_bytes  = (hidden / 2u) * ((2u * inter) / 256u) * sb_dn;
-    out_dn_off     = static_cast<uint32_t>(dn_off);
-    out_body_bytes = static_cast<uint32_t>(dn_off + w2_bytes);
+inline bool transcoded_sk_expert_layout(
+    strata::quant::sk::SkCode gu_code, strata::quant::sk::SkCode dn_code,
+    size_t hidden, size_t inter, uint32_t& out_dn_off, uint32_t& out_body_bytes) noexcept {
+    const size_t sg = strata::quant::sk::superblock_bytes(gu_code);
+    const size_t sd = strata::quant::sk::superblock_bytes(dn_code);
+    // The caller's directory uses uint32_t. Never publish a narrowed extent.
+    constexpr uint64_t lim=UINT32_MAX;
+    out_dn_off=out_body_bytes=0;
+    if (!hidden || !inter || hidden%256 || inter%128 || !sg || !sd || inter>lim/2) return false;
+    const uint64_t rows=2*uint64_t(inter);
+    if (hidden/256 > (lim-rows)/rows/sg) return false;
+    const uint64_t dn=(rows+rows*(hidden/256)*sg+63)&~uint64_t{63};
+    if (dn>lim || hidden/2>(lim-dn)/(inter/128)/sd) return false;
+    out_dn_off=static_cast<uint32_t>(dn);
+    out_body_bytes=static_cast<uint32_t>(dn+(hidden/2)*(inter/128)*sd);
+    return true;
 }
 
 // Encode one 256-weight super-block (4 x 64-weight sub-groups) into S4_K, S6_K, or S8_K wire bytes.
@@ -242,7 +243,7 @@ inline bool transcode_gguf_raw_expert_into(
     std::string& err) {
     using strata::quant::sk::GgufExpertHeader;
     using strata::quant::sk::SkCode;
-    if (raw_bytes < sizeof(GgufExpertHeader)) {
+    if (!raw_body || raw_bytes < sizeof(GgufExpertHeader)) {
         err = "GGUF_RAW expert truncated (< 32 B header)";
         return false;
     }
@@ -252,38 +253,28 @@ inline bool transcode_gguf_raw_expert_into(
         err = "GGUF_RAW expert bad header magic";
         return false;
     }
-    if ((hidden % 256u) != 0 || ((2u * inter) % 256u) != 0 || (hidden % 2u) != 0) {
-        err = "GGUF_RAW transcode requires hidden%256==0 and (2*inter)%256==0";
-        return false;
-    }
-
     const SkCode gu_code = choose_sk_code_for_ggml(hdr.gu_type);
     const SkCode dn_code = choose_sk_code_for_ggml(hdr.dn_type);
     uint32_t need_dn_off = 0, need_bytes = 0;
-    transcoded_sk_expert_layout(gu_code, dn_code, hidden, inter, need_dn_off, need_bytes);
-    if (dst_bytes < need_bytes) {
-        err = "GGUF_RAW transcode dst buffer too small";
-        return false;
+    if (!transcoded_sk_expert_layout(gu_code,dn_code,hidden,inter,need_dn_off,need_bytes)) {
+        err = "GGUF_RAW transcode: incomplete S_K rows or unrepresentable body"; return false;
     }
-
-    size_t gu_row_b = gguf_detail::gguf_row_bytes(hdr.gu_type, static_cast<int64_t>(hidden));
-    if (gu_row_b == 0) gu_row_b = strata::quant::row_bytes(static_cast<int>(hdr.gu_type), static_cast<int64_t>(hidden));
-    size_t dn_row_b = gguf_detail::gguf_row_bytes(hdr.dn_type, static_cast<int64_t>(inter));
-    if (dn_row_b == 0) dn_row_b = strata::quant::row_bytes(static_cast<int>(hdr.dn_type), static_cast<int64_t>(inter));
-    if (gu_row_b == 0 || dn_row_b == 0) {
-        err = "GGUF_RAW unsupported ggml_type in expert (gu=" + std::to_string(hdr.gu_type) +
-              ", dn=" + std::to_string(hdr.dn_type) + ")";
-        return false;
-    }
-    if (sizeof(GgufExpertHeader) + (2u * inter) * gu_row_b > raw_bytes ||
-        static_cast<size_t>(raw_dn_offset) + hidden * dn_row_b > raw_bytes) {
-        err = "GGUF_RAW expert body out of bounds";
+    if (!dst || dst_bytes < need_bytes) {err = "GGUF_RAW transcode dst buffer too small"; return false;}
+    // Physical recognition alone does not establish decodability. Resolve
+    // both row operators once, before writing any output bytes.
+    const auto gu_dec=gguf_detail::gguf_prepare_row_decode(hdr.gu_type,hidden);
+    const auto dn_dec=gguf_detail::gguf_prepare_row_decode(hdr.dn_type,inter);
+    if (!gu_dec || !dn_dec) {err="GGUF_RAW expert missing gate/up or down row decoder";return false;}
+    const size_t gu_row_b=gu_dec.row_bytes(), dn_row_b=dn_dec.row_bytes();
+    if (raw_dn_offset < sizeof(hdr) || raw_dn_offset>raw_bytes ||
+        2*inter > (raw_dn_offset-sizeof(hdr))/gu_row_b || hidden > (raw_bytes-raw_dn_offset)/dn_row_b) {
+        err = "GGUF_RAW expert body out of bounds or overlapping projections";
         return false;
     }
 
     // 1. Write unit SmoothQuant header sq_xd_dn[inter] = 1.0h (0x3C00)
-    uint16_t* sq_dst = reinterpret_cast<uint16_t*>(dst);
-    for (size_t j = 0; j < inter; ++j) sq_dst[j] = 0x3C00u;
+    const uint16_t one = 0x3c00;
+    for (size_t j = 0; j < inter; ++j) std::memcpy(dst+2*j,&one,sizeof(one));
 
     // 2. Transcode w13 -> interleaved (even=gate, odd=up) S_K rows
     const uint8_t* w13_src = raw_body + sizeof(GgufExpertHeader);
@@ -300,7 +291,7 @@ inline bool transcode_gguf_raw_expert_into(
 
     if (interleaved) {
         for (size_t r = 0; r < 2u * inter; ++r) {
-            if (!gguf_detail::gguf_dequant_row_f32(hdr.gu_type, w13_src + r * gu_row_b, row_f32.data(), static_cast<int64_t>(hidden))) {
+            if (!gu_dec.decode(w13_src + r * gu_row_b, row_f32.data())) {
                 err = "GGUF_RAW gate/up dequant failed";
                 return false;
             }
@@ -309,14 +300,14 @@ inline bool transcode_gguf_raw_expert_into(
         }
     } else {
         for (size_t j = 0; j < inter; ++j) {
-            if (!gguf_detail::gguf_dequant_row_f32(hdr.gu_type, w13_src + j * gu_row_b, row_f32.data(), static_cast<int64_t>(hidden))) {
+            if (!gu_dec.decode(w13_src + j * gu_row_b, row_f32.data())) {
                 err = "GGUF_RAW gate dequant failed";
                 return false;
             }
             scale_vec(row_f32.data(), hidden, hdr.gate_scale);
             encode_sk_row(row_f32.data(), hidden, gu_code, w13_dst + (2u * j + 0u) * w13_row_out_b);
 
-            if (!gguf_detail::gguf_dequant_row_f32(hdr.gu_type, w13_src + (inter + j) * gu_row_b, row_f32.data(), static_cast<int64_t>(hidden))) {
+            if (!gu_dec.decode(w13_src + (inter + j) * gu_row_b, row_f32.data())) {
                 err = "GGUF_RAW up dequant failed";
                 return false;
             }
@@ -337,8 +328,8 @@ inline bool transcode_gguf_raw_expert_into(
     const size_t pair_out_b = ((2u * inter) / 256u) * strata::quant::sk::superblock_bytes(dn_code);
     std::vector<float> pair_f32(2u * inter);
     for (size_t p = 0; p < hidden / 2u; ++p) {
-        if (!gguf_detail::gguf_dequant_row_f32(hdr.dn_type, w2_src + (2u * p + 0u) * dn_row_b, pair_f32.data(), static_cast<int64_t>(inter)) ||
-            !gguf_detail::gguf_dequant_row_f32(hdr.dn_type, w2_src + (2u * p + 1u) * dn_row_b, pair_f32.data() + inter, static_cast<int64_t>(inter))) {
+        if (!dn_dec.decode(w2_src + (2u * p + 0u) * dn_row_b, pair_f32.data()) ||
+            !dn_dec.decode(w2_src + (2u * p + 1u) * dn_row_b, pair_f32.data() + inter)) {
             err = "GGUF_RAW down dequant failed";
             return false;
         }
@@ -372,10 +363,11 @@ inline void plan_transcoded_expert_directory(
         const int il = static_cast<int>(idx) / n_experts;
         if (il < 0 || il >= static_cast<int>(model.gguf_adapter->layers.size())) continue;
         const auto& lm = model.gguf_adapter->layers[il];
+        if (lm.mixed_gate_up()) continue; // cannot claim a converted single-type body
         const SkCode gu_c = choose_sk_code_for_ggml(lm.gu_type);
         const SkCode dn_c = choose_sk_code_for_ggml(lm.dn_type);
         uint32_t dn_off = 0, body_b = 0;
-        transcoded_sk_expert_layout(gu_c, dn_c, hidden, inter, dn_off, body_b);
+        if (!transcoded_sk_expert_layout(gu_c, dn_c, hidden, inter, dn_off, body_b)) continue;
         e.gu_code_id = static_cast<uint8_t>(gu_c);
         e.dn_code_id = static_cast<uint8_t>(dn_c);
         e.dn_offset  = dn_off;
@@ -420,9 +412,12 @@ inline bool read_or_transcode_expert(
     const SkCode gu_c = choose_sk_code_for_ggml(hdr.gu_type);
     const SkCode dn_c = choose_sk_code_for_ggml(hdr.dn_type);
     uint32_t need_dn = 0, need_b = 0;
-    transcoded_sk_expert_layout(
-        gu_c, dn_c, static_cast<size_t>(model.m.c.hidden), static_cast<size_t>(model.m.c.inter),
-        need_dn, need_b);
+    if (!transcoded_sk_expert_layout(
+            gu_c, dn_c, static_cast<size_t>(model.m.c.hidden), static_cast<size_t>(model.m.c.inter),
+            need_dn, need_b)) {
+        err = "GGUF_RAW output expert layout is not representable";
+        return false;
+    }
     out_body.resize(need_b);
     return transcode_gguf_raw_expert_into(
         raw.data(), raw.size(), raw_ent.dn_offset,

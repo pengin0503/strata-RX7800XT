@@ -146,14 +146,11 @@ class Tables(unittest.TestCase):
                          "tools/strata_quant_tables.py is stale: python tools/gen_strata_quant_tables.py")
 
     def test_the_type_tables_agree(self):
-        for t, (bs, ts) in SG.GGML_QUANT_SIZES.items():
-            if t.name in SQ.BLOCK:
-                self.assertEqual(SQ.BLOCK[t.name], (bs, ts), t.name)
-            if t.name in GR.BLOCK_GEOMETRY:
-                self.assertEqual(GR.BLOCK_GEOMETRY[t.name], (bs, ts), t.name)
-        for tid, nm in GR.GGML_TYPES.items():
-            if nm in SG.GGMLQuantizationType.__members__ and tid not in (41,):
-                self.assertEqual(int(SG.GGMLQuantizationType[nm]), tid, nm)
+        expected = {name: GR.BLOCK_GEOMETRY[name] for name in GR.GGML_TYPES.values() if name in GR.BLOCK_GEOMETRY}
+        self.assertEqual(SQ.BLOCK, expected)
+        self.assertEqual({t.name: v for t, v in SG.GGML_QUANT_SIZES.items()}, expected)
+        self.assertEqual({t.name: int(t) for t in SG.GGMLQuantizationType},
+                         {name: tid for tid,name in GR.GGML_TYPES.items() if name in expected})
 
     def test_the_type_table_matches_gguf_py(self):
         if GGUF is None:
@@ -273,6 +270,93 @@ def write_sample(lib, path, alignment=None):
 
 
 class Container(unittest.TestCase):
+    def test_wire_only_conversion_preserves_bytes(self):
+        with tmpdir() as d:
+            a, b = Path(d) / "a.gguf", Path(d) / "b.gguf"
+            h = struct.pack("<4sIQQQ1sIQQIQ", b"GGUF", 3, 1, 0, 1, b"x", 2, 3, 2, 43, 0)
+            a.write_bytes(h + bytes(-len(h) % 32) + b"abcdef")
+            t = SG.GGUFReader(a).tensors[0]
+            self.assertEqual((t.n_bytes, t.data.shape, t.data.tobytes()), (6, (2, 3), b"abcdef"))
+            with self.assertRaises(NotImplementedError):
+                SQ.dequantize(t.data, t.tensor_type)
+            w = SG.GGUFWriter(b, "test")
+            w.add_tensor("x", t.data, raw_dtype=t.tensor_type)
+            w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
+            r = SG.GGUFReader(b).tensors[0]
+            self.assertEqual((int(r.tensor_type), r.data.tobytes()), (43, b"abcdef"))
+
+    def test_prepared_wire_values(self):
+        for name, raw, expect in (
+            ("Q1_0", b"\x00\x3c\x81" + bytes(15), [1] + [-1] * 6 + [1] + [-1] * 120),
+            ("Q8_1", struct.pack("<eH", 2, 65535) + b"\x80\x7f" + bytes(30), [-256, 254] + [0] * 30),
+            ("Q8_K", struct.pack("<f", 2) + b"\x80\x7f" + bytes(254) + b"\xff" * 32, [-256, 254] + [0] * 254),
+            ("I8", b"\x80\x7f", [-128, 127]), ("I16", struct.pack("<hh", -32768, 32767), [-32768, 32767]),
+        ):
+            with self.subTest(name=name):
+                rows = np.frombuffer(b"x" + raw * 2, np.uint8, offset=1).reshape(2, len(raw))
+                actual = SQ.dequantize(rows, name)
+                self.assertEqual(actual.dtype, np.float32)
+                np.testing.assert_array_equal(actual, [expect, expect])
+                if SQ.BLOCK[name][1] > 1:
+                    with self.assertRaises(ValueError):
+                        SQ.dequantize(rows[:, :-1], name)
+        for q in (0, 255):
+            r = np.frombuffer(struct.pack("<e", -0.0) + bytes([q]) * 16, np.uint8)
+            self.assertTrue(np.all(np.signbit(SQ.dequantize(r, "Q1_0")) == (q == 255)))
+
+    def test_nonbinary_alignment_and_scalar(self):
+        with tmpdir() as d:
+            p = Path(d) / "scalar.gguf"
+            w = SG.GGUFWriter(p, "test")
+            w.add_custom_alignment(24)
+            w.add_tensor("s", np.array(7, dtype=np.float32))
+            w.add_tensor("t", np.array([1,2], dtype=np.int16))
+            w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
+            r = SG.GGUFReader(p)
+            self.assertEqual(r.alignment, 24)
+            self.assertEqual((r.tensors[0].data.shape, float(r.tensors[0].data)), ((), 7))
+            self.assertEqual(r.tensors[1].data_offset % 24, 0)
+            np.testing.assert_array_equal(r.tensors[1].data, [1,2])
+
+    def test_stream_strided_wire_and_large_alignment(self):
+        with tmpdir() as d:
+            path = Path(d) / "strides.gguf"
+            w = SG.GGUFWriter(path, "test")
+            w.add_custom_alignment(163848)
+            base = np.arange(320 * 4096, dtype=np.int16).reshape(320, 4096)
+            views = (base.T, base[::-1, ::-2], np.broadcast_to(base[0, :64], (5, 64)))
+            for i, view in enumerate(views):
+                w.add_tensor(str(i), view)
+            w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
+            raw = path.read_bytes()
+            last = None
+            for t, view in zip(SG.GGUFReader(path).tensors, views):
+                self.assertEqual(t.data_offset % 163848, 0)
+                self.assertEqual(t.data.tobytes(), view.tobytes(order="C"))
+                if last is not None:
+                    self.assertFalse(any(raw[last:t.data_offset]))
+                last = t.data_offset + t.n_bytes
+            self.assertFalse(any(raw[last:]))
+
+    def test_raw_shape_before_write(self):
+        with tmpdir() as d:
+            path = Path(d) / "out.gguf"
+            path.write_bytes(b"leave me alone")
+            w = SG.GGUFWriter(path, "test")
+            for wire in (2, 20):
+                for n in (17, 19):
+                    with self.subTest(wire=wire, n=n), self.assertRaises(ValueError):
+                        w.add_tensor("bad", np.full(n, 119, np.uint8), raw_shape=(1, 18), raw_dtype=wire)
+                    self.assertNotIn("bad", w.tensors)
+            self.assertEqual(path.read_bytes(), b"leave me alone")
+            # A view need not be contiguous when registered.
+            a = np.arange(72, dtype=np.uint8).reshape(2, 36)[:, ::2]
+            w.add_tensor("ok", a, raw_shape=(2, 18), raw_dtype=2)
+            w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
+            t = SG.GGUFReader(path).tensors[0]
+            self.assertEqual(tuple(t.shape), (32, 2))
+            np.testing.assert_array_equal(a, t.data)
+
     def test_a_file_written_here_reads_back(self):
         with tmpdir() as d:
             p = Path(d) / "a.gguf"

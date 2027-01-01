@@ -50,9 +50,10 @@ class EnergyTest(unittest.TestCase):
         self.assertEqual(peak["nv_vram_mib"],1500.0)
 
     def test_reject_ambiguous_or_invalid_nv_samples(self):
-        for result in ["10, 50\n20, 70\n","10, nan\n","10, 0\n","-1, 50\n"]:
+        for result,expected in [("10, 50\n20, 70\n",None),("10, nan\n",(10.,None)),
+                                ("10, 0\n",(10.,None)),("-1, 50\n",(None,50.))]:
             with patch.object(m.subprocess,"run",return_value=subprocess.CompletedProcess([],0,result,"")):
-                self.assertIsNone(m.read_nv_telemetry(),result)
+                self.assertEqual(m.read_nv_telemetry(),expected,result)
 
     def test_integrates_same_window(self):
         # A's decode runs 1s at 200W; B takes 1.1s at 140W.
@@ -83,6 +84,7 @@ class EnergyTest(unittest.TestCase):
             (p/"model.gguf").write_bytes(b"fixture target")
             (p/"draft.gguf").write_bytes(b"fixture draft")
             (p/"runner").write_bytes(b"fixture runner")
+            (p/"runner").chmod(0o755)
             (p/"hsaco").mkdir()
             # Actual benchmark requires an artifact manifest; fake execution
             # still supplies its explicit synthetic module identity.
@@ -92,7 +94,9 @@ class EnergyTest(unittest.TestCase):
             def answer(prompt):
                 if prompt == m.WRAP_PROMPT: return m.WRAP_ANSWER
                 for c in m.NEEDLE_CASES:
-                    if c[1] in prompt:return c[1]
+                    if isinstance(c,dict):
+                        if c["prompt"]==prompt:return c["expected"]
+                    elif c[1] in prompt:return c[1]
                 return "fixture answer"
             peak={"vram_bytes":1024**2,"gtt_bytes":0,"rss_bytes":0,"nv_vram_mib":1,
                   "pswpin_delta":0,"pswpout_delta":0,"avg_total_gpu_power_w":150.0,
@@ -101,13 +105,15 @@ class EnergyTest(unittest.TestCase):
             def fake(cmd,env,card,sample_nv):
                 if "--batch-jsonl" in cmd:
                     cases=Path(cmd[cmd.index("--batch-jsonl")+1]).read_text().splitlines()
-                    rows=[{"id":c["id"],"prefill_tok":2132,"prefill_ms":100.,"prefill_tok_s":21320.,"decode_tok":10,
+                    rows=[{"id":c["id"],"prefill_tok":2132,"prefill_ms":100.,"prefill_tok_s":21320.,"decode_tok":10 if c["chat"] else c["max_tokens"]-1,
+                           "finish_reason":"stop" if c["chat"] else "length",
                            "decode_ms":100.,"decode_tok_s":100.,"output_text":answer(c["prompt"])}
                           for c in (json.loads(x) for x in cases)]
                     Path(cmd[cmd.index("--batch-out")+1]).write_text("\n".join(map(json.dumps,rows)))
                     return "", "", peak
                 prompt=cmd[cmd.index("--prompt")+1]
-                return "Prefill: 2132 tok in 100 ms (21320 tok/s)\nDecode : 10 tok in 100 ms (100 tok/s)\nOutput : "+answer(prompt)+"\n","",peak
+                n=10 if "--chat" in cmd else int(cmd[cmd.index("--max-tokens")+1])-1
+                return f"Prefill: 2132 tok in 100 ms (21320 tok/s)\nDecode : {n} tok in 100 ms (100 tok/s)\n"+("Finish : stop\n" if "--chat" in cmd else "")+"Output : "+answer(prompt)+"\n","",peak
             for isolated in (False,True):
                 output=p/"result.json"
                 argv=["test","--model",str(p/"model.gguf"),"--draft-model",str(p/"draft.gguf"),
@@ -121,7 +127,7 @@ class EnergyTest(unittest.TestCase):
                 energy=report["process_energy"]
                 self.assertEqual(len(energy["processes"]),14 if isolated else 1)
                 self.assertEqual(energy["gpu_energy_j_estimate"],300*(14 if isolated else 1))
-                self.assertEqual(energy["output_tokens"],154)  # each request also generated one token at prefill
+                self.assertEqual(energy["output_tokens"],len(report["fixed"])*129+(14-len(report["fixed"]))*11)  # first token comes from prefill
                 self.assertEqual(energy["token_basis"], "all_generated_ids_including_first")
                 self.assertIsNone(report["fixed_aggregate"]["decode_tok_per_joule"])
 

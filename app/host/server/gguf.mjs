@@ -11,7 +11,7 @@ import { tensorSizes, ggufLimits as limits } from './gguf-wire-registry.mjs';
 export function ggufStatIdentity(s) {
  return [s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs].map(String).join(':');
 }
-export function readGGUF(file, names = new Set()) {
+export function readGGUF(file, names = new Set(), observe = null) {
  const fd=openSync(file,constants.O_RDONLY | constants.O_NONBLOCK);
  try {
   const exact=fstatSync(fd,{bigint:true}), identity=ggufStatIdentity(exact);
@@ -126,15 +126,17 @@ export function readGGUF(file, names = new Set()) {
     return end;
   }
   const unknownTypes=new Set(), tensorTypes=new Set(), nativeRoles=new Map(), layerWireBytes=new Map();
+  const directory = observe ? [] : null; // ordinary previews retain only profiled roles
   let otherWireBytes=0;
   for(let i=0;i<tensorCount;i++){
    const name=string(true,1024,true);if(names.has(name))throw new Error('GGUF contains duplicate tensor names.');names.add(name);
    const dims=u32();if(dims<1||dims>limits.MAX_TENSOR_DIMS)throw new Error('GGUF tensor dimensions are invalid.');// Keep only the bounded profile inputs; do not retain every shape in a large directory.
    const role = /^(?:token_embd|output(?:_norm)?|blk\.(?:[0-9]|[1-4][0-9]|5[01])\.(?:attn_norm|post_attention_norm|ffn_norm|post_ffw_norm|attn_[qk]_norm|ffn_(?:gate|up|down)(?:_exps)?|attn_(?:q|k|v|gate|output)))\.weight$/.test(name);
-   const shape=role?[]:null;
+   const shape=role||directory?[]:null;
    let firstDim=0, elements=1;for(let d=0;d<dims;d++){const size=u64();if(size<1||size>Math.floor(Number.MAX_SAFE_INTEGER/elements))throw new Error('GGUF tensor dimensions are invalid.');if(d===0)firstDim=size;if(shape)shape.push(size);elements*=size;if(!Number.isSafeInteger(elements))throw new Error('GGUF tensor dimensions are invalid.');}
    const type=u32(),offset=u64(),block=Object.hasOwn(tensorSizes,type)?tensorSizes[type]:null;
-   tensorTypes.add(type);if(shape)nativeRoles.set(name,{type,shape});
+   tensorTypes.add(type);if(role)nativeRoles.set(name,{type,shape});
+   if(directory)directory.push({name,type,shape,offset});
    if(!block)unknownTypes.add(type);
    const end=checkedEnd(block,offset,firstDim,elements);
    if(end>tensorEnd)tensorEnd=end;
@@ -180,6 +182,7 @@ export function readGGUF(file, names = new Set()) {
   // accepts these unpadded headers). A shard containing tensors still must fit.
   if(tensorCount>0&&(dataOffset>stat.size||tensorEnd>stat.size-dataOffset))throw new Error('The GGUF file is incomplete. Download all of its weights before adding it.');
   if(ggufStatIdentity(fstatSync(fd,{bigint:true}))!==identity||ggufStatIdentity(statSync(file,{bigint:true}))!==identity)throw new Error('GGUF changed during metadata inspection; try again.');
+  if(directory)for(const row of directory)observe(row); // no publication before the complete validated directory
   return {metadata,version,tensorCount,parameters:Number(parameters),size:stat.size,mtimeMs:stat.mtimeMs,ctimeMs:stat.ctimeMs,identity,unknownTypes:[...unknownTypes],tensorTypes:[...tensorTypes],nativeRoles,layerWireBytes,otherWireBytes};
  } finally {try{closeSync(fd);}catch{/* never mask original error */}}
 }

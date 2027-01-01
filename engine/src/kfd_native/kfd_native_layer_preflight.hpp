@@ -34,7 +34,8 @@ template<class View>
 template<class View,class Find>
 [[nodiscard]] std::optional<std::vector<std::array<const View*,14>>> bind_native_layer_views(
     uint32_t layers,const std::array<NativeLayerRole,14>& specs,
-    gfx1101::NativeBlock32Caps caps,Find&& find,std::string& error) {
+    gfx1101::NativeBlock32Caps caps,Find&& find,std::string& error,
+        gfx1101::WeightLayout execution_layout=gfx1101::WeightLayout::Tile16) {
     error.clear();
     std::vector<std::array<const View*,14>> views(layers);
     for(uint32_t l=0;l<layers;++l){
@@ -48,7 +49,18 @@ template<class View,class Find>
             }
             if(role.k){
                 const auto qt=static_cast<uint32_t>(t->ggml_type);
-                if(!gfx1101::repack_for_row(qt,t->dims,role.n,role.k,caps)||
+                // The GGUF source always contains packed rows. Skipping the
+                // converter leaves GGUF rows in the native slab. In particular
+                // equal byte counts are *not* a Tile16 layout certificate.
+                const bool can_execute=execution_layout==gfx1101::WeightLayout::Tile16
+                    ? gfx1101::repack_for_row(qt,t->dims,role.n,role.k,caps)
+                    : (t->dims.size()==2 && t->dims[0]==static_cast<uint64_t>(role.k) &&
+                       t->dims[1]==static_cast<uint64_t>(role.n) &&
+                       gfx1101::row_projection(qt,execution_layout,role.n,role.k,1,caps).has_value());
+                if(!can_execute&&execution_layout==gfx1101::WeightLayout::RawGguf) {
+                    error="No raw GGUF row consumer for "+name+"; enable Tile16 repacking";return {};
+                }
+                if(!can_execute||
                    ffn_quant::matrix_bytes(qt,role.n,role.k)!=t->byte_size){
                     error="Incompatible GGUF row projection: "+name+" expected K="+
                         std::to_string(role.k)+" N="+std::to_string(role.n)+" and an admitted storage codec";

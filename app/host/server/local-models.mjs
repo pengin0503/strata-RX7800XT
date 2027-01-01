@@ -171,7 +171,17 @@ export function findNamedShardAlias(input,real){
  return splitName(real)?real:null;
 }
 
-export function inspectGgufSet(file,{cache=true}={}) {
+export function inspectGgufSet(file,{cache=true,observe=null}={}) {
+  if(!observe)return inspectGgufSetImpl(file,cache,null);
+  // Stage all observations until every shard + alias has passed its final identity
+  // check. Never populate or serve these from the compact preview cache.
+  const rows=[];
+  const model=inspectGgufSetImpl(file,false,rows);
+  for(const row of rows)observe(row);
+  return model;
+}
+
+function inspectGgufSetImpl(file,cache,rows) {
   const {split,firstAlias,requestedShardDir}=ggufSetSelection(file);
   // The cached complete set already revalidates every alias and inode. Do
   // not stat/access the requested shard and resolve the first shard twice.
@@ -200,7 +210,7 @@ export function inspectGgufSet(file,{cache=true}={}) {
   if(!split&&file!==firstAlias){
     const namedTarget=findNamedShardAlias(firstAlias,file);
     if(namedTarget){
-      const model=inspectGgufSet(namedTarget,{cache});
+      const model=inspectGgufSetImpl(namedTarget,cache,rows);
       const backing=model.files.find(f=>f.path===file&&f.identity===shardPaths[0].identity);
       if(!backing||realpathSync(firstAlias)!==file)throw new Error('GGUF split alias changed during inspection; try again.');
       backing.aliases=[...new Set([...(backing.aliases??[]),firstAlias])];
@@ -210,7 +220,8 @@ export function inspectGgufSet(file,{cache=true}={}) {
     }
   }
   const tensorNames=new Set();
-  const selected = readGGUF(file, tensorNames);
+  const collect = i => rows ? row => rows.push({...row,shard:i,identity:shardPaths[i].identity}) : null;
+  const selected = readGGUF(file, tensorNames,collect(0));
   const m = selected.metadata;
   const declared = m['split.tensors.count'];
   if ((m['split.count'] ?? 1) !== (split ? Number(split[3]) : 1) || (m['split.no'] ?? 0) !== 0) {
@@ -232,7 +243,7 @@ export function inspectGgufSet(file,{cache=true}={}) {
     const {alias:path,path:realShard,identity}=shardPaths[i];
     let info;
     try {
-      info=i===0?selected:readGGUF(realShard,tensorNames);
+      info=i===0?selected:readGGUF(realShard,tensorNames,collect(i));
       if(info.identity!==identity)throw new Error('GGUF changed during metadata inspection; try again.');
     }catch(e){
       throw new Error(`${basename(path)}: ${e.message} Keep every shard in the same folder.`);
@@ -263,7 +274,7 @@ export function inspectGgufSet(file,{cache=true}={}) {
     totalTensors += safeNonNeg(info.tensorCount);
     parameters += safeNonNeg(info.parameters);
   }
-  if (totalTensors < 1 || (declared !== undefined && totalTensors !== declared)) {
+  if (totalTensors < 1 || (declared !== undefined && declared !== 0 && totalTensors !== declared)) {
     throw new Error('This model is missing tensors or model shards.');
   }
   // Some standalone PLE files use their parent model's architecture and

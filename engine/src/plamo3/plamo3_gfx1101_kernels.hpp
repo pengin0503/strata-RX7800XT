@@ -78,14 +78,33 @@ inline void ref_neox_rope_head_f32(float* vec, int64_t head_dim, int64_t pos,
     }
 }
 
+// Reference activation for adapter-declared Gate/Up coordinates. Unknown orders or
+// unsupported activations leave the destination untouched; the projections remain usable.
+inline bool ref_swiglu_views_f32(common::FfnKind kind, common::GateUpOrder order, uint64_t width,
+                                 const float* first, uint64_t nfirst, const float* second,
+                                 uint64_t nsecond, float* out, uint64_t nout) noexcept {
+    const auto v=common::gate_up_views(order,width);
+    if (!v || common::swiglu_route(kind,order,true)==common::SwiGluRoute::Unresolved ||
+        nout < width || !out || !first) return false;
+    const auto fits = [&](common::ActivationView a) {
+        const uint64_t n = a.source ? nsecond : nfirst;
+        return (!a.source || second) && a.first < n && (n-1-a.first)/a.stride >= width-1;
+    };
+    if (!fits(v->gate) || !fits(v->up)) return false;
+    const float* gp = v->gate.source ? second : first;
+    const float* up = v->up.source ? second : first;
+    for (uint64_t i=0;i<width;++i) {
+        const float g=gp[v->gate.first+i*v->gate.stride], u=up[v->up.first+i*v->up.stride];
+        out[i]=(g/(1.0f+std::exp(-g)))*u;
+    }
+    return true;
+}
+
 // Host FP32 reference: Packed ffn_up [2 * FF] SwiGLU -> silu(h0) * h1
 inline void ref_swiglu_packed_f32(const float* gate_up, float* out, int64_t intermediate_size) noexcept {
-    for (int64_t i = 0; i < intermediate_size; ++i) {
-        const float g = gate_up[i];
-        const float u = gate_up[i + intermediate_size];
-        const float silu_g = g / (1.0f + std::exp(-g));
-        out[i] = silu_g * u;
-    }
+    if (intermediate_size > 0)
+        (void)ref_swiglu_views_f32(common::FfnKind::DenseSwiGlu,common::plamo_gate_up_order,
+                                  intermediate_size,gate_up,2ull*intermediate_size,nullptr,0,out,intermediate_size);
 }
 
 // Host FP32 reference: SWA-bounded online-softmax GQA/MQA attention decode

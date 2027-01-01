@@ -285,6 +285,11 @@ static void test_all_layer_projection_preflight() {
     };
     std::string error;
     auto bind=[&](NativeBlock32Caps caps){return bind_native_layer_views<View>(3,specs,caps,lookup,error);};
+    // Raw norm/embedding interpretation is independent. The first target
+    // matrix would be sent as raw GGUF even though this codec has a Tile16
+    // reader. Refuse that edge, not the quantization or source file.
+    assert(!bind_native_layer_views<View>(3,specs,{},lookup,error,WeightLayout::RawGguf));
+    assert(error.find("blk.0.attn_q.weight")!=std::string::npos && error.find("raw GGUF")!=std::string::npos);
     const auto ok=bind({});
     assert(ok&&ok->size()==3&&error.empty()&&(*ok)[2][kLayerFfnDown]==lookup("blk.2.ffn_down.weight"));
     auto& last=map.at("blk.2.ffn_down.weight");

@@ -29,19 +29,7 @@ struct CudaLmSlice {
         return {uint32_t(rows),uint32_t((rows+15)/16),uint64_t(rows)*hidden*2,uint64_t(rows)*8,rows==1};
     }
 };
-// Binding is serialized before worker start, or explicitly fenced on rebind.
-// A lease is not ownership: lack of either existing stage falls back to
-// allocating that plane, independently. Never free another owner's pointer.
-struct CudaLmStageLease {
-    bool pin_borrowed{},device_borrowed{};
-    uint64_t extra_pin{},extra_device{};
-    static constexpr CudaLmStageLease make(hetero::CudaLmUploadLayout layout,bool allow,
-                                           uint64_t pin,uint64_t device) noexcept {
-        if(!layout.valid())return {};
-        const bool h=allow&&pin>=layout.host_bytes(),d=allow&&device>=layout.device_bytes();
-        return {h,d,h?0:layout.host_bytes(),d?0:layout.device_bytes()};
-    }
-};
+using hetero::CudaLmStageLease;
 enum class CudaLmRoute : uint8_t {none, fixed_graph, observed_graph, direct_unrecorded, direct_capture_unavailable};
 struct CudaLmReceipt {
     CudaLmSlice slice{};

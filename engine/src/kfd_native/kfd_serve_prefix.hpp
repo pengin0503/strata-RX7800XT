@@ -16,6 +16,7 @@ struct LiveSwaReuse {
     size_t target_first{}, draft_first{};
     uint64_t generation{};
     bool tracked{};
+    bool exact_target_start{}; // opt-in: first query counts itself in the causal window
 
     static constexpr size_t first(size_t end, size_t width) noexcept {
         return end > width ? end - width : 0;
@@ -49,7 +50,7 @@ struct LiveSwaReuse {
         // Target attention resumes at the first changed token. Draft
         // attention starts only after the entire new suffix is projected.
         const auto keep = std::min(d.lcp, prompt.size() - 1);
-        if (!keep || target_first > first(keep, cache.swa_window) ||
+        if (!keep || target_first > first(keep+static_cast<size_t>(exact_target_start), cache.swa_window) ||
             (draft_window && draft_first > first(prompt.size(), draft_window))) return d;
         if (cache.has_q8_global_kv) {
             // Both compressed codecs evict in groups of 64. At the first

@@ -1,5 +1,6 @@
 #include "nemochonk_test_util.hpp"
 #include "nemochonk_gguf_upstream_schema.hpp"
+#include "nemochonk_wide_residual_shortcut.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -391,6 +392,16 @@ void test_validator_metadata_and_mtp_classification(const ScopedTempDir& dir) {
     CHECK(res.valid);
     CHECK(res.errors.empty());
     CHECK(res.router_bias_space == RouterBiasSpace::Score);
+    const float logits[]={1,0}, bias[]={0,.5f};
+    UpstreamRouterConfig rc;rc.top_k=1;rc.routed_scale=1;rc.bias_space=res.router_bias_space;
+    auto r=route_top10_upstream(logits,bias,2,rc);
+    CHECK(r.valid && r.expert_ids[0]==1 && r.weights[0]==1);
+    rc.bias_space=parse_router_bias_space("logit");r=route_top10_upstream(logits,bias,2,rc);
+    CHECK(r.valid && r.expert_ids[0]==0 && r.weights[0]==1);
+    rc.top_k=2;rc.bias_space=RouterBiasSpace::Score;r=route_top10_upstream(logits,bias,2,rc);
+    CHECK(r.valid && r.expert_ids[0]==1 && std::abs(r.weights[0]-.5f/(safe_sigmoid(1)+.5f))<1e-6f);
+    rc.bias_space=parse_router_bias_space("unknown");CHECK(!route_top10_upstream(logits,bias,2,rc).valid);
+
     CHECK(res.nextn_predict_layers == 1U);
     CHECK(res.ssm_householder_count == 3U);
     CHECK(res.has_all_builtin_mtp_nextn_tensors);

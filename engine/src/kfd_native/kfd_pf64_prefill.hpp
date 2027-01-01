@@ -117,6 +117,25 @@ struct TerminalPrefillLm { int rows, input_first, result_row; };
     return {1,(tile<=16 || patch_wide) ? live-1 : tile-1,0};
 }
 
+// Only rows consumed by the next embedding/commit must be current. Fill the
+// selected host-visible publication slots before the GPU doorbell; check after
+// its completion (and after the optional two-device vocabulary merge).
+struct PublishedIds {
+    int32_t* ids{}; int32_t rows{},first{},count{};
+    constexpr bool bounded() const noexcept {
+        return ids && rows>0 && first>=0 && count>0 && first<=rows && count<=rows-first;
+    }
+    constexpr bool arm() const noexcept {
+        if(!bounded())return false;
+        std::fill_n(ids+first,count,-1);
+        return true;
+    }
+    constexpr bool valid(int32_t vocab) const noexcept {
+        return bounded() && std::all_of(ids+first,ids+first+count,
+                [vocab](int32_t id){return id>=0 && id<vocab;});
+    }
+};
+
 struct WindowKvPlan {
     int32_t window, capacity;
 };
@@ -131,6 +150,17 @@ struct WindowKvPlan {
     if(!ring)return {};
     const auto capacity = bounded_fp16_rows(live, ring);
     return {std::min(window, capacity), capacity};
+}
+
+// Global FP16 slots are linear, whereas SWA slots are addressed modulo
+// capacity. A full tile of spare ring space preserves every required history
+// row when the final padded tile is written before attention.
+[[nodiscard]] constexpr int32_t tail_room(int32_t pos,int32_t global_cap,
+        WindowKvPlan swa,int32_t max_tile,bool allow_wrap) noexcept {
+    if (pos<0 || global_cap<0 || swa.capacity<0 || swa.window<=0) return 0;
+    const bool wraps=allow_wrap && max_tile>0 && swa.capacity>=swa.window &&
+        swa.capacity-swa.window>=max_tile;
+    return std::max(0,(wraps?global_cap:std::min(global_cap,swa.capacity))-pos);
 }
 
 // The post-verify slice also owns the immutable KV binding table and
@@ -200,23 +230,31 @@ struct FfnScratchBytes {
 // Byte offsets within the target compute queue's per-layer workspace.
 // Q and FFN gate both start at zero. Each new phase follows a PM4 barrier.
 struct LayerScratchLayout {
-    uint64_t gate, k, v, up, proj, partial, required, total;
+    uint64_t gate, k, v, up, proj, partial, required, total, wide_proj;
 };
 
 [[nodiscard]] constexpr LayerScratchLayout layer_scratch_layout(
     PrefillScratchRows rows, uint32_t q_width, uint32_t kv_width, uint32_t hidden,
-    FfnScratchBytes ffn,uint64_t partial_bytes,uint32_t shared_live_rows=16) noexcept {
+    FfnScratchBytes ffn,uint64_t partial_bytes,uint32_t shared_live_rows=16, bool borrow_wide_up=false) noexcept {
     const uint64_t q = rows.activation * q_width * sizeof(float);
     const uint64_t kv = rows.activation * kv_width * sizeof(float);
     const uint64_t proj = ffn.gate + ffn.up;
     // Q, gate, K, V coexist. After attention, O and Down share a projection
     // destination that is disjoint from both FFN intermediates (including INT8 scales).
-    const uint64_t required = std::max(2 * (q + kv), proj + rows.projection * hidden * sizeof(float));
+    // Only wide WMMA streams may borrow the Up region: O is consumed before
+    // Gate/Up start; SiLU retires Up before Down starts. The fused Down input
+    // occupies Gate, not Up. Short rows and Verify retain the original
+    // disjoint address for their packed epilogues and Split-K partials.
+    const uint64_t wide_proj=borrow_wide_up ? ffn.gate : proj;
+    const uint64_t row_bytes=uint64_t(hidden)*sizeof(float);
+    const uint64_t short_rows=borrow_wide_up ? std::max(std::min(rows.activation,uint64_t(32)),4*rows.verify) : rows.projection;
+    const uint64_t required=std::max({2*(q+kv),proj+short_rows*row_bytes,
+                                     wide_proj+rows.activation*row_bytes});
     // Shared-row attention only runs for M <= 16, after K and V have
     // reached the cache. Keep the first 16 rows of Q and gate live.
     const uint64_t partial=q+uint64_t(shared_live_rows)*q_width*sizeof(float);
     return {q, 2*q, 2*q + kv, ffn.gate, proj, partial, required,
-            std::max(required, partial + partial_bytes)};
+            std::max(required, partial + partial_bytes),wide_proj};
 }
 
 // Snap live tail rows to the smallest pre-built StaticIB width in {8, 16, 32, 64, 128, 256, 512}.

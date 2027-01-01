@@ -273,6 +273,11 @@ int main() {
             forged.shape={8};
             check(refuses([&]{(void)g.tensor_data(forged);}),"unknown physical geometry cannot expose read pointer");
             forged.type=43;
+            const auto m=strata::GgufModel::open(path.string());
+            check(m.in_bounds(forged,0), "wire-only F8 model span agrees with file reader");
+            forged.shape={65};
+            check(!m.in_bounds(forged,0),"incomplete wire-only span outside file fails");
+            forged.shape={8};
             check(g.tensor_data(forged)!=nullptr && strata::tensor_payload_bytes(forged)==0,
                   "physical-only F8 span can be inspected without legacy compute admission");
         }

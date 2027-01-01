@@ -36,6 +36,7 @@
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/device_math.cuh"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/embedding_row_plan.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_router.hpp"
@@ -201,6 +202,15 @@ __global__ void __launch_bounds__(kThreads, 4) k_gemv(const uint8_t* W, size_t r
         const float* xc = xs + 32 * c;
         for (int l = 0; l < 32; ++l) acc += v[l] * xc[l];
     }
+    if constexpr (T==T_F32 || T==T_F16 || T==T_BF16) {
+        const unsigned rem=unsigned(n_in)&31u;
+        if (threadIdx.x < rem) {
+            const int col=(n_in & ~31)+int(threadIdx.x);
+            const float v=T==T_BF16 ? __uint_as_float(uint32_t(ld16(row+2ull*col))<<16) :
+                strata::kernels::typed_embedding_value(row,col,T==T_F16);
+            acc+=v*xs[col];
+        }
+    }
     acc = block_sum(acc, sh);
     if (threadIdx.x == 0) y[(size_t) sel * n_out + o] = acc;
 }
@@ -208,6 +218,14 @@ __global__ void __launch_bounds__(kThreads, 4) k_gemv(const uint8_t* W, size_t r
 template <int T> __global__ void __launch_bounds__(kThreads, 4) k_row(const uint8_t* W, size_t row_bytes, int row, int n, float* out) {
     const uint8_t* r = W + (size_t) row * row_bytes;
     for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < (n >> 5); c += gridDim.x * blockDim.x) deq32<T>(r, c, out + (c << 5));
+    if constexpr (T==T_F32 || T==T_F16 || T==T_BF16) {
+        const unsigned tail = blockIdx.x*blockDim.x+threadIdx.x;
+        if (tail < (unsigned(n)&31u)) {
+            const int col=(n&~31)+int(tail);
+            out[col]=T==T_BF16 ? __uint_as_float(uint32_t(ld16(r+2ull*col))<<16) :
+                strata::kernels::typed_embedding_value(r,col,T==T_F16);
+        }
+    }
 }
 
 /// y = x / sqrt(mean(x^2) + eps) * w, per group of n (grid = groups); w (length n) may be null.
@@ -503,21 +521,33 @@ bool load(const std::string& path, Model& m, std::string& err) {
         return false;
     }
     size_t checked = 0;
-    if (!strata::core::check_gguf_layout(gm, m.g, err, &checked)) return false;
+    strata::core::RoleRanks role_ranks;
+    if (!strata::core::check_gguf_layout(gm, m.g, err, &checked, &role_ranks)) return false;
     const std::string p = "qwen35moe.";
     if (const strata::MetaValue* v = gm.meta().get(p + "attention.layer_norm_rms_epsilon")) m.eps = (float) v->num();
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.freq_base")) m.rope_base = (float) v->num();
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.dimension_count")) m.n_rot = (int) v->u;
+    const std::string mtp_prefix="blk."+std::to_string(m.g.n_layers)+".";
+    auto as_vector=[&](const strata::TensorInfo& t) {
+        return role_ranks.at(&t)==1 || (t.name.size() >= 18 && t.name.compare(t.name.size()-18,18,".ssm_conv1d.weight")==0);
+    };
+    for (size_t s=0;s<gm.size();++s) for (const auto& t:gm.shard(s).tensors()) {
+        if (t.name.compare(0,mtp_prefix.size(),mtp_prefix)==0) continue;
+        const bool scalar = t.type==T_F32 || t.type==T_F16 || t.type==T_BF16;
+        if (!scalar && (as_vector(t) || (t.type!=T_Q8_0 && t.type!=T_Q4_K && t.type!=T_Q5_K && t.type!=T_Q6_K))) {
+            err=t.name+": "+t.type_name()+" has no compatible reader on the Q36 reference path";
+            return false;
+        }
+    }
     uint64_t bytes = 0;
     for (size_t s = 0; s < gm.size(); ++s) {
         const strata::GgufFile& f = gm.shard(s);
         for (const strata::TensorInfo& ti : f.tensors()) {
+            if (ti.name.compare(0,mtp_prefix.size(),mtp_prefix)==0) continue;
             const uint64_t nb = strata::tensor_payload_bytes(ti);
             const uint8_t* src = f.tensor_data(ti);
-            // the MTP block (blk.40) is not run by this path: not loaded
-            if (ti.name.rfind("blk." + std::to_string(m.g.n_layers) + ".", 0) == 0) continue;
-            const bool conv = ti.name.size() > 17 && ti.name.compare(ti.name.size() - 17, 17, "ssm_conv1d.weight") == 0;
-            if (ti.shape.size() == 1 || conv) {
+            const size_t role_rank = role_ranks.at(&ti);
+            if (as_vector(ti)) {
                 // the small vectors (and the conv taps): f32 on the device
                 std::vector<float> h(ti.elements());
                 if (ti.type == T_F32) std::memcpy(h.data(), src, h.size() * 4);
@@ -545,7 +575,7 @@ bool load(const std::string& path, Model& m, std::string& err) {
             }
             Tensor w;
             w.type = (int) ti.type;
-            for (uint64_t d : ti.shape) w.shape.push_back((int64_t) d);
+            for (size_t i=0; i<role_rank; ++i) w.shape.push_back((int64_t) ti.shape[i]);
             w.row_bytes = row_bytes_of(w.type, w.shape[0]);
             uint8_t* d = nullptr;
             CK(cudaMalloc(&d, nb));
@@ -621,6 +651,8 @@ void embed(const Model& m, State& s, int tok) {
     const Tensor& e = m.W("token_embd.weight");
     const int N = (int) m.g.n_embd;
     switch (e.type) {
+    case T_F32: k_row<T_F32><<<4, 128, 0, g_st>>>(e.d, e.row_bytes, tok, N, s.x); break;
+    case T_Q5_K: k_row<T_Q5_K><<<4, 128, 0, g_st>>>(e.d, e.row_bytes, tok, N, s.x); break;
     case T_Q8_0: k_row<T_Q8_0><<<4, 128, 0, g_st>>>(e.d, e.row_bytes, tok, N, s.x); break;
     case T_Q4_K: k_row<T_Q4_K><<<4, 128, 0, g_st>>>(e.d, e.row_bytes, tok, N, s.x); break;
     case T_Q6_K: k_row<T_Q6_K><<<4, 128, 0, g_st>>>(e.d, e.row_bytes, tok, N, s.x); break;

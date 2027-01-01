@@ -5,6 +5,7 @@
 #include <cmath>
 #include <limits>
 #include <random>
+#include <fstream>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -141,6 +142,124 @@ static bool test_gguf_raw_expert_transcode(uint32_t ggml_type, SkCode want_code,
     printf("[test_gguf_raw_expert] ggml=%u code=%u interleaved=%d cos=%.6f (min=%.4f)\n",
            ggml_type, (unsigned)out_gu, interleaved ? 1 : 0, c, min_cos);
     return c >= min_cos;
+}
+
+static bool test_mixed_wire_views() {
+    using namespace strata::inkling2;
+    constexpr size_t H=256,I=256,E=2,M=2;
+    bool ok=true;
+    const auto raw=SkCode::GGUF_RAW;
+    // Equal geometry / different codec, unequal geometry, F32 (ID zero),
+    // and a prepared-only codec which legacy artifact admission excludes.
+    for (uint32_t uw : {20u,8u,0u,41u}) {
+        const auto gd=ink2::gguf_detail::gguf_prepare_row_decode(2,H);
+        const auto ud=ink2::gguf_detail::gguf_prepare_row_decode(uw,H);
+        const auto dd=ink2::gguf_detail::gguf_prepare_row_decode(8,I);
+        if (!gd || !ud || !dd) return false;
+        ink2::GgufAdapter a; a.layers.resize(1); a.expert_dir.resize(E);
+        auto& lm=a.layers[0];
+        lm.gu_type=2; lm.up_type=uw; lm.dn_type=8; lm.hidden=H; lm.inter=I;
+        lm.gu_stride=I*gd.row_bytes(); lm.up_stride=I*ud.row_bytes(); lm.dn_stride=H*dd.row_bytes();
+        lm.dn_offset=uint32_t((32+lm.gu_stride+lm.up_stride+31)&~size_t(31)); lm.body_bytes=lm.dn_offset+lm.dn_stride;
+        std::vector<uint8_t> gate(E*lm.gu_stride),up(E*lm.up_stride),down(E*lm.dn_stride);
+        auto fill=[](uint32_t wire,size_t row_b,std::vector<uint8_t>& dst){
+            const size_t block=wire==8?34:wire==0?4:18;
+            for(size_t p=0;p<dst.size();p+=block){
+                if(wire==0){const float v=float(int(p/4%7)-3)*0.0625f;std::memcpy(dst.data()+p,&v,4);continue;}
+                const uint16_t scale=0x3000; std::memcpy(dst.data()+p,&scale,2);
+                for(size_t k=2;k<block;++k)dst[p+k]=uint8_t(3*k+p/row_b+7*(p/block));
+            }
+        };
+        fill(2,gd.row_bytes(),gate);fill(uw,ud.row_bytes(),up);fill(8,dd.row_bytes(),down);
+        // A real read-only mapping: read_expert_body may advise copied pages
+        // away. Running that on vector storage would discard anonymous data.
+        struct Temp {std::filesystem::path p; ~Temp(){std::error_code ec;std::filesystem::remove(p,ec);}};
+        Temp tmp{std::filesystem::temp_directory_path()/("strata-wire-"+std::to_string(std::random_device{}())+".gguf")};
+        std::vector<uint8_t> header;
+        auto put=[&](auto v){const auto* b=reinterpret_cast<const uint8_t*>(&v);header.insert(header.end(),b,b+sizeof(v));};
+        put(uint32_t(0x46554747));put(uint32_t(3));put(uint64_t(3));put(uint64_t(0));
+        auto info=[&](char name,uint32_t wire,uint64_t off) {
+            put(uint64_t(1));put(uint8_t(name));put(uint32_t(3));
+            put(uint64_t(H));put(uint64_t(I));put(uint64_t(E));put(wire);put(off);
+        };
+        info('g',2,0);info('u',uw,gate.size());info('d',8,gate.size()+up.size());
+        header.resize((header.size()+31)/32*32);
+        {std::ofstream f(tmp.p,std::ios::binary);for(auto* b:{&header,&gate,&up,&down})
+            f.write(reinterpret_cast<const char*>(b->data()),b->size());if(!f)return false;}
+        auto file=strata::GgufModel::open(tmp.p.string());
+        auto ptr=[&](const char* key){auto* ti=file.find(key);return ti&&file.in_bounds(*ti,0)?file.shard(0).tensor_data(*ti):nullptr;};
+        lm.gu_base=ptr("g");lm.up_base=ptr("u");lm.dn_base=ptr("d");
+        if(!lm.gu_base||!lm.up_base||!lm.dn_base)return false;
+        lm.gate_scale={1.f,-0.5f};lm.up_scale={0.5f,0.25f};lm.dn_scale={1.f,0.0625f};
+        std::string err;
+        GgufExpertView view;
+        if(!a.native_expert_view(1,E,view,err) || view.up_wire()!=uw || view.gu!=lm.gu_base+lm.gu_stride ||
+           view.up!=lm.up_base+lm.up_stride || view.dn!=lm.dn_base+lm.dn_stride) return false;
+        std::vector<uint8_t> copy={57};
+        ok &= !a.read_expert_body(1,E,copy,err) && copy==std::vector<uint8_t>{57};
+        GgufExpertView owned;
+        if(!a.read_expert_body(1,E,copy,err,&owned) || owned.up_wire()!=uw ||
+           owned.gu!=copy.data()+32 || owned.up!=owned.gu+lm.gu_stride || owned.dn!=copy.data()+lm.dn_offset) return false;
+
+        std::vector<float> x(M*H),expected(M*H),output(M*H),resident(M*H);
+        for(size_t i=0;i<x.size();++i)x[i]=float(int(i%13)-6)*0.001f;
+        for(size_t t=0;t<M;++t) {
+            GgufExpertView only_g=view, only_u=view;
+            only_g.up_type=only_g.hdr.gu_type; only_g.up=only_g.gu;
+            only_u.hdr.gu_type=uw; only_u.gu=only_u.up;
+            std::vector<float> g(2*I),u(2*I),pair(2*I),got(2*I,-4),act(I);
+            expert_m1_gu_rows(nullptr,raw,x.data()+H*t,H,I,0,2*I,g.data(),&only_g);
+            expert_m1_gu_rows(nullptr,raw,x.data()+H*t,H,I,0,2*I,u.data(),&only_u);
+            for(size_t j=0;j<I;++j){pair[2*j]=g[2*j];pair[2*j+1]=u[2*j+1];}
+            // Three disjoint, odd-boundary slices, no overlap or truncated Up.
+            expert_m1_gu_rows(nullptr,raw,x.data()+H*t,H,I,0,1,got.data(),&view);
+            expert_m1_gu_rows(nullptr,raw,x.data()+H*t,H,I,1,15,got.data(),&view);
+            expert_m1_gu_rows(nullptr,raw,x.data()+H*t,H,I,15,2*I,got.data(),&view);
+            if(got!=pair){std::fprintf(stderr,"mixed sliced wire %u mismatch\n",uw);return false;}
+            expert_m1_act(pair.data(),0,I,act.data());
+            expert_m1_dn_rows(nullptr,raw,lm.dn_offset,act.data(),H,I,0,H,expected.data()+H*t,&view);
+        }
+        eval_inkling2_expert_batch(nullptr,raw,raw,lm.dn_offset,x.data(),M,H,I,output.data(),nullptr,nullptr,&view);
+        eval_inkling2_expert_batch(copy.data(),raw,raw,lm.dn_offset,x.data(),M,H,I,resident.data(),nullptr,nullptr,&owned);
+        if(output!=expected || resident!=output){std::fprintf(stderr,"mixed whole wire %u mismatch\n",uw);return false;}
+    }
+    ink2::GgufAdapter::LayerExpertMeta scales;
+    ok &= scales.gate_multiplier(99)==1 && scales.up_multiplier(99)==1 && scales.down_multiplier(99)==1;
+    scales.gu_type=scales.up_type=scales.dn_type=40; scales.gate_scale={-0.f};scales.up_scale={0.f};
+    ok &= !scales.sf4_repack_eligible(1);
+    scales.up_scale={-0.f}; ok &= scales.sf4_repack_eligible(1) && !scales.sf4_repack_eligible(2);
+    scales.is_fused_gu=true;scales.up_scale.clear();
+    ok &= scales.sf4_repack_eligible(1) && std::signbit(scales.up_multiplier(0));
+    for(uint32_t wire : {15u,25u,34u,35u,41u}) {
+        strata::TensorInfo ti{"role",{256,2,2},wire,0};
+        const auto rb=ink2::gguf_detail::gguf_prepare_row_decode(wire,256).row_bytes();
+        ok &= cpu_gguf_projection_supported(wire,256) && ink2::gguf_detail::expert_wire_stride(ti,256,2,2)==2*rb;
+        ok &= !ink2::gguf_detail::expert_wire_stride(ti,256,1,4);
+    }
+    ok &= !cpu_gguf_projection_supported(43,256) &&
+          ink2::gguf_detail::expert_wire_stride({"physical",{256,2,2},43,0},256,2,2)==512;
+    return ok;
+}
+
+static bool test_transcode_failure_atomicity() {
+    uint32_t off,bytes;
+    if(transcoded_sk_expert_layout(SkCode::S8_K,SkCode::S4_K,SIZE_MAX-255,128,off,bytes)||off||bytes) return false;
+    if(transcoded_sk_expert_layout(SkCode::S4_K,SkCode::S4_K,256,0,off,bytes)||off||bytes) return false;
+    if(!transcoded_sk_expert_layout(SkCode::S8_K,SkCode::S8_K,256,128,off,bytes))return false;
+    constexpr size_t rows=256, rb=272, dn_rb=136;
+    constexpr uint32_t down=32+rows*rb;
+    std::vector<uint8_t> raw(down+256*dn_rb),out(bytes+2,0xcd);
+    GgufExpertHeader h{0x47475546u,8,8,0,1,1,1,0};
+    std::memcpy(raw.data(),&h,32);
+    std::string err;uint32_t doff=0;uint8_t g=0,d=0;
+    auto run=[&](uint32_t src_off, size_t src_size,size_t dst_size) {
+        return transcode_gguf_raw_expert_into(raw.data(),src_size,src_off,256,128,out.data()+1,dst_size,doff,g,d,err);
+    };
+    if(run(down-1,raw.size(),bytes)||run(down,raw.size()-1,bytes)||run(down,raw.size(),bytes-1))return false;
+    raw[8]=43; // physically valid F8, no CPU decoder for Down
+    if(run(down,raw.size(),bytes)||!std::all_of(out.begin(),out.end(),[](uint8_t v){return v==0xcd;}))return false;
+    raw[8]=8;
+    return run(down,raw.size(),bytes) && doff==off && out.front()==0xcd && out.back()==0xcd;
 }
 
 static bool test_prepared_row_decoder() {
@@ -333,6 +452,8 @@ static bool test_prepared_row_decoder() {
 
 int main() {
     bool ok = test_prepared_row_decoder();
+    ok &= test_mixed_wire_views();
+    ok &= test_transcode_failure_atomicity();
     ok &= test_sk_roundtrip(SkCode::S4_K, 0.994f);
     ok &= test_sk_roundtrip(SkCode::S6_K, 0.9997f);
     ok &= test_sk_roundtrip(SkCode::S8_K, 0.99997f);

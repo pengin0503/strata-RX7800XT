@@ -61,8 +61,7 @@ struct GgufDot {
 };
 
 GgufDot gguf_dot_for(uint32_t type, size_t cols) noexcept {
-    int be = 0, bb = 0;
-    if (!cols || cols > uint64_t(INT64_MAX) || !strata::block_geometry(type, be, bb)) return {};
+    if (!cols || cols > uint64_t(INT64_MAX)) return {};
     const auto qt = static_cast<strata::quant::Type>(type);
     const auto dot = strata::quant::prepare_quantized_row_dot(qt,
         static_cast<int64_t>(cols), strata::quant::default_arith(), false);
@@ -71,6 +70,51 @@ GgufDot gguf_dot_for(uint32_t type, size_t cols) noexcept {
         strata::quant::HalfNanPolicy::PreservePayload);
     if (!decoder) return {};
     return {nullptr, nullptr, nullptr, decoder.row_bytes(), 0, false, decoder};
+}
+
+// A split mixed-type expert has no single W13 row stride or activation
+// arithmetic. Project its two matrices independently into alternating
+// output slots. Retain the registered dot/x4/activation, or exact F32
+// decoder, of *each* role. Normal same-type fused paths are unchanged.
+bool mixed_gu_rows(const GgufExpertView& view, const float* x, size_t tokens,
+                   size_t hidden, size_t inter, size_t r0, size_t r1,
+                   float* out) {
+    if (!(r0 < r1 && r1 <= 2*inter)) return false;
+    const GgufDot g = gguf_dot_for(view.hdr.gu_type,hidden), u = gguf_dot_for(view.up_wire(),hidden);
+    if (!g.row_b || !u.row_b || inter > view.gu_bytes/g.row_b || inter > view.up_bytes/u.row_b) return false;
+    auto pack = [&](const GgufDot& op, std::vector<uint8_t>& buf) {
+        if (!op.ak) return;
+        buf.resize(tokens*op.act_rb);
+        for (size_t t=0;t<tokens;++t) op.ak->fn(x+t*hidden,buf.data()+t*op.act_rb,static_cast<int64_t>(hidden));
+    };
+    std::vector<uint8_t> g_act, u_act;
+    pack(g,g_act);
+    const bool share = g.ak && g.ak==u.ak && g.act_rb==u.act_rb;
+    if (!share) pack(u,u_act);
+    std::vector<float> tmp;
+    if (!g.ok || !u.ok) tmp.resize(hidden);
+    auto project = [&](const GgufDot& op,const uint8_t* base,size_t role,float scale,const uint8_t* qa) {
+        size_t j=(r0+1-role)/2, end=(r1+1-role)/2;
+        if(op.dk4) for(;end-j>=4;j+=4) {
+            for (size_t t=0;t<tokens;++t) {
+                float q[4]; op.dk4->fn(static_cast<int>(hidden),q,base+j*op.row_b,op.row_b,qa+t*op.act_rb);
+                for(size_t i=0;i<4;++i) out[t*(2*inter)+2*(j+i)+role]=q[i]*scale;
+            }
+        }
+        for(;j<end;++j) {
+            const uint8_t* row=base+j*op.row_b;
+            if(!op.ok) op.decoder.decode(row,tmp.data());
+            for(size_t t=0;t<tokens;++t) {
+                float v;
+                if(op.ok) op.dk->fn(static_cast<int>(hidden),&v,row,qa+t*op.act_rb);
+                else v=dot_f32(tmp.data(),x+t*hidden,hidden);
+                out[t*(2*inter)+2*j+role]=v*scale;
+            }
+        }
+    };
+    project(g,view.gu,0,view.hdr.gate_scale,g_act.data());
+    project(u,view.up,1,view.hdr.up_scale,share?g_act.data():u_act.data());
+    return true;
 }
 
 }  // namespace
@@ -256,7 +300,9 @@ void eval_inkling2_expert_batch(
     float* const act = gu.data();
 
     // 1. w13 projection [2*inter, hidden] (interleaved: even rows = gate, odd rows = up)
-    if (gu_code == SkCode::GGUF_RAW) {
+    if (gu_code == SkCode::GGUF_RAW && view && view->mixed_gate_up()) {
+        if (!mixed_gu_rows(*view,x_in,m,hidden,inter,0,2*inter,gu.data())) return;
+    } else if (gu_code == SkCode::GGUF_RAW) {
         // #6748: a view reads the expert straight out of the model mapping; the assembled body (view == nullptr)
         // keeps the shipped [header][gate][up][pad][down] layout.
         GgufExpertHeader hdr{};
@@ -539,6 +585,10 @@ void eval_inkling2_expert_batch(
     }
 }
 
+bool cpu_gguf_projection_supported(uint32_t wire, size_t width) noexcept {
+    return gguf_dot_for(wire,width).row_b != 0;
+}
+
 bool expert_m1_splittable(SkCode gu_code, SkCode dn_code, const uint8_t* body, size_t hidden, size_t inter) noexcept {
     if (gu_code != SkCode::GGUF_RAW && dn_code != SkCode::GGUF_RAW) return true;
     if (gu_code != dn_code || !body) return false;
@@ -552,6 +602,10 @@ bool expert_m1_splittable(SkCode gu_code, SkCode dn_code, const uint8_t* body, s
 void expert_m1_gu_rows(const uint8_t* body, SkCode gu_code, const float* x_in, size_t hidden, size_t inter,
                        size_t r0, size_t r1, float* gu, const GgufExpertView* view) noexcept {
     if (r1 <= r0) return;
+    if (gu_code == SkCode::GGUF_RAW && view && view->mixed_gate_up()) {
+        (void)mixed_gu_rows(*view,x_in,1,hidden,inter,r0,r1,gu);
+        return;
+    }
     if (gu_code == SkCode::GGUF_RAW) {
         // same kernels and the same 4-row grouping as the whole-expert function (r0, r1 are multiples of 4)
         GgufExpertHeader hdr{};

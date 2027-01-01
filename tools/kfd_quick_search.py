@@ -20,21 +20,22 @@ AXES = tuple((s, t) for s in ("fixed", "chat") for t in ("prefill", "decode"))
 
 def long_cases(paths, max_new):
     """Explicit UTF-8 prompts for long-prefill / long-output screening."""
-    if len(paths)>4 or not 1<=max_new<=1048576:
-        raise ValueError("at most four long prompt files and positive bounded output length")
+    if type(max_new) is not int or max_new<1:
+        raise ValueError("long prompt output length must be a positive integer")
+    import io
     from artifact_fingerprint import open_regular,stat_identity
     rows=[]
     seen=set()
     for path in paths:
         with open_regular(path) as f:
             before=stat_identity(os.fstat(f.fileno()))
-            raw=f.read(4*1024*1024+1)
+            # Decode directly with no newline normalization or second full bytes buffer.
+            reader=io.TextIOWrapper(f,encoding="utf-8",newline="")
+            try: prompt=reader.read()
+            finally: reader.detach()
             if before!=stat_identity(os.fstat(f.fileno())) or before!=stat_identity(path.stat()):
                 raise ValueError("long prompt changed during intake")
-        if len(raw)>4*1024*1024:
-            raise ValueError("long prompt file exceeds 4 MiB")
-        prompt=raw.decode("utf-8")
-        if not prompt.strip() or "\0" in prompt or prompt in seen:
+        if not prompt or prompt.isspace() or "\0" in prompt or prompt in seen:
             raise ValueError("empty, NUL or duplicate long prompt")
         seen.add(prompt)
         rows.append(dict(id=f"long_{len(rows)}",prompt=prompt,chat=False,max_tokens=max_new))
@@ -48,8 +49,16 @@ def screen_cases(suites):
         src = [r for r in suites[name] if not r["id"].startswith("long_")]
         extra = [r for r in suites[name] if r["id"].startswith("long_")]
         if len(src) > 2:
-            order = sorted(range(len(src)), key=lambda i: (len(src[i]["prompt"].encode("utf-8")), i))
-            src = [src[i] for i in sorted((order[0], order[-1]))]
+            lo=hi=0
+            shortest=longest=None
+            for i,case in enumerate(src):
+                prompt=case["prompt"]
+                # UTF-8 width, not character count. ASCII is a zero-copy fast path.
+                size=len(prompt) if prompt.isascii() else sum(
+                    len(prompt[j:j+65536].encode("utf-8")) for j in range(0,len(prompt),65536))
+                if shortest is None or size<shortest: lo,shortest=i,size
+                if longest is None or size>=longest: hi,longest=i,size
+            src = [src[i] for i in sorted((lo,hi))]
         result[name]=src+extra
     return result
 

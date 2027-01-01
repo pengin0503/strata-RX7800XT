@@ -411,7 +411,7 @@ struct LdsPipePlan {
 struct ChunkPrefixState {
   uint64_t rolling_hash = 0xCBF29CE484222325ULL;
   uint64_t tail_hash = 0ULL;
-  uint32_t full_chunks = 0U;
+  uint64_t full_chunks = 0U;
   uint32_t tail_tokens = 0U;
 
   constexpr void push_full_chunk(uint64_t chunk_digest) noexcept {

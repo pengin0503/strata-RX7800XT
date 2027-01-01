@@ -932,7 +932,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             if (&other == t) continue;
             const bool overlap = other.offset >= t->offset
                 ? other.offset - t->offset < need
-                : tensor_payload_bytes(other) > t->offset - other.offset;
+                : tensor_wire_payload_bytes(other) > t->offset - other.offset;
             if (overlap) {
                 err = "PLE tensor span overlaps '" + other.name + "' at offset " + std::to_string(other.offset) +
                       " in " + gguf_path;

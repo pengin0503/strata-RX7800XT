@@ -143,6 +143,23 @@ inline bool gguf_has_rows(const strata::TensorInfo& t, int64_t rows, int64_t col
     return elements && elements % uint64_t(cols) == 0 && uint64_t(rows) <= elements / uint64_t(cols);
 }
 
+// Fold a physical tensor into contiguous expert slices only when its row
+// width and total row count match the projection. No dot/kernel admission.
+inline size_t expert_wire_stride(const strata::TensorInfo& ti, uint64_t cols,
+                                 uint64_t rows, uint64_t experts) noexcept {
+    const uint64_t n=ti.elements(), bytes=strata::tensor_wire_payload_bytes(ti);
+    if (!cols || !rows || !experts || ti.shape.empty() || ti.shape[0]!=cols || !bytes ||
+        n/cols/rows!=experts || n/cols%rows || bytes%experts || bytes/experts>SIZE_MAX) return 0;
+    // A non-flat directory with an explicit expert axis cannot silently
+    // reinterpret that axis as repeating projection rows.
+    if (ti.shape.size() >= 3) {
+        uint64_t folded = ti.shape[1];
+        for (size_t i=2; i<ti.shape.size() && folded<rows; ++i) folded *= ti.shape[i];
+        if (folded != rows) return 0; // [D,I,2,E] and [D,2I,E] both work.
+    }
+    return static_cast<size_t>(bytes/experts);
+}
+
 // Bit-exact lossless repack of one row of GGUF block_nvfp4 (64 values = 4 UE4M3 scales + 32B E2M1 split-half nibbles)
 // into canonical .strata v1.1 SF4 layout (ncols/2 interleaved E2M1 nibbles + ncols/16 E4M3 scales).
 // Matches dequant_nvfp4() bit-for-bit with ZERO requantization!
@@ -319,14 +336,26 @@ struct GgufAdapter {
     struct LayerExpertMeta {
         bool is_nvfp4_to_sf4 = false;
         bool is_fused_gu = false;
-        uint32_t gu_type = 0, dn_type = 0;
+        uint32_t gu_type = 0, dn_type = 0, up_type = UINT32_MAX;
+        bool mixed_gate_up() const noexcept { return !is_fused_gu && up_type != UINT32_MAX && up_type != gu_type; }
         const uint8_t* gu_base = nullptr;    // fused gate_up OR gate
         const uint8_t* up_base = nullptr;    // nullptr if fused_gu
         const uint8_t* dn_base = nullptr;
         size_t gu_stride = 0;                // bytes per expert in gu_base
         size_t up_stride = 0;                // bytes per expert in up_base
         size_t dn_stride = 0;                // bytes per expert in dn_base
-        std::vector<float> gate_scale, up_scale, dn_scale;  // [n_experts]
+        std::vector<float> gate_scale, up_scale, dn_scale;  // present scales only; empty means identity
+        float gate_multiplier(size_t e) const noexcept { return gate_scale.empty()?1.f:gate_scale[e]; }
+        float up_multiplier(size_t e) const noexcept {
+            return is_fused_gu?gate_multiplier(e):(up_scale.empty()?1.f:up_scale[e]);
+        }
+        float down_multiplier(size_t e) const noexcept { return dn_scale.empty()?1.f:dn_scale[e]; }
+        bool sf4_repack_eligible(size_t count) const noexcept {
+            if (gu_type!=40 || dn_type!=40) return false;
+            if (is_fused_gu) return true;
+            return up_type==40 && gate_scale.size()>=count && up_scale.size()>=count &&
+                   std::memcmp(gate_scale.data(),up_scale.data(),count*sizeof(float))==0;
+        }
         uint32_t dn_offset = 0;
         uint32_t body_bytes = 0;
         int hidden = 2304, inter = 1152;
@@ -1014,7 +1043,7 @@ struct GgufAdapter {
         for (size_t si = 0; si < model->size(); ++si)
             for (const auto& t : model->shard(si).tensors())
                 if (t.name.find("_exps") == std::string::npos)
-                    strata::core::release_mapped_pages(model->shard(si).tensor_data(t), static_cast<size_t>(strata::tensor_payload_bytes(t)));
+                    strata::core::release_mapped_pages(model->shard(si).tensor_data(t), static_cast<size_t>(strata::tensor_wire_payload_bytes(t)));
 
         // 4. Index routed experts (NVFP4 -> lossless SF4 code_id=15; all other GGUF quants -> lossless GGUF_RAW code_id=20!)
         layers.assign(c.n_phys, LayerExpertMeta{});
@@ -1037,7 +1066,7 @@ struct GgufAdapter {
                 lm.gu_base = tensor_ptr(*model, b + "ffn_gate_up_exps.weight", ti_gu);
                 if (!ti_gu || !lm.gu_base) { err = "GGUF: missing " + b + "ffn_gate_up_exps.weight"; return false; }
                 lm.gu_type = ti_gu->type;
-                lm.gu_stride = static_cast<size_t>(strata::tensor_payload_bytes(*ti_gu) / static_cast<uint64_t>(c.n_experts));
+                lm.gu_stride = gguf_detail::expert_wire_stride(*ti_gu,D,uint64_t(c.inter)*2u,c.n_experts);
             } else {
                 lm.gu_base = tensor_ptr(*model, b + "ffn_gate_exps.weight", ti_gu);
                 lm.up_base = tensor_ptr(*model, b + "ffn_up_exps.weight", ti_up);
@@ -1046,49 +1075,58 @@ struct GgufAdapter {
                     return false;
                 }
                 lm.gu_type = ti_gu->type;
-                lm.gu_stride = static_cast<size_t>(strata::tensor_payload_bytes(*ti_gu) / static_cast<uint64_t>(c.n_experts));
-                lm.up_stride = static_cast<size_t>(strata::tensor_payload_bytes(*ti_up) / static_cast<uint64_t>(c.n_experts));
+                lm.gu_stride = gguf_detail::expert_wire_stride(*ti_gu,D,c.inter,c.n_experts);
+                lm.up_type = ti_up->type;
+                lm.up_stride = gguf_detail::expert_wire_stride(*ti_up,D,c.inter,c.n_experts);
             }
             lm.dn_base = tensor_ptr(*model, b + "ffn_down_exps.weight", ti_dn);
             if (!ti_dn || !lm.dn_base) { err = "GGUF: missing " + b + "ffn_down_exps.weight"; return false; }
             lm.dn_type = ti_dn->type;
-            lm.dn_stride = static_cast<size_t>(strata::tensor_payload_bytes(*ti_dn) / static_cast<uint64_t>(c.n_experts));
+            lm.dn_stride = gguf_detail::expert_wire_stride(*ti_dn,c.inter,D,c.n_experts);
+            if (!lm.gu_stride || (!lm.is_fused_gu && !lm.up_stride) || !lm.dn_stride) {
+                err = "GGUF: incompatible expert projection shape in layer " + std::to_string(il);
+                return false;
+            }
 
             // Optional per-expert scales (mandatory for NVFP4, 1.0f if absent for requantized types)
             auto load_scale = [&](const std::string& sn, bool required, std::vector<float>& out) -> bool {
-                if (model->find(sn)) return read_tensor_f32(*model, sn, out, err);
+                if (model->find(sn)) {
+                    if (!read_tensor_f32(*model, sn, out, err)) return false;
+                    if (out.size() < static_cast<size_t>(c.n_experts)) {
+                        err = "GGUF: incomplete per-expert scale vector: " + sn; return false;
+                    }
+                    return true;
+                }
                 if (required) { err = "GGUF: NVFP4 expert missing required scale " + sn; return false; }
-                out.assign(c.n_experts, 1.0f);
+                out.clear();
                 return true;
             };
             if (is_rewrite_layout) {
                 if (!load_scale(b + "ffn_gate_up_exps.scale", lm.gu_type == 40, lm.gate_scale)) return false;
-                lm.up_scale = lm.gate_scale;
             } else {
                 if (!load_scale(b + "ffn_gate_exps.scale", lm.gu_type == 40, lm.gate_scale)) return false;
-                if (!load_scale(b + "ffn_up_exps.scale",   lm.gu_type == 40, lm.up_scale)) return false;
+                if (!load_scale(b + "ffn_up_exps.scale",   lm.up_type == 40, lm.up_scale)) return false;
             }
             if (!load_scale(b + "ffn_down_exps.scale", lm.dn_type == 40, lm.dn_scale)) return false;
 
             // Check if NVFP4 -> bit-exact SF4 repack applies!
-            const bool same_gu_scale = std::equal(lm.gate_scale.begin(), lm.gate_scale.end(), lm.up_scale.begin());
-            lm.is_nvfp4_to_sf4 = (lm.gu_type == 40 && lm.dn_type == 40 && (is_rewrite_layout || (ti_up && ti_up->type == 40 && same_gu_scale)));
+            lm.is_nvfp4_to_sf4 = lm.sf4_repack_eligible(c.n_experts);
 
-            uint8_t code = 0;
-            if (lm.is_nvfp4_to_sf4) {
-                code = static_cast<uint8_t>(strata::quant::sk::SkCode::SF4);
-                const size_t w13_p = static_cast<size_t>(2 * c.inter) * (D / 2);
-                const size_t w13_s = static_cast<size_t>(2 * c.inter) * (D / 16);
-                const size_t w2_p  = static_cast<size_t>(D) * (c.inter / 2);
-                const size_t w2_s  = static_cast<size_t>(D) * (c.inter / 16);
-                lm.dn_offset = static_cast<uint32_t>(16u + w13_p + w13_s);
-                lm.body_bytes = static_cast<uint32_t>(lm.dn_offset + w2_p + w2_s);
-            } else {
-                code = static_cast<uint8_t>(strata::quant::sk::SkCode::GGUF_RAW);
-                const size_t gu_total = is_rewrite_layout ? lm.gu_stride : (lm.gu_stride + lm.up_stride);
-                lm.dn_offset = static_cast<uint32_t>((32u + gu_total + 31u) & ~31u);
-                lm.body_bytes = static_cast<uint32_t>((lm.dn_offset + lm.dn_stride + 31u) & ~31u);
-            }
+            const uint8_t code = static_cast<uint8_t>(lm.is_nvfp4_to_sf4 ?
+                strata::quant::sk::SkCode::SF4 : strata::quant::sk::SkCode::GGUF_RAW);
+            // SF4 is a byte permutation of the source NVFP4 rows, with a
+            // 16-byte outer-scale header. Raw uses a padded 32-byte header.
+            const uint64_t limit = UINT32_MAX;
+            const uint64_t g = lm.gu_stride, u = lm.up_stride, dn = lm.dn_stride;
+            const uint64_t hdr = lm.is_nvfp4_to_sf4 ? 16 : 32;
+            if (g > limit || u > limit || dn > limit) {err = "GGUF: expert exceeds 32-bit body directory"; return false;}
+            uint64_t offset = hdr + g + u;
+            if (!lm.is_nvfp4_to_sf4) offset = (offset + 31) & ~uint64_t{31};
+            uint64_t end = offset + dn;
+            if (!lm.is_nvfp4_to_sf4) end = (end + 31) & ~uint64_t{31};
+            if (end > limit) {err = "GGUF: expert exceeds 32-bit body directory"; return false;}
+            lm.dn_offset = static_cast<uint32_t>(offset);
+            lm.body_bytes = static_cast<uint32_t>(end);
 
             for (int e = 0; e < c.n_experts; ++e) {
                 strata::artifact::StrataExpertEntry ent{};
@@ -1143,9 +1181,9 @@ struct GgufAdapter {
             err = "GGUF: expert dir_index out of bounds";
             return false;
         }
-        const int il = static_cast<int>(dir_index) / n_experts;
-        const int e  = static_cast<int>(dir_index) % n_experts;
-        if (il < 0 || il >= static_cast<int>(layers.size()) || e < 0 || e >= n_experts) {
+        const size_t il = dir_index / static_cast<size_t>(n_experts);
+        const size_t e = dir_index % static_cast<size_t>(n_experts);
+        if (il >= layers.size()) {
             err = "GGUF: expert dir_index out of bounds";
             return false;
         }
@@ -1157,11 +1195,12 @@ struct GgufAdapter {
         out = strata::quant::sk::GgufExpertView{};
         out.hdr.magic = 0x47475546u;
         out.hdr.gu_type = lm.gu_type;
+        out.up_type = lm.up_type;
         out.hdr.dn_type = lm.dn_type;
         out.hdr.flags = 0u;
-        out.hdr.gate_scale = lm.gate_scale[e];
-        out.hdr.up_scale = lm.up_scale[e];
-        out.hdr.dn_scale = lm.dn_scale[e];
+        out.hdr.gate_scale = lm.gate_multiplier(e);
+        out.hdr.up_scale = lm.up_multiplier(e);
+        out.hdr.dn_scale = lm.down_multiplier(e);
         out.hdr.reserved = 0u;
         out.gu = lm.gu_base + static_cast<size_t>(e) * lm.gu_stride;
         out.gu_bytes = lm.gu_stride;
@@ -1174,19 +1213,25 @@ struct GgufAdapter {
         return out.valid();
     }
 
-    bool read_expert_body(size_t dir_index, int n_experts, std::vector<uint8_t>& out, std::string& err) const {
-        if (dir_index >= expert_dir.size()) {
+    bool read_expert_body(size_t dir_index, int n_experts, std::vector<uint8_t>& out, std::string& err,
+                          strata::quant::sk::GgufExpertView* cpu_view = nullptr) const {
+        if (n_experts <= 0 || dir_index >= expert_dir.size() || dir_index / size_t(n_experts) >= layers.size()) {
             err = "GGUF: expert dir_index out of bounds";
             return false;
         }
-        const int il = static_cast<int>(dir_index) / n_experts;
-        const int e  = static_cast<int>(dir_index) % n_experts;
+        const size_t il = dir_index / static_cast<size_t>(n_experts);
+        const size_t e = dir_index % static_cast<size_t>(n_experts);
         const auto& lm = layers[il];
+        if (lm.mixed_gate_up() && !cpu_view) {
+            err = "GGUF_RAW single-type body cannot represent separate Up wire " + std::to_string(lm.up_type);
+            return false;
+        }
+        if (cpu_view) *cpu_view = {};
         out.assign(lm.body_bytes, 0);
 
         if (lm.is_nvfp4_to_sf4) {
             // Zero-requantization bit-exact repack GGUF NVFP4 -> canonical .strata v1.1 SF4 (interleaved even=gate, odd=up)
-            float hdr[4] = {lm.gate_scale[e], 1.0f, lm.dn_scale[e], 1.0f};
+            float hdr[4] = {lm.gate_multiplier(e), 1.0f, lm.down_multiplier(e), 1.0f};
             std::memcpy(out.data(), hdr, 16);
             const size_t D = static_cast<size_t>(lm.hidden);
             const size_t F = static_cast<size_t>(lm.inter);
@@ -1235,9 +1280,9 @@ struct GgufAdapter {
         hdr.gu_type = lm.gu_type;
         hdr.dn_type = lm.dn_type;
         hdr.flags = 0u;  // split: gate rows [0..F-1], up rows [F..2F-1]
-        hdr.gate_scale = lm.gate_scale[e];
-        hdr.up_scale   = lm.up_scale[e];
-        hdr.dn_scale   = lm.dn_scale[e];
+        hdr.gate_scale = lm.gate_multiplier(e);
+        hdr.up_scale   = lm.up_multiplier(e);
+        hdr.dn_scale   = lm.down_multiplier(e);
         hdr.reserved   = 0u;
         std::memcpy(out.data(), &hdr, sizeof(hdr));
 
@@ -1248,6 +1293,14 @@ struct GgufAdapter {
             std::memcpy(out.data() + 32 + lm.gu_stride, lm.up_base + static_cast<size_t>(e) * lm.up_stride, lm.up_stride);
         }
         std::memcpy(out.data() + lm.dn_offset, lm.dn_base + static_cast<size_t>(e) * lm.dn_stride, lm.dn_stride);
+        if (lm.mixed_gate_up()) {
+            cpu_view->hdr = hdr;
+            cpu_view->up_type = lm.up_type;
+            cpu_view->gu = out.data() + 32; cpu_view->gu_bytes = lm.gu_stride;
+            cpu_view->up = cpu_view->gu + lm.gu_stride; cpu_view->up_bytes = lm.up_stride;
+            cpu_view->dn = out.data() + lm.dn_offset; cpu_view->dn_bytes = lm.dn_stride;
+            cpu_view->dn_offset = lm.dn_offset; cpu_view->body_bytes = lm.body_bytes;
+        }
         strata::core::release_mapped_pages(lm.gu_base + static_cast<size_t>(e) * lm.gu_stride, lm.gu_stride);
         if (!lm.is_fused_gu) strata::core::release_mapped_pages(lm.up_base + static_cast<size_t>(e) * lm.up_stride, lm.up_stride);
         strata::core::release_mapped_pages(lm.dn_base + static_cast<size_t>(e) * lm.dn_stride, lm.dn_stride);

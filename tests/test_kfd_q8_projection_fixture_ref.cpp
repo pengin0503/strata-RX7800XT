@@ -55,6 +55,24 @@ int check(Block32Format fmt){
     return 0;
 }
 int main(){
+    {
+        std::vector<uint8_t>w(size_t(q8_n)*q8_k/32*18);
+        std::vector<uint16_t>a(size_t(q8_max_m)*q8_k);
+        for(int flip:{0,1,2,15,16}){
+            signed_zero_q4_inputs(w.data(),a.data(),flip);
+            if(a[0]!=0xb800||a[1]!=(flip==1?0x8000:0)||a[2]!=(flip==2?0x8000:0))return 5;
+            auto ref=Block32ProjectionReference::build(w.data(),a.data(),Block32Format::Q4_0);
+            if(!ref)return 6;
+            for(int n=0;n<q8_n;++n)if(std::bit_cast<uint32_t>(ref->at(0,n,1,0))!=0x3e000000u)return 7;
+        }
+        ProjectionDiff d;d.add(-0.f,+0.f,0.f,0,0,0);
+        if(d.passed()||d.bit_diff!=1||d.old_cpu||d.new_cpu)return 8;
+        d.add(0.125f,std::bit_cast<float>(0x3dffffffu),0.125f,0,1,0);
+        d.add(std::bit_cast<float>(old_poison),std::bit_cast<float>(new_poison),1.f,1,0,0);
+        if(d.unwritten!=1||d.nonfinite!=1||d.old_cpu!=1||d.new_cpu!=2||d.first.col!=0)return 9;
+        ProjectionDiff ok;ok.add(0.125f,0.125f,0.125f,0,0,0);if(!ok.passed())return 10;
+    }
+
     for(auto fmt:{Block32Format::Q8_0,Block32Format::Q4_0,Block32Format::IQ4_NL,Block32Format::Q4_1}){
         const int rc=check(fmt);if(rc)return rc;
     }

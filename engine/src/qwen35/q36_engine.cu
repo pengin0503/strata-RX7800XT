@@ -25,6 +25,7 @@
 #include "strata/platform/host_helpers.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/embedding_row_plan.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/core/peer_experts.hpp"

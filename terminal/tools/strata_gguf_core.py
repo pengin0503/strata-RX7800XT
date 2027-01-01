@@ -18,6 +18,7 @@ from enum import IntEnum
 from typing import Any
 
 
+# BEGIN GENERATED GGUF WIRE GEOMETRY
 class GGMLQuantizationType(IntEnum):
     F32 = 0
     F16 = 1
@@ -54,7 +55,7 @@ class GGMLQuantizationType(IntEnum):
     NVFP4 = 40
     Q1_0 = 41
     Q2_0 = 42
-    # Strata's private trellis types
+    F8_E4M3 = 43
     PTQ1_0 = 143
     TQ2_T = 144
     TQK6 = 145
@@ -64,53 +65,52 @@ class GGMLQuantizationType(IntEnum):
     TQP7 = 149
 
 
-_Q = GGMLQuantizationType
-
-#: (elements per block, bytes per block)
 GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
-    _Q.F32: (1, 4),
-    _Q.F16: (1, 2),
-    _Q.BF16: (1, 2),
-    _Q.F64: (1, 8),
-    _Q.I8: (1, 1),
-    _Q.I16: (1, 2),
-    _Q.I32: (1, 4),
-    _Q.I64: (1, 8),
-    _Q.Q4_0: (32, 18),
-    _Q.Q4_1: (32, 20),
-    _Q.Q5_0: (32, 22),
-    _Q.Q5_1: (32, 24),
-    _Q.Q8_0: (32, 34),
-    _Q.Q8_1: (32, 36),
-    _Q.Q2_K: (256, 84),
-    _Q.Q3_K: (256, 110),
-    _Q.Q4_K: (256, 144),
-    _Q.Q5_K: (256, 176),
-    _Q.Q6_K: (256, 210),
-    _Q.Q8_K: (256, 292),
-    _Q.IQ2_XXS: (256, 66),
-    _Q.IQ2_XS: (256, 74),
-    _Q.IQ2_S: (256, 82),
-    _Q.IQ3_XXS: (256, 98),
-    _Q.IQ3_S: (256, 110),
-    _Q.IQ1_S: (256, 50),
-    _Q.IQ1_M: (256, 56),
-    _Q.IQ4_NL: (32, 18),
-    _Q.IQ4_XS: (256, 136),
-    _Q.TQ1_0: (256, 54),
-    _Q.TQ2_0: (256, 66),
-    _Q.MXFP4: (32, 17),
-    _Q.NVFP4: (64, 36),
-    _Q.Q1_0: (128, 18),
-    _Q.Q2_0: (64, 18),
-    _Q.PTQ1_0: (128, 28),
-    _Q.TQ2_T: (128, 34),
-    _Q.TQK6: (128, 26),
-    _Q.TQK7: (128, 30),
-    _Q.TQP5: (128, 42),
-    _Q.TQP6: (128, 50),
-    _Q.TQP7: (128, 58),
+    GGMLQuantizationType.F32: (1, 4),
+    GGMLQuantizationType.F16: (1, 2),
+    GGMLQuantizationType.Q4_0: (32, 18),
+    GGMLQuantizationType.Q4_1: (32, 20),
+    GGMLQuantizationType.Q5_0: (32, 22),
+    GGMLQuantizationType.Q5_1: (32, 24),
+    GGMLQuantizationType.Q8_0: (32, 34),
+    GGMLQuantizationType.Q8_1: (32, 36),
+    GGMLQuantizationType.Q2_K: (256, 84),
+    GGMLQuantizationType.Q3_K: (256, 110),
+    GGMLQuantizationType.Q4_K: (256, 144),
+    GGMLQuantizationType.Q5_K: (256, 176),
+    GGMLQuantizationType.Q6_K: (256, 210),
+    GGMLQuantizationType.Q8_K: (256, 292),
+    GGMLQuantizationType.IQ2_XXS: (256, 66),
+    GGMLQuantizationType.IQ2_XS: (256, 74),
+    GGMLQuantizationType.IQ3_XXS: (256, 98),
+    GGMLQuantizationType.IQ1_S: (256, 50),
+    GGMLQuantizationType.IQ4_NL: (32, 18),
+    GGMLQuantizationType.IQ3_S: (256, 110),
+    GGMLQuantizationType.IQ2_S: (256, 82),
+    GGMLQuantizationType.IQ4_XS: (256, 136),
+    GGMLQuantizationType.I8: (1, 1),
+    GGMLQuantizationType.I16: (1, 2),
+    GGMLQuantizationType.I32: (1, 4),
+    GGMLQuantizationType.I64: (1, 8),
+    GGMLQuantizationType.F64: (1, 8),
+    GGMLQuantizationType.IQ1_M: (256, 56),
+    GGMLQuantizationType.BF16: (1, 2),
+    GGMLQuantizationType.TQ1_0: (256, 54),
+    GGMLQuantizationType.TQ2_0: (256, 66),
+    GGMLQuantizationType.MXFP4: (32, 17),
+    GGMLQuantizationType.NVFP4: (64, 36),
+    GGMLQuantizationType.Q1_0: (128, 18),
+    GGMLQuantizationType.Q2_0: (64, 18),
+    GGMLQuantizationType.F8_E4M3: (1, 1),
+    GGMLQuantizationType.PTQ1_0: (128, 28),
+    GGMLQuantizationType.TQ2_T: (128, 34),
+    GGMLQuantizationType.TQK6: (128, 26),
+    GGMLQuantizationType.TQK7: (128, 30),
+    GGMLQuantizationType.TQP5: (128, 42),
+    GGMLQuantizationType.TQP6: (128, 50),
+    GGMLQuantizationType.TQP7: (128, 58),
 }
+# END GENERATED GGUF WIRE GEOMETRY
 
 
 class GGUFValueType(IntEnum):

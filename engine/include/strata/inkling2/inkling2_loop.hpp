@@ -129,6 +129,7 @@ void eval_inkling2_expert_batch(
 // Phase N+1 needs every result of phase N. r0 and r1 of phases 1 and 3 are multiples of 8 (or the end).
 // GGUF_RAW experts are covered when their tensor types have a quantized-dot kernel (Q4_K, Q5_K, Q6_K, Q8_0, ...);
 // expert_m1_splittable says whether this expert can be split (it reads the GGUF header of `body` for GGUF_RAW).
+bool cpu_gguf_projection_supported(uint32_t wire, size_t width) noexcept;
 bool expert_m1_splittable(strata::quant::sk::SkCode gu_code, strata::quant::sk::SkCode dn_code,
                           const uint8_t* body, size_t hidden, size_t inter) noexcept;
 void expert_m1_gu_rows(const uint8_t* body, strata::quant::sk::SkCode gu_code, const float* x_in,

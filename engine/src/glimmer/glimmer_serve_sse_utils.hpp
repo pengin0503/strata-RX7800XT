@@ -23,6 +23,7 @@
 #include <limits>
 #include <locale>
 #include <sstream>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -666,6 +667,40 @@ class StreamingStopMatcher {
   bool stopped_ = false;
   std::string matched_stop_;
 };
+
+// Report the actual prefix of generated IDs consumed by a text sink. A
+// stop-string may span several IDs or finish inside a verified block.
+struct TokenDelivery {
+  size_t consumed{};
+  bool keep_going{};
+};
+
+template<class Decode, class Emit>
+TokenDelivery deliver_token_chunk(std::span<const int32_t> ids, bool check_stop,
+                                  StreamingStopMatcher& matcher, Decode decode, Emit emit) {
+  if (matcher.stopped()) return {};
+  StreamingStopMatcher::StepResult step;
+  if (!check_stop) {
+    matcher.push_into(decode(ids), step);
+    return {ids.size(), (step.emit.empty() || emit(step.emit)) && !step.stopped};
+  }
+  std::string text;
+  size_t consumed=0;
+  while (consumed < ids.size() && !matcher.stopped()) {
+    matcher.push_into(decode(ids.subspan(consumed,1)), step);
+    ++consumed;
+    text += step.emit;
+  }
+  return {consumed, (text.empty() || emit(text)) && !matcher.stopped()};
+}
+
+inline std::string_view generation_error_json(std::string_view finish) noexcept {
+  if (finish == "context_length_exceeded")
+    return R"({"error":{"message":"Prompt exceeds context capacity","code":"context_length_exceeded"}})";
+  if (finish == "error")
+    return R"({"error":{"message":"Native generation failed","code":"generation_failed"}})";
+  return {};
+}
 
 struct StreamMetrics {
   size_t prompt_tokens = 0U;

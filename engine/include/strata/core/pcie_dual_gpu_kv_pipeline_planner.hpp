@@ -177,6 +177,7 @@ struct DualGpuKvPipePlan {
   std::uint64_t host_handoffs = 0;
   bool directional_profile = false;
   bool amd_leg_unmeasured = false;
+  bool naive_50_50_feasible = false;
 };
 
 class DualGpuKvPipePlanner {
@@ -378,6 +379,7 @@ class DualGpuKvPipePlanner {
     uint64_t best_scratch0=0,best_scratch1=0;
     std::uint32_t selected_l0=best_l0;
     HeteroWireCost best_wire{};
+    double naive_pipe_ms=0;
     std::uint32_t best_m = 1u, best_tok_mb = eff_batch;
     std::uint64_t best_act_bytes = 0u, best_bounce_bytes = 0u;
     double best_tc_ms = 0.0, best_pipe_ms = (std::numeric_limits<double>::max)();
@@ -395,8 +397,6 @@ class DualGpuKvPipePlanner {
       if(lo>hi)continue;
       found_capacity=true;
       const auto candidate_l0=std::clamp(best_l0,lo,hi);
-      const auto candidate_l1=work.num_layers-candidate_l0;
-      const double cstage0=candidate_l0*layer_ms_gpu0, cstage1=candidate_l1*layer_ms_gpu1;
       std::uint64_t act_elems = 0u, act_bytes = 0u, payload_mb = 0u, bounce_slots = 0u, bounce_bytes = 0u;
       if (!sota_common::checked_mul_u64(tok_mb, work.hidden_dim, act_elems) ||
           !sota_common::checked_mul_u64(act_elems, work.activation_dtype_bytes, act_bytes) ||
@@ -408,52 +408,67 @@ class DualGpuKvPipePlanner {
         continue;
       }
 
-      const double t0_mb = cstage0 / static_cast<double>(m);
-      const double t1_mb = cstage1 / static_cast<double>(m);
       double tc_mb = (2.0 * static_cast<double>(payload_mb)) / (eff_pcie_gbps * 1.0e6) + hop_ms;
-      double step_ms = (std::max)(std::max(t0_mb, t1_mb), tc_mb);
-      double pipe_ms = t0_mb + tc_mb + t1_mb + static_cast<double>(m - 1u) * step_ms;
       HeteroWireCost total_wire{};
+      double tc_short=0,tc_long=0,reverse_ms=0;
+      const uint32_t short_rows=eff_batch/m, longer=eff_batch%m;
       if(directional) {
-        // Balanced integer micro-batches: exactly eff_batch live rows, not
-        // ceil(eff_batch/m)*m padded rows. Three serial resources with
-        // between-batch overlap only. Return payload is charged on the
-        // link and host ring too, without assuming P2P or duplex.
-        double end0=0,end_link=0,end1=0,serial_return=0;
-        tc_mb=0;
-        total_wire.valid=true;
-        for(uint32_t j=0;j<m;++j) {
-          const uint32_t n=eff_batch/m+(j<eff_batch%m);
-          uint64_t input=0;
-          if(!sota_common::checked_mul_u64(n,work.hidden_dim,input)||
-             !sota_common::checked_mul_u64(input,work.activation_dtype_bytes,input)||
-             !sota_common::checked_add_u64(input,work.extra_kv_xfer_bytes_per_mb,input)||
-             !sota_common::checked_add_u64(total_wire.nv_h2d_bytes,input,total_wire.nv_h2d_bytes)||
-             !sota_common::checked_add_u64(total_wire.nv_d2h_bytes,work.return_bytes_per_mb,total_wire.nv_d2h_bytes)) {
-            total_wire.valid=false;break;
-          }
-          HeteroWireCost one{input,0,input,0,1,0,1,true};
-          const double tc=one.ms(tr);
-          // Returns happen only AFTER their GPU1 compute. Conservatively
-          // expose the reverse traffic as serial work; no unverified
-          // full-duplex overlap between the two directions.
-          if(work.return_bytes_per_mb) {
-            HeteroWireCost back{0,work.return_bytes_per_mb,0,work.return_bytes_per_mb,0,1,0,true};
-            serial_return+=back.ms(tr);
-          }
-          tc_mb=std::max(tc_mb,tc);
-          end0+=cstage0*n/eff_batch;
-          end_link=std::max(end_link,end0)+tc;
-          end1=std::max(end1,end_link)+cstage1*n/eff_batch;
-          ++total_wire.nv_h2d_calls;
-          total_wire.nv_d2h_calls+=work.return_bytes_per_mb?1u:0u;
-          ++total_wire.layer_fences;
-        }
-        if(!total_wire.valid)continue;
-        total_wire.amd_d2h_bytes=total_wire.nv_h2d_bytes;
-        total_wire.amd_h2d_bytes=total_wire.nv_d2h_bytes;
-        pipe_ms=end1+serial_return;
+        // Only two different payload sizes. Price them once and retain the
+        // fixed cost of each transfer, including a non-overlapped reverse leg.
+        const uint64_t row=uint64_t(work.hidden_dim)*work.activation_dtype_bytes;
+        const uint64_t small=short_rows*row+work.extra_kv_xfer_bytes_per_mb;
+        const uint64_t large=small+(longer?row:0);
+        const HeteroWireCost fwd{small,0,small,0,1,0,1,true};
+        auto big=fwd;big.nv_h2d_bytes=big.amd_d2h_bytes=large;
+        tc_short=fwd.ms(tr);tc_long=longer?big.ms(tr):tc_short;tc_mb=tc_long;
+        const auto back=work.return_bytes_per_mb;
+        reverse_ms=back?HeteroWireCost{0,back,0,back,0,1,0,true}.ms(tr)*m:0;
+        uint64_t act_total=0,kv_total=0,forward=0,reverse=0;
+        if(!sota_common::checked_mul_u64(eff_batch,row,act_total) ||
+           !sota_common::checked_mul_u64(work.extra_kv_xfer_bytes_per_mb,m,kv_total) ||
+           !sota_common::checked_add_u64(act_total,kv_total,forward) ||
+           !sota_common::checked_mul_u64(back,m,reverse))continue;
+        total_wire={forward,reverse,forward,reverse,m,back?m:0u,m,true};
       }
+      const auto schedule=[&](uint32_t cut){
+        const double s0=cut*layer_ms_gpu0,s1=(work.num_layers-cut)*layer_ms_gpu1;
+        if(!directional) {
+          const double a=s0/m,b=s1/m;
+          return a+tc_mb+b+double(m-1)*std::max({a,b,tc_mb});
+        }
+        double end0=0,end_link=0,end1=0;
+        // There are at most two runs of identical jobs. For n equal
+        // (stage0, link, stage1) jobs, the finishing time is the maximum
+        // over the three possible starting resources. Repeated copies
+        // are bottlenecked by the slowest remaining stage. Carry the
+        // first run's end times into the second; no padded token or
+        // fictitious overlap across reverse transfers is introduced.
+        const auto run=[&](uint32_t count,uint32_t n,double link) {
+          if(!count)return;
+          const double a=s0*(double(n)/eff_batch),c=s1*(double(n)/eff_batch);
+          const double span=double(count-1u);
+          end1=std::max({end1+count*c,end_link+link+c+span*std::max(link,c),
+                         end0+a+link+c+span*std::max({a,link,c})});
+          end_link=std::max(end_link+count*link,end0+a+link+span*std::max(a,link));
+          end0+=count*a;
+        };
+        run(longer,short_rows+(longer?1u:0u),tc_long);
+        run(m-longer,short_rows,tc_short);
+        return end1+reverse_ms;
+      };
+      // End times are maxima of affine functions in the integer layer
+      // cut: search the convex actual schedule, not just balanced peaks.
+      // This is a planner estimate, not a native GPU execution decision.
+      uint32_t cut=candidate_l0;
+      if(directional) {
+        uint32_t low=lo,high=hi;
+        while(low<high) {
+          const uint32_t mid=low+(high-low)/2;
+          if(schedule(mid)<=schedule(mid+1))high=mid;else low=mid+1;
+        }
+        cut=low;
+      }
+      const double pipe_ms=schedule(cut);
       if (!std::isfinite(tc_mb) || !std::isfinite(pipe_ms)) {
         continue;
       }
@@ -461,7 +476,10 @@ class DualGpuKvPipePlanner {
       if (!found_valid_m || pipe_ms < best_pipe_ms) {
         found_valid_m = true;
         best_m = m;
-        selected_l0=candidate_l0;
+        selected_l0=cut;
+        const uint32_t naive=work.num_layers/2;
+        out.naive_50_50_feasible=naive>=lo && naive<=hi;
+        naive_pipe_ms=out.naive_50_50_feasible?schedule(naive):0;
         best_scratch0=sc0;best_scratch1=sc1;
         best_wire=total_wire;
         best_tok_mb = tok_mb;
@@ -485,11 +503,6 @@ class DualGpuKvPipePlanner {
     out.host_handoffs=best_wire.layer_fences;
     const double t0_best = stage0_ms / static_cast<double>(best_m);
     const double t1_best = stage1_ms / static_cast<double>(best_m);
-    const std::uint32_t naive_l0 = work.num_layers / 2u;
-    const double n_t0 = (naive_l0 * layer_ms_gpu0) / static_cast<double>(best_m);
-    const double n_t1 = ((work.num_layers - naive_l0) * layer_ms_gpu1) / static_cast<double>(best_m);
-    const double naive_pipe_ms =
-        n_t0 + best_tc_ms + n_t1 + static_cast<double>(best_m - 1u) * (std::max)(std::max(n_t0, n_t1), best_tc_ms);
 
     out.status = DualGpuKvPipeStatus::PlannedDualGpu;
     out.dual_gpu_active = true;
@@ -520,8 +533,8 @@ class DualGpuKvPipePlanner {
                                 ? sota_common::sanitize_finite_f64(baseline_gpu0_ms / best_pipe_ms, 1.0)
                                 : 1.0;
     out.naive_50_50_speedup = (naive_pipe_ms > 0.0 && std::isfinite(naive_pipe_ms))
-                                  ? sota_common::sanitize_finite_f64(baseline_gpu0_ms / naive_pipe_ms, 1.0)
-                                  : 1.0;
+                                  ? sota_common::sanitize_finite_f64(baseline_gpu0_ms / naive_pipe_ms, 0.0)
+                                  : 0.0;
     return out;
 #endif
   }

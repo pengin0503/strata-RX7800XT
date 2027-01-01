@@ -64,7 +64,23 @@ def _valid_device(dev, vendor, driver):
             and isinstance(dev.get("bridges"),list) and all(_valid_link(hop) for hop in dev["bridges"]))
 
 
-def evaluate(base, cand, *, complete_timings, compare_case_hashes, aggregate_rates, suites):
+def termination_signature(rows, mode):
+    """Return an ordered run signature; isolated processes match by case instead."""
+    signature = []
+    seen = set()
+    for row in rows:
+        reason, cid = row.get("finish_reason"), row.get("id")
+        pt, dt = row.get("prefill_tok"), row.get("decode_tok")
+        if (not isinstance(cid,str) or not cid or cid in seen or
+                not isinstance(reason,str) or not reason.strip() or
+                type(pt) is not int or pt <= 0 or type(dt) is not int or dt < 0):
+            return None
+        seen.add(cid)
+        signature.append((cid, pt, dt, reason))
+    return sorted(signature) if mode == "isolated" else signature
+
+
+def evaluate(base, cand, *, complete_timings, compare_case_hashes, aggregate_rates, suites, compare_token_receipts):
     """Compare only placement changes. Never auto-promote a measured ratio."""
     reasons = []
     def need(ok, message):
@@ -109,10 +125,10 @@ def evaluate(base, cand, *, complete_timings, compare_case_hashes, aggregate_rat
         matches,bad=compare_case_hashes(base,cand)
         need(matches and not bad, "output/identity mismatch")
         for suite in suites:
-            def signature(rep):
-                # In single-load mode previous cases can change allocator/cache state.
-                return [(r["id"],r["prefill_tok"],r["decode_tok"]) for r in rep.get(suite,[])]
-            need(signature(base)==signature(cand), f"{suite}: order or actual token counts differ")
+            sa=termination_signature(base.get(suite,[]),base.get("execution_mode"))
+            sb=termination_signature(cand.get(suite,[]),cand.get("execution_mode"))
+            need(sa is not None and sa==sb, f"{suite}: order, actual token counts or finish reason missing/different")
+        need(compare_token_receipts(base,cand,suites) is not False, "full generated IDs differ")
         rates={}
         long_rates={}
         if not reasons:
@@ -132,7 +148,8 @@ def evaluate(base, cand, *, complete_timings, compare_case_hashes, aggregate_rat
             if aa:
                 groups=[("short_fixed",[r for r in base["fixed"] if not r["id"].startswith("long_")],
                          [r for r in cand["fixed"] if not r["id"].startswith("long_")],rates)]
-                groups.extend((a["id"],[a],[b],long_rates) for a,b in zip(aa,bb))
+                by_id={r["id"]: r for r in bb}
+                groups.extend((a["id"],[a],[by_id[a["id"]]],long_rates) for a in aa)
                 for label, ar, br, dest in groups:
                     a,b=aggregate_rates(ar),aggregate_rates(br)
                     dest[label]={}

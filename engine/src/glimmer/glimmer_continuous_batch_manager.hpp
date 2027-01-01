@@ -186,19 +186,7 @@ class ContinuousBatchManager {
       return false;
     }
 
-    RequestEntry req{};
-    req.seq_id = seq_id;
-    req.prompt_tokens.assign(prompt_tokens.begin(), prompt_tokens.end());
-    req.max_gen_tokens = max_gen_tokens;
-    req.priority = priority;
-    req.submit_order = next_submit_order_++;
-    req.state = RequestState::kWaiting;
-
-    requests_.emplace(seq_id, std::move(req));
-    waiting_queue_.push_back(seq_id);
-    ++stats_.submitted_requests;
-    assert(check_invariants());
-    return true;
+    return submit_owned(seq_id, {prompt_tokens.begin(),prompt_tokens.end()}, max_gen_tokens, priority);
   }
 
   // Convenience overload taking prompt length (synthesizes unique per-request tokens).
@@ -206,7 +194,7 @@ class ContinuousBatchManager {
                       size_t prompt_len,
                       size_t max_gen_tokens,
                       uint32_t priority = 0U) {
-    if (prompt_len == 0U || prompt_len > GlimmerConfig::kMaxContext) {
+    if (prompt_len == 0U || prompt_len > GlimmerConfig::kMaxContext || requests_.contains(seq_id)) {
       return false;
     }
     std::vector<int32_t> tokens(prompt_len);
@@ -214,7 +202,7 @@ class ContinuousBatchManager {
     for (size_t i = 0U; i < prompt_len; ++i) {
       tokens[i] = base + static_cast<int32_t>(i & 0x7FFFU);
     }
-    return submit_request(seq_id, std::span<const int32_t>(tokens), max_gen_tokens, priority);
+    return submit_owned(seq_id, std::move(tokens), max_gen_tokens, priority);
   }
 
   // Cancels a waiting, preempted, prefilling, or decoding request and frees all resources.
@@ -247,6 +235,7 @@ class ContinuousBatchManager {
         break;
     }
 
+    retire_storage(req);
     req.state = RequestState::kCancelled;
     ++stats_.cancelled_requests;
     assert(check_invariants());
@@ -357,9 +346,6 @@ class ContinuousBatchManager {
     stats_.total_estimated_ms += result.estimated_step_ms;
 
     populate_after_metrics(result);
-    stats_.peak_active_slots = std::max(stats_.peak_active_slots, result.active_slots_after);
-    stats_.peak_used_kv_pages = std::max(stats_.peak_used_kv_pages, result.used_kv_pages_after);
-    stats_.min_free_kv_pages = std::min(stats_.min_free_kv_pages, result.free_kv_pages_after);
     stats_.peak_scratchpad_bytes =
         std::max(stats_.peak_scratchpad_bytes, result.peak_scratchpad_bytes);
 
@@ -372,10 +358,9 @@ class ContinuousBatchManager {
     size_t steps = 0U;
     while (has_pending_work() && steps < max_steps) {
       const StepResult r = step();
-      if (!r.has_work && active_slots() == 0U && waiting_count() == 0U && preempted_count() == 0U) {
-        break;
-      }
       ++steps;
+      if (!r.has_work && !r.admitted_new && !r.resumed_preempted &&
+          !r.preempted_count && !r.completed_count) break; // blocked until external state changes
     }
     return steps;
   }
@@ -461,6 +446,22 @@ class ContinuousBatchManager {
     size_t radix_prefix_pages = 0U;
   };
 
+  bool submit_owned(SeqId id, std::vector<int32_t> tokens, size_t max_gen, uint32_t priority) {
+    RequestEntry req{};
+    req.seq_id=id;
+    req.prompt_tokens=std::move(tokens);
+    req.max_gen_tokens=max_gen;
+    req.priority=priority;
+    req.submit_order=next_submit_order_;
+    waiting_queue_.push_back(id);
+    try { requests_.emplace(id,std::move(req)); }
+    catch (...) { waiting_queue_.pop_back(); throw; }
+    ++next_submit_order_;
+    ++stats_.submitted_requests;
+    assert(check_invariants());
+    return true;
+  }
+
   [[nodiscard]] static ContinuousBatchConfig sanitize_config(ContinuousBatchConfig cfg) noexcept {
     if (cfg.max_slots == 0U) cfg.max_slots = kDefaultMaxSlots;
     if (cfg.max_kv_pages == 0U) cfg.max_kv_pages = kDefaultMaxKvPages;
@@ -502,9 +503,17 @@ class ContinuousBatchManager {
     return ((tokens - 1U) / pt) + 1U;
   }
 
+  // Keep the public completion/state tombstone, not each completed client's
+  // token tape and page-vector capacity for the lifetime of the manager.
+  static void retire_storage(RequestEntry& req) noexcept {
+    std::vector<int32_t>().swap(req.prompt_tokens);
+    std::vector<PageId>().swap(req.kv_pages);
+  }
+
   void acquire_slot() noexcept {
     assert(active_slots_ < cfg_.max_slots);
     ++active_slots_;
+    stats_.peak_active_slots=std::max(stats_.peak_active_slots,active_slots_);
   }
 
   void release_slot() noexcept {
@@ -546,6 +555,12 @@ class ContinuousBatchManager {
     }
   }
 
+  void release_cache_page(PageId p) noexcept {
+    if(p>=page_refcounts_.size() || !page_refcounts_[p]) return;
+    if(page_refcounts_[p]==1) ++stats_.evicted_idle_cache_pages;
+    release_page(p);
+  }
+
   void reclaim_idle_prefix_pages(uint32_t target_free_pages) {
     std::vector<kv::BlockId> freed_pages;
     while (kv_pool_.free_pages() < target_free_pages) {
@@ -553,10 +568,7 @@ class ContinuousBatchManager {
         break;
       }
       for (kv::BlockId pid : freed_pages) {
-        if (pid < page_refcounts_.size() && page_refcounts_[pid] > 0U) {
-          release_page(pid);
-          ++stats_.evicted_idle_cache_pages;
-        }
+        release_cache_page(pid);
       }
       freed_pages.clear();
     }
@@ -570,19 +582,14 @@ class ContinuousBatchManager {
     if (full_pages == 0U || req.kv_pages.size() < full_pages) {
       return;
     }
-    if (req.radix_node_id != radix::kInvalidNode) {
-      return;  // Already pinned to a prefix node.
-    }
+    if (req.radix_node_id != radix::kInvalidNode && req.radix_prefix_pages == full_pages) return;
 
     const auto ins = radix_cache_.insert_prefix(
         std::span<const int32_t>(req.prompt_tokens),
         std::span<const kv::BlockId>(req.kv_pages.data(), full_pages));
     if (!ins.freed_page_ids.empty()) {
       for (kv::BlockId pid : ins.freed_page_ids) {
-        if (pid < page_refcounts_.size() && page_refcounts_[pid] > 0U) {
-          release_page(pid);
-          ++stats_.evicted_idle_cache_pages;
-        }
+        release_cache_page(pid);
       }
     }
     if (ins.ok && ins.leaf_node_id != radix::kInvalidNode) {
@@ -593,9 +600,14 @@ class ContinuousBatchManager {
           retain_page(req.kv_pages[p]);
         }
       }
-      req.radix_node_id = ins.leaf_node_id;
-      req.radix_prefix_pages = full_pages;
-      (void)radix_cache_.pin_prefix(ins.leaf_node_id);
+      // Pin the longer prefix before releasing our old ancestor (or compressed
+      // edge). Physical pages have independent cache and request references.
+      if (radix_cache_.pin_prefix(ins.leaf_node_id)) {
+        if (req.radix_node_id != radix::kInvalidNode)
+          (void)radix_cache_.unpin_prefix(req.radix_node_id);
+        req.radix_node_id = ins.leaf_node_id;
+        req.radix_prefix_pages = full_pages;
+      }
     }
   }
 
@@ -678,6 +690,8 @@ class ContinuousBatchManager {
       }
       retain_page(pid);
       req.kv_pages.push_back(pid);
+      stats_.peak_used_kv_pages=std::max(stats_.peak_used_kv_pages,kv_pool_.used_pages());
+      stats_.min_free_kv_pages=std::min(stats_.min_free_kv_pages,kv_pool_.free_pages());
     }
     return true;
   }
@@ -688,6 +702,7 @@ class ContinuousBatchManager {
     release_slot();
     std::erase(running_seq_ids_, req.seq_id);
 
+    retire_storage(req);
     req.state = RequestState::kCompleted;
     ++stats_.completed_requests;
     ++result.completed_count;
@@ -720,57 +735,52 @@ class ContinuousBatchManager {
         continue;
       }
 
-      // Compute KV pages needed for the first chunk of this request.
       const size_t total_ctx = req.prompt_tokens.size() + req.generated_tokens;
-      const size_t first_chunk_tokens =
-          std::min<size_t>(total_ctx, static_cast<size_t>(cfg_.token_budget_per_step));
-      const uint32_t first_chunk_pages = static_cast<uint32_t>(pages_for_tokens(first_chunk_tokens));
-
-      // Keep at least watermark headroom when peers are running; if idle, allow
-      // admission whenever the physical pool can satisfy the first chunk.
-      const uint64_t required_free_u64 =
-          (active_slots_ == 0U)
-              ? static_cast<uint64_t>(first_chunk_pages)
-              : (static_cast<uint64_t>(cfg_.watermark_free_pages) + static_cast<uint64_t>(first_chunk_pages));
-      const uint32_t reclaim_target =
-          static_cast<uint32_t>(std::min<uint64_t>(required_free_u64, std::numeric_limits<uint32_t>::max()));
-      if (static_cast<uint64_t>(free_kv_pages()) < required_free_u64) {
-        reclaim_idle_prefix_pages(reclaim_target);
+      // Protect any reusable prefix before reclaiming idle pages. Only
+      // the first remaining scheduler chunk requires fresh physical pages.
+      auto match = radix_cache_.match_prefix(req.prompt_tokens);
+      const bool reuse = match.cache_hit &&
+          std::all_of(match.matched_page_ids.begin(),match.matched_page_ids.end(),
+            [&](PageId p){ return p<page_refcounts_.size() && page_refcounts_[p]; }) &&
+          radix_cache_.pin_prefix(match.matched_node_id);
+      const size_t suffix_offset = reuse ? match.suffix_start_offset : 0U;
+      const size_t rest = total_ctx-suffix_offset;
+      const size_t next_tokens = rest ? std::min<size_t>(rest,cfg_.token_budget_per_step)
+                                  : (req.generated_tokens<req.max_gen_tokens ? 1U : 0U);
+      const uint64_t required = pages_for_tokens(next_tokens) +
+          (active_slots_ ? static_cast<uint64_t>(cfg_.watermark_free_pages) : 0U);
+      // An aggregated pin on a compressed edge includes its unmatched
+      // suffix. Pin the exact shared boundary when the remaining prefill or
+      // a later decode could need that storage, not just the very first chunk.
+      const uint64_t free_tokens=uint64_t{free_kv_pages()}*cfg_.page_tokens;
+      if (reuse && match.partial_edge &&
+          (free_kv_pages()<required || rest>free_tokens ||
+           req.max_gen_tokens-req.generated_tokens>free_tokens-rest)) {
+        const auto boundary=radix_cache_.insert_prefix(
+            std::span<const int32_t>(req.prompt_tokens).first(suffix_offset),match.matched_page_ids);
+        for (PageId p:boundary.freed_page_ids) release_cache_page(p);
+        if (boundary.ok && radix_cache_.pin_prefix(boundary.leaf_node_id)) {
+          (void)radix_cache_.unpin_prefix(match.matched_node_id);
+          match.matched_node_id=boundary.leaf_node_id;
+        }
       }
-      if (static_cast<uint64_t>(free_kv_pages()) < required_free_u64) {
+      if (required <= cfg_.max_kv_pages && free_kv_pages()<required)
+        reclaim_idle_prefix_pages(static_cast<uint32_t>(required));
+      if (free_kv_pages() < required) {
+        if(reuse) (void)radix_cache_.unpin_prefix(match.matched_node_id);
         remaining.push_back(sid);
         continue;
       }
-
-      // Match against RadixPrefixCache for page-aligned prompt prefix reuse.
-      const radix::PrefixMatchResult match =
-          radix_cache_.match_prefix(std::span<const int32_t>(req.prompt_tokens));
-      size_t suffix_offset = 0U;
-      if (match.cache_hit && match.matched_node_id != radix::kInvalidNode) {
-        bool all_valid = true;
-        for (kv::BlockId pid : match.matched_page_ids) {
-          if (pid >= page_refcounts_.size() || page_refcounts_[pid] == 0U) {
-            all_valid = false;
-            break;
-          }
-        }
-        if (all_valid) {
-          (void)radix_cache_.pin_prefix(match.matched_node_id);
-          req.radix_node_id = match.matched_node_id;
-          req.radix_prefix_pages = match.matched_page_ids.size();
-          for (kv::BlockId pid : match.matched_page_ids) {
-            retain_page(pid);
-            req.kv_pages.push_back(pid);
-          }
-          suffix_offset = match.suffix_start_offset;
-          ++stats_.prefix_cache_hits;
-          stats_.total_prefix_matched_tokens += match.matched_tokens;
-        } else {
-          ++stats_.prefix_cache_misses;
-        }
-      } else {
-        ++stats_.prefix_cache_misses;
-      }
+      if (reuse) {
+        req.radix_node_id = match.matched_node_id;
+        req.radix_prefix_pages = match.matched_page_ids.size();
+        // The result already owns the physical page directory. Transfer it
+        // rather than constructing an identical vector one element at a time.
+        req.kv_pages=std::move(match.matched_page_ids);
+        for (PageId p:req.kv_pages) retain_page(p);
+        ++stats_.prefix_cache_hits;
+        stats_.total_prefix_matched_tokens+=suffix_offset;
+      } else ++stats_.prefix_cache_misses;
 
       req.prefilled_tokens = suffix_offset;
       req.admit_order = next_admit_order_++;

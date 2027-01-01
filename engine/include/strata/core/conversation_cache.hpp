@@ -1020,9 +1020,11 @@ public:
         trim_pool(held + incoming);
         // If even the unreclaimable idle/reserved pool alone cannot fit,
         // do not evict images in a futile attempt to satisfy admission.
-        if(pool_idle_bytes()>budget_-held-incoming)return false;
-        if (bytes() > budget_ - held - incoming) reset_reuse();
-        while (!entries_.empty() && (entries_.size() >= slots_ || bytes_ > budget_ - held - incoming)) {
+        const size_t idle=pool_idle_bytes();
+        if(idle>budget_-held-incoming || (idle && !protected_room_available(incoming,held+idle)))return false;
+        const size_t usable=budget_-held-incoming-idle;
+        if (bytes() > usable) reset_reuse();
+        while (!entries_.empty() && (entries_.size() >= slots_ || bytes_ > usable)) {
             // the oldest entry that does not hold a pinned shared prefix leaves; with only pinned ones left the new
             // image does not fit (the caller skips parking it - the pinned prefix is what the queries come back to)
             if (!drop_oldest()) return false;
@@ -1115,6 +1117,22 @@ private:
         }
         return true;
     }
+    enum class Replacement { unrelated, covered, richer };
+    struct Coverage { Replacement kind; size_t depth; };
+    Coverage replacement_of(size_t i,const std::vector<int32_t>& ids,
+                            const std::vector<ConversationImageKey>& imgs,
+                            const std::vector<ConversationCheckpoint>& incoming,bool cvec,bool inspect_chain=true) const {
+        const auto& e=entries_[i]; const auto& record=records_[i];
+        if (e.cvec!=cvec || (guarded_ && record.serial==guarded_)) return {Replacement::unrelated,0};
+        const auto* d=deepest_checkpoint(i);
+        const bool deepest=d && !d->ids.empty() && checkpoint_held(*d,ids,imgs,incoming);
+        if (!deepest && !live_extended_by(e,ids,imgs,record.pinned)) return {Replacement::unrelated,0};
+        if (record.pinned && !preserves_pinned_checkpoints(e,incoming)) return {Replacement::unrelated,0};
+        if (inspect_chain) for(const auto& cp:e.checkpoints)
+            if (&cp!=d || !deepest)
+                if (!checkpoint_held(cp,ids,imgs,incoming)) return {Replacement::richer,0};
+        return {Replacement::covered,deepest ? d->ids.size() : e.live.ids.size()};
+    }
 public:
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
@@ -1129,11 +1147,7 @@ public:
         } rebuild{*this, dropped};
         for (size_t i = 0; i < entries_.size();) {
             const auto& e = entries_[i];
-            const ConversationCheckpoint* deepest = deepest_checkpoint(i);
-            if (e.cvec == cvec && !(guarded_ != 0 && records_[i].serial == guarded_) &&
-                ((deepest && !deepest->ids.empty() && checkpoint_held(*deepest, ids, images, checkpoints) &&
-                   (!records_[i].pinned || preserves_pinned_checkpoints(e, checkpoints))) ||
-                 live_extended_by(e, ids, images,records_[i].pinned))) {
+            if (replacement_of(i,ids,images,checkpoints,cvec,false).kind==Replacement::covered) {
                 const size_t eb=records_[i].bytes;
                 if (dropped_tokens) dropped_tokens->push_back(e.live.ids.size());
                 erase(i, false);
@@ -1149,17 +1163,8 @@ public:
     // True when drop_superseded would drop a parked entry carrying a checkpoint absent from `checkpoints`.
     bool supersedes_richer(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
-        for (size_t i = 0; i < entries_.size(); ++i) {
-            const auto& e = entries_[i];
-            const ConversationCheckpoint* deepest = deepest_checkpoint(i);
-            if (e.cvec != cvec || !deepest || deepest->ids.empty() ||
-                !checkpoint_held(*deepest, ids, images, checkpoints) ||
-                (records_[i].pinned && !preserves_pinned_checkpoints(e,checkpoints)) ||
-                (guarded_ != 0 && records_[i].serial == guarded_))
-                continue;
-            for (const auto& c : e.checkpoints)
-                if (!checkpoint_held(c, ids, images, checkpoints)) return true;
-        }
+        for (size_t i=0; i<entries_.size(); ++i)
+            if (replacement_of(i,ids,images,checkpoints,cvec).kind==Replacement::richer) return true;
         return false;
     }
     size_t superseded() const { return superseded_; }
@@ -1170,16 +1175,8 @@ public:
     size_t parked_prefix_tokens(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                                 const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
         size_t longest = 0;
-        for (size_t i = 0; i < entries_.size(); ++i) {
-            const auto& e = entries_[i];
-            if (e.cvec != cvec || (guarded_ != 0 && records_[i].serial == guarded_)) continue;
-            const ConversationCheckpoint* deepest = deepest_checkpoint(i);
-            if (deepest && !deepest->ids.empty() && checkpoint_held(*deepest, ids, images, checkpoints) &&
-                (!records_[i].pinned || preserves_pinned_checkpoints(e, checkpoints)))
-                longest = std::max(longest, deepest->ids.size());
-            else if (live_extended_by(e, ids, images,records_[i].pinned))
-                longest = std::max(longest, e.live.ids.size());   // (no checkpoint chain to report)
-        }
+        for (size_t i=0; i<entries_.size(); ++i)
+            longest=std::max(longest,replacement_of(i,ids,images,checkpoints,cvec,false).depth);
         return longest;
     }
 
@@ -1188,9 +1185,12 @@ public:
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
         // Refuse before dropping superseded entries if protected entries alone prevent admission.
         if (!protected_room_available(n, held)) return false;
-        if (pool_idle_bytes()>budget_-held-n) {
+        // A nonzero, non-discardable pool balance must fit *beside*
+        // pinned/guarded payloads. Neither component alone is sufficient.
+        if (pool_idle_bytes()) {
             trim_pool(held+n);
-            if(pool_idle_bytes()>budget_-held-n)return false;
+            const size_t idle=pool_idle_bytes();
+            if (idle>budget_-held-n || (idle && !protected_room_available(n,held+idle))) return false;
         }
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
         if (!make_room(n, held)) return false;

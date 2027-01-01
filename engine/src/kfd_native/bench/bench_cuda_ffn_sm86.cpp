@@ -17,6 +17,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <iomanip>
@@ -184,6 +185,17 @@ static void cpu_ref_ffn(
             X[m * H + k] = static_cast<float>(x_i8[m * H + k]) * x_sc[(k >> 5) * M + m];
         }
     }
+    // Block32 consumer rounding depends on each role. Project each
+    // activation into half once rather than once per output neuron.
+    const auto block32=[](uint32_t q){return q==kGgmlQ8_0||q==kGgmlQ4_0||q==kGgmlIq4Nl||q==kGgmlQ4_1;};
+    std::vector<float> half_X;
+    if(block32(qt_g)||block32(qt_u)){
+        half_X.resize(X.size());
+        std::transform(X.begin(),X.end(),half_X.begin(),[](float x){return fp16_to_fp32(fp32_to_fp16(x));});
+    }
+    const auto& Xg=block32(qt_g)?half_X:X;
+    const auto& Xu=block32(qt_u)?half_X:X;
+    std::vector<float> g_val(M);
     const size_t rg_b = static_cast<size_t>(H / 256) * raw_block_bytes(qt_g);
     const size_t ru_b = static_cast<size_t>(H / 256) * raw_block_bytes(qt_u);
     const size_t rd_b = static_cast<size_t>(I_nv / 256) * raw_block_bytes(qt_d);
@@ -192,12 +204,10 @@ static void cpu_ref_ffn(
     std::vector<float> h(static_cast<size_t>(M) * I_nv, 0.0f);
     for (int n = 0; n < I_nv; ++n) {
         dequant_row_host(raw_g + n * rg_b, qt_g, H, wrow.data());
-        std::vector<float> g_val(M, 0.0f);
         for (int m = 0; m < M; ++m) {
             double s = 0.0;
             for (int k = 0; k < H; ++k) {
-                const float x=X[m*H+k];
-                s+=static_cast<double>(wrow[k])*((qt_g==kGgmlQ8_0||qt_g==kGgmlQ4_0||qt_g==kGgmlIq4Nl||qt_g==kGgmlQ4_1)?fp16_to_fp32(fp32_to_fp16(x)):x);
+                s+=static_cast<double>(wrow[k])*Xg[m*H+k];
             }
             g_val[m] = static_cast<float>(s);
         }
@@ -205,8 +215,7 @@ static void cpu_ref_ffn(
         for (int m = 0; m < M; ++m) {
             double s = 0.0;
             for (int k = 0; k < H; ++k) {
-                const float x=X[m*H+k];
-                s+=static_cast<double>(wrow[k])*((qt_u==kGgmlQ8_0||qt_u==kGgmlQ4_0||qt_u==kGgmlIq4Nl||qt_u==kGgmlQ4_1)?fp16_to_fp32(fp32_to_fp16(x)):x);
+                s+=static_cast<double>(wrow[k])*Xu[m*H+k];
             }
             const float u_val = static_cast<float>(s);
             const float g = g_val[m];
@@ -245,6 +254,69 @@ static void cpu_ref_ffn(
     }
 }
 
+// Standalone and integrated benchmarks address the same physical Q6_K
+// rows; no guessed vocabulary or materialized coefficient array is needed.
+template<class T> static CudaLmSlice bench_lm_slice(const T& t) {
+    if(!t.host_ptr||uint32_t(t.ggml_type)!=kGgmlQ6K||t.dims.size()!=2 ||
+       t.dims[0]>INT32_MAX || t.dims[1]>INT32_MAX || t.dims[1]<160 || t.dims[1]%32)return {};
+    const int h=int(t.dims[0]),v=int(t.dims[1]);
+    const int first=int(std::clamp<int64_t>((int64_t(v)*70/100)/128,1,(v-32)/128)*128);
+    const auto cut=CudaLmSlice::make(h,v-first,first);
+    return cut.valid() && uint64_t(v)*cut.row_bytes==t.byte_size ? cut:CudaLmSlice{};
+}
+struct LmParity { int exact{},count{};float max_error{}; };
+static LmParity check_lm_end_rows(const CudaLmSlice& cut,const uint8_t* raw,int m,
+                                  const uint16_t* x,const LmHeadArgmaxPair* got,float scale) {
+    const int count=m==1?1:2;
+    std::vector<float> input(size_t(count)*cut.hidden),w(cut.hidden);
+    for(int r=0;r<count;++r)for(int k=0;k<cut.hidden;++k)
+        input[size_t(r)*cut.hidden+k]=fp16_to_fp32(x[size_t(r?(m-1):0)*cut.hidden+k]);
+    std::array<float,2> best{-INFINITY,-INFINITY};
+    std::array<int,2> id{-1,-1};
+    // Decode each weight row once for both checked input rows. Preserve
+    // each dot's accumulation order and the independent raw GGUF oracle.
+    for(int v=0;v<cut.vocab;++v){
+        dequant_row_host(raw+size_t(v)*cut.row_bytes,kGgmlQ6K,cut.hidden,w.data());
+        for(int r=0;r<count;++r){
+            float acc=0;const auto* xr=input.data()+size_t(r)*cut.hidden;
+            for(int k=0;k<cut.hidden;++k)acc+=w[k]*xr[k];
+            acc*=scale;
+            if(!std::isfinite(acc))return {0,count,INFINITY};
+            if(acc>best[r]){id[r]=cut.first+v;best[r]=acc;}
+        }
+    }
+    LmParity out{0,count,0};
+    for(int r=0;r<count;++r){
+        const auto& y=got[r?m-1:0];
+        out.exact+=(y.idx==id[r]);
+        if(!std::isfinite(y.val))out.max_error=INFINITY;
+        else out.max_error=std::max(out.max_error,std::fabs(y.val-best[r]));
+    }
+    return out;
+}
+static bool test_lm_oracle() {
+    struct T {const void* host_ptr;uint32_t ggml_type;std::array<uint64_t,2> dims;uint64_t byte_size;};
+    std::vector<uint8_t> all(160*210);
+    T t{all.data(),kGgmlQ6K,{256,160},all.size()};
+    const auto cut=bench_lm_slice(t);
+    if(!cut.valid()||cut.first!=128||cut.vocab!=32)return false;
+    ++t.byte_size;if(bench_lm_slice(t).valid())return false;
+    auto* raw=all.data()+cut.first*210;
+    for(int i=0;i<cut.vocab;++i){
+        auto* r=raw+210*i;
+        std::fill_n(r,128,i<2?0x11:0);
+        std::fill_n(r+128,64,0xaa);std::fill_n(r+192,16,1);
+        const uint16_t one=0x3c00;std::memcpy(r+208,&one,2);
+    }
+    std::vector<uint16_t> x(3*256,0x3c00);
+    std::fill_n(x.end()-256,256,0xbc00);
+    LmHeadArgmaxPair ref[3]{};ref[0].val=256;ref[0].idx=128;ref[2].val=0;ref[2].idx=130;
+    auto p=check_lm_end_rows(cut,raw,3,x.data(),ref,1.f);
+    if(p.count!=2||p.exact!=2||p.max_error!=0)return false;
+    ref[2].val=std::numeric_limits<float>::quiet_NaN();
+    return !std::isfinite(check_lm_end_rows(cut,raw,3,x.data(),ref,1.f).max_error);
+}
+
 static bool valid_projection(float value, uint16_t actual) {
     return (actual & 0x7c00u) != 0x7c00u && fp32_to_fp16(value) == actual;
 }
@@ -266,8 +338,8 @@ static bool test_projection_rounding() {
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--self-test") {
-        if (!test_projection_rounding()) return 1;
-        std::cout << "[PASS] CPU projection rounding\n";
+        if (!test_projection_rounding() || !test_lm_oracle()) return 1;
+        std::cout << "[PASS] CPU projection rounding and physical LM oracle\n";
         return 0;
     }
     std::string model_path = "/home/pengin0503/muse-glimmer-1.5/KLDQ-v4/Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_S.gguf";
@@ -276,11 +348,18 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a(argv[i]);
         if (a == "-m" && i + 1 < argc) model_path = argv[++i];
-        else if (a == "--split-blocks" && i + 1 < argc) split_blocks = std::stoi(argv[++i]);
+        else if (a == "--split-blocks" && i + 1 < argc) {
+            const std::string_view raw(argv[++i]);
+            const auto parsed=std::from_chars(raw.data(),raw.data()+raw.size(),split_blocks);
+            if(parsed.ec!=std::errc{} || parsed.ptr!=raw.data()+raw.size()) {
+                std::cerr<<"[FAIL] Invalid --split-blocks value\n";return 1;
+            }
+        }
         else if (a == "--lm-only") lm_only = true;
+        else {std::cerr<<"[FAIL] Unknown or incomplete argument: "<<a<<"\n";return 1;}
     }
 
-    auto dev = CudaFfnEngine::probe(0);
+    auto dev = CudaFfnEngine::probe_best();
     if (!dev.available) {
         std::cerr << "[FAIL] No CUDA device detected\n";
         return 1;
@@ -299,18 +378,6 @@ int main(int argc, char** argv) {
 
     constexpr int32_t H = GlimmerConfig::kHiddenSize;       // 6656
     constexpr int32_t I = GlimmerConfig::kIntermediateSize; // 19968
-    const int32_t nb_total = I / 256;                       // 78
-    if (split_blocks < 1 || split_blocks > nb_total - 4) {
-        std::cerr << "[FAIL] --split-blocks must leave at least four blocks on AMD\n";
-        return 1;
-    }
-    const int32_t I_nv     = split_blocks * 256;
-    const int32_t I_amd    = I - I_nv;
-    const int32_t nb_amd   = I_amd / 256;
-    std::cout << "[SPLIT] H=" << H << " I=" << I << " -> I_amd=" << I_amd
-              << " (" << (100.0 * I_amd / I) << "%) | I_nv=" << I_nv
-              << " (" << (100.0 * I_nv / I) << "%)\n";
-
     // Fast --lm-only path: benchmark & CPU-verify 70/30 Q6_K LM-Head in ~2 seconds!
     if (lm_only) {
         const auto* t_out = wmap.find("output.weight");
@@ -318,22 +385,20 @@ int main(int argc, char** argv) {
             std::cerr << "[FAIL] output.weight missing or not Q6_K\n";
             return 1;
         }
-        const size_t row_bytes = static_cast<size_t>(H / 256) * raw_block_bytes(kGgmlQ6K);
-        const int32_t V_total = static_cast<int32_t>(t_out->byte_size / row_bytes);
-        const int32_t V_amd   = ((V_total * 70 / 100) / 128) * 128;
-        const int32_t V_nv    = ((V_total - V_amd) / 32) * 32;
-        const int32_t V_off   = V_total - V_nv;
+        const auto cut=bench_lm_slice(*t_out);
+        if(!cut.valid()){std::cerr<<"[FAIL] Incompatible Q6_K output geometry\n";return 1;}
+        const int32_t H=cut.hidden,V_total=cut.first+cut.vocab,V_nv=cut.vocab,V_off=cut.first;
+        const size_t row_bytes=cut.row_bytes;
         std::cout << "[LM-HEAD SPLIT] V_total=" << V_total << " V_amd=" << V_off
                   << " V_nv=" << V_nv << " (" << std::fixed << std::setprecision(2)
                   << (100.0 * V_nv / V_total) << "%, "
                   << (static_cast<double>(V_nv) * row_bytes / (1024.0 * 1024.0)) << " MiB)\n";
         CudaFfnEngine eng;
-        if (!eng.init(0, 1, H, 256, 32, true, &err)) { std::cerr << "[FAIL] init: " << err << "\n"; return 1; }
+        if (!eng.init(dev.device_index, 1, H, 256, 32, true, &err)) { std::cerr << "[FAIL] init: " << err << "\n"; return 1; }
         const uint8_t* raw_nv = static_cast<const uint8_t*>(t_out->host_ptr) + static_cast<size_t>(V_off) * row_bytes;
         if (!eng.upload_lm_head_q6k(raw_nv, V_nv, V_off, 1.0f, &err)) {
             std::cerr << "[FAIL] upload_lm_head_q6k: " << err << "\n"; return 1;
         }
-        std::vector<float> row_w(static_cast<size_t>(H));
         uint64_t rng = 0x123456789ABCDEF0ull;
         auto next_f = [&]() -> float {
             rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
@@ -346,7 +411,7 @@ int main(int argc, char** argv) {
             std::vector<LmHeadArgmaxPair> gpu_out(static_cast<size_t>(m));
             CudaLmReceipt receipt{};
             if (!eng.run_lm_head_argmax(m,xf16.data(),gpu_out.data(),nullptr,&receipt) ||
-                receipt.slice.first!=V_off || receipt.run.rows!=uint32_t(m) || receipt.device!=0 ||
+                receipt.slice.first!=V_off || receipt.run.rows!=uint32_t(m) || receipt.device!=dev.device_index ||
                 receipt.run.h2d!=xf16.size()*2 || receipt.run.d2h!=gpu_out.size()*8) return 1;
             std::array<double, 15> t_ms{};
             for (int it = -3; it < 15; ++it) {
@@ -361,30 +426,14 @@ int main(int argc, char** argv) {
             std::sort(t_ms.begin(), t_ms.end());
             const double med = t_ms[7];
             const double gbs = (static_cast<double>(V_nv) * row_bytes / 1e9) / (med / 1e3);
-            std::vector<int> check_rows = (m == 1) ? std::vector<int>{0} : std::vector<int>{0, m - 1};
-            int exact_id = 0;
-            float max_val_err = 0.0f;
-            for (int r : check_rows) {
-                std::vector<float> x_f32(static_cast<size_t>(H));
-                for (int k = 0; k < H; ++k) x_f32[k] = fp16_to_fp32(xf16[static_cast<size_t>(r) * H + k]);
-                float bv = -INFINITY;
-                int32_t bi = -1;
-                for (int v = 0; v < V_nv; ++v) {
-                    dequant_row_host(raw_nv + static_cast<size_t>(v) * row_bytes, kGgmlQ6K, H, row_w.data());
-                    float acc = 0.0f;
-                    for (int k = 0; k < H; ++k) acc += row_w[k] * x_f32[k];
-                    if (acc > bv || (acc == bv && (v + V_off) < bi)) { bv = acc; bi = v + V_off; }
-                }
-                if (gpu_out[r].idx == bi) ++exact_id;
-                max_val_err = std::max(max_val_err, std::fabs(gpu_out[r].val - bv));
-            }
+            const auto parity=check_lm_end_rows(cut,raw_nv,m,xf16.data(),gpu_out.data(),1.f);
             std::cout << "  LM-Head M=" << std::setw(2) << m
                       << " | wall=" << std::fixed << std::setprecision(3) << med << " ms ("
                       << std::setprecision(1) << gbs << " GB/s)"
-                      << " | argmax_exact=" << exact_id << "/" << check_rows.size()
-                      << " max_val_err=" << std::scientific << std::setprecision(2) << max_val_err
+                      << " | argmax_exact=" << parity.exact << "/" << parity.count
+                      << " max_val_err=" << std::scientific << std::setprecision(2) << parity.max_error
                       << std::defaultfloat << "\n";
-            if (exact_id != static_cast<int>(check_rows.size()) || max_val_err > 1e-2f) {
+            if (parity.exact != parity.count || parity.max_error > 1e-2f) {
                 std::cerr << "[FAIL] LM-Head CPU parity mismatch at M=" << m << "\n";
                 return 1;
             }
@@ -392,6 +441,18 @@ int main(int argc, char** argv) {
         std::cout << "[PASS] RTX 3060 70/30 LM-Head parity & speed verified\n";
         return 0;
     }
+
+    const int32_t nb_total = I / 256;                       // 78
+    if (split_blocks < 1 || uint32_t(split_blocks) > strata::kfd::hetero::max_split_blocks(nb_total, strata::kfd::hetero::cuda_ffn_axis_max_blocks(64))) {
+        std::cerr << "[FAIL] --split-blocks must leave at least four blocks on AMD\n";
+        return 1;
+    }
+    const int32_t I_nv     = split_blocks * 256;
+    const int32_t I_amd    = I - I_nv;
+    const int32_t nb_amd   = I_amd / 256;
+    std::cout << "[SPLIT] H=" << H << " I=" << I << " -> I_amd=" << I_amd
+              << " (" << (100.0 * I_amd / I) << "%) | I_nv=" << I_nv
+              << " (" << (100.0 * I_nv / I) << "%)\n";
 
     // Equal Down types can have different Gate/Up input layouts.
     std::vector<uint32_t> rep_layers;
@@ -414,7 +475,7 @@ int main(int argc, char** argv) {
     }
 
     CudaFfnEngine eng;
-    if (!eng.init(0, static_cast<uint32_t>(rep_layers.size()), H, I_nv, 64, true, &err)) {
+    if (!eng.init(dev.device_index, static_cast<uint32_t>(rep_layers.size()), H, I_nv, 64, true, &err)) {
         std::cerr << "[FAIL] init: " << err << "\n";
         return 1;
     }
@@ -475,10 +536,10 @@ int main(int argc, char** argv) {
               << eng.repack_ms() << " ms | VRAM used=" << (static_cast<double>(eng.vram_used_bytes()) / (1024.0 * 1024.0)) << " MiB\n";
 
     // Deterministic synthetic input (realistic RMSNorm distribution)
-    auto make_inputs = [&](int M, std::vector<int8_t>& xi8, std::vector<float>& xsc, std::vector<uint16_t>& xf16) {
+    auto make_inputs = [&](int M, std::vector<int8_t>& xi8, std::vector<float>& xsc, std::vector<uint16_t>* xf16=nullptr) {
         xi8.resize(static_cast<size_t>(M) * H);
         xsc.resize(static_cast<size_t>(M) * (H / 32));
-        xf16.resize(static_cast<size_t>(M) * H);
+        if(xf16)xf16->resize(static_cast<size_t>(M) * H);
         uint64_t rng = 0x123456789ABCDEF0ull;
         auto next_f = [&]() -> float {
             rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
@@ -499,7 +560,7 @@ int main(int argc, char** argv) {
                 for (int j = 0; j < 32; ++j) {
                     int q = std::clamp(static_cast<int>(std::nearbyint(vals[j] * id)), -127, 127);
                     xi8[m * H + blk * 32 + j] = static_cast<int8_t>(q);
-                    xf16[m * H + blk * 32 + j] = fp32_to_fp16(static_cast<float>(q) * d);
+                    if(xf16)(*xf16)[m * H + blk * 32 + j] = fp32_to_fp16(static_cast<float>(q) * d);
                 }
             }
         }
@@ -508,8 +569,8 @@ int main(int argc, char** argv) {
     // Include partial MMA tiles on either side of the MT dispatch boundaries.
     std::cout << "\n=== 1. CPU FP32 COSINE CHECK (REAL WEIGHTS) ===\n";
     for (int M : {1, 2, 16, 17, 32, 33, 64}) {
-        std::vector<int8_t> xi8; std::vector<float> xsc; std::vector<uint16_t> xf16;
-        make_inputs(M, xi8, xsc, xf16);
+        std::vector<int8_t> xi8; std::vector<float> xsc;
+        make_inputs(M, xi8, xsc);
         std::vector<float> y_gpu(static_cast<size_t>(M) * H, 0.0f);
         std::vector<float> y_ref;
         for (uint32_t idx = 0; idx < saved.size(); ++idx) {
@@ -554,8 +615,7 @@ int main(int argc, char** argv) {
     for (int M : {1, 2, 16, 17, 32, 33, 64, 65, 145, 512}) {
         std::vector<int8_t> x;
         std::vector<float> sc;
-        std::vector<uint16_t> xf16;
-        make_inputs(M, x, sc, xf16);
+        make_inputs(M, x, sc);
         const auto rm = row_scales(sc, M);
         for (uint32_t idx = 0; idx < saved.size(); ++idx) {
             std::vector<float> out32(static_cast<size_t>(M) * H);
@@ -596,8 +656,8 @@ int main(int argc, char** argv) {
     // 2. Real RTX 3060 Hardware Bandwidth & Per-Layer Latency Benchmark!
     std::cout << "\n=== 2. REAL RTX 3060 HARDWARE TIMING (PER LAYER, 20-ITER AVG) ===\n";
     for (int M : {1, 16, 32, 64}) {
-        std::vector<int8_t> xi8; std::vector<float> xsc; std::vector<uint16_t> xf16;
-        make_inputs(M, xi8, xsc, xf16);
+        std::vector<int8_t> xi8; std::vector<float> xsc;
+        make_inputs(M, xi8, xsc);
         std::vector<float> y_f32(static_cast<size_t>(M) * H, 0.0f);
         std::vector<uint16_t> y_f16(static_cast<size_t>(M) * H, 0u);
         const auto rm = row_scales(xsc, M);
@@ -653,7 +713,7 @@ int main(int argc, char** argv) {
     std::vector<int8_t> x;
     std::vector<float> sc;
     std::vector<uint16_t> xf16;
-    make_inputs(rows, x, sc, xf16);
+    make_inputs(rows, x, sc);
     const auto rm = row_scales(sc, rows);
     std::vector<float> y(rows * H);
     for (uint32_t idx = 0; idx < saved.size(); ++idx) {
@@ -680,7 +740,7 @@ int main(int argc, char** argv) {
             std::cerr << "[FAIL] graph M=" << m << " " << err << "\n";
             return 1;
         }
-        make_inputs(m, x, sc, xf16);
+        make_inputs(m, x, sc);
         auto scales = row_scales(sc, m);
         const size_t bytes = x.size() * (fp16 ? sizeof(uint16_t) : sizeof(float));
         std::vector<float> direct(x.size()), replay(x.size());
@@ -711,23 +771,20 @@ int main(int argc, char** argv) {
                       << " direct=" << latency[0][4] << " graph=" << latency[1][4] << " us\n";
         }
     }
-    std::cout << "\n=== 5. 70/30 Q6_K LM-HEAD ARGMAX (RTX 3060 V_nv=60608) ===\n";
+    std::cout << "\n=== 5. 70/30 Q6_K LM-HEAD ARGMAX (RTX 3060 actual vocabulary) ===\n";
     if (const auto* t_out = wmap.find("output.weight"); t_out && static_cast<uint32_t>(t_out->ggml_type) == kGgmlQ6K) {
-        constexpr int32_t kVTotal  = 202048;
-        constexpr int32_t kVAmd    = 141440;
-        constexpr int32_t kVNv     = kVTotal - kVAmd; // 60608
-        constexpr float   kOutMult = 1.0f;
-        const size_t row_bytes = static_cast<size_t>(H / 256) * raw_block_bytes(kGgmlQ6K);
-        if (t_out->byte_size >= static_cast<uint64_t>(kVTotal) * row_bytes) {
+        const auto cut=bench_lm_slice(*t_out);
+        if(cut.valid() && cut.hidden==H) {
+            const int kVAmd=cut.first,kVNv=cut.vocab;
+            const size_t row_bytes=cut.row_bytes;
+            constexpr float kOutMult=1.f;
             const uint8_t* raw_nv = static_cast<const uint8_t*>(t_out->host_ptr) + static_cast<size_t>(kVAmd) * row_bytes;
             if (!eng.upload_lm_head_q6k(raw_nv, kVNv, kVAmd, kOutMult, &err)) {
                 std::cerr << "[FAIL] upload_lm_head_q6k: " << err << "\n";
                 return 1;
             }
-            // Fast CPU FP32 oracle over a 256-row planted-peak check + full 60608-row check for M=1 & M=16
-            std::vector<float> row_w(static_cast<size_t>(H));
-            for (int m : {1, 16, 32}) {
-                make_inputs(m, x, sc, xf16);
+                for (int m : {1, 16, 32}) {
+                make_inputs(m, x, sc, &xf16);
                 std::vector<LmHeadArgmaxPair> gpu_out(static_cast<size_t>(m));
                 // Warmup + 11-iter median timing
                 if (!eng.run_lm_head_argmax(m, xf16.data(), gpu_out.data())) {
@@ -743,38 +800,24 @@ int main(int argc, char** argv) {
                 std::sort(t_ms.begin(), t_ms.end());
                 const double med = t_ms[5];
                 const double gbs = (static_cast<double>(kVNv) * row_bytes / 1e9) / (med / 1e3);
-                // Verify row 0 (and row m-1 for m>1) against exact CPU FP32 dequant across all 60,608 vocab rows!
-                std::vector<int> check_rows = (m == 1) ? std::vector<int>{0} : std::vector<int>{0, m - 1};
-                int exact_id = 0;
-                float max_val_err = 0.0f;
-                for (int r : check_rows) {
-                    std::vector<float> x_f32(static_cast<size_t>(H));
-                    for (int k = 0; k < H; ++k) x_f32[k] = fp16_to_fp32(xf16[static_cast<size_t>(r) * H + k]);
-                    float bv = -INFINITY;
-                    int32_t bi = -1;
-                    for (int v = 0; v < kVNv; ++v) {
-                        dequant_row_host(raw_nv + static_cast<size_t>(v) * row_bytes, kGgmlQ6K, H, row_w.data());
-                        float acc = 0.0f;
-                        for (int k = 0; k < H; ++k) acc += row_w[k] * x_f32[k];
-                        const float val = acc * kOutMult;
-                        if (val > bv || (val == bv && (v + kVAmd) < bi)) { bv = val; bi = v + kVAmd; }
-                    }
-                    if (gpu_out[r].idx == bi) ++exact_id;
-                    max_val_err = std::max(max_val_err, std::fabs(gpu_out[r].val - bv));
-                }
+                const auto parity=check_lm_end_rows(cut,raw_nv,m,xf16.data(),gpu_out.data(),kOutMult);
                 std::cout << "  LM-Head M=" << std::setw(2) << m
                           << " V_nv=" << kVNv << " (" << std::fixed << std::setprecision(1)
                           << (static_cast<double>(kVNv) * row_bytes / (1024.0 * 1024.0)) << " MiB)"
                           << " | wall=" << std::setprecision(3) << med << " ms (" << std::setprecision(1) << gbs << " GB/s)"
-                          << " | argmax_exact=" << exact_id << "/" << check_rows.size()
-                          << " max_val_err=" << std::scientific << std::setprecision(2) << max_val_err
+                          << " | argmax_exact=" << parity.exact << "/" << parity.count
+                          << " max_val_err=" << std::scientific << std::setprecision(2) << parity.max_error
                           << std::defaultfloat << "\n";
-                if (exact_id != static_cast<int>(check_rows.size()) || max_val_err > 1e-2f) {
+                if (parity.exact != parity.count || parity.max_error > 1e-2f) {
                     std::cerr << "[FAIL] LM-Head CPU parity mismatch at M=" << m << "\n";
                     return 1;
                 }
             }
+        } else {
+            std::cout<<"[SKIP] LM benchmark: incompatible Q6_K tensor geometry\n";
         }
+    } else {
+        std::cout<<"[SKIP] LM benchmark: no Q6_K output tensor\n";
     }
 
     std::cout << "\n[PASS] bench_cuda_ffn_sm86 complete\n";

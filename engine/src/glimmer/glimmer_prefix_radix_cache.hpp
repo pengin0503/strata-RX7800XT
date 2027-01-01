@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <span>
 #include <unordered_map>
 #include <utility>
@@ -87,6 +88,7 @@ struct PrefixMatchResult {
   double estimated_ttft_speedup = 1.0;
   NodeId matched_node_id = kInvalidNode;
   bool cache_hit = false;
+  bool partial_edge = false;
 };
 
 struct InsertResult {
@@ -144,7 +146,8 @@ class RadixPrefixCache {
     size_t pos = 0U;
     NodeId deepest_match = 0U;
     const size_t usable_tokens = usable_pages * cfg_.page_tokens;
-    out.matched_page_ids.reserve(usable_pages);
+    // Do not allocate a full model-context result on a cold lookup.
+    if (!used_pages_) { ++misses_; return out; }
 
     while (pos < usable_tokens) {
       const uint64_t key = hash_first_page(tokens.subspan(pos, cfg_.page_tokens));
@@ -171,6 +174,7 @@ class RadixPrefixCache {
 
       if (aligned_lcp < child.edge_tokens.size()) {
         // Partial match within this compressed edge.
+        out.partial_edge = true;
         break;
       }
 
@@ -201,7 +205,7 @@ class RadixPrefixCache {
     InsertResult res{};
     const size_t usable_pages = tokens.size() / cfg_.page_tokens;
     const size_t usable_tokens = usable_pages * cfg_.page_tokens;
-    if (usable_pages == 0U || page_ids.size() < usable_pages) {
+    if (usable_pages == 0U || usable_pages > cfg_.max_pages || page_ids.size() < usable_pages) {
       return res;
     }
 
@@ -209,6 +213,7 @@ class RadixPrefixCache {
     size_t pos = 0U;
     size_t page_pos = 0U;
 
+    try {
     while (pos < usable_tokens) {
       const uint64_t key = hash_first_page(tokens.subspan(pos, cfg_.page_tokens));
       const NodeId child_id =
@@ -216,34 +221,26 @@ class RadixPrefixCache {
 
       if (child_id == kInvalidNode) {
         const size_t new_pages = usable_pages - page_pos;
-        // Wave s11p55 P0: pin `curr` out of evictable LRU while freeing capacity/nodes
-        // so `curr` cannot be evicted and re-allocated as `new_id` (self-cycle corruption).
-        const bool curr_was_in_lru = (curr != 0U && nodes_[curr].in_lru);
-        if (curr_was_in_lru) {
-          lru_remove(curr);
-        }
-        if (!ensure_page_capacity(new_pages, res)) {
-          if (curr_was_in_lru) sync_lru_membership(curr);
-          return res;
-        }
-        const NodeId new_id = allocate_node(res);
-        if (new_id == kInvalidNode) {
-          if (curr_was_in_lru) sync_lru_membership(curr);
-          return res;
-        }
+        // Evicting a sibling can turn curr into a leaf during reclamation.
+        // Keep it protected until the new edge is published, not just until
+        // its initial removal from the LRU.
+        PreserveNode preserve(*this,curr);
+        if (!can_extend(curr,new_pages) || !ensure_page_capacity(new_pages,res)) return res;
+        const NodeId new_id=allocate_node(res);
+        if (new_id==kInvalidNode) return res;
 
         Node& n = nodes_[new_id];
         n.parent = curr;
-        n.edge_tokens.assign(tokens.begin() + static_cast<std::ptrdiff_t>(pos),
-                             tokens.begin() + static_cast<std::ptrdiff_t>(usable_tokens));
-        n.page_ids.assign(page_ids.begin() + static_cast<std::ptrdiff_t>(page_pos),
-                          page_ids.begin() + static_cast<std::ptrdiff_t>(usable_pages));
-        n.ref_count = 0U;
-        n.last_access_tick = ++tick_;
-
-        // Parent is no longer a leaf; ensure it stays out of evictable LRU list.
-        lru_remove(curr);
-        nodes_[curr].children[key].push_back(new_id);
+        try {
+          n.edge_tokens.assign(tokens.begin()+static_cast<std::ptrdiff_t>(pos),
+                               tokens.begin()+static_cast<std::ptrdiff_t>(usable_tokens));
+          n.page_ids.assign(page_ids.begin()+static_cast<std::ptrdiff_t>(page_pos),
+                            page_ids.begin()+static_cast<std::ptrdiff_t>(usable_pages));
+          auto [bucket,inserted]=nodes_[curr].children.try_emplace(key);
+          try { bucket->second.push_back(new_id); }
+          catch (...) { if(inserted) nodes_[curr].children.erase(bucket); throw; }
+        } catch (...) { recycle_node(new_id); throw; }
+        n.last_access_tick=++tick_;
         used_pages_ += new_pages;
         sync_lru_membership(new_id);
 
@@ -268,21 +265,12 @@ class RadixPrefixCache {
         // `split_id` becomes the new parent holding [0, aligned_lcp).
         // `child_id` keeps [aligned_lcp, child_edge_len) and its existing children/refs.
         const size_t split_pages = aligned_lcp / cfg_.page_tokens;
-        const size_t rem_input_pages = usable_pages - (page_pos + split_pages);
-
-        // Protect child_id from self-eviction while ensuring space for the split + suffix.
-        const bool child_was_in_lru = nodes_[child_id].in_lru;
-        if (child_was_in_lru) lru_remove(child_id);
-
-        if (!ensure_page_capacity(rem_input_pages, res)) {
-          if (child_was_in_lru) sync_lru_membership(child_id);
-          return res;
-        }
-        const NodeId split_id = allocate_node(res);
-        if (split_id == kInvalidNode) {
-          if (child_was_in_lru) sync_lru_membership(child_id);
-          return res;
-        }
+        // Allocate only the node for the split here. The old suffix can
+        // become a valid eviction victim when we subsequently attach the new one.
+        PreserveNode preserve(*this,child_id);
+        if (!can_extend(child_id,0)) return res;
+        const NodeId split_id=allocate_node(res);
+        if (split_id==kInvalidNode) return res;
 
         // Preserve child state safely before mutating vectors/maps.
         Node& child = nodes_[child_id];
@@ -291,10 +279,18 @@ class RadixPrefixCache {
         split.parent = curr;
         split.ref_count = child.ref_count;  // Ancestor inherits active pin count from child
         split.last_access_tick = ++tick_;
-        split.edge_tokens.assign(child.edge_tokens.begin(),
-                                 child.edge_tokens.begin() + static_cast<std::ptrdiff_t>(aligned_lcp));
-        split.page_ids.assign(child.page_ids.begin(),
-                              child.page_ids.begin() + static_cast<std::ptrdiff_t>(split_pages));
+        // All allocation completes before trimming the old edge or replacing
+        // its parent pointer. A failed split leaves its pinned child usable.
+        try {
+          split.edge_tokens.assign(child.edge_tokens.begin(),
+                                   child.edge_tokens.begin()+static_cast<std::ptrdiff_t>(aligned_lcp));
+          split.page_ids.assign(child.page_ids.begin(),
+                                child.page_ids.begin()+static_cast<std::ptrdiff_t>(split_pages));
+          const auto child_key=hash_first_page(
+              std::span<const int32_t>(child.edge_tokens).subspan(aligned_lcp,cfg_.page_tokens));
+          split.children[child_key].push_back(child_id);
+        } catch(...) { recycle_node(split_id); throw; }
+        if (child.ref_count) ++pinned_nodes_; // split partitions, but never adds, pinned pages
 
         // Trim child to its remaining suffix.
         child.edge_tokens.erase(child.edge_tokens.begin(),
@@ -302,10 +298,6 @@ class RadixPrefixCache {
         child.page_ids.erase(child.page_ids.begin(),
                              child.page_ids.begin() + static_cast<std::ptrdiff_t>(split_pages));
         child.parent = split_id;
-
-        const uint64_t child_new_key =
-            hash_first_page(std::span<const int32_t>(child.edge_tokens.data(), cfg_.page_tokens));
-        split.children[child_new_key].push_back(child_id);
 
         // Replace `child_id` with `split_id` in `curr`'s bucket for `key`.
         replace_child_id(curr, key, child_id, split_id);
@@ -337,6 +329,7 @@ class RadixPrefixCache {
       curr = child_id;
     }
 
+    } catch(const std::bad_alloc&) { return res; }
     res.ok = true;
     res.leaf_node_id = curr;
     return res;
@@ -346,14 +339,15 @@ class RadixPrefixCache {
   // Returns false if `node_id` is invalid or dead.
   [[nodiscard]] bool pin_prefix(NodeId node_id) noexcept {
     if (!is_valid_nonroot(node_id)) return false;
-    NodeId curr = node_id;
-    while (curr != 0U && curr != kInvalidNode && curr < nodes_.size()) {
-      Node& n = nodes_[curr];
-      if (!n.alive) break;
-      ++n.ref_count;
-      n.last_access_tick = ++tick_;
-      lru_remove(curr);  // Active pinned node cannot be evicted
-      curr = n.parent;
+    for (NodeId id=node_id; id!=0; id=nodes_[id].parent)
+      if (nodes_[id].ref_count==std::numeric_limits<uint32_t>::max()) return false;
+    ++nodes_[node_id].direct_pins;
+    for (NodeId id=node_id; id!=0; id=nodes_[id].parent) {
+      if (!nodes_[id].ref_count++) {
+        ++pinned_nodes_; pinned_pages_+=nodes_[id].page_ids.size();
+      }
+      nodes_[id].last_access_tick=++tick_;
+      lru_remove(id);
     }
     return true;
   }
@@ -361,15 +355,13 @@ class RadixPrefixCache {
   // Unpins the path from `node_id` up to root. Leaves whose ref_count hits 0
   // immediately re-enter the O(1) LRU eviction list.
   [[nodiscard]] bool unpin_prefix(NodeId node_id) noexcept {
-    if (!is_valid_nonroot(node_id)) return false;
-    NodeId curr = node_id;
-    while (curr != 0U && curr != kInvalidNode && curr < nodes_.size()) {
-      Node& n = nodes_[curr];
-      if (!n.alive) break;
-      if (n.ref_count == 0U) return false;
-      --n.ref_count;
-      sync_lru_membership(curr);
-      curr = n.parent;
+    if (!is_valid_nonroot(node_id) || !nodes_[node_id].direct_pins) return false;
+    --nodes_[node_id].direct_pins;
+    for (NodeId id=node_id; id!=0; id=nodes_[id].parent) {
+      if (!--nodes_[id].ref_count) {
+        --pinned_nodes_; pinned_pages_-=nodes_[id].page_ids.size();
+      }
+      sync_lru_membership(id);
     }
     return true;
   }
@@ -387,16 +379,15 @@ class RadixPrefixCache {
     if (victim.edge_tokens.size() < cfg_.page_tokens) {
       return false;
     }
+    const size_t pages_freed = victim.page_ids.size();
+    // Grow the caller's receipt before unlinking the node. No allocation
+    // remains after publication, including the intrusive free-list update.
+    if (freed_pages)
+      freed_pages->insert(freed_pages->end(),victim.page_ids.begin(),victim.page_ids.end());
     lru_remove(victim_id);
     const NodeId parent_id = victim.parent;
-    const uint64_t key =
-        hash_first_page(std::span<const int32_t>(victim.edge_tokens.data(), cfg_.page_tokens));
-    erase_child_id(parent_id, key, victim_id);
-
-    const size_t pages_freed = victim.page_ids.size();
-    if (freed_pages != nullptr) {
-      freed_pages->insert(freed_pages->end(), victim.page_ids.begin(), victim.page_ids.end());
-    }
+    const uint64_t key=hash_first_page(std::span<const int32_t>(victim.edge_tokens.data(),cfg_.page_tokens));
+    erase_child_id(parent_id,key,victim_id);
     used_pages_ = (used_pages_ >= pages_freed) ? (used_pages_ - pages_freed) : 0U;
     evicted_pages_ += pages_freed;
     ++evicted_nodes_;
@@ -444,6 +435,7 @@ class RadixPrefixCache {
     std::vector<kv::BlockId> page_ids;
     std::unordered_map<uint64_t, std::vector<NodeId>> children;
     uint32_t ref_count = 0U;
+    uint32_t direct_pins = 0U;
     uint64_t last_access_tick = 0ULL;
     // Intrusive O(1) doubly-linked LRU list pointers (valid only when in_lru == true)
     NodeId lru_prev = kInvalidNode;
@@ -555,12 +547,23 @@ class RadixPrefixCache {
   void sync_lru_membership(NodeId id) noexcept {
     if (id == 0U || id >= nodes_.size()) return;
     const Node& n = nodes_[id];
-    const bool should_be_in_lru = n.alive && n.children.empty() && (n.ref_count == 0U);
+    const bool should_be_in_lru = id != protected_id_ && n.alive && n.children.empty() && (n.ref_count == 0U);
     if (should_be_in_lru && !n.in_lru) {
       lru_add_tail(id);
     } else if (!should_be_in_lru && n.in_lru) {
       lru_remove(id);
     }
+  }
+
+  // Check the true eviction floor on pressure only. A pinned subtree and
+  // the insertion path can overlap; charge each edge exactly once.
+  [[nodiscard]] bool can_extend(NodeId parent,size_t additional_pages) const noexcept {
+    if (used_pages_<=cfg_.max_pages-additional_pages && alive_nodes_<cfg_.max_nodes) return true;
+    size_t nodes=1+pinned_nodes_, pages=pinned_pages_;
+    for (auto id=parent; id && !nodes_[id].ref_count; id=nodes_[id].parent) {
+      ++nodes; pages+=nodes_[id].page_ids.size();
+    }
+    return nodes<cfg_.max_nodes && pages<=cfg_.max_pages-additional_pages;
   }
 
   [[nodiscard]] bool ensure_page_capacity(size_t needed_pages, InsertResult& res) {
@@ -590,9 +593,9 @@ class RadixPrefixCache {
     }
 
     NodeId id = kInvalidNode;
-    if (!free_list_.empty()) {
-      id = free_list_.back();
-      free_list_.pop_back();
+    if (free_head_!=kInvalidNode) {
+      id = free_head_;
+      free_head_ = nodes_[id].parent;
       // Wave s11p38: reset scalar fields and .clear() containers to preserve heap capacity.
       Node& n = nodes_[id];
       n.id = id;
@@ -607,7 +610,7 @@ class RadixPrefixCache {
       n.in_lru = false;
       n.alive = true;
     } else {
-      if (nodes_.size() >= cfg_.max_nodes) return kInvalidNode;
+      if (nodes_.size() >= cfg_.max_nodes || nodes_.size() >= kInvalidNode) return kInvalidNode;
       id = static_cast<NodeId>(nodes_.size());
       Node n{};
       n.id = id;
@@ -625,22 +628,36 @@ class RadixPrefixCache {
     n.children.clear();
     n.parent = kInvalidNode;
     n.ref_count = 0U;
+    n.direct_pins = 0U;
     n.lru_prev = kInvalidNode;
     n.lru_next = kInvalidNode;
     n.in_lru = false;
     n.alive = false;
-    free_list_.push_back(id);
+    n.parent=free_head_;
+    free_head_=id;
     if (alive_nodes_ > 0U) --alive_nodes_;
   }
 
+  // A transient topology guard, separate from request pin ownership.
+  struct PreserveNode {
+    RadixPrefixCache& c;
+    NodeId id;
+    PreserveNode(RadixPrefixCache& cache, NodeId n) : c(cache), id(n) {
+      c.protected_id_=id;
+      c.lru_remove(id);
+    }
+    ~PreserveNode() { c.protected_id_=kInvalidNode; c.sync_lru_membership(id); }
+  };
+  NodeId protected_id_=kInvalidNode;
   RadixCacheConfig cfg_{};
   std::vector<Node> nodes_;
-  std::vector<NodeId> free_list_;
+  NodeId free_head_=kInvalidNode; // dead slots use their parent as the free link
   NodeId lru_head_ = kInvalidNode;
   NodeId lru_tail_ = kInvalidNode;
   size_t lru_size_ = 0U;
   size_t alive_nodes_ = 1U;
   size_t used_pages_ = 0U;
+  size_t pinned_pages_=0, pinned_nodes_=0;
   uint64_t tick_ = 0ULL;
   uint64_t hits_ = 0ULL;
   uint64_t misses_ = 0ULL;

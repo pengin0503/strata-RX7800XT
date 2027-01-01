@@ -324,6 +324,20 @@ public:
         // 3. Load Section 4 experts into RAM in 3x loop-weighted vram_load_order priority (respecting --ram-experts-gb, --ssd-experts, and cgroup ceiling)
         const auto& dir = model.expert_directory();
         expert_bodies_.assign(dir.size(), {});
+        split_wire_bodies_.clear();
+        // Mapped or privately resident mixed-format experts must retain the
+        // Up type all the way into the consuming CPU operator.
+        if (model.gguf_adapter) for (const auto& lm : model.gguf_adapter->layers) {
+            if (lm.is_nvfp4_to_sf4) continue;
+            for (const auto& [wire, width] : {std::pair{lm.gu_type,lm.hidden},
+                    std::pair{lm.up_type==UINT32_MAX?lm.gu_type:lm.up_type,lm.hidden},
+                    std::pair{lm.dn_type,lm.inter}}) {
+                if (!cpu_gguf_projection_supported(wire,width)) {
+                    err="CPU expert projection has no dot or decoder for wire " + std::to_string(wire);
+                    return false;
+                }
+            }
+        }
         size_t ram_cap_bytes = (opts.ram_experts_gb >= 0.0)
             ? static_cast<size_t>(strata::platform::cgroup_mem::gib_to_bytes(opts.ram_experts_gb))
             : static_cast<size_t>(-1);
@@ -371,7 +385,11 @@ public:
         for (uint16_t idx : model.vram_load_order) {
             if (idx >= dir.size()) continue;
             if (!expert_bodies_[idx].empty() || dir[idx].body_bytes > preload_cap - loaded_bytes) continue;
-            if (!model.read_expert_body(idx, expert_bodies_[idx], err)) return false;
+            if (model.gguf_adapter) {
+                strata::quant::sk::GgufExpertView owned;
+                if (!model.gguf_adapter->read_expert_body(idx, c_.n_experts, expert_bodies_[idx], err, &owned)) return false;
+                if (owned.mixed_gate_up()) split_wire_bodies_.emplace(idx, owned);
+            } else if (!model.read_expert_body(idx, expert_bodies_[idx], err)) return false;
             loaded_bytes += dir[idx].body_bytes;
             ++n_loaded;
         }
@@ -1104,6 +1122,10 @@ public:
 
                     if (!expert_bodies_[dir_idx].empty()) {
                         body_ptr = expert_bodies_[dir_idx].data();
+                        if (!split_wire_bodies_.empty()) {
+                            const auto it = split_wire_bodies_.find(dir_idx);
+                            if (it != split_wire_bodies_.end()) {view=it->second; mapped=true;}
+                        }
                     } else if (cslot >= 0 && wave_ptrs[static_cast<size_t>(wi) - w0] != nullptr) {
                         if (cold_store_.wait_gate_up(cslot)) {
                             body_ptr = wave_ptrs[static_cast<size_t>(wi) - w0];
@@ -1116,7 +1138,7 @@ public:
                     } else {
                         std::string view_err;
                         if(ent.gu_code_id==F_GGUF_RAW && ent.dn_code_id==F_GGUF_RAW)
-                            mapped=model_->native_expert_view(dir_idx,view,view_err);
+                            mapped=model_->native_expert_view(dir_idx,view,view_err,true);
                         if (!mapped) {
 #ifdef _OPENMP
                             #pragma omp critical
@@ -1611,6 +1633,7 @@ private:
     std::vector<std::vector<float>> msg_queries_;
     std::unordered_map<std::string, std::vector<float>> dspark_f32_;
     std::vector<std::vector<uint8_t>> expert_bodies_;
+    std::unordered_map<size_t,strata::quant::sk::GgufExpertView> split_wire_bodies_;
     size_t resident_experts_ = 0;
     std::vector<float> rope_freq_, fuse_mix_;
     InkColdStore cold_store_;

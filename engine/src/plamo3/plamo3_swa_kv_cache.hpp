@@ -78,13 +78,13 @@ inline LayerKvPlan plan_layer_kv(const Plamo3Config& cfg, int64_t layer_idx, int
     return plan;
 }
 
-inline ModelKvBudget estimate_kv_budget(const Plamo3Config& cfg, int64_t n_ctx,
-                                        int64_t prefill_chunk = 256, uint64_t elem_bytes = 2ull) noexcept {
+inline ModelKvBudget estimate_kv_budget_by_count(const Plamo3Config& cfg, int64_t n_ctx, int64_t full_layers,
+                                        int64_t prefill_chunk, uint64_t elem_bytes) noexcept {
     ModelKvBudget b;
     b.n_ctx = n_ctx;
     b.prefill_chunk = prefill_chunk;
-    b.full_layers = cfg.count_full_layers();
-    b.swa_layers = cfg.count_swa_layers();
+    b.full_layers = full_layers;
+    b.swa_layers = cfg.n_layers - full_layers;
     const uint64_t bpt = kv_bytes_per_token_layer(cfg, elem_bytes);
     b.full_baseline_bytes = static_cast<uint64_t>(cfg.n_layers) * static_cast<uint64_t>(n_ctx) * bpt;
     const uint64_t full_bytes = static_cast<uint64_t>(b.full_layers) * static_cast<uint64_t>(n_ctx) * bpt;
@@ -95,6 +95,11 @@ inline ModelKvBudget estimate_kv_budget(const Plamo3Config& cfg, int64_t n_ctx,
                         ? (b.full_baseline_bytes - b.swa_optimized_bytes)
                         : 0ull;
     return b;
+}
+
+inline ModelKvBudget estimate_kv_budget(const Plamo3Config& cfg, int64_t n_ctx,
+                                        int64_t prefill_chunk = 256, uint64_t elem_bytes = 2ull) noexcept {
+    return estimate_kv_budget_by_count(cfg,n_ctx,cfg.count_full_layers(),prefill_chunk,elem_bytes);
 }
 
 inline VramFitReport evaluate_rx7800xt_fit(const Plamo3Config& cfg, uint64_t weights_bytes,

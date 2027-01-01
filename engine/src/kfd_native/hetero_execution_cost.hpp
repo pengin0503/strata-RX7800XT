@@ -36,6 +36,10 @@ inline constexpr bool cuda_ffn_axis_valid(uint32_t width,uint32_t batch) noexcep
     return width&&width%256==0&&width/256<=cuda_ffn_axis_max_blocks(batch);
 }
 
+// This is the native search window, not a generic model admission rule.
+[[nodiscard]] constexpr uint32_t max_split_blocks(uint32_t total,uint32_t cuda_cap) noexcept {
+    return total>4 ? std::min(total-4,cuda_cap) : 0;
+}
 // Shared preflight for native relay only (not external layer splitting).
 inline constexpr uint64_t kCudaUploadSlotBytes = 4u << 20;
 inline constexpr int32_t kCudaFfnBatch = 64;
@@ -113,6 +117,20 @@ struct CudaLmUploadLayout {
         return {slot,uint64_t{vocab}*row>slot?2u:1u};
     }
 };
+// Binding is serialized before worker start, or explicitly fenced on rebind.
+// A lease is not ownership: lack of either existing stage falls back to
+// allocating that plane, independently. Never free another owner's pointer.
+struct CudaLmStageLease {
+    bool pin_borrowed{},device_borrowed{};
+    uint64_t extra_pin{},extra_device{};
+    static constexpr CudaLmStageLease make(CudaLmUploadLayout layout,bool allow,
+                                           uint64_t pin,uint64_t device) noexcept {
+        if(!layout.valid())return {};
+        const bool h=allow&&pin>=layout.host_bytes(),d=allow&&device>=layout.device_bytes();
+        return {h,d,h?0:layout.host_bytes(),d?0:layout.device_bytes()};
+    }
+};
+
 [[nodiscard]] constexpr uint64_t cuda_lm_live_device_bytes(uint32_t hidden,uint32_t vocab_nv) noexcept {
     return uint64_t{kCudaLmMaxRows}*(2ull*hidden+8ull+uint64_t{vocab_nv/32}*8);
 }
@@ -138,6 +156,10 @@ struct HeteroExecutionShape {
     uint32_t hidden{}, layers{}, cuda_batch{};
     bool compact_scratch{false}, generic_gu{true}, lm_upload_pipe{false};
     HeteroTransferProfile transfer{};
+    // Decode planning only. Largest physical Gate/Up/Down CUDA slice at k=1.
+    // Zero = geometry not supplied: do not claim ownership of any FFN stage.
+    uint64_t max_role_bytes_per_block{};
+    bool borrow_lm_stage{};
 
     [[nodiscard]] constexpr bool valid() const noexcept {
         return layers&&layers<=64&&cuda_ffn_axis_valid(hidden,cuda_batch)&&
@@ -182,29 +204,39 @@ struct HeteroExecutionShape {
         const uint64_t h = hidden;
         return 2*kCudaUploadSlotBytes + uint64_t{cuda_batch} * 2*(h+h/8+2*h+4*h+2*h);
     }
-    [[nodiscard]] constexpr uint64_t lm_host_bytes(uint32_t vocab_nv, uint64_t row_bytes) const noexcept {
+    [[nodiscard]] constexpr CudaLmStageLease lm_lease(CudaLmUploadLayout layout,uint32_t k) const noexcept {
+        const bool known=borrow_lm_stage && max_role_bytes_per_block && k && k<=max_nv_blocks();
+        return CudaLmStageLease::make(layout,known,2*kCudaUploadSlotBytes,
+            std::min(kCudaUploadSlotBytes,sat_mul(k,max_role_bytes_per_block)));
+    }
+    [[nodiscard]] constexpr uint64_t lm_host_bytes(uint32_t vocab_nv, uint64_t row_bytes,uint32_t k=0) const noexcept {
         if (!valid() || !vocab_nv) return 0;
         const auto upload=CudaLmUploadLayout::make(vocab_nv,row_bytes,lm_upload_pipe);
         if(!upload.valid())return UINT64_MAX;
-        return sat_add(uint64_t{kCudaLmMaxRows}*(2ull*hidden + 8),upload.host_bytes());
+        return sat_add(uint64_t{kCudaLmMaxRows}*(2ull*hidden + 8),lm_lease(upload,k).extra_pin);
     }
-    [[nodiscard]] constexpr uint64_t lm_device_extra_bytes(uint32_t vocab_nv, uint64_t row_bytes) const noexcept {
+    [[nodiscard]] constexpr uint64_t lm_device_extra_bytes(uint32_t vocab_nv, uint64_t row_bytes,uint32_t k=0) const noexcept {
         if(!valid() || !vocab_nv)return 0;
         const auto upload=CudaLmUploadLayout::make(vocab_nv,row_bytes,lm_upload_pipe);
         if(!upload.valid())return UINT64_MAX;
-        return sat_add(cuda_lm_live_device_bytes(hidden,vocab_nv),upload.device_bytes());
+        return sat_add(cuda_lm_live_device_bytes(hidden,vocab_nv),lm_lease(upload,k).extra_device);
     }
     // The real batched I8 relay copies the packed input (weights + scale
     // plane) and output once per chunk; no assumed direct GPU-to-GPU path.
-    [[nodiscard]] constexpr HeteroWireCost wire_cost(uint32_t rows, bool fp16_return) const noexcept {
-        const int32_t chunks=cuda_chunks(rows);
-        if(!chunks)return {};
-        const uint64_t elements=sat_mul(sat_mul(rows,layers),hidden);
-        const uint64_t h2d=sat_add(elements,elements/8);
-        const uint64_t d2h=sat_mul(elements,fp16_return?2u:4u);
+    [[nodiscard]] constexpr HeteroWireCost ffn_wire_cost(uint32_t mirror_rows,uint32_t copied_rows,
+                                                            uint32_t read_rows,bool fp16_return) const noexcept {
+        const int32_t chunks=cuda_chunks(copied_rows);
+        if(!chunks||!mirror_rows||!read_rows||copied_rows>mirror_rows)return {};
+        const auto bytes=[&](uint32_t rows,uint64_t row){return sat_mul(sat_mul(rows,layers),row);};
+        const uint64_t packed=uint64_t(hidden)+hidden/8;
+        const uint64_t output=uint64_t(hidden)*(fp16_return?2:4);
+        const uint64_t nh=bytes(copied_rows,packed),nd=bytes(copied_rows,output);
+        const uint64_t ad=bytes(mirror_rows,packed),ah=bytes(read_rows,output);
         const uint64_t calls=sat_mul(layers,uint32_t(chunks));
-        const bool ok=elements!=UINT64_MAX&&h2d!=UINT64_MAX&&d2h!=UINT64_MAX;
-        return {h2d,d2h,h2d,d2h,calls,calls,layers,ok};
+        return {nh,nd,ad,ah,calls,calls,layers,std::max({nh,nd,ad,ah,calls})!=UINT64_MAX};
+    }
+    [[nodiscard]] constexpr HeteroWireCost wire_cost(uint32_t rows, bool fp16_return) const noexcept {
+        return ffn_wire_cost(rows,rows,rows,fp16_return);
     }
     // LM head's F16 activation goes AMD->host->NV; only the argmax pair
     // (float+int) returns to the host, not the full vocabulary logits.
@@ -214,6 +246,13 @@ struct HeteroExecutionShape {
         const uint64_t y=sat_mul(rows,8);
         const uint64_t chunks=1+(rows-1)/kCudaLmMaxRows;
         return {x,y,x,0,chunks,chunks,chunks,x!=UINT64_MAX&&y!=UINT64_MAX};
+    }
+    [[nodiscard]] constexpr HeteroWireCost lm_job_wire_cost(uint32_t mirror_rows,uint32_t copied_rows) const noexcept {
+        if(!mirror_rows || copied_rows>mirror_rows || copied_rows>kCudaLmMaxRows)return {};
+        auto w=lm_wire_cost(copied_rows);
+        w.amd_d2h_bytes=sat_mul(sat_mul(mirror_rows,hidden),2);
+        w.valid=w.valid&&w.amd_d2h_bytes!=UINT64_MAX;
+        return w;
     }
     // Legacy measured-rate estimate remains unchanged unless explicitly
     // requesting directional modeling; no claim about link overlap.
@@ -229,7 +268,7 @@ struct HeteroExecutionShape {
         return profile_usable() ? transfer.nv_memory_gbs*1e9 : 360e9;
     }
     [[nodiscard]] constexpr double lm_wire_seconds() const noexcept {
-        return profile_usable() ? lm_wire_cost().ms(transfer)*1e-3 : (2.0*hidden+8.0)/3.19e9;
+        return profile_usable() ? lm_job_wire_cost(1,1).ms(transfer)*1e-3 : (2.0*hidden+8.0)/3.19e9;
     }
     [[nodiscard]] constexpr uint32_t decode_seed(uint32_t blocks, uint64_t ffn_bytes) const noexcept {
         if (!blocks || !ffn_bytes || !valid()) return 0;

@@ -1085,6 +1085,16 @@ static void test_hetero_relay_boundary_safety() {
     static_assert(trimmed_prefill_relay_rows(512,275,128,true)==384);
     static_assert(trimmed_prefill_relay_rows(128,33,64,false)==128);
     static_assert(omitted_relay_bytes(4096,512,320,HeteroStepMode::I8_F16)==2457600);
+    constexpr WindowKvPlan wrapped{2048,2560};
+    static_assert(tail_room(4096,8192,wrapped,512,false)==0);
+    static_assert(tail_room(4096,8192,{2048,2559},512,true)==0);
+    for(int rem:{48,127,255,511}) {
+        int room=tail_room(4096,8192,wrapped,512,true);
+        auto merged=dual_prefill_tail(rem,room,512);
+        KFD_CHECK(merged.live==rem && pf64_tile_width(merged.live,512)<=room);
+    }
+    auto limited=dual_prefill_tail(48,tail_room(4096,4144,wrapped,512,true),512);
+    KFD_CHECK(limited.live<48 && pf64_tile_width(limited.live,512)<=48);
     int reaches=0;
     for (int max_tile:{64,128,256,512})
       for (int batch:{64,128,256})

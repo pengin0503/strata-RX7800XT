@@ -4,6 +4,19 @@
 #include <cstdio>
 using namespace strata::kfd;
 int main() {
+    // Peak counts only simultaneous physical owners, retaining a live borrower
+    // until the owner's confirmed retirement. Starting phase retains residency.
+    static_assert([]{
+        KfdOwnedBytes b{};b.acquire(8);b.acquire(2);b.retire(2);b.acquire(3);
+        if(b.phase_peak!=11)return false;
+        b.retire(3);b.next_phase();b.acquire(2);b.acquire(3);
+        return b.phase_peak==13 && b.live==13;
+    }());
+
+    static_assert([]{
+        KfdOwnedBytes over{},under{};over.acquire(UINT64_MAX);over.acquire(1);under.retire(1);
+        return !over.known&&!under.known;
+    }());
     int errors=0;
     auto check=[&](bool b,const char* name){if(!b){std::fprintf(stderr,"FAIL %s\n",name);++errors;}};
     std::array<uint8_t,4096> mapped{};

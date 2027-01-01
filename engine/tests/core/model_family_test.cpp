@@ -12,6 +12,9 @@
 #include "gguf_fixture.hpp"
 
 #include "strata/core/family_layout.hpp"
+#include "strata/common/gfx1101_projection.hpp"
+#include "strata/kernels/embedding_row_plan.hpp"
+#include "../../src/plamo3/plamo3_gfx1101_kernels.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -158,6 +161,119 @@ std::string layout_error(const fs::path& dir, const char* arch, const Dims& d, u
     return {};
 }
 
+void graph_intake(const fs::path& dir) {
+    using namespace strata;
+    using namespace strata::core;
+    using A = common::AttentionKind;
+    ModelGeometry dense;
+    dense.family=ModelFamily::Plamo3; dense.n_layers=8; dense.sliding_window=2048; dense.swa_pattern=8;
+    dense.n_head=2; dense.n_head_kv=1; dense.head_dim=64; dense.n_embd=256; dense.n_ff_dense=128;
+    dense.hc=0; dense.n_vocab=4; dense.tied_embeddings=true;
+    auto rec=dense; rec.family=ModelFamily::Qwen35Moe; rec.qsa_interval=4;
+    rec.ssm_conv_channels=256; rec.n_mtp_layers=1;
+    auto qkv = [](const auto& g){ for(auto& w:layer_tensors(g,0)) if(w.name=="attn_qkv.weight")return w.shape;return std::vector<int64_t>{}; };
+    check(qkv(dense)==std::vector<int64_t>{256,256} && qkv(rec)==qkv(dense) &&
+          layer_kind(dense,0)==LayerKind::SlidingWindow && layer_kind(rec,0)==LayerKind::Gdn &&
+          !dense.n_qsa_layers() && !dense.n_gdn_layers() && rec.n_gdn_layers()==6 &&
+          layer_kind(dense,7)==LayerKind::Attention && layer_kind(rec,8)==LayerKind::Mtp &&
+          layer_kind(rec,9)==LayerKind::Unresolved && !resolve_attention(rec,-1),
+          "equal projection shape does not equate sliding, full, GDN, or MTP state");
+    {gfx1101::KernelBank<int> bank; bank.q4k=7;
+     const auto bind=[&](const auto& g, gfx1101::WeightLayout layout, const auto& b) {
+         const auto shape=qkv(g);
+         return gfx1101::bind_row_projection(12,layout,int(shape[1]),int(shape[0]),1,{},b); };
+     const auto a=bind(dense,gfx1101::WeightLayout::Tile16,bank), b=bind(rec,gfx1101::WeightLayout::Tile16,bank);
+     check(a && b && a->kernel==7 && b->kernel==7 && !bind(dense,gfx1101::WeightLayout::RawGguf,bank) &&
+         !bind(rec,gfx1101::WeightLayout::Tile16,gfx1101::KernelBank<int>{}),
+         "state consumers may share a verified Q4_K projection; raw data or absent kernels never bind");}
+    ModelGeometry unknown=dense; unknown.family=ModelFamily::Unknown;
+    check(!resolve_attention(unknown,0),"no implicit layer kind for an unknown consumer");
+
+    auto pkg=dir/"graph-set";fs::create_directories(pkg);
+    auto a=pkg/"a",b=pkg/"b";
+    auto keys=fixture::split_keys(0,2,0), kb=fixture::split_keys(1,2,0);
+    keys.insert(keys.end(),{fixture::str("general.architecture","plamo3"),fixture::u32("plamo3.block_count",1),
+             fixture::u32("plamo3.embedding_length",256),fixture::u32("plamo3.attention.key_length",64),
+             fixture::u32("plamo3.feed_forward_length",128),fixture::u32("plamo3.attention.head_count",2),
+             fixture::u32("plamo3.attention.head_count_kv",1),fixture::u32("plamo3.vocab_size",4),
+             fixture::u32("plamo3.attention.sliding_window",2048)});
+    fixture::write(a,keys,{{"token_embd.weight",{256,4,1},0,1},{"output_norm.weight",{256,1},0,2}});
+    std::vector<Tensor> tail={
+      {"blk.0.attn_norm.weight",{256},0,1},{"blk.0.attn_qkv.weight",{256,256},0,2},
+      {"blk.0.attn_q_norm.weight",{64},0,3},{"blk.0.attn_k_norm.weight",{64},0,4},
+      {"blk.0.attn_output.weight",{128,256},0,5},{"blk.0.post_attention_norm",{256},0,6},
+      {"blk.0.ffn_norm.weight",{256},0,7},{"blk.0.ffn_up.weight",{256,256},0,8},
+      {"blk.0.ffn_down.weight",{128,256},0,9},{"blk.0.post_ffw_norm",{256},0,10}};
+    auto layout = [&](std::vector<Tensor> ts, std::string& err, bool expect_tied) {
+      fixture::write(b,kb,ts);
+      const auto m=GgufModel::headers({a.string(),b.string()});
+      ModelGeometry g;int64_t k;RoleRanks ranks;size_t count;
+      return geometry_from_gguf(m,g,k,err) && g.tied_embeddings==expect_tied &&
+        check_gguf_layout(m,g,err,&count,&ranks) && count==ts.size()+2 &&
+        ranks.at(m.find("token_embd.weight"))==2 && ranks.at(m.find("output_norm.weight"))==1;
+    };
+    std::string err;
+    check(layout(tail,err,true),"upstream sandwich norm aliases resolved across shards; physical rank kept separate from role rank");
+    auto standard=tail;standard[5].name="blk.0.attn_post_norm.weight";standard[9].name="blk.0.ffn_post_norm.weight";
+    check(layout(standard,err,true),"old sandwich tensor names retained");
+    auto untied=tail;untied.push_back({"output.weight",{256,4},0,23});
+    check(layout(untied,err,false),"untied output on another shard survives geometry and layout");
+    auto conflict=tail;conflict.push_back(standard[5]);
+    check(!layout(conflict,err,true) && err.find("ambiguous")!=std::string::npos,
+      "ambiguous aliases are not assigned by traversal order");
+    auto bad=tail;bad[9].shape={255};
+    check(!layout(bad,err,true) && err.find("post_ffw_norm")!=std::string::npos,"alias shape diagnostic names the actual tensor");
+    check(matches_role_shape({256,128,1,1},{256,128,1}) &&
+        !matches_role_shape({256,128},{256,128,1}) && !matches_role_shape({256,1,128},{256,128}) &&
+        !matches_role_shape({256,128,2},{256,128}),"only appended singleton dimensions are equivalent");
+
+    const auto p=dir/"pattern.gguf";
+    keys[4]=fixture::u32("plamo3.block_count",100); // first item after general.architecture
+    std::vector<uint64_t> bits(100,1);bits[2]=bits[95]=0;
+    keys.push_back(fixture::u32s("plamo3.attention.sliding_window_pattern",bits));
+    fixture::write(p,keys,{});
+    {GgufFile m(p.string()); ModelGeometry g;int64_t k;AttentionSchedule s;
+     check(geometry_from_gguf(m,g,k,err) && read_attention_schedule(m,g,s) && s.size()==100 &&
+           !resolve_attention(g,96) && resolve_attention(g,2,&s)==A::Gqa && resolve_attention(g,95,&s)==A::Gqa &&
+           resolve_attention(g,96,&s)==A::SlidingWindow,"explicit per-layer mask beyond the retained metadata sample takes precedence");}
+    bits[96]=2;keys.back()=fixture::u32s("plamo3.attention.sliding_window_pattern",bits);fixture::write(p,keys,{});
+    {GgufFile m(p.string());ModelGeometry g;int64_t k;AttentionSchedule s={A::Gqa};
+     check(geometry_from_gguf(m,g,k,err) && !read_attention_schedule(m,g,s) && s==AttentionSchedule{A::Gqa},
+           "invalid bit after sample is not published as a partial schedule");}
+
+    {auto no_swa=dense;no_swa.sliding_window=0;no_swa.swa_pattern=-1;
+     check(resolve_attention(no_swa,1)==A::Gqa,"no sliding window does not require a mask");}
+    using namespace strata::kernels;
+    const auto f32=resolve_embedding_rows(0,3,3,36),f16=resolve_embedding_rows(1,3,3,18);
+    const uint8_t half_rows[18]={0,0,0,0x3c,0,0xc0,0,0,0,0,0,0,0,0x3c,0,0x40,0,0x42};
+    const float float_rows[]={0,1,-2,0,0,0,1,2,3};
+    bool good=f32.route==EmbeddingRowRoute::F32 && f32.pitch==12 && f16.route==EmbeddingRowRoute::F16 && f16.pitch==6;
+    for(int id:{2,0,2})for(int i=0;i<3;++i){
+        good=good && typed_embedding_value(half_rows+f16.pitch*id,i,true)==float_rows[3*id+i]
+          && typed_embedding_value(reinterpret_cast<const uint8_t*>(float_rows)+f32.pitch*id,i,false)==float_rows[3*id+i];}
+    check(good,"F16/F32 token tables use actual pitch, including non-block width, last/repeated IDs");
+    check(resolve_embedding_rows(8,256,3,272*3).route==EmbeddingRowRoute::QuantBlock &&
+          !resolve_embedding_rows(0,3,3,35) && !resolve_embedding_rows(8,33,1,34) &&
+          !resolve_embedding_rows(12345,256,3,100) && !resolve_embedding_rows(0,512,UINT64_MAX,42),
+          "exact image extents required by the actual gather; packed rows retain their own route");
+
+    using O=common::GateUpOrder; using FF=common::FfnKind;
+    using namespace plamo3::kernels;
+    const float gate[]={1,2}, up[]={-1,3}, gu[]={1,2,-1,3}, ug[]={-1,3,1,2}, eu[]={1,-1,2,3}, ou[]={-1,1,3,2};
+    for(auto [order,src]:std::initializer_list<std::pair<O,const float*>>{{O::Separate,gate},{O::GateThenUp,gu},{O::UpThenGate,ug},{O::EvenGate,eu},{O::OddGate,ou}}) {
+        float out[2]={};bool separate=order==O::Separate;
+        check(ref_swiglu_views_f32(FF::DenseSwiGlu,order,2,src,separate?2:4,up,2,out,2) &&
+              std::abs(out[0]+.731059f)<1e-5 && std::abs(out[1]-5.28478f)<1e-5,"resolved Gate and Up preserve nonlinear operand order");
+    }
+    {auto unresolved=common::resolve_ffn_projection(3,false,FF::DenseSwiGlu,O::EvenGate);
+     auto split=common::resolve_ffn_projection(3,true,FF::DenseSwiGlu,O::Separate);
+     check(unresolved.first_width==6 && unresolved.activation==common::SwiGluRoute::Unresolved &&
+           split.first_width==3 && split.second_width==3 && split.activation==common::SwiGluRoute::Separate,
+           "unavailable activation never discards a compatible projection");}
+    float out[2]={7,7};check(!ref_swiglu_views_f32(FF::DenseGeGlu,O::GateThenUp,2,gu,4,nullptr,0,out,2) &&
+       !ref_swiglu_views_f32(FF::DenseSwiGlu,O::EvenGate,2,eu,3,nullptr,0,out,2) &&
+       !common::gate_up_views(O::EvenGate,UINT64_MAX) && out[0]==7 && out[1]==7,"incomplete, unknown, or incompatible FFN activations leave output untouched");
+}
 int real_model(const std::string& any) {
     try {
         const strata::GgufModel m = strata::GgufModel::open(any);
@@ -170,7 +286,7 @@ int real_model(const std::string& any) {
         strata::core::ModelGeometry g;
         int64_t k = 0;
         std::string err;
-        if (!strata::core::geometry_from_gguf(m.meta(), g, k, err)) {
+        if (!strata::core::geometry_from_gguf(m, g, k, err)) {
             std::printf("  geometry: %s\n", err.c_str());
             return 1;
         }
@@ -200,6 +316,7 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--real") return real_model(argv[2]);
     std::printf("model_family_test\n");
     TempDir d;
+    graph_intake(d.path);
     {
         // the guards
         const fs::path q36 = d.path / "q36.gguf", fn = d.path / "fn.gguf", other = d.path / "other.gguf";

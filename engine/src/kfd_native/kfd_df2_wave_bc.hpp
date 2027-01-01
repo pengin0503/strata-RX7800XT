@@ -4,6 +4,7 @@
 // Zero <linux/kfd_ioctl.h>, zero HIP, zero ROCr dependencies.
 
 #include "../glimmer/glimmer_config.hpp"
+#include "strata/common/gfx1101_projection.hpp"
 
 #include <algorithm>
 #include <array>
@@ -127,6 +128,11 @@ struct Df2DraftWorkspace {
         const auto address = base + used;
         used += aligned;
         return address;
+    }
+
+    static constexpr bool single_shot_eligible(bool enabled,bool multi,bool row_pf,bool tree,bool tree32,
+                                        bool linear,bool cold,bool verify_bench) noexcept {
+        return enabled && !multi && row_pf && tree && !tree32 && !linear && !cold && !verify_bench;
     }
 
     // Spend only the bytes already saved. Retain up to 256 answer tokens
@@ -815,14 +821,14 @@ private:
 // The GPU consumes fixed N x K matrices. GGUF validates the payload against
 // its own dimensions, which may differ from those used by the kernels.
 struct Df2MatrixLayout {
-    enum class Kind { Linear, Projection, Codebook, F32 };
+    enum class Kind { Linear, Projection, Codebook, F32, ValueOrDown };
     enum class Upload { Invalid, Direct, Repack, ExpandBf16 };
     int32_t rows, cols;
     Kind kind{Kind::Linear};
 
     [[nodiscard]] constexpr Upload upload(std::span<const uint64_t> dims, uint32_t qt,
                                           uint32_t fused_gate_qt = 0,
-                                          bool allow_bf16_conversion = false) const noexcept {
+                                          bool allow_bf16_conversion = false, bool q6_value_down = false) const noexcept {
         if (rows <= 0 || cols <= 0 || dims.empty()) return Upload::Invalid;
         if (kind == Kind::F32) {
             // Norms and convolution bases are flat arrays to the kernels.
@@ -839,7 +845,9 @@ struct Df2MatrixLayout {
             return Upload::Invalid;
         // The fused gate/up kernel has one decoder for both weight matrices.
         if (fused_gate_qt && qt != fused_gate_qt) return Upload::Invalid;
-        if (qt == 30u && kind != Kind::Linear) return Upload::Direct;
+        if (qt == 30u && (kind==Kind::Codebook || kind==Kind::Projection)) return Upload::Direct;
+        if (qt==14u && kind==Kind::ValueOrDown && q6_value_down && !(rows%16) && !(cols%256))
+            return Upload::Repack;
         if (kind == Kind::Codebook) {
             if (qt == 8u && cols % 32 == 0) return Upload::ExpandBf16;
             if (allow_bf16_conversion && ((qt == 12u && cols % 256 == 0) || qt == 0u || qt == 1u))
@@ -851,6 +859,22 @@ struct Df2MatrixLayout {
         return qt == 8u || qt == 12u ? Upload::Repack : Upload::Invalid;
     }
 };
+
+// Layer V and Down share the same plain WMMA operation, but Q6_K
+// accepts six arguments (40-byte host layout), not Q4_K/Q8_0's extended
+// epilogue. Keep unmeasured Q6 Down a single output plane; its consumer
+// must select the normal residual epilogue instead of a 4-plane reduction.
+[[nodiscard]] constexpr uint32_t df2_down_planes(uint32_t qt,bool four_plane_epilogue) noexcept {
+    return qt!=14u && four_plane_epilogue?4u:1u;
+}
+template<class Emit>
+[[nodiscard]] constexpr bool df2_emit_value_or_down(uint32_t qt,uint64_t w,uint64_t x,uint64_t y,
+        int32_t m,int32_t n,int32_t k,uint32_t planes,Emit&& emit) {
+    if(!w||!x||!y||m<1||m>16||n<16||n%16||k<=0||k%256||!(planes==1||planes==4))return false;
+    if(qt==14u)
+        return planes==1 && emit(gfx1101::GemmWmmaTile16Args{w,x,y,m,n,k});
+    return (qt==12u||qt==8u) && emit(gfx1101::GemmWmmaQ4kArgs{w,x,y,m,n,k,1.0f,0.0f});
+}
 
 // ============================================================================
 // Pure C++23 Q8_0 -> BF16 Exact Dequant Helpers for DFlash-2 Selector Codebooks
@@ -874,6 +898,27 @@ struct Df2Bf16Wire {
     }
 }
 
+// Relative-address cost of exactly the payload that will be uploaded. A
+// converted codebook owns its expanded BF16 bytes, not its packed file size.
+// Each role aligns within one BO; physical page rounding happens only once.
+struct Df2SlabLayout {
+    uint64_t bytes{};
+    constexpr std::optional<uint64_t> append(uint32_t wire,uint64_t source,
+                                              Df2MatrixLayout::Upload mode) noexcept {
+        using U=Df2MatrixLayout::Upload;
+        if(!source||mode==U::Invalid||bytes>UINT64_MAX-255)return std::nullopt;
+        if(mode==U::ExpandBf16) {
+            const auto spec=df2_bf16_wire(wire);
+            const auto n=spec?spec->expanded(source):std::nullopt;
+            if(!n)return std::nullopt;
+            source=*n;
+        }
+        const uint64_t off=(bytes+255)&~uint64_t(255);
+        if(source>UINT64_MAX-off)return std::nullopt;
+        bytes=off+source;
+        return off;
+    }
+};
 [[nodiscard]] inline constexpr uint64_t df2_q8_0_bf16_bytes(uint64_t q8_0_bytes) noexcept {
     return (q8_0_bytes / 34ull) * 64ull;
 }

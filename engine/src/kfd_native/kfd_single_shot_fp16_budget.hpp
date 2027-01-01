@@ -24,6 +24,13 @@ inline constexpr uint64_t kGlobalFp16RowBytes =
                      : GlobalKvPool2BitLayout::bytes_for(ctx);
 }
 
+// Storage only, after the codec and FP16 policy have already been selected.
+// A server/batch must retain capacity for its next (unknown) prompt.
+[[nodiscard]] constexpr uint32_t cold_layout_rows(uint32_t ctx, size_t live,
+        bool single, bool enabled) noexcept {
+    return enabled && single && live && live<=ctx ? static_cast<uint32_t>(live) : ctx;
+}
+
 // Same headless/global-slab budget as GlobalKv2BitSlabSpec, parameterized by the
 // driver's actual VRAM cap (which already accounts for display residency).
 [[nodiscard]] constexpr bool fits_headless_global_slab_budget(

@@ -18,6 +18,7 @@ Enforces identical conditions across Codex and AGY so benchmark numbers never di
 from __future__ import annotations
 
 import argparse
+import array
 from contextlib import closing
 import hashlib
 import http.client
@@ -40,6 +41,7 @@ from typing import Any
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 
+from _rx7800xt_common import atomic_write_json
 from artifact_fingerprint import (DEFAULT_CACHE, fingerprint, fingerprint_many, gguf_artifact_paths,
                                   group_from_verified_parts, open_regular, stat_identity)
 import kfd_placement_screen as placement
@@ -252,7 +254,7 @@ def read_amd_power_w(card: str) -> float | None:
     return None
 
 
-def read_nv_telemetry() -> tuple[float, float] | None:
+def read_nv_telemetry() -> tuple[float | None, float | None] | None:
     """Read telemetry only when exactly one NVIDIA board is unambiguous."""
     try:
         p = subprocess.run(
@@ -269,8 +271,14 @@ def read_nv_telemetry() -> tuple[float, float] | None:
             return None
         parts = [x.strip() for x in lines[0].split(",")]
         if len(parts) == 2:
-            vram, watts = float(parts[0]), float(parts[1])
-            if math.isfinite(vram) and vram >= 0.0 and positive_finite(watts):
+            def column(value, *, allow_zero):
+                try:
+                    n = float(value)
+                except ValueError:
+                    return None
+                return n if math.isfinite(n) and (n >= 0 if allow_zero else n > 0) else None
+            vram, watts = column(parts[0], allow_zero=True), column(parts[1], allow_zero=False)
+            if vram is not None or watts is not None:
                 return vram, watts
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
@@ -374,7 +382,7 @@ def run_with_telemetry(
         "vram_bytes": 0,
         "gtt_bytes": 0,
         "rss_bytes": 0,
-        "nv_vram_mib": 0.0,
+        "nv_vram_mib": None,
     }
     amd_samples: list[tuple[float, float | None]] = []
     nv_samples: list[tuple[float, float | None]] = []
@@ -384,7 +392,8 @@ def run_with_telemetry(
         nv = read_nv_telemetry()
         if nv is None:
             return None
-        peak["nv_vram_mib"] = max(peak["nv_vram_mib"], nv[0])
+        if nv[0] is not None:
+            peak["nv_vram_mib"] = max(peak["nv_vram_mib"] or 0.0, nv[0])
         return nv[1]
 
     def sample_power(read, samples, ready) -> None:
@@ -539,6 +548,16 @@ def hash_output_text(text: str) -> str:
     return digest.hexdigest()
 
 
+def workload_digest(case_suites,answers):
+    """Same canonical UTF-8 JSON bytes as before; no workload-sized bytes object retained."""
+    digest=hashlib.sha256()
+    encoder=json.JSONEncoder(ensure_ascii=False,sort_keys=True,separators=(",",":"))
+    for chunk in encoder.iterencode({"suites":case_suites,"needle_answers":answers}):
+        for i in range(0,len(chunk),65536):
+            digest.update(chunk[i:i+65536].encode("utf-8"))
+    return digest.hexdigest()
+
+
 def check_wrap(prefill_tok: int, text: str) -> bool:
     # Compare only the final answer; never duplicate the entire thought prefix.
     boundary=text.rfind("</think>")
@@ -574,8 +593,11 @@ def confirm_batch_kv(
 
 def parse_gpu2_plan(stdout: str) -> str | None:
     """Return the observed FFN split and verify return precision for one process."""
-    log = re.split(r"(?m)^[ \t]*Output[ \t]*:", stdout, maxsplit=1)[0]
-    for line in log.splitlines():
+    marker=re.search(r"(?m)^[ \t]*Output[ \t]*:",stdout)
+    end=marker.start() if marker else len(stdout)
+    # Search only plan markers in the trusted log; never copy/split the generated body.
+    for m in re.compile(r"^\[HETERO 2GPU\] [^\n]*",re.M).finditer(stdout,0,end):
+        line=m[0]
         if not line.startswith("[HETERO 2GPU] "):
             continue
         if "falling back to 1-GPU" in line:
@@ -596,10 +618,11 @@ RELAY_RECEIPT_RE = re.compile(
 
 def parse_relay_receipt(stderr: str, scope: str, output_tokens: int | None) -> dict[str, Any] | None:
     """One successful post-fence receipt per process. Never infer wire bytes from stdout."""
-    markers = [line for line in stderr.splitlines() if line.startswith("[HETERO 2GPU RECEIPT]")]
-    if len(markers) != 1:
+    markers = re.finditer(r"^\[HETERO 2GPU RECEIPT\][^\n]*", stderr, re.M)
+    marker=next(markers,None)
+    if marker is None or next(markers,None) is not None:
         return None
-    match = RELAY_RECEIPT_RE.fullmatch(markers[0])
+    match = RELAY_RECEIPT_RE.fullmatch(marker[0].removesuffix("\r"))
     if not match or match[1] != scope:
         return None
     counts = list(map(int, match.groups()[1:]))
@@ -617,6 +640,145 @@ def parse_relay_receipt(stderr: str, scope: str, output_tokens: int | None) -> d
     return result
 
 
+TOKEN_IDS_FORMAT = "sha256:uint32-le:all-generated-including-special-v1"
+
+def token_receipt(ids, decode_tokens):
+    """Hash full IDs only, independently of text detokenization. No retained token copy."""
+    if ids is None:
+        return {}
+    if (type(decode_tokens) is not int or not isinstance(ids, list)
+            or len(ids) != decode_tokens + 1 or not ids
+            or any(type(i) is not int or not 0 <= i <= 0xffffffff for i in ids)):
+        raise ValueError("incomplete or invalid generated token ID receipt")
+    digest = hashlib.sha256()
+    for offset in range(0, len(ids), 4096):
+        block = array.array("I", ids[offset:offset+4096])
+        if block.itemsize != 4:
+            raise RuntimeError("uint32 unavailable")
+        if sys.byteorder != "little":
+            block.byteswap()
+        digest.update(block)
+    return dict(token_ids_sha256=digest.hexdigest(), token_ids_count=len(ids),
+                token_ids_format=TOKEN_IDS_FORMAT)
+
+
+def round_bin_receipt(bins, decode, rounds):
+    if bins is None: return {}
+    if (type(decode) is not int or decode < 0 or not isinstance(bins,list)
+            or len(bins) != decode//1024+1):
+        raise ValueError("round trace length does not match actual output")
+    totals=dict.fromkeys(("emitted","first","ordinary","forced","accepted","correction",
+                          "rounds","proposed","verified","crossing_rounds"),0)
+    elapsed=[]
+    for i,row in enumerate(bins):
+        if not isinstance(row,dict) or any(type(row.get(k)) is not int or row[k]<0 for k in totals):
+            raise ValueError("invalid round trace counters")
+        if (row["emitted"]!=min(1024,decode+1-i*1024) or row["first"]!=int(i==0)
+                or row["crossing_rounds"]>row["rounds"] or
+                sum(row[k] for k in ("first","ordinary","forced","accepted","correction"))!=row["emitted"]):
+            raise ValueError("round trace bins do not partition output")
+        ms=row.get("round_wall_ms")
+        if type(ms) not in (int,float) or not math.isfinite(ms) or ms<0 or (not row["rounds"] and ms!=0):
+            raise ValueError("invalid round trace interval")
+        elapsed.append(ms)
+        for k in totals: totals[k]+=row[k]
+    if ((rounds is not None and (type(rounds) is not int or totals["rounds"]!=rounds)) or
+            totals["accepted"]>totals["proposed"] or totals["proposed"]>totals["verified"]):
+        raise ValueError("round trace disagrees with generation counters")
+    totals["round_wall_ms"]=math.fsum(elapsed)
+    totals["accepted_proposals_per_round"]=totals["accepted"]/totals["rounds"] if totals["rounds"] else None
+    totals["target_emitted_per_round"]=(totals["accepted"]+totals["correction"])/totals["rounds"] if totals["rounds"] else None
+    return dict(round_bins=bins,round_trace=totals,round_bin_width=1024)
+
+
+def compare_token_receipts(base, cand, suites):
+    def index(report):
+        out = {}
+        for suite in suites:
+            for row in report.get(suite, []):
+                key = (suite, row["id"])
+                if key in out:
+                    return None
+                out[key] = row
+        return out
+    a,b = index(base),index(cand)
+    if not a or not b or a.keys()!=b.keys():
+        return None
+    known=True
+    for key, left in a.items():
+        right=b[key]
+        if any(row.get("token_ids_format") != TOKEN_IDS_FORMAT or
+               type(row.get("token_ids_count")) is not int or
+               type(row.get("decode_tok")) is not int or row["token_ids_count"]!=row["decode_tok"]+1
+               for row in (left,right)):
+            known=False
+            continue
+        match=compare_digests(left.get("token_ids_sha256"),right.get("token_ids_sha256"))
+        if match is False or left["token_ids_count"]!=right["token_ids_count"]:
+            return False
+        known &= match is True
+    return True if known else None
+
+
+def validate_case(case, row):
+    """Check physical reception order and first-token accounting before reindexing."""
+    cid = case["id"]
+    if row.get("id") != cid:
+        raise ValueError(f"batch receipt out of order: expected {cid!r}, got {row.get('id')!r}")
+    if not complete_timings(row) or row.get("timings_ok") is False:
+        raise ValueError(f"invalid timing or token count: {cid}")
+    n, limit = row["decode_tok"] + 1, case["max_tokens"]
+    reason = row.get("finish_reason")
+    if n > limit or (case.get("chat") is False and (n != limit or reason == "stop")):
+        raise ValueError(f"invalid fixed length or output token count: {cid}")
+    if reason == "length" and n != limit:
+        raise ValueError(f"incomplete length-terminated case: {cid}")
+    # Raw CLI historically omitted Finish. Only a completed fixed request proves it.
+    if reason is None and case.get("chat") is False and n == limit:
+        return "length"
+    return reason if isinstance(reason, str) and reason else None
+
+
+PHASE_FIELDS=("jobs","ffn_nv_h2d","ffn_nv_d2h","lm_nv_h2d","lm_nv_d2h")
+PHASE_LINE=re.compile(r"^\[KFD RELAY PHASE\] phase=(prefill|decode) "+
+                      " ".join(f"{name}=([0-9]{{1,20}})" for name in PHASE_FIELDS)+
+                      r" scope=completed_logical_bytes$")
+
+def bind_relay_phases(stderr, rows):
+    """Per-request completed logical work, never add this to whole-process bytes."""
+    lines=re.finditer(r"^\[KFD RELAY PHASE\][^\n]*",stderr,re.M)
+    receipts=[]
+    for row in rows:
+        phases={}
+        for stage in ("prefill","decode"):
+            marker=next(lines,None)
+            m=PHASE_LINE.fullmatch(marker[0].rstrip("\r")) if marker else None
+            if not m or m[1]!=stage: return False
+            counts=tuple(map(int,m.groups()[1:]))
+            if any(n >= 1<<64 for n in counts): return False
+            phases[stage]=dict(zip(PHASE_FIELDS,counts))
+        receipts.append(phases)
+    if next(lines,None) is not None or not rows:return False
+    for row, receipt in zip(rows,receipts):
+        row["relay_phase_bytes"]=receipt
+    return True
+
+
+def phase_rates(rows,stage):
+    n=0
+    sums=dict.fromkeys(PHASE_FIELDS[1:],0)
+    for r in rows:
+        denom=r.get(stage+"_tok")
+        receipt=r.get("relay_phase_bytes")
+        v=receipt.get(stage) if isinstance(receipt,dict) else None
+        if (type(denom) is not int or denom<0 or not isinstance(v,dict) or
+                any(type(v.get(k)) is not int or not 0<=v[k]<1<<64 for k in PHASE_FIELDS)):
+            return {}
+        n+=denom
+        for k in sums:sums[k]+=v[k]
+    return {k:value/n for k,value in sums.items()} if n else {}
+
+
 def parse_stats(stdout: str) -> dict[str, Any]:
     out: dict[str, Any] = {}
     marker = re.search(r"(?m)^[ \t]*Output[ \t]*: ?", stdout)
@@ -624,7 +786,19 @@ def parse_stats(stdout: str) -> dict[str, Any]:
         raise ValueError("Missing KFD output marker")
     log = stdout[: marker.start()]
     out["load_repack_ib_s"] = parse_load_repack_ib_s(log)
+    ids = bins = None
     for line in log.splitlines():
+        if m := re.fullmatch(r"\s*Finish\s*:\s*(\S+)\s*", line):
+            out["finish_reason"] = m[1]
+        elif m := re.match(r"\s*\[KFD DFLASH2\] rounds=(\d+)\b", line):
+            out["spec_rounds"] = int(m[1])
+        elif line.startswith("[BENCH ROUND BINS] "):
+            if bins is not None: raise ValueError("duplicate round trace")
+            bins=json.loads(line.removeprefix("[BENCH ROUND BINS] "))
+        elif line.startswith("[BENCH GENERATED IDS] "):
+            if ids is not None:
+                raise ValueError("duplicate token ID receipt")
+            ids = json.loads(line.removeprefix("[BENCH GENERATED IDS] "))
         if m := re.search(r"Global KV budget=(\d+) fp16_rows=(\d+) compressed=([01])", line):
             out.update(global_budget_bytes=int(m[1]), fp16_rows=int(m[2]), compressed=bool(int(m[3])))
         if m := PREFILL_RE.search(line):
@@ -643,6 +817,8 @@ def parse_stats(stdout: str) -> dict[str, Any]:
                 hetero_amd_vram_mib=float(m.group(1)),
                 hetero_nv_vram_mib=float(m.group(2)),
             )
+    out.update(token_receipt(ids, out.get("decode_tok")))
+    out.update(round_bin_receipt(bins,out.get("decode_tok"),out.get("spec_rounds")))
     body = stdout[marker.end() :].removesuffix("\n")
     out["output_sha256"] = hash_output_text(body)
     out["output_text"] = body
@@ -704,6 +880,7 @@ def _parse_batch_lines(
     peak: dict[str, Any],
     max_vram_mib: float,
     expect_substr_by_id: dict[str, str],
+    expected_cases=None,
 ) -> list[dict[str, Any]]:
     memory = summarize_memory(peak, max_vram_mib)
     gtt_mib = round(float(peak.get("gtt_bytes", 0)) / (1024 * 1024), 2)
@@ -715,7 +892,13 @@ def _parse_batch_lines(
         if not line:
             continue
         row = json.loads(line)
-        cid = str(row["id"])
+        if not isinstance(row,dict) or not isinstance(row.get("id"),str):
+            raise ValueError("batch result must carry a string case ID")
+        cid = row["id"]
+        if expected_cases is not None:
+            if len(records) >= len(expected_cases):
+                raise ValueError("extra batch receipt")
+            row["finish_reason"] = validate_case(expected_cases[len(records)], row)
         text = row.get("output_text")
         if not isinstance(text, str):
             raise ValueError(f"Batch case {cid!r} is missing output_text")
@@ -735,13 +918,15 @@ def _parse_batch_lines(
             "hetero_nv_vram_mib": float(row.get("hetero_nv_vram_mib", 0.0)),
             "output_sha256": hash_output_text(text),
             **memory,
-            "peak_nv_vram_mib": round(float(peak.get("nv_vram_mib", 0.0)), 2),
+            "peak_nv_vram_mib": (round(peak["nv_vram_mib"], 2) if peak.get("nv_vram_mib") is not None else None),
             "peak_gtt_mib": gtt_mib,
             "peak_rss_mib": rss_mib,
             # One shared process; do not attribute its energy to individual rows.
             "avg_total_gpu_power_w": None,
             "decode_tok_per_joule": None,
         }
+        rec.update(token_receipt(row.get("generated_ids"), row.get("decode_tok")))
+        rec.update(round_bin_receipt(row.get("round_bins"),row.get("decode_tok"),row.get("rounds")))
         rec["timings_ok"] = complete_timings(row)
         rec["spec_rounds"] = row.get("rounds") if type(row.get("rounds")) is int and row["rounds"] >= 0 else None
         rec["finish_reason"] = row.get("finish_reason") if isinstance(row.get("finish_reason"), str) else None
@@ -750,6 +935,8 @@ def _parse_batch_lines(
         if cid in expect_substr_by_id:
             rec["needle_ok"] = expect_substr_by_id[cid] in text
         records.append(rec)
+    if expected_cases is not None and len(records) != len(expected_cases):
+        raise ValueError(f"incomplete batch: received {len(records)}/{len(expected_cases)} cases")
     return records
 
 
@@ -832,9 +1019,7 @@ class BatchEarlyGuard:
         # the GPU is working. Final file parse independently checks the output.
         row=json.loads(line.decode("utf-8"))
         cid=str(row["id"])
-        if cid!=case["id"]:raise ValueError(f"batch receipt out of order: {cid!r}")
-        if not complete_timings(row) or row["decode_tok"]+1>case["max_tokens"]:
-            raise ValueError(f"invalid timing or token count: {cid}")
+        validate_case(case, row)
         text=row.get("output_text")
         if not isinstance(text,str):raise ValueError(f"Batch case {cid!r} is missing output_text")
         if ((cid==WRAP_ID and not check_wrap(row["prefill_tok"],text)) or
@@ -1113,8 +1298,11 @@ def sampled_peak_mib(records: list[dict[str, Any]], field: str) -> float | None:
 
 def compare_ab_reports(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, Any]:
     """Compute paired A/B speedups, acceptance/VRAM/power deltas, and gate checks."""
-    def pct(b: float, c: float) -> float:
-        return round(((c - b) / b) * 100.0, 2) if b > 0.0 else 0.0
+    def pct(b, c):
+        if not positive_finite(b) or type(c) not in (int, float) or not math.isfinite(c) or c < 0:
+            return None
+        change=(c / b - 1.0)*100.0
+        return round(change,2) if math.isfinite(change) else None
 
     def label(report: dict[str, Any], default: str) -> str:
         gpu2 = report.get("gpu2", "off")
@@ -1126,8 +1314,6 @@ def compare_ab_reports(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, 
         suffix = f" / fitted FP16 rows={kv['fp16_rows']}" if kv else ""
         return f"{report.get('variant', default)} / gpu2={gpu2} / df2={report.get('dflash2', 'tree')}{suffix}"
 
-    bf, cf = base.get("fixed_aggregate", {}), cand.get("fixed_aggregate", {})
-    bc, cc = base.get("chat_aggregate", {}), cand.get("chat_aggregate", {})
     mode = base.get("execution_mode")
 
     hash_matches, hash_mismatches = compare_case_hashes(base, cand)
@@ -1150,68 +1336,115 @@ def compare_ab_reports(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, 
     same_mode = mode in ("single_load", "isolated") and mode == cand.get("execution_mode")
     parity = bool(hash_matches) and not hash_mismatches and workload_match is True and model_hashes_match is True
 
-    def energy_metric(key: str) -> dict[str, float | None]:
-        def value(report: dict[str, Any]) -> float | None:
-            energy = report.get("process_energy") or {}
-            if energy.get("scope") != PROCESS_ENERGY_SCOPE or not positive_finite(energy.get(key)):
+    ids_match = compare_token_receipts(base,cand,RUN_SUITES)
+    def scope_errors(suites):
+        reasons=[]
+        if not same_mode: reasons.append("unknown/different execution mode")
+        if workload_match is not True: reasons.append("unknown/different workload")
+        if model_hashes_match is not True: reasons.append("unknown/different model or draft")
+        if any(report.get("artifact_set_stable") is False for report in (base,cand)):
+            reasons.append("artifact changed during run")
+        if len(suites)==len(RUN_SUITES):
+            text_ok=parity
+            token_match=ids_match
+        else:
+            subset=lambda report: {k:report.get(k,[]) for k in suites}
+            matches,bad=compare_case_hashes(subset(base),subset(cand))
+            text_ok=bool(matches) and not bad
+            token_match=compare_token_receipts(base,cand,suites)
+        if not text_ok: reasons.append("output identity unknown/different")
+        if token_match is False: reasons.append("full generated IDs differ")
+        for name in suites:
+            ar,br=base.get(name,[]),cand.get(name,[])
+            left=placement.termination_signature(ar,mode)
+            right=placement.termination_signature(br,mode)
+            if left is None or left!=right:
+                reasons.append(f"{name}: order, token counts or termination unknown/different")
+        return reasons
+
+    # Cached per-scope: single-load processes inherit all preceding cases' state.
+    # Isolated suites may be compared by ID even when unrelated suites diverge.
+    process_errors=scope_errors(RUN_SUITES)
+    suite_errors={name:(process_errors if mode=="single_load" else scope_errors((name,)))
+                  for name in ("fixed","chat")}
+    def metric(b,c,reasons):
+        delta = None if reasons else pct(b,c)
+        out=dict(base=b,cand=c,delta_pct=delta)
+        if delta is None:
+            out["reasons"]=reasons or ["missing/non-finite measurement or zero baseline"]
+        return out
+
+    def counts(report):
+        rows=[r for suite in RUN_SUITES for r in report.get(suite,[])]
+        if not rows or not all(complete_timings(r) and r.get("timings_ok") is not False for r in rows):
+            return {}
+        if report.get("execution_mode")=="single_load":
+            return {"batch":sum(r["decode_tok"]+1 for r in rows)}
+        if report.get("execution_mode")=="isolated":
+            indexed={r["id"]:r["decode_tok"]+1 for r in rows}
+            return indexed if len(indexed)==len(rows) else {}
+        return {}
+    process_counts=(counts(base),counts(cand))
+
+    def energy_metric(key):
+        def value(report,expected):
+            energy=report.get("process_energy") or {}
+            records=energy.get("processes") or []
+            if not expected or energy.get("scope") != PROCESS_ENERGY_SCOPE or not isinstance(records,list):
                 return None
-            if (key == "output_tokens_per_gpu_joule_estimate"
-                    and energy.get("token_basis") != "all_generated_ids_including_first"):
+            if any(not isinstance(r,dict) or not positive_finite(r.get("gpu_energy_j_estimate")) for r in records):
                 return None
-            return energy[key]
-
-        b, c = value(base), value(cand)
-        delta = pct(b, c) if same_mode and parity and b is not None and c is not None else None
-        return {"base": b, "cand": c, "delta_pct": delta}
-
-    def relay_total(report: dict[str, Any], key: str) -> float | None:
-        receipts = report.get("relay_receipts")
-        mode = report.get("execution_mode")
-        if mode not in ("single_load", "isolated") or not isinstance(receipts,dict):
-            return None
-        cases = [r for suite in RUN_SUITES for r in report.get(suite,[])]
-        ids = {"batch"} if mode == "single_load" else {r["id"] for r in cases}
-        if not ids or ids != receipts.keys() or not cases or not all(complete_timings(r) for r in cases):
-            return None
-        scope = "batch" if mode == "single_load" else "single"
-        total_bytes = total_tokens = 0
-        for name, r in receipts.items():
-            if (not isinstance(r,dict) or r.get("measurement") != "logical_completed_payload_not_physical_link"
-                    or r.get("scope") != scope):
+            if (len(records)!=len(expected) or {r.get("id") for r in records}!=expected.keys()):
                 return None
-            count = r.get("output_tokens")
-            value = r.get(key)
-            expected_tokens = sum(row["decode_tok"] + 1 for row in cases if mode == "single_load" or row["id"] == name)
-            if (type(count) is not int or count <= 0 or count != expected_tokens
-                    or type(value) is not int or not 0 < value < (1 << 64)):
-                return None
-            total_tokens += count
-            total_bytes += value
-        return total_bytes / total_tokens if total_tokens else None
+            total=math.fsum(r["gpu_energy_j_estimate"] for r in records)
+            if not positive_finite(total): return None
+            if key=="gpu_energy_j_estimate": return total
+            if energy.get("token_basis")!="all_generated_ids_including_first" or any(
+                type(r.get("output_tokens")) is not int or expected[r["id"]]!=r["output_tokens"]
+                for r in records): return None
+            return sum(expected.values())/total
+        return metric(value(base,process_counts[0]),value(cand,process_counts[1]),process_errors)
 
-    def relay_metric(key: str) -> dict[str, float | None]:
-        b,c = relay_total(base,key),relay_total(cand,key)
-        delta = pct(b,c) if same_mode and parity and b is not None and c is not None else None
-        return {"base":b, "cand":c, "delta_pct":delta}
+    def relay_values(report,expected):
+        receipts=report.get("relay_receipts")
+        if not expected or not isinstance(receipts,dict) or receipts.keys()!=expected.keys():
+            return None,None
+        scope="batch" if report.get("execution_mode")=="single_load" else "single"
+        totals=[0,0]
+        for name,r in receipts.items():
+            if (not isinstance(r,dict) or r.get("measurement")!="logical_completed_payload_not_physical_link"
+                    or r.get("scope")!=scope or type(r.get("output_tokens")) is not int
+                    or r["output_tokens"]!=expected[name]): return None,None
+            for j,key in enumerate(("completed_nv_h2d_bytes","completed_nv_d2h_bytes")):
+                value=r.get(key)
+                if type(value) is not int or not 0<=value<(1<<64): totals[j]=None
+                elif totals[j] is not None: totals[j]+=value
+        n=sum(expected.values())
+        return tuple(t/n if t is not None else None for t in totals)
+    relay_base,relay_cand=relay_values(base,process_counts[0]),relay_values(cand,process_counts[1])
 
-    def round_work(suite: str) -> dict[str, Any]:
-        br, cr = base.get(suite, []), cand.get(suite, [])
-        b, c = aggregate_reported_round_work(br), aggregate_reported_round_work(cr)
-        def termination(rows):
-            # A stable output hash alone does not prove equal timed decode
-            # scope (e.g. continuation after EOS or different token counts).
-            result = {}
-            for row in rows:
-                reason, cid = row.get("finish_reason"), row.get("id")
-                if not isinstance(reason, str) or not reason or not isinstance(cid, str) or cid in result:
-                    return None
-                result[cid] = (reason, row.get("decode_tok"), row.get("prefill_tok"))
-            return result or None
-        bt, ct = termination(br), termination(cr)
-        comparable = bool(b is not None and c is not None and same_mode and parity and bt is not None and bt == ct)
-        return {"base": b, "cand": c, "comparable": comparable}
+    def rate(report,suite,stage):
+        rows=report.get(suite,[])
+        if not rows or any(type(r.get(stage+"_tok")) is not int or r[stage+"_tok"]<0
+                           or type(r.get(stage+"_ms")) not in (int,float) or not math.isfinite(r[stage+"_ms"])
+                           or r[stage+"_ms"]<0 or (r[stage+"_tok"]>0 and r[stage+"_ms"]==0)
+                           for r in rows): return None
+        tokens=sum(r[stage+"_tok"] for r in rows)
+        ms=math.fsum(r[stage+"_ms"] for r in rows)
+        return tokens*1000/ms if positive_finite(ms) else None
 
+    def round_work(suite):
+        b=aggregate_reported_round_work(base.get(suite,[]))
+        c=aggregate_reported_round_work(cand.get(suite,[]))
+        return {"base":b,"cand":c,"comparable": b is not None and c is not None and not suite_errors[suite]}
+
+    phases={}
+    for stage in ("prefill","decode"):
+        a,b=phase_rates(base_runs,stage),phase_rates(cand_runs,stage)
+        if a or b:
+            phases[stage]={k:metric(a.get(k),b.get(k),process_errors) for k in PHASE_FIELDS[1:]}
     return {
+        "logical_relay_bytes_per_phase_token":phases,
         "fixed_round_work": round_work("fixed"),
         "chat_round_work": round_work("chat"),
         "base_label": label(base, "base"),
@@ -1219,29 +1452,13 @@ def compare_ab_reports(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, 
         "execution_mode_match": same_mode,
         "process_gpu_j": energy_metric("gpu_energy_j_estimate"),
         "process_output_tok_per_gpu_j": energy_metric("output_tokens_per_gpu_joule_estimate"),
-        "logical_nv_h2d_bytes_per_output_token": relay_metric("completed_nv_h2d_bytes"),
-        "logical_nv_d2h_bytes_per_output_token": relay_metric("completed_nv_d2h_bytes"),
+        "logical_nv_h2d_bytes_per_output_token": metric(relay_base[0],relay_cand[0],process_errors),
+        "logical_nv_d2h_bytes_per_output_token": metric(relay_base[1],relay_cand[1],process_errors),
         "median_load_repack_ib_s": {"base": median_load_repack_ib_s(base), "cand": median_load_repack_ib_s(cand)},
-        "fixed_prefill_tok_s": {
-            "base": float(bf.get("prefill_summed_tok_s", 0.0)),
-            "cand": float(cf.get("prefill_summed_tok_s", 0.0)),
-            "delta_pct": pct(float(bf.get("prefill_summed_tok_s", 0.0)), float(cf.get("prefill_summed_tok_s", 0.0))),
-        },
-        "fixed_decode_tok_s": {
-            "base": float(bf.get("decode_summed_tok_s", 0.0)),
-            "cand": float(cf.get("decode_summed_tok_s", 0.0)),
-            "delta_pct": pct(float(bf.get("decode_summed_tok_s", 0.0)), float(cf.get("decode_summed_tok_s", 0.0))),
-        },
-        "chat_prefill_tok_s": {
-            "base": float(bc.get("prefill_summed_tok_s", 0.0)),
-            "cand": float(cc.get("prefill_summed_tok_s", 0.0)),
-            "delta_pct": pct(float(bc.get("prefill_summed_tok_s", 0.0)), float(cc.get("prefill_summed_tok_s", 0.0))),
-        },
-        "chat_decode_tok_s": {
-            "base": float(bc.get("decode_summed_tok_s", 0.0)),
-            "cand": float(cc.get("decode_summed_tok_s", 0.0)),
-            "delta_pct": pct(float(bc.get("decode_summed_tok_s", 0.0)), float(cc.get("decode_summed_tok_s", 0.0))),
-        },
+        **{f"{suite}_{stage}_tok_s":metric(rate(base,suite,stage),rate(cand,suite,stage),suite_errors[suite])
+           for suite in ("fixed","chat") for stage in ("prefill","decode")},
+        "process_scope_errors":process_errors,
+        "token_ids_match":ids_match,
         "peak_amd_vram_mib": {"base": sampled_peak_mib(base_runs, "peak_vram_mib"),
                               "cand": sampled_peak_mib(cand_runs, "peak_vram_mib")},
         "sampled_nv_vram_mib": {"base": sampled_peak_mib(base_runs, "peak_nv_vram_mib"),
@@ -1261,7 +1478,7 @@ def compare_ab_reports(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, 
 def matched_placement_screen(base, cand):
     return placement.evaluate(base, cand, complete_timings=complete_timings,
                               compare_case_hashes=compare_case_hashes, aggregate_rates=aggregate_rates,
-                              suites=RUN_SUITES)
+                              suites=RUN_SUITES, compare_token_receipts=compare_token_receipts)
 
 
 def matched_flag_screen(base,cand,name):
@@ -1274,20 +1491,20 @@ def format_ab_markdown(diff: dict[str, Any]) -> str:
     base_load_label = f"{base_load:.3f}" if base_load is not None else "-"
     cand_load_label = f"{cand_load:.3f}" if cand_load is not None else "-"
     load_delta = "-"
-    if diff["execution_mode_match"] and base_load is not None and cand_load is not None:
+    if not diff.get("process_scope_errors") and diff["execution_mode_match"] and base_load is not None and cand_load is not None:
         load_delta = f"{cand_load - base_load:+.3f} s"
 
     def vram_row(gpu: str, samples: dict[str, float | None]) -> str:
         base, cand = samples["base"], samples["cand"]
         b = f"{base:.1f}" if base is not None else "-"
         c = f"{cand:.1f}" if cand is not None else "-"
-        delta = f"{cand - base:+.1f} MiB" if base is not None and cand is not None else "-"
+        delta = f"{cand - base:+.1f} MiB" if not diff.get("process_scope_errors") and base is not None and cand is not None else "-"
         return f"| Peak {gpu} VRAM (MiB) | {b} | {c} | {delta} |"
 
-    def energy_row(name: str, metric: dict[str, float | None]) -> str:
+    def energy_row(name: str, metric: dict[str, float | None], digits=3) -> str:
         b, c, delta = metric["base"], metric["cand"], metric["delta_pct"]
-        before = f"{b:.3f}" if b is not None else "-"
-        after = f"{c:.3f}" if c is not None else "-"
+        before = f"{b:.{digits}f}" if b is not None else "-"
+        after = f"{c:.{digits}f}" if c is not None else "-"
         change = f"{delta:+.2f}%" if delta is not None else "-"
         return f"| {name} | {before} | {after} | {change} |"
 
@@ -1299,10 +1516,8 @@ def format_ab_markdown(diff: dict[str, Any]) -> str:
         "| Metric | Baseline | Candidate | Delta |",
         "|---|---:|---:|---:|",
         f"| Median load+repack+IB (s) | {base_load_label} | {cand_load_label} | {load_delta} |",
-        f"| Fixed Prefill (tok/s) | {diff['fixed_prefill_tok_s']['base']:.2f} | {diff['fixed_prefill_tok_s']['cand']:.2f} | {diff['fixed_prefill_tok_s']['delta_pct']:+.2f}% |",
-        f"| Fixed Decode (tok/s) | {diff['fixed_decode_tok_s']['base']:.2f} | {diff['fixed_decode_tok_s']['cand']:.2f} | {diff['fixed_decode_tok_s']['delta_pct']:+.2f}% |",
-        f"| Chat Prefill (tok/s) | {diff['chat_prefill_tok_s']['base']:.2f} | {diff['chat_prefill_tok_s']['cand']:.2f} | {diff['chat_prefill_tok_s']['delta_pct']:+.2f}% |",
-        f"| Chat Decode (tok/s) | {diff['chat_decode_tok_s']['base']:.2f} | {diff['chat_decode_tok_s']['cand']:.2f} | {diff['chat_decode_tok_s']['delta_pct']:+.2f}% |",
+        *(energy_row(f"{suite.title()} {stage.title()} (tok/s)",diff[f"{suite}_{stage}_tok_s"],2)
+          for suite in ("fixed","chat") for stage in ("prefill","decode")),
         vram_row("AMD", diff["peak_amd_vram_mib"]),
         vram_row("NV", diff["sampled_nv_vram_mib"]),
         energy_row("Whole-process GPU energy estimate (J)", diff["process_gpu_j"]),
@@ -1312,8 +1527,18 @@ def format_ab_markdown(diff: dict[str, Any]) -> str:
         f"| Matching Output Hashes | - | `{diff['hash_parity']}` | {parity_status} |",
         "",
         f"Workloads {match_status[diff['workload_match']]}. Model hashes {match_status[diff['model_hashes_match']]}.",
+        "Full generated token IDs: "+{True:"match",False:"differ",None:"unverified"}[diff["token_ids_match"]]+".",
         f"Gates recorded in the candidate report `{diff['cand_gates']}`",
     ]
+    phase_metrics=diff.get("logical_relay_bytes_per_phase_token",{})
+    if phase_metrics:
+        lines.extend(["","Completed logical relay payload (not physical PCIe traffic):",
+                      "| Phase and path (B/phase token) | Baseline | Candidate | Delta |","|---|---:|---:|---:|"])
+        for stage,metrics in phase_metrics.items():
+            for key,value in metrics.items():
+                lines.append(energy_row(f"{stage.title()} {key}",value))
+    if diff.get("process_scope_errors"):
+        lines.append("Whole-process comparison unavailable: "+"; ".join(diff["process_scope_errors"])+".")
     for name in ("fixed", "chat"):
         metrics = diff.get(f"{name}_round_work", {})
         b, c = metrics.get("base"), metrics.get("cand")
@@ -1655,8 +1880,8 @@ def run_self_test() -> int:
     failed = evaluate_report_gates([{"needle_ok": False}], baseline_mismatches=[], kl_results=[])
     assert failed["needle_ok"] is False and failed["kl_ok"] is None
     good_runs = [
-        {"id": "p0", "prefill_tok": 128, "prefill_ms": 500.0, "prefill_tok_s": 256.0, "decode_tok": 128, "decode_ms": 1600.0, "decode_tok_s": 80.0, "avg_accept": 3.5, "output_sha256": "a" * 64, "peak_vram_mib": 15837.04, "swap_delta": 0, "vram_ok": True, "swap_ok": True},
-        {"id": "p1", "prefill_tok": 128, "prefill_ms": 500.0, "prefill_tok_s": 256.0, "decode_tok": 128, "decode_ms": 1600.0, "decode_tok_s": 80.0, "avg_accept": 3.9, "output_sha256": "b" * 64, "peak_vram_mib": 15100.0, "swap_delta": 0, "vram_ok": True, "swap_ok": True},
+        {"id": "p0", "finish_reason":"length", "prefill_tok": 128, "prefill_ms": 500.0, "prefill_tok_s": 256.0, "decode_tok": 128, "decode_ms": 1600.0, "decode_tok_s": 80.0, "avg_accept": 3.5, "output_sha256": "a" * 64, "peak_vram_mib": 15837.04, "swap_delta": 0, "vram_ok": True, "swap_ok": True},
+        {"id": "p1", "finish_reason":"length", "prefill_tok": 128, "prefill_ms": 500.0, "prefill_tok_s": 256.0, "decode_tok": 128, "decode_ms": 1600.0, "decode_tok_s": 80.0, "avg_accept": 3.9, "output_sha256": "b" * 64, "peak_vram_mib": 15100.0, "swap_delta": 0, "vram_ok": True, "swap_ok": True},
     ]
     faster_runs = [
         {**good_runs[0], "prefill_ms": 250.0, "decode_ms": 1000.0, "peak_nv_vram_mib": 3336.0},
@@ -1788,6 +2013,12 @@ def main() -> int:
     ap.add_argument("--gpu2-no-graph", action="store_true", help="Disable CUDA Graph replay for a direct-launch baseline")
     ap.add_argument("--gen3-profile",type=pathlib.Path,default=None,
                     help="Explicitly use a verified model-free CUDA H2D/D2H link calibration for placement cost")
+    ap.add_argument("--relay-phases",action="store_true",
+                    help="Observe per-request completed FFN/LM H2D and D2H payload for prefill and decode")
+    ap.add_argument("--round-bins", action="store_true",
+                    help="Record true accepted proposals/forced IDs and completion-scoped round work per 1024 generated IDs")
+    ap.add_argument("--require-token-ids", action="store_true",
+                    help="Require complete matching generated IDs for this A/B comparison; text alone is insufficient")
     ap.add_argument("--isolated", action="store_true", help="Run each prompt in a separate process")
     ap.add_argument("--serve-bench", action="store_true", help="Also benchmark multi-turn --serve Prefix KV Reuse & SSE latency")
     ap.add_argument("--serve-url", default=None, help="Connect --serve-bench to an already-running server URL instead of spawning")
@@ -1838,9 +2069,14 @@ def main() -> int:
         ap.error("--fit-batch-kv requires a single-load batch with FP16 KV and no server")
     if args.self_test:
         return run_self_test()
+    if args.require_token_ids and not (args.compare_ab or args.baseline_json):
+        ap.error("--require-token-ids needs --compare-ab or --baseline-json")
     if args.compare_ab is not None:
         base_doc = load_stable_json(args.compare_ab[0])
         cand_doc = load_stable_json(args.compare_ab[1])
+        if args.require_token_ids and compare_token_receipts(base_doc,cand_doc,RUN_SUITES) is not True:
+            print(json.dumps({"comparable":False,"reasons":["full token ID parity unverified or different"]}))
+            return 1
         if args.require_flag_speed:
             screen = matched_flag_screen(base_doc,cand_doc,args.require_flag_speed)
             print(json.dumps(screen,indent=2))
@@ -1857,7 +2093,7 @@ def main() -> int:
         res = run_serve_prefix_bench(args.serve_url)
         if args.output:
             args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+            atomic_write_json(args.output,res)
         print(json.dumps(res, indent=2))
         return 0 if res.get("prefix_reuse_verified") else 1
     if args.model is None or args.draft_model is None or args.output is None:
@@ -1908,6 +2144,9 @@ def main() -> int:
         variant_flags.append("--gpu2-no-graph")
     fixed_prompts, chat_prompts = load_prompt_suites(args.depth_json,data=depth_data)
     env = os.environ.copy()
+    env["STRATA_BENCH_GENERATED_IDS"] = "1"
+    if args.round_bins: env["STRATA_BENCH_ROUND_BINS"] = "1"
+    if args.relay_phases: env["STRATA_KFD_RELAY_PHASES"] = "1"
     from qualification_environment import validate_execution_environment
     try:
         validate_execution_environment(env,timed=True)
@@ -1996,10 +2235,7 @@ def main() -> int:
     if len(expected_ids) != len(batch_items):
         raise ValueError("Benchmark workloads must have unique case IDs")
     expect_by_id = {nid: exp for nid, _, exp in needle_specs}
-    workload_bytes = json.dumps(
-        {"suites": case_suites, "needle_answers": expect_by_id}, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    ).encode("utf-8")
-    workload_sha256 = hashlib.sha256(workload_bytes).hexdigest()
+    workload_sha256 = workload_digest(case_suites,expect_by_id)
     baseline = None
     if args.baseline_json is not None:
         baseline = load_stable_json(args.baseline_json)
@@ -2056,6 +2292,15 @@ def main() -> int:
     except (OSError,ValueError) as exc:
         ap.error(f"artifact fingerprint: {exc}")
     artifacts = prepared["artifacts"]
+    # Do not replace a model shard, reference report or input fixture when a path
+    # was accidentally reused as --output. Hard links matter as well as spelling.
+    protected=tuple(artifacts)+tuple(p for p in (args.baseline_json,args.gen3_profile,args.depth_json,
+                                                  *args.long_prompt_file) if p is not None)
+    try:
+        if args.output.exists() and any(args.output.samefile(p) for p in protected):
+            ap.error("--output aliases a benchmark input; choose a separate result path")
+    except OSError as exc:
+        ap.error(f"cannot verify result destination: {exc}")
     hashes = prepared["hashes"]
     model_sha, draft_sha = hashes["model"], hashes["draft_model"]
     artifact_manifests = prepared["artifact_manifests"]
@@ -2101,6 +2346,15 @@ def main() -> int:
     gpu2_plans: dict[str, str | None] = {}
     relay_receipts: dict[str, dict[str, Any] | None] = {}
     process_energy_records: list[dict[str, Any]] = []
+    def partial(reason, records, mode):
+        payload=dict(schema_version=2, scope="incomplete-benchmark", partial=True, execution_mode=mode,
+                     workload_sha256=workload_sha256, hashes=hashes, release_gate_eligible=False,
+                     reason=str(reason), observed_cases=records, expected_case_ids=[x["id"] for x in batch_items],
+                     gates={"timings_ok":False,"case_sequence_ok":False})
+        args.output.parent.mkdir(parents=True,exist_ok=True)
+        atomic_write_json(args.output,payload)
+        print(f"Incomplete benchmark: {reason}",file=sys.stderr)
+        return 1
     if not args.isolated:
         # Load and repack once for the entire suite.
         with tempfile.TemporaryDirectory(prefix="kfd_batch_") as bdir:
@@ -2125,16 +2379,37 @@ def main() -> int:
             early = ({"guard": BatchEarlyGuard(out_jsonl,batch_items,expect_by_id,baseline_hashes),
                       "max_vram_mib":args.max_vram_mib} if args.fail_fast else {})
             before_gpu()
-            stdout, stderr, peak = run_with_telemetry(cmd, env=env, card=args.card, sample_nv=sample_nv, **early)
-            load_repack_ib_s["batch"] = parse_load_repack_ib_s(stdout)
+            all_parsed=[]
+            try:
+                stdout, stderr, peak = run_with_telemetry(cmd, env=env, card=args.card, sample_nv=sample_nv, **early)
+                load_repack_ib_s["batch"] = parse_load_repack_ib_s(stdout)
+                if sample_nv:
+                    gpu2_plans["batch"] = parse_gpu2_plan(stdout)
+                all_parsed = parse_batch_jsonl_file(
+                    out_jsonl,expected_digest=early["guard"].final_digest if early else None,
+                    peak=peak,
+                    max_vram_mib=args.max_vram_mib,
+                    expect_substr_by_id=expect_by_id,
+                )
+                for case,rec in zip(batch_items,all_parsed):
+                    rec["finish_reason"]=validate_case(case,rec)
+                if len(all_parsed)!=len(batch_items):
+                    raise ValueError(f"batch returned {len(all_parsed)}/{len(batch_items)} cases")
+            except (ValueError,RuntimeError) as exc:
+                # Preserve syntactically complete flushed rows even if an early
+                # guard killed the child or the final receipt was truncated.
+                if not all_parsed and out_jsonl.exists():
+                    try:
+                        with open_regular(out_jsonl) as fd:
+                            for line in fd:
+                                if not line.endswith(b"\n"): break
+                                all_parsed.extend(_parse_batch_lines([line.decode("utf-8")],peak={},
+                                     max_vram_mib=args.max_vram_mib,expect_substr_by_id=expect_by_id))
+                    except (OSError,ValueError,TypeError,KeyError):
+                        pass
+                return partial(exc,all_parsed,"single_load")
             if sample_nv:
-                gpu2_plans["batch"] = parse_gpu2_plan(stdout)
-            all_parsed = parse_batch_jsonl_file(
-                out_jsonl,expected_digest=early["guard"].final_digest if early else None,
-                peak=peak,
-                max_vram_mib=args.max_vram_mib,
-                expect_substr_by_id=expect_by_id,
-            )
+                bind_relay_phases(stderr,all_parsed)
             for name, trial in flag_trials.items():
                 receipt=flag_screen.observe(name,trial["requested"],stdout+"\n"+stderr,all_parsed)
                 trial["observed_processes"]={"batch":receipt} if receipt is not None else {}
@@ -2185,7 +2460,7 @@ def main() -> int:
                 "id": cid,
                 **{k: v for k, v in stats.items() if k != "output_text"},
                 **summarize_memory(peak, args.max_vram_mib),
-                "peak_nv_vram_mib": round(float(peak.get("nv_vram_mib", 0.0)), 2),
+                "peak_nv_vram_mib": (round(peak["nv_vram_mib"], 2) if peak.get("nv_vram_mib") is not None else None),
                 "peak_gtt_mib": round(float(peak["gtt_bytes"]) / (1024 * 1024), 2),
                 "peak_rss_mib": round(float(peak["rss_bytes"]) / (1024 * 1024), 2),
                 "avg_total_gpu_power_w": peak.get("avg_total_gpu_power_w"),
@@ -2193,13 +2468,21 @@ def main() -> int:
                 "decode_tok_per_joule": None,
             }
             rec["timings_ok"] = complete_timings(rec)
+            if sample_nv: bind_relay_phases(stderr,[rec])
             if cid == WRAP_ID:
                 rec["wrap_ok"] = check_wrap(rec.get("prefill_tok", 0), stats["output_text"])
             if cid in expect_by_id:
                 rec["needle_ok"] = expect_by_id[cid] in stats["output_text"]
             return rec
 
-        by_id = {case["id"]: run_case(case) for case in batch_items}
+        by_id={}
+        for case in batch_items:
+            try:
+                rec=run_case(case)
+                by_id[case["id"]]=rec
+                rec["finish_reason"]=validate_case(case,rec)
+            except (ValueError,RuntimeError) as exc:
+                return partial(exc,list(by_id.values()),"isolated")
         exec_mode = "isolated"
     run_suites = {suite: [by_id[case["id"]] for case in case_suites[suite]] for suite in RUN_SUITES}
 
@@ -2279,6 +2562,13 @@ def main() -> int:
     if quality_probe is not None:
         report["quality_probe"]={**quality_probe,"completed_cases":sum("max_kl" in r for r in kl_results),"passed_cases":sum(r["pass"] for r in kl_results)}
         report["gates"]["kl_ok"]=bool(report["gates"]["kl_ok"] and len(kl_results)==len(probe_cases))
+    if baseline is not None:
+        token_match=compare_token_receipts(baseline,run_suites,RUN_SUITES)
+        report["gates"]["token_ids_ok"]=token_match is True if args.require_token_ids else token_match
+    if args.relay_phases:
+        report["relay_phases_observed"]=all("relay_phase_bytes" in r for rows in run_suites.values() for r in rows)
+    if args.round_bins:
+        report["gates"]["round_bins_observed"]=all("round_trace" in row for rows in run_suites.values() for row in rows)
     report["scope"] = "short-placement-screen" if args.screen else "standard-benchmark"
     report["release_gate_eligible"] = False  # qualification is separate
     report["zero_swap_at_bounds"] = swap_current()
@@ -2316,7 +2606,7 @@ def main() -> int:
     if not args.baseline_json:
         report["gates"]["hash_parity_ok"] = None
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(report, indent=2) + "\n")
+    atomic_write_json(args.output,report)
     summary: dict[str, Any] = {
         "execution_mode": exec_mode,
         "process_energy": report["process_energy"],

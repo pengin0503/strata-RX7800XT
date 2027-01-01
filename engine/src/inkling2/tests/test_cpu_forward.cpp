@@ -200,6 +200,26 @@ static void malformed(Fixture& f){
     f.file.vram_load_order.insert(f.file.vram_load_order.begin(),0);CHECK(partial->init(f.file,o,err));
     CHECK(partial->stats().ram_experts_loaded==2);f.file.vram_load_order.erase(f.file.vram_load_order.begin());
 }
+// Change only Up to a signed-integer wire plus exact binary scale. The
+// original weights are dyadic, so logits must match the original full F32
+// model for both privately resident bodies and demand-mapped views.
+static void mixed_cpu_end_to_end(Fixture& reference) {
+    Fixture alt(false);
+    const int n=alt.file.m.c.n_experts;
+    std::vector<std::vector<int16_t>> wire(alt.file.gguf_adapter->layers.size());
+    for(size_t l=0;l<wire.size();++l) {
+        auto& lm=alt.file.gguf_adapter->layers[l];
+        auto& packed=wire[l];packed.reserve(lm.up_stride*n/sizeof(float));
+        const auto* f=reinterpret_cast<const float*>(lm.up_base);
+        for(size_t j=0;j<lm.up_stride*n/sizeof(float);++j) packed.push_back(int16_t(f[j]*128.f));
+        lm.up_type=25;lm.up_stride/=2;lm.up_base=reinterpret_cast<const uint8_t*>(packed.data());
+        lm.up_scale.assign(n,1.f/128.f);lm.dn_offset=32+lm.gu_stride+lm.up_stride;lm.body_bytes=lm.dn_offset+lm.dn_stride;
+        for(int e=0;e<n;++e){auto& ent=alt.file.gguf_adapter->expert_dir[l*n+e];ent.dn_offset=lm.dn_offset;ent.body_bytes=lm.body_bytes;}
+    }
+    const auto expected=run(reference,true,KvDtype::FP16);
+    CHECK(run(alt,true,KvDtype::FP16)==expected);
+    CHECK(run(alt,true,KvDtype::FP16,true)==expected);
+}
 int main(int argc, char** argv) {
     try {
         Fixture full(false), half(true);
@@ -211,7 +231,7 @@ int main(int argc, char** argv) {
                 CHECK(f32_to_fp16(std::nextafter(x,0.f))==f32_to_fp16(x));
             }
             CHECK(f32_to_fp16(65504.f)==0x7bff && f32_to_fp16(65520.f)==0x7c00);
-            malformed(full);odd_rows();page_runs();draft_gap(full);CHECK(draft(full)==draft(half));}
+            mixed_cpu_end_to_end(full);malformed(full);odd_rows();page_runs();draft_gap(full);CHECK(draft(full)==draft(half));}
         for(auto fmt:{KvDtype::FP16,KvDtype::FP8_E4M3,KvDtype::K8V8,KvDtype::K8V4}) {
             auto a=run(full,false,fmt), b=run(full,true,fmt);
             CHECK(a==b);

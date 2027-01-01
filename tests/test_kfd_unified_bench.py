@@ -20,7 +20,9 @@ class CompareReportsTest(unittest.TestCase):
             "schema_version": 2,
             "workload_sha256": "a" * 64,
             "hashes": {"model": "b" * 64, "draft_model": "c" * 64},
-            "fixed": [{"id": "r0", "output_sha256": "d" * 64, "peak_vram_mib": 15000}],
+            "fixed": [{"id": "r0", "output_sha256": "d" * 64, "peak_vram_mib": 15000, "finish_reason":"length",
+                       "prefill_tok":4,"decode_tok":79,"prefill_ms":2,"decode_ms":790,
+                       "prefill_tok_s":2000,"decode_tok_s":100}],
             "fixed_aggregate": {"decode_summed_tok_s": 100},
         }
 
@@ -107,10 +109,11 @@ class CompareReportsTest(unittest.TestCase):
                 self.assertNotIn("+25.00%", bench.format_ab_markdown(diff))
 
     def test_legacy_decode_only_numerator_is_not_compared_as_total_output(self):
-        energy = bench.summarize_process_energy([{"output_tokens": 11, "gpu_energy_j_estimate": 2}])
+        energy = bench.summarize_process_energy([{"id": "batch","output_tokens": 11, "gpu_energy_j_estimate": 2}])
         old = {**energy, "output_tokens": 10, "output_tokens_per_gpu_joule_estimate": 5}
         old.pop("token_basis", None)
-        base = {**self.report, "execution_mode": "single_load", "process_energy": old}
+        base = {**self.report, "fixed":[dict(self.report["fixed"][0],decode_tok=10)],
+                "execution_mode": "single_load", "process_energy": old}
         diff = bench.compare_ab_reports(base, {**base, "process_energy": energy})
         self.assertIsNone(diff["process_output_tok_per_gpu_j"]["delta_pct"])
         self.assertEqual(diff["process_gpu_j"]["delta_pct"], 0.0)
@@ -125,7 +128,7 @@ class CompareReportsTest(unittest.TestCase):
         cand["fixed"] = [{"id": "r0", "peak_nv_vram_mib": 3210.5}]
         base["fixed"] = [{"id": "r0", "peak_nv_vram_mib": 3110.5}]
         md = bench.format_ab_markdown(bench.compare_ab_reports(base, cand))
-        self.assertIn("| Peak NV VRAM (MiB) | 3110.5 | 3210.5 | +100.0 MiB |", md)
+        self.assertIn("| Peak NV VRAM (MiB) | 3110.5 | 3210.5 | - |", md)  # unmatched timing/output
         cand["fixed"].append({"id": "r1", "peak_nv_vram_mib": None, "hetero_nv_vram_mib": 3500})
         diff = bench.compare_ab_reports(base, cand)
         self.assertIsNone(diff["sampled_nv_vram_mib"]["cand"])
@@ -182,7 +185,8 @@ class CompareReportsTest(unittest.TestCase):
             "fixed_aggregate": {"decode_summed_tok_s": 125},
         }
         result = bench.compare_ab_reports(self.report, cand)
-        self.assertEqual(result["fixed_decode_tok_s"]["delta_pct"], 25.0)
+        self.assertIsNone(result["fixed_decode_tok_s"]["delta_pct"])
+        self.assertEqual(result["fixed_decode_tok_s"]["base"],100.0)
         self.assertTrue(result["workload_match"])
         self.assertFalse(result["model_hashes_match"])
         self.assertFalse(result["hash_parity_ok"])
@@ -429,11 +433,13 @@ class BenchmarkCommandTest(unittest.TestCase):
             "    if '--fit-batch-kv' in sys.argv: print('[KFD BATCH KV] live_rows=133 fp16_rows=144')\n"
             "    src = pathlib.Path(sys.argv[sys.argv.index('--batch-jsonl') + 1])\n"
             "    dst = pathlib.Path(sys.argv[sys.argv.index('--batch-out') + 1])\n"
-            "    dst.write_text('\\n'.join(json.dumps({'id': json.loads(line)['id'], 'prefill_tok': 5, 'prefill_ms': 1, 'prefill_tok_s': 5000, 'decode_tok': 4, 'decode_ms': 2, 'decode_tok_s': 2000, 'output_text': ('wrap-answer' if json.loads(line)['id']=='swa_wrap_2132' else out)})\n"
+            "    dst.write_text('\\n'.join(json.dumps({'id': (case:=json.loads(line))['id'], 'finish_reason': ('stop' if case['chat'] else 'length'), 'prefill_tok': 5, 'prefill_ms': 1, 'prefill_tok_s': 5000, 'decode_tok': (4 if case['chat'] else case['max_tokens']-1), 'decode_ms': 2, 'decode_tok_s': 2000, 'output_text': ('wrap-answer' if json.loads(line)['id']=='swa_wrap_2132' else out)})\n"
             "                             for line in src.read_text().splitlines()))\n"
             "else:\n"
             "    print('  Prefill: 5 tok in 1 ms (5000 tok/s)')\n"
-            "    print('  Decode : 4 tok in 2 ms (2000 tok/s, 0.5 ms/tok)')\n"
+            "    n=4 if '--chat' in sys.argv else int(sys.argv[sys.argv.index('--max-tokens')+1])-1\n"
+            "    print(f'  Decode : {n} tok in 2 ms (2000 tok/s, 0.5 ms/tok)')\n"
+            "    if '--chat' in sys.argv: print('  Finish : stop')\n"
             "    print('Output: ' + ('wrap-answer' if 'The passphrase is' in sys.argv[sys.argv.index('--prompt')+1] else out))\n"
         )
         core.chmod(0o755)
@@ -464,6 +470,29 @@ class BenchmarkCommandTest(unittest.TestCase):
             except SystemExit as exc:
                 rc = exc.code
         return rc, stdout.getvalue(), stderr.getvalue()
+
+    def test_output_cannot_alias_artifact_or_reference(self):
+        base=self.make_baseline()
+        orig=base.read_bytes()
+        target=self.root/"same-inode.json"
+        target.hardlink_to(base)
+        for path in [base,target,self.root/"model.gguf"]:
+            with self.subTest(path=path),patch.object(bench,"run_with_telemetry",side_effect=AssertionError("no launch")):
+                rc,_,why=self.run_benchmark(path,"--baseline-json",str(base))
+                self.assertEqual(rc,2)
+                self.assertIn("aliases",why)
+                self.assertEqual(base.read_bytes(),orig)
+
+    def test_unordered_completed_batch_remains_inspectable_but_not_ranked(self):
+        core=self.root/"test-runner"
+        core.write_text(core.read_text().replace("for line in src.read_text().splitlines()","for line in reversed(src.read_text().splitlines())"))
+        target=self.root/"shuffled.json"
+        rc,_,_=self.run_benchmark(target)
+        self.assertEqual(rc,1)
+        doc=json.loads(target.read_text())
+        self.assertTrue(doc["partial"])
+        self.assertFalse(doc["release_gate_eligible"])
+        self.assertEqual([r["id"] for r in doc["observed_cases"]],doc["expected_case_ids"][::-1])
 
     def test_new_quant_names_record_digest_and_historical_pin_is_explicit(self):
         target=self.root/"Next-Nano-IQ3_S.gguf";target.write_bytes(b"new weights")
@@ -517,7 +546,7 @@ class BenchmarkCommandTest(unittest.TestCase):
         pf_name="STRATA_KFD_PF_CU_TAIL"
         names=sorted_name+","+pf_name
         exe=self.root/"test-runner"
-        source=exe.read_text().replace("'decode_tok': 4,","'rounds': 2, 'decode_tok': 4,")
+        source=exe.read_text().replace("'decode_tok': (4","'rounds': 2, 'decode_tok': (4")
         exe.write_text(source+f"\nimport os\nassert os.getenv('STRATA_BENCH_FLAG_RECEIPT')=='all'\n"
                        f"v=14 if os.getenv({sorted_name!r})=='1' else 0\n"
                        f"print('[STRATA FLAG] {sorted_name} selected='+str(v)+' neural=14')\n")
@@ -544,7 +573,7 @@ class BenchmarkCommandTest(unittest.TestCase):
     def test_observe_sorted_flag_records_completed_receipt_not_env_alone(self):
         name="STRATA_GLIMMER_DF2_SORTED_MERGE"
         exe=self.root/"test-runner"
-        src=exe.read_text().replace("'decode_tok': 4,","'rounds': 2, 'decode_tok': 4,")
+        src=exe.read_text().replace("'decode_tok': (4","'rounds': 2, 'decode_tok': (4")
         exe.write_text(src+f"\nimport os\nassert os.getenv('STRATA_BENCH_FLAG_RECEIPT')=={name!r}\n"
                        f"if os.getenv({name!r})=='1': print('[STRATA FLAG] {name} selected=26 neural=26')\n")
         with patch.dict(bench.os.environ,{name:"1"}):

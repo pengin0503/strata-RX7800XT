@@ -12,7 +12,184 @@ using namespace strata::core;
 using namespace strata::kfd::hetero;
 constexpr uint64_t MiB=1ull<<20,GiB=1ull<<30;
 bool near(double a,double b) { return std::abs(a-b)<=1e-9*std::max(1.,std::max(std::abs(a),std::abs(b))); }
+void test_layer_join_and_leases() {
+    HeteroExecutionShape s{4096,52,64};
+    s.transfer=HeteroTransferProfile::gen3x4();s.transfer.relay_fence_us=5;
+    NativeFfnLayerCosts mix{},uniform{};
+    for(unsigned l=0;l<52;++l){
+        const auto w=l<39?18:14;
+        mix.add(w,w,w,4096,19968);uniform.add(12,13,14,4096,19968);
+    }
+    const uint64_t bytes=6279856128ull;
+    assert(mix.complete(s,bytes));
+    const double one_wire=4096.*5.125/3190.+5;
+    double best_old=1e99,best_new=best_old;unsigned old_k=0,new_k=0;
+    for(unsigned k=1;k<=74;++k){
+        const auto join=[&](double unit){return std::max((78-k)*unit/624000.,k*unit/360000.+one_wire);};
+        const double ref=39*join(4096*3*98)+13*join(4096*3*210);
+        const double actual=mix.ar_seconds(k,s)*1e6;
+        assert(std::abs(ref-actual)<1e-6);
+        assert(std::abs(uniform.ar_seconds(k,s)*1e6-52*join(4096*(144+176+210)))<1e-6);
+        const double old=GenericLmPartition::ffn_seconds(k,78,bytes/78,s)*1e6;
+        if(old<best_old){best_old=old;old_k=k;}
+        if(actual<best_new){best_new=actual;new_k=k;}
+    }
+    assert(old_k==27 && new_k==26 && std::abs(best_new-6709.248)<1e-6);
+    auto missing=mix; missing.add(999,13,14,4096,19968);
+    assert(!missing.complete(s,bytes));
+    const auto f=s.ffn_wire_cost(512,320,512,true);
+    assert(f.valid&&f.amd_d2h_bytes==122683392&&f.amd_h2d_bytes==218103808);
+    assert(f.nv_h2d_bytes==76677120&&f.nv_d2h_bytes==136314880&&f.nv_d2h_calls==260&&f.layer_fences==52);
+    const auto narrow=s.ffn_wire_cost(512,64,1,true);
+    assert(narrow.nv_d2h_calls==52&&narrow.amd_h2d_bytes==52*4096*2);
+    assert(s.lm_wire_cost(33).valid&&!s.lm_job_wire_cost(512,33).valid);
+    assert(s.lm_job_wire_cost(512,32).valid);
+    auto lm=s.lm_job_wire_cost(512,1);
+    assert(lm.valid&&lm.amd_d2h_bytes==512*4096*2&&lm.nv_h2d_bytes==8192&&lm.nv_d2h_bytes==8);
+    NativeLmResources b{8450*MiB,6200*MiB,15872*MiB,11300*MiB,128*MiB,202048*3360ull};
+    for(bool joint:{false,true})for(bool dflash:{false,true}) {
+        auto d=native_lm_decision(19968,26,dflash,true,s,b,202048,131328,true,10*MiB,true,32768,joint);
+        assert(d.amd_rows==32768&&d.nv_rows==169280&&d.ffn.enabled&&!d.legacy_geometry);
+        assert(d.lm_pin==14024960&&d.lm_cuda==602335232);
+        assert(!native_lm_decision(19968,26,dflash,true,s,b,202048,131328,true,10*MiB,true,32769,joint).ffn.enabled);
+        auto low=b;low.lm_pin_free=1;
+        assert(!native_lm_decision(19968,26,dflash,true,s,low,202048,131328,true,10*MiB,true,32768,joint).ffn.enabled);
+        auto h=native_lm_decision(19968,26,dflash,true,s,b,202048,131328,true,10*MiB,true,0,joint);
+        assert(h.amd_rows==131328&&h.legacy_geometry);
+    }
+    for(unsigned blocks:{4u,5u,6u,7u,8u,78u}) {
+        assert(max_split_blocks(blocks,UINT32_MAX)==blocks-4);
+        assert(max_split_blocks(blocks,1)==std::min(1u,blocks-4));
+        for(unsigned k=1;k<blocks;++k){
+            const int width=int(blocks)*256;
+            const auto phys=strata::kfd::ffn_plan::split_ffn(12,13,14,4096,width,width-int(k)*256);
+            assert(phys);
+            const auto ff=(phys->amd.bytes+phys->cuda.bytes)*52;
+            auto p=HeteroSplitPlan::compute(width,k,false,ff,0,15872*MiB,11300*MiB,true,s);
+            assert(p.enabled==(k<=blocks-4&&phys->amd.bytes*52+192*MiB<=15872*MiB && phys->cuda.bytes*52+s.cuda_reserve(k*256)<=11300*MiB));
+        }
+    }
+    // Four PIPE/BORROW combinations plus a device loan just below a slot.
+    for(bool pipe:{false,true})for(bool borrow:{false,true}){
+        auto a=s;a.borrow_lm_stage=borrow;a.lm_upload_pipe=pipe;a.max_role_bytes_per_block=mix.largest_role;
+        for(unsigned k:{1u,4u,26u}) {
+            const auto l=CudaLmUploadLayout::make(70720,3360,pipe);
+            const auto got=a.lm_lease(l,k);
+            const uint64_t dev=std::min(kCudaUploadSlotBytes,k*mix.largest_role);
+            assert(got.pin_borrowed==(borrow&&l.host_bytes()<=2*kCudaUploadSlotBytes));
+            assert(got.device_borrowed==(borrow&&l.device_bytes()<=dev));
+            const auto pin=uint64_t(kCudaLmMaxRows)*(2u*s.hidden+8u)+(got.pin_borrowed?0:l.host_bytes());
+            assert(a.lm_host_bytes(70720,3360,k)==pin);
+            assert(a.lm_device_extra_bytes(70720,3360,k)==cuda_lm_live_device_bytes(s.hidden,70720)+(got.device_borrowed?0:l.device_bytes()));
+        }
+    }
+}
+
+void test_layer_cut_controls() {
+    const auto t=DualGpuKvPipeTopology::rx7800xt_plus_rtx3060_oculink_gen3x4();
+    DualGpuKvPipeWorkload w{};w.num_layers=2;w.weight_bytes_per_layer=100*MiB;w.kv_bytes_per_layer_per_token=1024;
+    w.hidden_dim=4096;w.context_tokens=4096;w.return_bytes_per_mb=MiB;
+    auto p=DualGpuKvPipePlanner::plan(t,w,false);
+    assert(p.naive_50_50_feasible&&near(p.effective_speedup,p.naive_50_50_speedup)&&std::abs(p.pipeline_total_ms-.808960)<1e-6);
+    w.num_layers=11;
+    for(auto rows:{1u,17u,65u,131u,3073u})for(auto max_m:{1u,2u,4u,17u,64u}){
+        w.batch_tokens=rows;w.max_micro_batches=max_m;
+        for(auto back:{uint64_t(0),8*MiB}){
+            w.return_bytes_per_mb=back;
+            auto got=DualGpuKvPipePlanner::plan(t,w,false);
+            assert(got.status==DualGpuKvPipeStatus::PlannedDualGpu);
+            double best=1e99,naive=0;uint32_t min_m=0;
+            const double b=double(104*MiB);
+            auto ref=[&](unsigned cut,unsigned m){
+                double e0=0,ex=0,e1=0;
+                for(unsigned j=0;j<m;++j){
+                    const unsigned n=rows/m+(j<rows%m);
+                    e0+=b/624e6*cut*n/rows;
+                    ex=std::max(e0,ex)+(double(n)*8192./3.19e6);
+                    e1=std::max(e1,ex)+b/360e6*(11-cut)*n/rows;
+                }
+                return e1+m*(back/3.19e6);
+            };
+            for(unsigned m=1;m<=std::min(max_m,rows);++m)for(unsigned cut=1;cut<11;++cut){
+                const auto ms=ref(cut,m);
+                if(ms<best){best=ms;min_m=m;naive=ref(5,m);}
+            }
+            assert(min_m&&near(got.pipeline_total_ms,best));
+            assert(near(got.naive_50_50_speedup,got.baseline_gpu0_ms/naive));
+        }
+    }
+    auto tight=t;tight.gpu1.vram_bytes=tight.gpu1.vram_headroom_bytes+110*MiB;
+    w.max_micro_batches=1;w.batch_tokens=1;w.return_bytes_per_mb=0;
+    p=DualGpuKvPipePlanner::plan(tight,w,false);
+    assert(p.status==DualGpuKvPipeStatus::PlannedDualGpu&&!p.naive_50_50_feasible&&p.naive_50_50_speedup==0);
+}
+
+void test_trim_plan_index() {
+    auto slow=[](int m,int n,int b,bool tail){
+        CudaRelayChunkPlan f(m,b,tail);
+        if(!f.valid()||n<=0||n>=m||f.count()<3)return m;
+        int j=0;
+        while(j<f.count()&&f.chunk(j).offset+f.chunk(j).rows<n)++j;
+        if(j<1||j>=f.count()-1)return m;
+        auto c=f.chunk(j);
+        int t=c.offset+c.rows;
+        CudaRelayChunkPlan p(t,b,tail);
+        if(!p.valid()||p.count()!=j+1)return m;
+        for(int i=0;i<p.count();++i)if(p.chunk(i).offset!=f.chunk(i).offset||p.chunk(i).rows!=f.chunk(i).rows)return m;
+        return t;
+    };
+    for(int b:{7,64,128,256})for(bool tail:{false,true})for(int m=1;m<=1027;m+=7)
+        for(int n=0;n<=m+1;n+=3)assert(trimmed_prefill_relay_rows(m,n,b,tail)==slow(m,n,b,tail));
+    static_assert(trimmed_prefill_relay_rows(INT32_MAX,INT32_MAX-511,128,true)==2147483136);
+}
+
+void test_joint_physical_placement() {
+    constexpr unsigned H=4096, B=78;
+    HeteroExecutionShape s{H,52,64};
+    s.transfer=HeteroTransferProfile::gen3x4();
+    s.transfer.relay_fence_us=5;
+    NativeFfnLayerCosts mix{};
+    for(int l=0;l<52;++l) { auto q=l<39?18:14;mix.add(q,q,q,H,B*256); }
+    constexpr uint64_t unit=(39*98ull+13*210ull)*3*H, bytes=unit*B, row=3360;
+    assert(mix.complete(s,bytes));
+    s.max_role_bytes_per_block=mix.largest_role;
+    unsigned found_split=0,found_unsplit=0,found_none=0;
+    for(int vocab:{4096,8192})for(uint64_t ac:{4600*MiB,5200*MiB,5800*MiB})
+    for(uint64_t nc:{2300*MiB,2760*MiB})for(uint64_t pc:{uint64_t(300)<<10,4*MiB,32*MiB})
+    for(bool pipe:{false,true})for(bool borrow:{false,true}){
+        s.lm_upload_pipe=pipe;s.borrow_lm_stage=borrow;
+        NativeLmResources b{bytes,300*MiB,ac,nc,pc,vocab*row};
+        const auto got=native_lm_decision(B*256,0,false,true,s,b,vocab,0,false,0,true,0,true,&mix);
+        double best=1e99;int best_k=0, best_a=0;
+        for(unsigned k=1;k<=B-4;++k)for(int a=128;a<=vocab;a+=128) {
+            const unsigned n=vocab-a;
+            const uint64_t nr=k*unit+s.cuda_reserve(k*256);
+            const uint64_t ar=(B-k)*unit+b.amd_without_lm+192*MiB+a*row;
+            if(ar>ac||nr>nc)continue;
+            const uint64_t nominal=std::min<uint64_t>(n,4096)*row;
+            const uint64_t slot=pipe?std::min(nominal,4*MiB)/(row*8)*(row*8):nominal;
+            const uint64_t pin=slot*(pipe&&n*row>slot?2:1);
+            const uint64_t live_pin=32*(2*H+8);
+            const uint64_t loan_cap=std::min<uint64_t>(4*MiB,k*uint64_t(H)*210);
+            if(n && (live_pin+(borrow&&pin<=8*MiB?0:pin)>pc ||
+                     n*row+std::max<uint64_t>(32*MiB,cuda_lm_live_device_bytes(H,n)+(borrow&&slot<=loan_cap?0:slot))>nc-nr))continue;
+            auto layer=[&](uint64_t u){return std::max((B-k)*double(u)/624e9,k*double(u)/360e9+(H*5.125/3.19e9+5e-6));};
+            const double lm=n?std::max(a*row/624e9,n*row/360e9+(2.*H+8)/3.19e9+5e-6):a*row/624e9;
+            const double time=39*layer(H*3*98)+13*layer(H*3*210)+lm;
+            if(time<best){best=time;best_k=k;best_a=a;}
+        }
+        assert(got.ffn.enabled==bool(best_k));
+        if(best_k){assert(got.ffn.split_blocks==unsigned(best_k)&&got.amd_rows==best_a);
+            (got.nv_rows?found_split:found_unsplit)++;
+        }else found_none++;
+    }
+    assert(found_split&&found_unsplit&&found_none);
+}
+
 int main() {
+    test_joint_physical_placement();
+    test_trim_plan_index();
+    test_layer_join_and_leases();test_layer_cut_controls();
     assert(near(kPcieGen3x4NominalGBps,3.93846153846));
     constexpr HeteroExecutionShape legacy{4096,52,64};
     auto shape=legacy;

@@ -16,6 +16,8 @@ little-endian only. The tools' lightweight header parser is tools/gguf_reader.py
 from __future__ import annotations
 
 import os
+import math
+import operator
 import struct
 import sys
 from collections import OrderedDict
@@ -73,6 +75,12 @@ class ReaderTensor(NamedTuple):
 _NP_DATA = {_Q.F16: np.float16, _Q.F32: np.float32, _Q.F64: np.float64, _Q.I8: np.int8, _Q.I16: np.int16, _Q.I32: np.int32, _Q.I64: np.int64}
 
 
+def _usable_alignment(n: int) -> bool:
+    # Existing power-of-two files plus all spec multiples of eight. Keep
+    # small legacy power-of-two alignments readable; metadata is uint32.
+    return 0 < n <= 0xffffffff and (n % 8 == 0 or n & (n - 1) == 0)
+
+
 class GGUFReader:
     alignment: int = GGUF_DEFAULT_ALIGNMENT
     data_offset: int
@@ -115,8 +123,8 @@ class GGUFReader:
             if align.types != [_V.UINT32]:
                 raise ValueError("Bad type for general.alignment field")
             self.alignment = int(align.value)
-            if self.alignment == 0 or (self.alignment & (self.alignment - 1)) != 0:
-                raise ValueError("Invalid alignment: must be a non-zero power of two")
+            if not _usable_alignment(self.alignment):
+                raise ValueError("Invalid GGUF alignment")
         pad = self._pos % self.alignment
         self.data_offset = self._pos + (self.alignment - pad if pad else 0)
         self._build_tensors(infos)
@@ -257,8 +265,9 @@ class GGUFWriter(GGUFValueAdders):
         self.kv_data.pop(key, None)
 
     def add_custom_alignment(self, alignment: int) -> None:
-        if alignment <= 0 or (alignment & (alignment - 1)) != 0:
-            raise ValueError("Invalid alignment: must be a non-zero power of two")
+        alignment = operator.index(alignment)
+        if not _usable_alignment(alignment):
+            raise ValueError("Invalid GGUF alignment")
         self.data_alignment = alignment
         self.add_uint32("general.alignment", alignment)
 
@@ -275,6 +284,9 @@ class GGUFWriter(GGUFValueAdders):
             raise ValueError(f"Expected output file to be not yet opened, got {self.state}")
         if name in self.tensors:
             raise ValueError(f"Duplicated tensor name {name!r}")
+        tensor_shape = tuple(operator.index(dim) for dim in tensor_shape)
+        if any(dim < 0 or dim >= 1 << 64 for dim in tensor_shape):
+            raise ValueError(f"invalid shape for tensor {name!r}: {tensor_shape}")
         if raw_dtype is None:
             dt = np.dtype(tensor_dtype)
             known = {np.dtype(np.float16): _Q.F16, np.dtype(np.float32): _Q.F32, np.dtype(np.float64): _Q.F64, np.dtype(np.int8): _Q.I8,
@@ -284,8 +296,12 @@ class GGUFWriter(GGUFValueAdders):
             dtype = known[dt]
         else:
             dtype = GGMLQuantizationType(raw_dtype)
-            if np.dtype(tensor_dtype) == np.uint8:
+            if tensor_shape and np.dtype(tensor_dtype) == np.uint8:
                 tensor_shape = quant_shape_from_byte_shape(tensor_shape, dtype)
+        # The original writer also accepts rank-zero scalar tensors.
+        expected = math.prod(quant_shape_to_byte_shape(tensor_shape or (1,), dtype))
+        if expected != tensor_nbytes:
+            raise ValueError(f"tensor {name!r}: shape and {dtype.name} require {expected} bytes, got {tensor_nbytes}")
         self.tensors[name] = _TI(tuple(tensor_shape), dtype, tensor_nbytes)
 
     def add_tensor(self, name: str, tensor: np.ndarray, raw_shape: Sequence[int] | None = None, raw_dtype=None, tensor_endianess=None) -> None:
@@ -351,7 +367,12 @@ class GGUFWriter(GGUFValueAdders):
     def _pad(self, n: int) -> None:
         pad = self.ggml_pad(n, self.data_alignment) - n
         if pad:
-            self.fout.write(bytes(pad))
+            block = bytes(min(pad, 64 << 10))
+            while pad >= len(block):
+                self.fout.write(block)
+                pad -= len(block)
+            if pad:
+                self.fout.write(memoryview(block)[:pad])
 
     def write_tensors_to_file(self, *, progress: bool = False) -> None:
         self.write_ti_data_to_file()
@@ -360,7 +381,15 @@ class GGUFWriter(GGUFValueAdders):
             if t.tensor is None or t.tensor.nbytes != t.nbytes:
                 raise ValueError(f"tensor {name!r} has no data or the wrong size")
             start = self.fout.tell()
-            np.ascontiguousarray(t.tensor).tofile(self.fout)
+            a = t.tensor
+            if a.flags.c_contiguous:
+                a.tofile(self.fout)
+            else:
+                # Preserve C-order wire bytes without materializing a second model tensor.
+                chunks = np.nditer(a, flags=["external_loop", "buffered", "zerosize_ok"], order="C",
+                                   op_flags=["readonly", "contig"], buffersize=max(1, (1 << 20) // a.itemsize))
+                for chunk in chunks:
+                    self.fout.write(memoryview(chunk).cast("B"))
             if self.fout.tell() - start != t.nbytes:      # a short write would only show as a corrupt file at load time
                 raise ValueError(f"tensor {name!r} wrote {self.fout.tell() - start} bytes, expected {t.nbytes}")
             self._pad(t.nbytes)

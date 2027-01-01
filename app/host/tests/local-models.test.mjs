@@ -467,3 +467,22 @@ test('missing, non-divisible or unrepresentable KV is unknown, not a synthetic e
    assert.equal(p.variant.kvKbPerToken,undefined);assert.ok(p.warnings.some(w=>w.includes('unverified')));
  }
 });
+
+test('full import observation keeps physical roles, bypasses preview cache and commits only a valid set',t=>{
+ const root=fixture(t), a=join(root,'nova-00001-of-00002.gguf'), b=join(root,'nova-00002-of-00002.gguf');
+ const entries=i=>[['general.architecture',8,'novel'],['novel.block_count',4,53],['split.no',4,i],['split.count',4,2],['split.tensors.count',4,0]];
+ const ta=[{name:'blk.51.attn_q.weight',dims:[16,1],offset:64},{name:'blk.52.attn_q.weight',dims:[8,2],offset:0}];
+ const tb=[{name:'blk.0.attn_qkv.weight',dims:[16],offset:0},{name:'blk.0.ffn_gate_up_exps.weight',dims:[4,2,2],offset:64},{name:'other.32768.novel_op',dims:[8,1],offset:128}];
+ writeRawGGUF(a,{entries:entries(0),tensors:ta,payloadBytes:128});
+ writeRawGGUF(b,{entries:entries(1),tensors:tb,payloadBytes:192});
+ const warm=inspectGgufSet(a);assert.equal(warm.nativeRoles.size,1);
+ for(const file of [a,b]){
+   const rows=[];const model=inspectGgufSet(file,{observe:r=>rows.push(r)});
+   assert.deepEqual(rows.map(r=>[r.name,r.shape,r.offset,r.shard,r.type]),[...ta,...tb].map((t,i)=>[t.name,t.dims,t.offset,i<2?0:1,0]));
+   assert.ok(rows.every(r=>r.identity===model.files[r.shard].identity));
+   assert.equal(model.nativeRoles.size,1);
+ }
+ writeRawGGUF(b,{entries:entries(1),tensors:tb,payloadBytes:64});
+ let count=0;assert.throws(()=>inspectGgufSet(a,{observe:()=>++count}),/incomplete/);
+ assert.equal(count,0);
+});

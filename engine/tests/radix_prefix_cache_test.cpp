@@ -4,6 +4,7 @@
 // SGLang RadixAttention + HiCache Two-Tier VRAM / Pinned DDR5 RAM Prefix Cache.
 
 #include "strata/core/radix_prefix_cache.hpp"
+#include "../src/glimmer/glimmer_continuous_batch_manager.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -614,9 +615,67 @@ void test_handle_lifetime_and_prefetch_clock() {
     const auto match=cache.match_prefix(ids,true);
     CHECK(match.ram_matched_tokens==4 && cache.node_tier(next.node_id)==CacheTier::Vram);
 }
+void test_glimmer_publication_faults() {
+    namespace gl=strata::glimmer;
+    const std::vector<int32_t> a{1,2,3},b{8,9},branch{1,2,4,5};
+    const std::vector<gl::kv::BlockId> pa{10,11,12},pb{80,90},pc{10,11,40,50};
+    int failures=0, evicted_before_failure=0;
+    for(int point=0;point<100;++point) {
+        gl::radix::RadixPrefixCache cache({.page_tokens=1,.max_pages=5,.max_nodes=8});
+        const auto donor=cache.insert_prefix(a,pa);
+        CHECK(donor.ok && cache.pin_prefix(donor.leaf_node_id) && cache.insert_prefix(b,pb).ok);
+        radix_fault=point;
+        auto res=cache.insert_prefix(branch,pc);
+        radix_fault=-1;
+        CHECK(cache.match_prefix(a).matched_page_ids==pa);
+        CHECK(cache.ref_count(donor.leaf_node_id)==1);
+        CHECK(cache.stats().used_pages==5-res.freed_page_ids.size()+res.inserted_pages);
+        CHECK(res.freed_page_ids.empty() ? cache.match_prefix(b).matched_page_ids==pb :
+              res.freed_page_ids==pb && !cache.match_prefix(b).cache_hit);
+        CHECK(cache.unpin_prefix(donor.leaf_node_id));
+        while(cache.evict_lru_leaf()) {}
+        CHECK(cache.stats().alive_nodes==1 && !cache.stats().used_pages);
+        if(res.ok) break;
+        ++failures;
+        if(!res.freed_page_ids.empty()) ++evicted_before_failure;
+    }
+    CHECK(failures && evicted_before_failure);
+    gl::cont_batch::ContinuousBatchConfig cfg{};
+    int submit_faults=0;
+    for(int point=0;point<20;++point) {
+        gl::cont_batch::ContinuousBatchManager m(cfg);
+        radix_fault=point;
+        bool published=false;
+        try {published=m.submit_request(7,64,0);} catch(const std::bad_alloc&) {}
+        radix_fault=-1;
+        if(published) break;
+        ++submit_faults;
+        CHECK(!m.stats().submitted_requests && !m.has_pending_work() && m.submit_request(7,64,0));
+        m.run_until_idle(4);
+        CHECK(m.stats().completed_requests==1);
+    }
+    CHECK(submit_faults);
+}
+void test_full_chunk_summary() {
+    RadixPrefixCache cache(10000,0);
+    std::vector<TokenId> a(4161,1),b=a; b[4096]=2;
+    auto ids=make_blocks(a.size()); CHECK(cache.insert(a,ids).ok);
+    CHECK(cache.insert(b,ids).ok);
+    auto ma=cache.match_prefix(a),mb=cache.match_prefix(b);
+    CHECK(ma.chunk_prefix.full_chunks==65 && mb.chunk_prefix.full_chunks==65);
+    CHECK(ma.hit_bitmap.bits==UINT64_MAX && ma.leading_hit_chunks==64);
+    CHECK(ma.chunk_prefix.rolling_hash!=mb.chunk_prefix.rolling_hash);
+    CHECK(ma.chunk_prefix.tail_hash==mb.chunk_prefix.tail_hash && ma.chunk_prefix.tail_tokens==1);
+    CHECK(cache.match_prefix(b).chunk_prefix.rolling_hash==mb.chunk_prefix.rolling_hash);
+    a.resize(4096);
+    auto exact=cache.match_prefix(a);
+    CHECK(exact.hit_bitmap.bits==UINT64_MAX && exact.chunk_prefix.full_chunks==64 && !exact.chunk_prefix.tail_tokens);
+}
 }  // namespace
 
 int main() {
+    run_test("glimmer_publication_faults",test_glimmer_publication_faults);
+    run_test("full_chunk_summary",test_full_chunk_summary);
     run_test("failed_split_remains_queryable",test_failed_split_remains_queryable);
     run_test("handle_lifetime_and_prefetch_clock",test_handle_lifetime_and_prefetch_clock);
     run_test("dynamic_env_toggle", test_dynamic_env_toggle);

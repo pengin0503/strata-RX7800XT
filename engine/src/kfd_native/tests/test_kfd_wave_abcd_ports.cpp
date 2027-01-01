@@ -1209,6 +1209,11 @@ void test_wave2_tree32_control_and_greedy_verify() {
         // A Tree16 draft never borrows the part read by the context IB.
         constexpr uint64_t base = 0x100000000ull;
         constexpr uint64_t row_bytes = 5u * 6656u * 2u;
+        for(unsigned mask=0;mask<256;++mask) {
+            const bool eligible=Df2DraftWorkspace::single_shot_eligible(mask&1,mask&2,mask&4,mask&8,
+                mask&16,mask&32,mask&64,mask&128);
+            KFD_CHECK(eligible==(mask==(1u|4u|8u)));
+        }
         auto none = Df2DraftWorkspace::after_verify(base, 16 * row_bytes);
         KFD_CHECK(!none.take(4) && none.slack(512) == 16);
         for (size_t rows : {32u, 64u, 128u, 256u, 512u}) {
@@ -1229,6 +1234,13 @@ void test_wave2_tree32_control_and_greedy_verify() {
             }
             KFD_CHECK(!scratch.take(UINT64_MAX));
             KFD_CHECK(scratch.used == next - base - 16 * row_bytes);
+            // Single shot keeps the original nonborrowed ring budget, including
+            // the independent reclaim flag, not the newly leased tap bytes.
+            for(uint64_t reclaimed:{0ull,4ull<<20}) {
+                const auto original=Df2DraftWorkspace{}.slack(rows,reclaimed);
+                KFD_CHECK(original<=scratch.slack(rows,reclaimed));
+                if(rows>=256 && !reclaimed)KFD_CHECK(original==16 && scratch.slack(rows,reclaimed)==256);
+            }
             KFD_CHECK((scratch.slack(rows) - 16) * 20480ull <= scratch.used);
             if (rows >= 256) {
                 KFD_CHECK(scratch.used == 7766016 && scratch.slack(rows) == 256);
@@ -2212,6 +2224,12 @@ void test_kfd_http_server_loopback_and_prefix_reuse() {
             KFD_CHECK(d.invalidated_by_swa_wrap == (diff > 512));
             next[pos] = cache.cached_tokens[pos];
         }
+        rings.exact_target_start=true;
+        for(size_t diff:{512u,513u,514u}) {
+            auto edited=cache.cached_tokens; edited[8320-diff]=99;
+            const auto hit=rings.plan(cache,edited);
+            KFD_CHECK(hit.reuse_len==(diff<=513 ? 8320-diff : 0));
+        }
         auto retry = cache.cached_tokens;
         retry.resize(8303); // One past the draft rollback limit.
         KFD_CHECK(!rings.plan(cache, retry).hit);
@@ -2235,6 +2253,11 @@ void test_kfd_http_server_loopback_and_prefix_reuse() {
         longer.resize(4100);
         longer[3975] = 2;
         KFD_CHECK(!rings.plan(cache, longer).hit);
+        auto precise=rings; precise.exact_target_start=true;
+        KFD_CHECK(precise.plan(cache,longer).reuse_len==3975);
+        longer[3974]=2;
+        KFD_CHECK(!precise.plan(cache,longer).hit);
+        longer[3974]=1;
         longer[3975] = 1;
         longer[3976] = 2;
         KFD_CHECK(rings.plan(cache, longer).reuse_len == 3976);
@@ -2356,7 +2379,8 @@ void test_kfd_http_server_loopback_and_prefix_reuse() {
                       const std::string& raw_prompt,
                       int32_t /*max_tokens*/,
                       const std::function<bool(std::string_view)>& on_delta,
-                      strata::glimmer::serve_sse::StreamMetrics& metrics) -> std::string {
+                      strata::glimmer::serve_sse::StreamMetrics& metrics,
+                      const strata::glimmer::openai::ParsedChatReq*) -> std::string {
         const auto& probe = is_chat && !messages.empty() ? messages.front().second : raw_prompt;
         if (probe == "context-probe") return "context_length_exceeded";
         if (probe == "backend-probe") return "error";
@@ -2480,7 +2504,7 @@ void test_kfd_http_server_loopback_and_prefix_reuse() {
         const auto r = http_exchange(port, "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
             std::to_string(body.size()) + "\r\n\r\n" + body);
         KFD_CHECK(r.find(R"("object":"text_completion")") != std::string::npos);
-        KFD_CHECK(r.find(R"("model":"a\"b")") != std::string::npos);
+        KFD_CHECK(r.find(R"("model":"Muse-Glimmer-1.5-30B-Q4_K_M")") != std::string::npos);
         KFD_CHECK(r.find(R"("text":"R","finish_reason":null)") != std::string::npos);
         KFD_CHECK(r.find(R"("text":"","finish_reason":"stop")") != std::string::npos);
         KFD_CHECK(r.find("\"delta\"") == std::string::npos);
@@ -2739,7 +2763,27 @@ void test_batch_jsonl_contract() {
     rec.nv_vram_mib = 3336.0;
     rec.finish_reason = "length";
     rec.output_text = "ok\nline2";
+    // Actual log shape, including a 3+1 verification crossing the 1K boundary.
+    bench::RoundTrace trace;
+    trace.first();
+    for (int i=1;i<1023;++i) trace.ordinary();
+    trace.round(15,16,3,1,0,0.25);
+    trace.forced();
+    const auto bins=trace.bins();
+    KFD_CHECK(bins.size()==2 && bins[0].emitted==1024 && bins[0].accepted==1 && bins[0].first==1);
+    KFD_CHECK(bins[0].rounds==0 && bins[1].rounds==1 && bins[1].crossing_rounds==1);
+    KFD_CHECK(bins[1].accepted==2 && bins[1].correction==1 && bins[1].forced==1 && bins[1].emitted==4);
+    KFD_CHECK(bins[1].proposed==15 && bins[1].verified==16 && bins[1].round_wall_ms==0.25);
+    auto observed=rec;
+    const std::array<int32_t,3> ids{10,12345,2147483647};
+    observed.generated_ids=ids;
+    observed.round_bins=bins;
+    const auto json=http_serve::format_batch_result_jsonl(observed);
+    KFD_CHECK(json.find("\"generated_ids\":[10,12345,2147483647]")!=std::string::npos);
+    KFD_CHECK(json.find("\"crossing_rounds\":1")!=std::string::npos);
+    // Ordinary generation does not serialize per-token or per-round telemetry.
     const std::string j = http_serve::format_batch_result_jsonl(rec);
+    KFD_CHECK(j.find("generated_ids")==std::string::npos && j.find("round_bins")==std::string::npos);
     KFD_CHECK(j.find("\"id\":\"r0\"") != std::string::npos);
     KFD_CHECK(j.find("\"prefill_tok_s\":640.000") != std::string::npos);
     KFD_CHECK(j.find("\"decode_tok_s\":160.000") != std::string::npos);
@@ -2810,6 +2854,51 @@ void test_df2_weight_layout() {
     KFD_CHECK(conv.upload(shape, 0, 0, true) == Upload::ExpandBf16);
     KFD_CHECK(conv.upload({}, 8) == Upload::Invalid);
 
+    {
+        constexpr Df2MatrixLayout v{1024,6656,Kind::ValueOrDown}, down{6656,19968,Kind::ValueOrDown};
+        constexpr uint64_t vd[]{6656,1024},dd[]{19968,6656};
+        static_assert(v.upload(vd,14)==Upload::Invalid && v.upload(vd,14,0,false,true)==Upload::Repack);
+        static_assert(down.upload(dd,14,0,false,true)==Upload::Repack && down.upload(dd,30)==Upload::Invalid);
+        static_assert(down.upload(dd,12)==Upload::Repack && down.upload(dd,8)==Upload::Repack);
+        static_assert(df2_down_planes(14,true)==1 && df2_down_planes(12,true)==4 && df2_down_planes(8,false)==1);
+        for(uint32_t qt:{14u,12u,8u,13u})for(int m:{1,16})for(bool is_value:{false,true}) {
+            const auto n=is_value?1024:6656,k=is_value?6656:19968;bool called=false;
+            const uint32_t z=is_value?1:df2_down_planes(qt,true);
+            const bool ok=df2_emit_value_or_down(qt,0x1000,0x2000,0x3000,m,n,k,z,[&](const auto& args) {
+                called=true;KFD_CHECK(args.M==m&&args.N==n&&args.K==k && args.d_w==0x1000 &&
+                    args.d_x_f16==0x2000 && args.d_y_f32==0x3000);
+                KFD_CHECK(sizeof(args)==(qt==14?40u:48u));return true;
+            });
+            KFD_CHECK(called==(qt!=13) && ok==called);
+        }
+        KFD_CHECK(!df2_emit_value_or_down(14,1,2,3,16,6656,19968,4,[](const auto&){return true;}));
+        // Model-free reproduction of the recorded 81-role Q4_K_M manifest
+        // (selector BF16 conversion + two layers with Q6 V and Down).
+        constexpr int H=6656,I=19968,V=202048;
+        Df2SlabLayout slab;int count=0;uint64_t source=0;
+        auto add=[&](int n,int k,Kind kind,uint32_t wire){
+            const uint64_t dims[]{uint64_t(k),uint64_t(n)};
+            const auto mode=Df2MatrixLayout{n,k,kind}.upload(dims,wire,0,true,true);
+            const uint64_t elements=uint64_t(n)*k;
+            const uint64_t bytes=wire==0?4*elements:(elements/256)*(wire==12?144:210);
+            KFD_CHECK(mode!=Upload::Invalid && slab.append(wire,bytes,mode).has_value());
+            source+=bytes;++count;
+        };
+        add(H,5*H,Kind::Linear,12);add(1,H,Kind::F32,0);add(1,H,Kind::F32,0);
+        add(256,H,Kind::Projection,12);add(V,256,Kind::Codebook,12);add(V,256,Kind::Codebook,12);
+        for(int l=0;l<5;++l){
+            const auto vd=l==2||l==4?14u:12u;
+            add(4096,H,Kind::Linear,12);add(1024,H,Kind::Linear,12);add(1024,H,Kind::ValueOrDown,vd);
+            add(H,4096,Kind::Linear,12);add(I,H,Kind::Linear,12);add(I,H,Kind::Linear,12);
+            add(H,I,Kind::ValueOrDown,vd);
+            add(1,H,Kind::F32,0);add(1,H,Kind::F32,0);add(1,128,Kind::F32,0);add(1,128,Kind::F32,0);
+            add(4,H,Kind::F32,0);add(1664,H,Kind::Projection,12);add(4,H,Kind::F32,0);add(1664,H,Kind::Projection,12);
+        }
+        KFD_CHECK(count==81 && source==1632578560 && slab.bytes==1781285888 &&
+                  ((slab.bytes+4095)&~uint64_t(4095))==1781288960);
+        Df2SlabLayout over{UINT64_MAX-100};KFD_CHECK(!over.append(14,210,Upload::Repack));
+        KFD_CHECK(!slab.append(12,145,Upload::ExpandBf16));
+    }
     constexpr Df2MatrixLayout ffn{19968, 6656};
     constexpr uint64_t matrix[]{6656, 19968};
     KFD_CHECK(ffn.upload(matrix, 30) == Upload::Invalid);
@@ -3017,6 +3106,65 @@ void test_port46_hetero_codec_kv_estimate() {
         {1048576u,  false, 21u, 34u},
     };
     constexpr int32_t kI = 19968;
+    {
+        std::array<int32_t,32> ids; ids.fill(4);
+        for(int n:{1,16,32}) {
+            PublishedIds pub{ids.data(),n,0,n}; KFD_CHECK(pub.arm() && !pub.valid(5));
+            for(int i=0;i<n-1;++i)ids[size_t(i)]=4;
+            KFD_CHECK(!pub.valid(5));ids[size_t(n-1)]=5;KFD_CHECK(!pub.valid(5));
+            ids[size_t(n-1)]=4;KFD_CHECK(pub.valid(5));
+            ids.fill(-1);PublishedIds tail{ids.data(),n,n-1,1};
+            KFD_CHECK(tail.arm()); ids[size_t(n-1)]=4;KFD_CHECK(tail.valid(5));
+        }
+        KFD_CHECK(!(PublishedIds{ids.data(),32,31,2}.arm()));
+    }
+    constexpr auto f32=RelayPhaseBytes::completed(4096,52,32,1,HeteroStepMode::I8_F32);
+    constexpr auto f16=RelayPhaseBytes::completed(4096,52,32,1,HeteroStepMode::I8_F16);
+    constexpr auto short_final=RelayPhaseBytes::completed(4096,51,3,0,HeteroStepMode::I8_F32);
+    static_assert(f32.ffn_d2h()==27262976 && f16.ffn_d2h()==13631488);
+    static_assert(f32.lm_h2d(4096)==8192 && f32.lm_d2h()==8);
+    static_assert(short_final.ffn_h2d(4096)==51*3*4608 && short_final.lm_d2h()==0);
+    constexpr RelayPhaseBytes total{f16.h2d+f32.h2d,f16.d2h+f32.d2h,2,2};
+    static_assert(total.since(f32).d2h==f16.d2h && total.since(f32).jobs==1);
+    // Independent ends for O/Down, non-WMMA projections and surviving
+    // Gate. Optional shared-row memory may fall back to required bytes.
+    for(uint32_t m:{16u,32u,64u,128u,256u,384u,512u})for(uint32_t ver:{16u,32u})
+      for(uint32_t split:{20u,22u,24u,29u})for(bool fused:{false,true}){
+        const auto rows=prefill_scratch_rows(m,ver,true,true,false);
+        const auto f=ffn_scratch_bytes(rows.activation,(78-split)*256,fused);
+        auto sr=shared_row_scratch_bytes(true,2048,4096,false);
+        auto before=layer_scratch_layout(rows,4096,256,6656,f,sr.total);
+        auto after=layer_scratch_layout(rows,4096,256,6656,f,sr.total,16,true);
+        const uint64_t vbytes=uint64_t(ver)*4*6656*4;
+        KFD_CHECK(after.proj==before.proj && after.wide_proj==f.gate && after.proj>=f.gate+f.up);
+        KFD_CHECK(after.required>=after.proj+vbytes && after.total>=after.partial+sr.total);
+        KFD_CHECK(after.required>=after.wide_proj+uint64_t(m)*6656*4 && after.total<=before.total);
+        if(!fused&&ver==16&&m==256)KFD_CHECK(before.total-after.total==5111808);
+        if(!fused&&ver==16&&m==512)KFD_CHECK(before.total-after.total==11927552);
+    }
+    // Physical cost at the production planner + allocator boundary. No fixed
+    // foreign-model subtotal and no 0-byte charge for an unsupported codec.
+    const auto owners=[](uint32_t ctx,bool cold,bool rotg4) {
+        return NativeKvOwners::make(39,13,2112,cold?2112:ctx,256,cold,
+            cold?selected_codec_slab_bytes(ctx,rotg4):0,4096);
+    };
+    for(uint32_t ctx:{64u,65536u,262144u,524288u,1048576u})for(bool cold:{false,true})
+      for(bool rot:{false,true}){
+        auto p=owners(ctx,cold,rot);
+        const auto codec=cold?selected_codec_slab_bytes(ctx,rot):0;
+        if(cold&&!codec){KFD_CHECK(!p.valid);continue;}
+        uint64_t off=0;
+        for(int l=0;l<52;++l)for(int axis=0;axis<2;++axis){
+            const auto n=l%4==3?(cold?0u:ctx):2112u;
+            off+=(uint64_t(n)*256*2+255)&~uint64_t(255);
+        }
+        KFD_CHECK(p.valid && p.fp16_payload==off && p.codec_payload==codec);
+        KFD_CHECK(p.physical_bytes()==((off+4095)&~uint64_t(4095))+((codec+4095)&~uint64_t(4095)));
+    }
+    static_assert(NativeKvOwners::make(1,1,1,2,3,false,0,4096).physical_bytes()==4096);
+    static_assert(NativeKvOwners::make(1,1,1,2,3,true,17,4096).physical_bytes()==8192);
+    static_assert(!NativeKvOwners::make(1,1,1,2,3,true,0,4096).valid);
+    static_assert(!NativeKvOwners::make(UINT32_MAX,1,UINT32_MAX,2,UINT32_MAX,false,0,4096).valid);
     constexpr uint64_t kFfn = 78ull * 152ull * kMib;
     constexpr uint64_t kAmdBase = 7000ull * kMib;
     constexpr uint64_t kHsReserve = 502ull * kMib;
@@ -5850,6 +5998,25 @@ void test_port_upstream_11615_swa_tail_checkpoint() {
         KFD_CHECK(!d.hit && !restore.hit);
     }
 
+    {
+        using namespace kv2bit;
+        static_assert(cold_layout_rows(1u<<20,262144,true,true)==262144);
+        static_assert(cold_layout_rows(1u<<20,262144,false,true)==1u<<20);
+        static_assert(cold_layout_rows(1u<<20,262144,true,false)==1u<<20);
+        static_assert(cold_layout_rows(99,100,true,true)==99 && cold_layout_rows(99,0,true,true)==99);
+        static_assert(codec_slab_bytes(1u<<20,false)-codec_slab_bytes(262144,false)==1472200704);
+        static_assert(codec_slab_bytes(262144,true)-codec_slab_bytes(131072,true)==545259520);
+        for (uint32_t live:{2112u,2113u,2176u,2177u,131071u,131072u}) {
+            auto extent=cold_layout_rows(262144,live,true,true);
+            for(bool rot:{false,true}) {
+                const auto base=uint64_t{1}<<30;
+                auto lay=rot?init_global_kv_rotg4_layout(base,extent):init_global_kv_2bit_layout(base,extent);
+                KFD_CHECK(lay.slab_bytes==codec_slab_bytes(live,rot));
+                KFD_CHECK(GlobalKvPool2BitLayout::blocks_for(live)==GlobalKvPool2BitLayout::blocks_for(extent));
+            }
+        }
+    }
+
     // SDMA v6 packet plans: target + draft rings with wrap splits, round trip.
     {
         struct TestLayer { uint64_t k_cache{0}, v_cache{0}; };
@@ -5930,6 +6097,22 @@ void test_port_upstream_11615_swa_tail_checkpoint() {
             KFD_CHECK((uint64_t{dw[5]} | (uint64_t{dw[6]} << 32)) == s.gpu_va);
         }
 
+        // Logical truncation does not repack the saved host image.
+        // All target/draft plane strides and the draft base remain unchanged.
+        auto clamp=slot;
+        for (int end : {99,98}) {
+            clamp.clamp_anchor(end);
+            auto again=SwaCheckpointPlan::restore_plan(layers,cfg,clamp,50,30,88,10,
+                                                        slot_host,slot_bytes,draft_va);
+            KFD_CHECK(again && again->count==restore->count);
+            for (uint32_t i=0;i<again->count;++i) {
+                KFD_CHECK(again->spans[i].host_va==restore->spans[i].host_va);
+                KFD_CHECK(again->spans[i].gpu_va==restore->spans[i].gpu_va);
+                KFD_CHECK(again->spans[i].bytes==restore->spans[i].bytes);
+            }
+            KFD_CHECK(!SwaCheckpointPlan::restore_plan(layers,cfg,clamp,end,1,0,0,
+                                                         slot_host,slot_bytes,draft_va));
+        }
         // Corrupt every SWA plane and the draft slab; restore only the
         // requested wrapped ranges. Global layers remain untouched.
         for (uint32_t i = 0; i < 52u; ++i) {

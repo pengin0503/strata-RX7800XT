@@ -29,8 +29,13 @@ namespace strata::kfd {
 struct SwaCheckpointRange {
     int32_t anchor_pos{0};
     int32_t oldest_pos{0};
+    // The GTT slab is packed at save time. Logical eviction after a prompt
+    // edit never repacks it or moves subsequent target/draft planes.
+    int32_t stored_end{anchor_pos};
 
-    [[nodiscard]] constexpr bool valid() const noexcept { return anchor_pos > oldest_pos; }
+    [[nodiscard]] constexpr bool valid() const noexcept {
+        return oldest_pos>=0 && oldest_pos<anchor_pos && anchor_pos<=stored_end;
+    }
 
     // Same coverage rule as upstream #11615: the first recomputed token at
     // `matched` attends keys [matched + 1 - sw_win, matched - 1].
@@ -516,7 +521,7 @@ public:
             slot_host_bytes > (std::numeric_limits<uint64_t>::max() - slot_host)) return std::nullopt;
         SwaCheckpointPlan result{};
         Builder b{&result, slot_host + slot_host_bytes};
-        const uint64_t target_ck_rows = static_cast<uint64_t>(slot.target.anchor_pos - slot.target.oldest_pos);
+        const uint64_t target_ck_rows = static_cast<uint64_t>(slot.target.stored_end - slot.target.oldest_pos);
         const uint64_t target_layer_bytes = target_ck_rows * cfg.row_bytes;
         const uint64_t target_total =
             static_cast<uint64_t>(G::kNumSwaLayers) * 2ull * target_layer_bytes;
@@ -563,7 +568,7 @@ public:
             if (draft_earliest < slot.draft.oldest_pos ||
                 static_cast<int64_t>(draft_earliest) + draft_rows > slot.draft.anchor_pos)
                 return std::nullopt;
-            const uint64_t d_ck_rows = static_cast<uint64_t>(slot.draft.anchor_pos - slot.draft.oldest_pos);
+            const uint64_t d_ck_rows = static_cast<uint64_t>(slot.draft.stored_end - slot.draft.oldest_pos);
             const uint64_t d_layer_bytes = d_ck_rows * cfg.draft_row_bytes;
             const uint64_t draft_total = static_cast<uint64_t>(D::kNumLayers) * 2ull * d_layer_bytes;
             if (target_total > slot_host_bytes || draft_total > slot_host_bytes - target_total)
@@ -595,9 +600,9 @@ private:
                                              const SwaCheckpointConfig& cfg,
                                              size_t layer_count) noexcept {
         return !slot.occupied || !slot.target.valid() || layer_count != G::kNumLayers ||
-               cfg.ring_cap <= 0 || cfg.row_bytes == 0 ||
+               cfg.ring_cap <= 0 || cfg.row_bytes == 0 || slot.target.stored_end-slot.target.oldest_pos>cfg.ring_cap ||
                (slot.has_draft && (!slot.draft.valid() || cfg.draft_cap <= 0 ||
-                                   cfg.draft_row_bytes == 0));
+                                   cfg.draft_row_bytes == 0 || slot.draft.stored_end-slot.draft.oldest_pos>cfg.draft_cap));
     }
 };
 

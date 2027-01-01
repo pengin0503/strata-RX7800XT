@@ -17,10 +17,12 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/model_family.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/common/model_recipe.hpp"
+#include <unordered_map>
 
 #include <cstdint>
 #include <cstdio>
-#include <set>
+#include <unordered_set>
 #include <string>
 #include <vector>
 
@@ -47,6 +49,13 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     if (!err.empty()) return false;
     g = resolved;
     top_k = resolved.n_expert_used;
+    return true;
+}
+
+/// An untied output matrix need not be on the metadata shard.
+inline bool geometry_from_gguf(const GgufModel& model, ModelGeometry& g, int64_t& top_k, std::string& err) {
+    if (!geometry_from_gguf(model.meta(),g,top_k,err)) return false;
+    if (g.family == ModelFamily::Plamo3) g.tied_embeddings = model.find("output.weight") == nullptr;
     return true;
 }
 
@@ -94,11 +103,55 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
     return {};
 }
 
-enum class LayerKind { Gdn, Attention, Mtp };
+// Layer periods describe the *consumer* of a projection, not its geometry.
+// Optional adapter observations are per trunk layer; an MTP tail is independent.
+using AttentionSchedule = std::vector<common::AttentionKind>;
+inline std::optional<common::AttentionKind> resolve_attention(const ModelGeometry& g, int64_t layer,
+                                                               const AttentionSchedule* schedule = nullptr) {
+    using A = common::AttentionKind;
+    if (layer < 0 || layer >= g.n_layers) return {};
+    if (schedule && !schedule->empty()) {
+        if (schedule->size() != uint64_t(g.n_layers)) return {};
+        return (*schedule)[size_t(layer)];
+    }
+    if (g.family == ModelFamily::Plamo3) {
+        if (!g.sliding_window) return A::Gqa;
+        if (g.swa_pattern < 0) return {}; // per-layer declaration required
+        return (g.swa_pattern > 0 && layer % g.swa_pattern == g.swa_pattern - 1)
+                   ? A::Gqa : A::SlidingWindow;
+    }
+    if (g.family != ModelFamily::Qwen35Moe && g.family != ModelFamily::Qwen4Exp) return {};
+    if (g.qsa_interval <= 0) return {};
+    return !is_qsa_layer(g, layer) ? A::Gdn : (g.has_indexer() ? A::Qsa : A::Gqa);
+}
+inline bool read_attention_schedule(const strata::GgufFile& meta, const ModelGeometry& g,
+                                    AttentionSchedule& out) {
+    constexpr auto key = "plamo3.attention.sliding_window_pattern";
+    AttentionSchedule staged;
+    if (g.family == ModelFamily::Plamo3 && g.sliding_window && g.swa_pattern < 0) {
+        const auto* v = meta.get(key);
+        if (!v || v->type != MetaType::ARRAY || v->count != uint64_t(g.n_layers)) return false;
+        staged.reserve(v->count);
+        if (!meta.visit_integer_array(key,[&](size_t, uint64_t bit) {
+            if (bit > 1) return false;
+            staged.push_back(bit ? common::AttentionKind::SlidingWindow : common::AttentionKind::Gqa);
+            return true;
+        }, UINT64_MAX, true)) return false;
+    }
+    out.swap(staged);
+    return true;
+}
 
-inline LayerKind layer_kind(const ModelGeometry& g, int64_t layer) {
-    if (layer >= g.n_layers) return LayerKind::Mtp;
-    return is_qsa_layer(g, layer) ? LayerKind::Attention : LayerKind::Gdn;
+enum class LayerKind { Gdn, Attention, Mtp, SlidingWindow, Unresolved };
+
+inline LayerKind layer_kind(const ModelGeometry& g, int64_t layer, const AttentionSchedule* schedule=nullptr) {
+    if (layer < 0 || g.n_layers < 0) return LayerKind::Unresolved;
+    if (layer >= g.n_layers) return layer - g.n_layers < g.n_mtp_layers ? LayerKind::Mtp : LayerKind::Unresolved;
+    const auto a = resolve_attention(g,layer,schedule);
+    if (!a) return LayerKind::Unresolved;
+    if (*a == common::AttentionKind::Gdn) return LayerKind::Gdn;
+    if (*a == common::AttentionKind::SlidingWindow) return LayerKind::SlidingWindow;
+    return LayerKind::Attention;
 }
 
 /// One tensor of the layout table: its name (a blk.N. suffix for a layer's, the full name for a global one) and
@@ -106,6 +159,7 @@ inline LayerKind layer_kind(const ModelGeometry& g, int64_t layer) {
 struct TensorWant {
     std::string name;
     std::vector<int64_t> shape;
+    const char* alias = nullptr; // only on recipes with the same norm/residual order
 };
 
 /// Every tensor of layer `layer` (kind from `layer_kind`), by family.
@@ -122,11 +176,12 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
         add("attn_q_norm.weight", {g.head_dim});
         add("attn_k_norm.weight", {g.head_dim});
         add("attn_output.weight", {q_dim, N});
-        add("attn_post_norm.weight", {N});
+        t.push_back({"attn_post_norm.weight", {N}, g.has_post_norm ? "post_attention_norm" : nullptr});
         add("ffn_norm.weight", {N});
-        add("ffn_up.weight", {N, 2 * FF});
+        const auto gu = common::resolve_ffn_projection(FF,false,common::FfnKind::DenseSwiGlu,common::plamo_gate_up_order);
+        add("ffn_up.weight", {N, gu.first_width});
         add("ffn_down.weight", {FF, N});
-        add("ffn_post_norm.weight", {N});
+        t.push_back({"ffn_post_norm.weight", {N}, g.has_post_norm ? "post_ffw_norm" : nullptr});
         return t;
     }
     const LayerKind kind = layer_kind(g, layer);
@@ -139,8 +194,9 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
     add("ffn_gate_shexp.weight", {N, FS});
     add("ffn_up_shexp.weight", {N, FS});
     add("ffn_down_shexp.weight", {FS, N});
-    add("ffn_gate_exps.weight", {N, FF, NE});
-    add("ffn_up_exps.weight", {N, FF, NE});
+    const auto routed = common::resolve_ffn_projection(FF,true,common::FfnKind::MoeSwiGlu,common::GateUpOrder::Separate);
+    add("ffn_gate_exps.weight", {N, routed.first_width, NE});
+    add("ffn_up_exps.weight", {N, routed.second_width, NE});
     add("ffn_down_exps.weight", {FF, N, NE});
     if (g.has_hyper_connections()) {
         // gated residual (Flash-Next): `gr_read` transposes, so the file's orientation is [hc_dim, hc_lr] / [hc_lr, hc_dim]
@@ -213,50 +269,82 @@ inline std::vector<TensorWant> global_tensors(const ModelGeometry& g) {
 /// Whether the family's table names every blk.* tensor its files carry (then an unnamed one is an error).
 inline bool layout_table_complete(const ModelGeometry& g) { return g.family == strata::ModelFamily::Qwen35Moe || g.family == strata::ModelFamily::Plamo3; }
 
+// A contiguous GGUF row retains its pitch and payload when *trailing* 1s
+// are appended. Never trim a role's required dimensions (e.g. a single expert).
+inline bool matches_role_shape(const std::vector<uint64_t>& actual, const std::vector<int64_t>& expected) {
+    if (actual.size() < expected.size()) return false;
+    for (size_t i = 0; i < actual.size(); ++i)
+        if (i < expected.size() ? (expected[i] <= 0 || uint64_t(expected[i]) != actual[i]) : actual[i] != 1)
+            return false;
+    return true;
+}
+using RoleRanks = std::unordered_map<const strata::TensorInfo*, size_t>;
+
 /// Checks the model `m` (all shards) against the layout table of `g`.  `checked` counts the tensors found.
 inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g, std::string& err,
-                              size_t* checked = nullptr) {
+                              size_t* checked = nullptr, RoleRanks* ranks = nullptr) {
     if (checked) *checked = 0;
-    std::set<std::string> named;
+    const bool complete = layout_table_complete(g);
+    std::unordered_set<const strata::TensorInfo*> named; // headers own immutable directory entries
+    if (complete && !ranks) {
+        size_t total = 0;
+        for (size_t s=0; s<m.size(); ++s) total += m.shard(s).tensors().size();
+        named.reserve(total);
+    }
+    RoleRanks staged;
     size_t n = 0;
-    auto check = [&](const std::string& name, const std::vector<int64_t>& shape) {
-        named.insert(name);
+    auto check = [&](const std::string& requested, const std::vector<int64_t>& shape, const std::string& alias = {}) {
+        std::string_view name = requested;
         size_t s = 0;
         const strata::TensorInfo* t = m.find(name, &s);
+        if (!alias.empty()) {
+            size_t as;
+            if (const auto* alt = m.find(alias, &as)) {
+                if (t) { err = "ambiguous role: " + requested + " and " + alias; return false; }
+                t = alt; s = as; name = alias;
+            }
+        }
         if (!t) {
-            err = "missing " + name;
+            err = "missing " + requested;
             return false;
         }
-        bool same = t->shape.size() == shape.size();
-        for (size_t i = 0; same && i < shape.size(); ++i)
-            same = shape[i] >= 0 && t->shape[i] == static_cast<uint64_t>(shape[i]);
-        if (!same) {
+        if (complete && !ranks) named.insert(t);
+        if (!matches_role_shape(t->shape,shape)) {
             std::string got, want;
             for (uint64_t d : t->shape) got += (got.empty() ? "" : ", ") + std::to_string(d);
             for (int64_t d : shape) want += (want.empty() ? "" : ", ") + std::to_string(d);
-            err = name + " is [" + got + "], the " + strata::model_family_title(g.family) + " layout wants [" + want + "]";
+            err = std::string(name) + " is [" + got + "], the " + strata::model_family_title(g.family) + " layout wants [" + want + "]";
             return false;
         }
         if (!m.in_bounds(*t, s)) {
-            err = name + " (" + t->type_name() + ") has no known size inside " + m.shard(s).path();
+            err = std::string(name) + " (" + t->type_name() + ") has no known size inside " + m.shard(s).path();
             return false;
         }
+        if (ranks) staged.emplace(t,shape.size());
         ++n;
         return true;
     };
     for (const TensorWant& w : global_tensors(g))
         if (!check(w.name, w.shape)) return false;
-    for (int64_t l = 0; l < g.n_layers + g.n_mtp_layers; ++l)
+    if (g.family == ModelFamily::Plamo3 && g.tied_embeddings && m.find("output.weight"))
+        if (!check("output.weight",{g.n_embd,g.n_vocab})) return false; // metadata may live on an empty shard
+    if (g.n_layers < 0 || g.n_mtp_layers < 0 || g.n_layers > INT64_MAX - g.n_mtp_layers) {
+        err = "invalid trunk/MTP layer extent"; return false;
+    }
+    for (int64_t l = 0; l < g.n_layers + g.n_mtp_layers; ++l) {
+        const std::string prefix = "blk." + std::to_string(l) + ".";
         for (const TensorWant& w : layer_tensors(g, l))
-            if (!check("blk." + std::to_string(l) + "." + w.name, w.shape)) return false;
-    if (layout_table_complete(g)) {
+            if (!check(prefix + w.name, w.shape, w.alias ? prefix + w.alias : std::string())) return false;
+    }
+    if (complete) {
         for (size_t s = 0; s < m.size(); ++s)
             for (const strata::TensorInfo& t : m.shard(s).tensors())
-                if (!named.count(t.name)) {
+                if (!(ranks ? staged.count(&t) : named.count(&t))) {
                     err = t.name + " is not in the " + std::string(strata::model_family_title(g.family)) + " layout";
                     return false;
                 }
     }
+    if (ranks) ranks->swap(staged);
     if (checked) *checked = n;
     return true;
 }

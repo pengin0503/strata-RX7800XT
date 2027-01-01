@@ -368,30 +368,34 @@ public:
         } else {
             ++telemetry_.total_misses;
         }
-        // Wave s11p74: populate incremental ChunkPrefixState & ContiguousHitBitmap (bounded c < 64)
-        const std::uint32_t chunk_sz = std::max<std::uint32_t>(config_.prefix_chunk_tokens, 1u);
-        const std::size_t full_chunks = res.matched_tokens / chunk_sz;
-        const std::size_t tail_tokens = res.matched_tokens % chunk_sz;
-        std::uint64_t running_h = 0x9E3779B97F4A7C15ULL;
-        const std::size_t capped_chunks = std::min<std::size_t>(full_chunks, 64u);
-        for (std::size_t c = 0u; c < capped_chunks; ++c) {
-            const std::size_t base = c * chunk_sz;
-            for (std::size_t k = 0u; k < chunk_sz && (base + k) < tokens.size(); ++k) {
-                running_h = strata::common::splitmix64_mix(
-                    running_h ^ static_cast<std::uint64_t>(tokens[base + k]));
+        if (!res.matched_tokens) return res;
+        // A live node ID identifies its complete root-relative token path, even
+        // after an edge split. Never use the summary itself to establish a hit.
+        if (res.last_node_id!=kInvalidNodeId && summary_node_==res.last_node_id &&
+            summary_size_==res.matched_tokens) {
+            res.chunk_prefix=summary_;
+        } else {
+            const std::size_t width=std::max<std::uint32_t>(config_.prefix_chunk_tokens,1u);
+            const std::size_t full=res.matched_tokens/width, tail=res.matched_tokens%width;
+            constexpr std::uint64_t seed=0x9E3779B97F4A7C15ULL;
+            std::uint64_t h=seed;
+            auto p=tokens.begin();
+            for (std::size_t c=0;c<full;++c) {
+                for (std::size_t k=0;k<width;++k,++p)
+                    h=strata::common::splitmix64_mix(h^static_cast<std::uint64_t>(*p));
+                res.chunk_prefix.push_full_chunk(h);
             }
-            res.chunk_prefix.push_full_chunk(running_h);
-            res.hit_bitmap.bits |= (1ULL << c);
-        }
-        if (tail_tokens > 0u) {
-            const std::size_t base = full_chunks * chunk_sz;
-            for (std::size_t k = 0u; k < tail_tokens && (base + k) < tokens.size(); ++k) {
-                running_h = strata::common::splitmix64_mix(
-                    running_h ^ static_cast<std::uint64_t>(tokens[base + k]));
+            if(tail) {
+                h=seed; // disjoint tail: the rolling field already covers every complete chunk
+                for (std::size_t k=0;k<tail;++k,++p)
+                    h=strata::common::splitmix64_mix(h^static_cast<std::uint64_t>(*p));
+                res.chunk_prefix.set_partial_tail(h,static_cast<std::uint32_t>(tail));
             }
-            res.chunk_prefix.set_partial_tail(running_h, static_cast<std::uint32_t>(tail_tokens));
+            summary_node_=res.last_node_id; summary_size_=res.matched_tokens; summary_=res.chunk_prefix;
         }
-        res.leading_hit_chunks = res.hit_bitmap.leading_contiguous_hits();
+        const auto full=res.chunk_prefix.full_chunks;
+        res.hit_bitmap.bits=full>=64 ? UINT64_MAX : (UINT64_C(1)<<full)-1;
+        res.leading_hit_chunks=res.hit_bitmap.leading_contiguous_hits();
         return res;
     }
 
@@ -740,6 +744,9 @@ private:
     std::unordered_map<NodeId, Node> nodes_;
     std::size_t vram_used_blocks_ = 0u;
     std::size_t ram_used_blocks_ = 0u;
+    NodeId summary_node_=kInvalidNodeId;
+    std::size_t summary_size_=0;
+    gfx1101::ext_wave3::ChunkPrefixState summary_{};
     NodeId next_node_id_ = kRootNodeId + 1u;
     std::uint64_t access_tick_ = 0u;
     static constexpr std::uint32_t kCmsRows = 4u;

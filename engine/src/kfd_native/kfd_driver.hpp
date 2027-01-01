@@ -241,6 +241,21 @@ inline bool spin_wait_gtt_seq(const volatile uint32_t* seq_ptr, uint32_t target_
 
 #if STRATA_HAS_LINUX_KFD_IOCTL_H
 
+// Unique confirmed KFD BO allocations. Aliases/slices do not allocate. Keep
+// a failed retirement charged; do not charge reservations before the ioctl.
+struct KfdOwnedBytes {
+    uint64_t live{}, phase_peak{};
+    bool known{true};
+    constexpr void acquire(uint64_t bytes) noexcept {
+        if(!known||bytes>UINT64_MAX-live){known=false;return;}
+        live+=bytes;phase_peak=std::max(phase_peak,live);
+    }
+    constexpr void retire(uint64_t bytes) noexcept {
+        if(!known||bytes>live){known=false;return;}
+        live-=bytes;
+    }
+    constexpr void next_phase() noexcept {phase_peak=live;}
+};
 struct KfdBuffer {
     uint64_t     gpu_va{0};
     uint64_t     handle{0};
@@ -552,6 +567,11 @@ public:
     [[nodiscard]] uint64_t vram_cap_bytes() const noexcept { return arena_.vram_cap_bytes(); }
     [[nodiscard]] bool cleanup_failed() const noexcept { return cleanup_failed_; }
 
+    struct OwnerSnapshot {KfdOwnedBytes vram,gtt;};
+    [[nodiscard]] OwnerSnapshot finish_owner_phase() noexcept {
+        const OwnerSnapshot r{owned_vram_,owned_gtt_};
+        owned_vram_.next_phase();owned_gtt_.next_phase();return r;
+    }
     Result<KfdBuffer> alloc_buffer(MemoryDomain domain, uint64_t bytes,
                                    bool cpu_map = false,
                                    uint64_t align = abi::kGpuPageSize,
@@ -595,6 +615,7 @@ public:
             return make_error(KfdErrc::IoctlFailed, saved_errno, "AMDKFD_IOC_ALLOC_MEMORY_OF_GPU failed");
         }
 
+        (uses_vram(domain)?owned_vram_:owned_gtt_).acquire(sz);
         KfdBuffer buf{};
         buf.gpu_va = *va_res;
         buf.handle = alloc.handle;
@@ -668,6 +689,7 @@ public:
         };
         bool ledger_ok=true;
         const auto release=[&](const KfdBuffer& b) {
+            (uses_vram(b.domain)?owned_vram_:owned_gtt_).retire(b.size);
             if(uses_vram(b.domain)&&!arena_.release_vram_accounting(b.size)) {
                 ledger_ok=false;
                 cleanup_failed_=true; // physical BO is gone, but ledger is inconsistent
@@ -826,6 +848,7 @@ private:
     UniqueFd         kfd_fd_{};
     UniqueFd         drm_fd_{};
     GpuVaArena       arena_{};
+    KfdOwnedBytes    owned_vram_{}, owned_gtt_{};
     uint64_t         resident_bytes_{};
     uint32_t         kfd_major_{0};
     uint32_t         kfd_minor_{0};

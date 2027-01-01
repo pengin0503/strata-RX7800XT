@@ -5,6 +5,7 @@
 #pragma once
 
 #include "strata/core/geometry.hpp"
+#include "strata/common/model_recipe.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -82,11 +83,12 @@ struct Plamo3Config {
     NormOffsets norm_offsets = NormOffsets::prefolded_gguf();
 
     constexpr bool is_full_attn(int64_t layer_idx) const noexcept {
-        return swa_period <= 0 || ((layer_idx + 1) % swa_period == 0);
+        return layer_idx >= 0 && layer_idx < n_layers && (swa_window == 0 || (swa_period > 0 && layer_idx % swa_period == swa_period - 1));
     }
 
     constexpr int64_t count_full_layers() const noexcept {
-        if (swa_period <= 0) return n_layers;
+        if (swa_window == 0) return n_layers;
+        if (swa_period <= 0) return 0;
         return n_layers / swa_period;
     }
 
@@ -161,8 +163,8 @@ struct Plamo3Config {
         c.head_dim = g.head_dim > 0 ? g.head_dim : kHeadDim;
         c.n_rot = g.n_rot > 0 ? g.n_rot : c.head_dim;
         c.vocab_size = g.n_vocab > 0 ? g.n_vocab : kVocabSize;
-        c.swa_window = g.sliding_window > 0 ? g.sliding_window : kDefaultSwaWindow;
-        c.swa_period = g.swa_pattern > 0 ? g.swa_pattern : kDefaultSwaPeriod;
+        c.swa_window = g.sliding_window;
+        c.swa_period = g.swa_pattern;
         c.rms_eps = g.rms_eps > 0.0 ? g.rms_eps : kDefaultRmsEps;
         c.rope_theta_global = g.rope_freq_base > 0.0 ? g.rope_freq_base : kRopeThetaGlobal;
         c.rope_theta_local = g.rope_freq_base_swa > 0.0 ? g.rope_freq_base_swa : kRopeThetaLocal;

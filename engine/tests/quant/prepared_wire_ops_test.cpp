@@ -66,6 +66,27 @@ int main(int argc,char**) {
            std::memcmp(out.data(),wanted.data(),out.size()*4)) ++failures;
     }
 
+    // Frozen wire values shared with the independent Python conversion path.
+    for(int id:{9,15,41}) {
+        const int n=id==9?32:id==15?256:128;
+        const auto dec=sq::prepare_f32_row_decoder(static_cast<sq::Type>(id),n);
+        if(!dec) return 1;
+        std::vector<uint8_t> payload(1+dec.row_bytes());
+        auto* b=payload.data()+1;
+        std::vector<float> y(n);
+        if(id==41) {
+            b[1]=0x3c;b[2]=0x81;
+            dec.decode(b,y.data());
+            for(int j=0;j<n;++j) failures+=(y[j]!=(j==0||j==7?1.f:-1.f));
+        } else {
+            if(id==9){b[1]=0x40;b[2]=b[3]=0xff;}
+            else {b[3]=0x40;std::memset(b+260,0xff,32);}
+            b[4]=0x80;b[5]=0x7f;
+            dec.decode(b,y.data());
+            for(int j=0;j<n;++j) failures+=(y[j]!=(j==0?-256.f:j==1?254.f:0.f));
+        }
+    }
+
     // Every signed 16-bit pattern and the entire I8 domain convert exactly,
     // even on an odd byte boundary. No quantized dot/activation capability implied.
     for (int id : {24,25}) {

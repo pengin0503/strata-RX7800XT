@@ -20,6 +20,9 @@ CPP = ROOT / "engine/tests/quant/gguf_wire_registry_generated.hpp"
 PRODUCTION_CPP = ROOT / "engine/include/strata/quant/gguf_wire_layout.hpp"
 
 
+PYTHON = ROOT / "terminal/tools/strata_gguf_core.py"
+
+
 def generated_files():
     reg = runpy.run_path(str(ROOT / "terminal/tools/gguf_reader.py"))
     block = reg["BLOCK_GEOMETRY"]
@@ -59,7 +62,17 @@ def generated_files():
     cpp += "inline constexpr GgufWireGeometry kGgufWireGeometry[] = {\n"
     cpp += "".join(f"    {{{i}, {e}, {b}}}, // {n}\n" for i,n,e,b in entries)
     cpp += "};\n} // namespace strata::test\n"
-    return {RUST:rust,JS:js,CPP:cpp,PRODUCTION_CPP:production}
+    # Keep the standalone conversion module importable outside the source tree.
+    python = PYTHON.read_text(encoding="utf-8")
+    begin, end = "# BEGIN GENERATED GGUF WIRE GEOMETRY", "# END GENERATED GGUF WIRE GEOMETRY"
+    if python.count(begin) != 1 or python.count(end) != 1:
+        raise ValueError("Python wire geometry markers missing or duplicated")
+    left, rest = python.split(begin)
+    _, right = rest.split(end)
+    body = "\nclass GGMLQuantizationType(IntEnum):\n" + "".join(f"    {name} = {i}\n" for i,name,_,_ in entries)
+    body += "\n\nGGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {\n"
+    body += "".join(f"    GGMLQuantizationType.{name}: ({e}, {b}),\n" for _,name,e,b in entries) + "}\n"
+    return {RUST:rust,JS:js,CPP:cpp,PRODUCTION_CPP:production,PYTHON:left+begin+body+end+right}
 
 
 def main():

@@ -32,10 +32,13 @@ inline int run(int argc, char** argv) {
     strata::core::ModelGeometry geom;
     int64_t top_k = 0;
     std::string err;
+    strata::core::AttentionSchedule schedule;
     try {
-        const strata::GgufFile meta(strata::gguf_split_paths(model_path).front(),
-                                    strata::GgufFile::Mapping::OnPayload);
-        if (!strata::core::geometry_from_gguf(meta, geom, top_k, err)) {
+        const auto model = strata::GgufModel::headers(strata::gguf_split_paths(model_path));
+        const bool geometry_ok = strata::core::geometry_from_gguf(model, geom, top_k, err);
+        if (geometry_ok && !strata::core::read_attention_schedule(model.meta(), geom, schedule))
+            err = "invalid per-layer sliding-window mask";
+        if (!geometry_ok || !err.empty()) {
             std::fprintf(stderr, "strata-plamo3: %s\n", err.c_str());
             return 1;
         }
@@ -44,7 +47,9 @@ inline int run(int argc, char** argv) {
         return 1;
     }
     const Plamo3Config cfg = Plamo3Config::from_geometry(geom);
-    const ModelKvBudget kv = estimate_kv_budget(cfg, n_ctx);
+    const int64_t full_layers = schedule.empty() ? cfg.count_full_layers() :
+        std::count(schedule.begin(),schedule.end(),strata::common::AttentionKind::Gqa);
+    const ModelKvBudget kv = estimate_kv_budget_by_count(cfg,n_ctx,full_layers,256,2);
     std::fprintf(stderr,
                  "strata-plamo3: loaded arch=plamo3 layers=%lld (full=%lld swa=%lld W=%lld) "
                  "H=%lld F=%lld Q=%lld KV=%lld D=%lld vocab=%lld tied=%d "

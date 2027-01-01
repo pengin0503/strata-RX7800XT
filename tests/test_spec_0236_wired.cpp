@@ -128,6 +128,50 @@ void test_dual_suffix_drafter() {
     assert(r2[0] == 40 && r2[1] == 50);
 }
 
+void test_shared_ngram_epoch() {
+    SharedNgram8Cache cache;
+    int32_t prompt[] = {3,1,4,1,5,9,2,6,53,58,97}, out[3]{};
+    assert(!cache.lookup(prompt,8,out,3));
+    for (int k=0; k<7; ++k) {
+        cache.set_epoch(k%2);
+        assert(!cache.lookup(prompt,8,out,3));
+        cache.insert(prompt,11);
+        assert(cache.lookup(prompt,8,out,3)==3 && out[1]==58);
+        int32_t alt[] = {3,1,4,1,5,9,2,6,-1};
+        cache.insert(alt,9);
+        assert(cache.lookup(prompt,8,out,3)==1 && out[0]==-1);
+        cache.set_epoch(k%2);
+        assert(cache.lookup(prompt,8,out,3)==1);
+    }
+    cache.clear();
+    assert(!cache.lookup(prompt,8,out,3));
+}
+
+void test_hot_prior_order() {
+    std::mt19937 rng(42);
+    for (unsigned n=1; n<90; n+=3) {
+        std::vector<float> v(n);
+        for (unsigned i=0; i<n; ++i) v[i]=i%9==1 ? std::numeric_limits<float>::quiet_NaN() :
+            (i%9==3 ? -std::numeric_limits<float>::infinity() : float(rng()%9));
+        std::vector<uint32_t> oracle(n), got(n);
+        std::iota(oracle.begin(), oracle.end(), 0u);
+        std::stable_sort(oracle.begin(),oracle.end(),[&](auto a,auto b) {
+            return !std::isnan(v[a]) && (std::isnan(v[b]) || v[a]>v[b]);
+        });
+        for (unsigned k : {1u,n/2,n,n+1}) {
+            const auto count=select_prior_sorted_hot_experts(v.data(),n,k,got.data());
+            assert(count==std::min(n,k) && std::equal(got.begin(),got.begin()+count,oracle.begin()));
+        }
+    }
+}
+
+void test_unbounded_draft_request() {
+    DualOrderSuffixDrafter d;
+    d.reset(std::vector<int32_t>{1,2,3,7,8,9,1,2,3});
+    const auto result = d.propose(std::numeric_limits<size_t>::max());
+    assert((result == std::vector<int32_t>{7,8,9,1,2,3}));
+}
+
 void test_partial_mtp_budget_and_graph_plan() {
     // RX 7800 XT 16 GiB -> Fast Partial-MTP Hot-64
     constexpr uint64_t k16GiB = 16ULL * kBytesPerGiB;
@@ -247,6 +291,9 @@ int main() {
     test_dispatch_metadata();
     test_compact_prompt();
     test_dual_suffix_drafter();
+    test_unbounded_draft_request();
+    test_shared_ngram_epoch();
+    test_hot_prior_order();
     test_partial_mtp_budget_and_graph_plan();
     test_spec_policy();
     test_unified_context_e2e();

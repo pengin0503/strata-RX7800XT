@@ -836,9 +836,15 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
     if (!src.complement_ready() || swaps.empty()) return true;
     struct Staged { int32_t layer, in, out; int64_t q; };
     std::vector<Staged> staged;
-    staged.reserve(swaps.size());
-    std::vector<SwapHome> used;
-    used.reserve(4);
+    auto fence = [](const SwapHome& u) {
+        const strata::core::OnDevice on(u.dev);
+        if (const cudaError_t e = cudaStreamSynchronize(u.stream); e != cudaSuccess) {
+            std::fprintf(stderr, "strata: copy back sync (device %d) failed: %s\n", u.dev, cudaGetErrorString(e));
+            return false;
+        }
+        return true;
+    };
+    strata::core::PendingResidentCopies<SwapHome, decltype(fence)> copies(fence);
     size_t kept = 0;   // compact in place: the next output never overtakes the current input
     for (const Swap s : swaps) {
         if (!src.has_resident(s.layer, s.in) || src.has_resident(s.layer, s.out)) { swaps[kept++] = s; continue; }
@@ -847,6 +853,9 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
         const int32_t slot = host_res[(size_t) s.layer * (size_t) n_expert + (size_t) s.out];
         if (slot < 0) continue;
         const SwapHome home = locate(s.layer);
+        // No exchange allocation in the common case of no copy-back.
+        if (staged.empty()) staged.reserve(swaps.size());
+        copies.track(home);   // a failing submission may still borrow the destination
         const strata::core::OnDevice on(home.dev);
         nib::guard_raw(s.layer, "the adaptive tier's copy back (resident_stage_swaps)");
         if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(q, s.layer), home.cache->device_slot(slot),
@@ -856,20 +865,11 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
                          (int) slot, home.dev, cudaGetErrorString(e));
             return false;
         }
-        bool seen = false;
-        for (const SwapHome& u : used) seen = seen || u.stream == home.stream;
-        if (!seen) used.push_back(home);
         staged.push_back({s.layer, s.in, s.out, q});
         swaps[kept++] = s;
     }
     if (!staged.empty()) {
-        for (const SwapHome& u : used) {
-            const strata::core::OnDevice on(u.dev);
-            if (const cudaError_t e = cudaStreamSynchronize(u.stream); e != cudaSuccess) {
-                std::fprintf(stderr, "strata: copy back sync (device %d) failed: %s\n", u.dev, cudaGetErrorString(e));
-                return false;
-            }
-        }
+        if (!copies.finish()) return false;
         for (const Staged& x : staged)
             if (!src.stage_exchange(x.layer, x.in, x.out, x.q)) {
                 std::fprintf(stderr, "strata: stage_exchange refused layer %d in %d out %d\n", (int) x.layer,
@@ -7671,13 +7671,19 @@ int main(int argc, char** argv) {
     if (multi_gpu && split_auto) {
         const auto& lay = strata::kernels::cpu::expert_layout();
         const int ns = (int) stages.size() + 1;
-        std::vector<int64_t> cap((size_t) ns), used((size_t) ns);
+        std::vector<int64_t> cap((size_t) ns);
+        strata::program::split_rules::RankedFillScratch rank_fill((size_t) g.n_layers, (size_t) ns);
+        const auto& used = rank_fill.used;
+        strata::program::split_rules::RangeQuotes session_quotes;
         // what stage i has left for experts if it runs [lb, le): its room, minus its session and (a later stage) its weights
         auto stage_left = [&](int i, int64_t lb, int64_t le) -> int64_t {
 #if defined(STRATA_MIXED_SPLIT)
             if (i == 0 && lb < front_lb) lb = front_lb;   // MIXED SPLIT: the host's first stage starts at front_lb
 #endif
-            return cap[(size_t) i] - (int64_t) strata::core::session_bytes(g, o.max_context, K, lb, le, session_with_rope) -
+            const uint64_t session = session_quotes.get(o.kv_resident, lb, le, [&](int64_t a, int64_t b) {
+                return strata::core::session_bytes(g, o.max_context, K, a, b, session_with_rope);
+            });
+            return cap[(size_t) i] - (int64_t) session -
                    (i == 0 ? 0 : (int64_t) carve_bytes(lb, le));
         };
         // #12182: compare candidates with the physical stage that owns each
@@ -7769,27 +7775,25 @@ int main(int argc, char** argv) {
         // is sharper or flatter, and STRATA_SPLIT_MISS_MS still scales the miss cost it feeds.
         const size_t n_ranked = profile.size();
         const double cover_b = env_cfg::split_cover_b_raw() ? env_cfg::parse_double(env_cfg::split_cover_b_raw(), 3.0) : 3.0;
-        std::vector<double> mass(n_ranked);
-        double total_mass = 0;
-        // Up to 3 GPUs the 0.1.39 curve (r+1)^-1.2 is kept, so 2- and 3-GPU placements do not move (the new curve is a
-        // fit to a 4-way rig and was not measured on them); STRATA_SPLIT_COVER_B asks for the coverage curve at any
-        // GPU count.
+        // Keep the calibrated curve on the existing hardware paths.
         const bool coverage_curve = ns >= 4 || env_cfg::split_cover_b_raw() != nullptr;
-        for (size_t r = 0; r < n_ranked; ++r) {
-            if (!coverage_curve) {
-                total_mass += (mass[r] = std::pow((double) r + 1.0, -1.2));
-                continue;
-            }
-            const double hi = std::pow(1.0 - (double) r / (double) n_ranked, cover_b);
-            const double lo = std::pow(1.0 - (double) (r + 1) / (double) n_ranked, cover_b);
-            total_mass += (mass[r] = hi - lo);
+        const auto curve = strata::program::split_rules::make_rank_mass(n_ranked, coverage_curve, cover_b);
+        const auto& mass = curve.mass;
+        const double total_mass = curve.total;
+        const double denom = std::max(total_mass, 1e-9);
+        // Expert slot size belongs to the physical layer layout, not to the
+        // particular candidate or rank. Price each referenced layer once.
+        std::vector<int64_t> layer_cost((size_t) g.n_layers, -1);
+        for (const auto& entry : profile) {
+            const int64_t l = entry.first;
+            auto& bytes = layer_cost[(size_t) l];
+            if (bytes < 0)
+                bytes = native_pack ? strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(l), slot_guard)
+                                    : (int64_t) lay.max_blob;
         }
-        auto cost = [&](int64_t l) -> int64_t {
-            return native_pack ? strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(l), slot_guard)
-                               : (int64_t) lay.max_blob;
-        };
-        // the predicted window time (ms) of a placement, and the routed mass its caches hold
-        std::vector<int64_t> held_cnt((size_t) ns, 0);   // per-stage fill count, for the startability gate
+        auto cost = [&](int64_t l) -> int64_t { return layer_cost[(size_t) l]; };
+        const auto& held_cnt = rank_fill.count;
+        std::vector<int64_t> capr((size_t) ns);
         const int64_t kAutoLendPct = [] {
             const char* v = env_cfg::prefill_lend_pct_raw();
             return v ? (int64_t) env_cfg::parse_int(v, 0)
@@ -7800,7 +7804,6 @@ int main(int argc, char** argv) {
             // THE CARVE, PRICED: a placement gives stage i the layers [lb, le), and that range's session is a
             // real cost on its device - subtracted here so the search knows what it leaves for experts.  This
             // is why the sessions are allocated after the search: `session_bytes` is pure arithmetic.
-            std::vector<int64_t> capr((size_t) ns);
             for (int i = 0; i < ns; ++i) {
 #if defined(STRATA_MIXED_SPLIT)
                 const int64_t lb = i == 0 ? front_lb : at[(size_t) i - 1];   // (MIXED SPLIT: the host's layers start at front_lb)
@@ -7810,31 +7813,14 @@ int main(int argc, char** argv) {
                 const int64_t le = i + 1 < ns ? at[(size_t) i] : g.n_layers;
                 capr[(size_t) i] = stage_left(i, lb, le) + strata::program::split_rules::trim_credit(i, trim_frees(lb, le));
             }
-            std::fill(used.begin(), used.end(), 0);
-            std::fill(held_cnt.begin(), held_cnt.end(), 0);
-            held_mass = 0;
-            held = 0;
-            std::vector<double> mass_i((size_t) ns, 0.0), held_i((size_t) ns, 0.0);
-            std::vector<bool> full((size_t) ns, false);
-            for (size_t r = 0; r < profile.size(); ++r) {
-                const int64_t l = profile[r].first;
-                int st = 0;
-                while (st + 1 < ns && l >= at[(size_t) st]) ++st;
-                mass_i[(size_t) st] += mass[r];
-                if (full[(size_t) st]) continue;
-                if (used[(size_t) st] + cost(l) > capr[(size_t) st]) { full[(size_t) st] = true; continue; }   // as the fill
-                used[(size_t) st] += cost(l);
-                held_mass += mass[r];
-                held_i[(size_t) st] += mass[r];
-                ++held;
-                ++held_cnt[(size_t) st];
-            }
-            held_mass /= std::max(total_mass, 1e-9);
+            rank_fill.fill(profile, mass, layer_cost, at, capr);
+            held_mass = rank_fill.total_held_mass / denom;
+            held = rank_fill.total_held;
             // Each stage's misses on its own link (link_scale; 1.0 everywhere = the fitted single-constant formula).
             double ms = 0.0;
             for (int i = 0; i < ns; ++i)
-                ms += miss_ms * link_scale[(size_t) i] * std::max(0.0, mass_i[(size_t) i] - held_i[(size_t) i]) /
-                      std::max(total_mass, 1e-9);
+                ms += miss_ms * link_scale[(size_t) i] * std::max(0.0, rank_fill.mass[(size_t) i] - rank_fill.held_mass[(size_t) i]) /
+                      denom;
             for (int i = 0; i < ns; ++i) {
 #if defined(STRATA_MIXED_SPLIT)
                 const int64_t lb = i == 0 ? front_lb : at[(size_t) i - 1], le = i + 1 < ns ? at[(size_t) i] : g.n_layers;
@@ -7879,41 +7865,36 @@ int main(int argc, char** argv) {
         // cudaMemcpy a null page table and kv_stream_reset a null map (CUDA "invalid argument") on a streamed
         // state.  bytes_needed only reads max_cells and kv_mode/n_pages/kv_int8/kv_q4/kv_hybrid, so we set those
         // fields directly, replicating kv_plan's arithmetic (layer.cpp:634) with the public getters.
-        auto chunk_bytes = [&](int64_t lb, int64_t c) -> uint64_t {
-#if defined(STRATA_MIXED_SPLIT)
-            if (lb < front_lb) lb = front_lb;   // (MIXED SPLIT: the host's first stage)
-#endif
+        strata::program::split_rules::RangeQuotes chunk_quotes;
+        auto chunk_bytes = [&](int64_t /*lb*/, int64_t c) -> uint64_t {
+            // All fake QSA states had the exact same geometry and flags.
+            // This quote deliberately has no allocated layer range (paged
+            // prefill therefore stays disabled, as before). One primary
+            // metadata record suffices; a GDN-only tail cannot index past it.
             strata::core::qsa_set_kv_resident(o.kv_resident);
-            const strata::kernels::QsaShapes s = strata::core::qsa_shapes(g);
-            const int64_t pages = (o.max_context + s.page_size - 1) / s.page_size;
-            int mode = 0;
-            const int64_t kv_res = strata::core::qsa_kv_resident();
-            if (kv_res > 0) {
-                const int64_t r = (std::max(kv_res, strata::core::qsa_kv_resident_min()) + s.page_size - 1) / s.page_size;
-                if (r < pages) mode = 1;
-            }
-            const bool q4 = strata::core::qsa_kv_q4();
-            const bool hyb = strata::core::qsa_kv_hybrid();
-            const bool i8 = strata::core::qsa_kv_int8() && !q4;
-            std::vector<strata::core::QsaState> qs((size_t) g.n_qsa_layers());
-            for (int64_t j = 0; j < g.n_qsa_layers(); ++j) {
-                qs[(size_t) j].max_cells = o.max_context;
-                qs[(size_t) j].kv_mode = mode;
-                qs[(size_t) j].n_pages = pages;
-                qs[(size_t) j].kv_int8 = i8;
-                qs[(size_t) j].kv_q4 = q4;
-                qs[(size_t) j].kv_hybrid = hyb;
-            }
-            strata::core::SessionState ss{};
-            ss.max_cells = o.max_context;
-            ss.qsa_states = qs.data();
-            const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
-            ss.qsa_ord0 = (int) (lb / I);
-            // no_ring: serve sizes the streamed ring to what the rig affords (scan's ring_room), so the gate's
-            // discriminator is the MOE set against each cache's slots - the ring is a separate budget, not a
-            // reason a stage cannot lend.  bytes_needed's default ring (384 slots) would inflate a 2-layer
-            // stage's need past its cache and reject a split serve accepts.
-            return strata::prefill::Prefill::bytes_needed_no_ring(g, ss, c);
+            return chunk_quotes.get(o.kv_resident, c, 0, [&](int64_t chunk, int64_t) {
+                const strata::kernels::QsaShapes s = strata::core::qsa_shapes(g);
+                const int64_t pages = (o.max_context + s.page_size - 1) / s.page_size;
+                int mode = 0;
+                const int64_t kv_res = strata::core::qsa_kv_resident();
+                if (kv_res > 0) {
+                    const int64_t r = (std::max(kv_res, strata::core::qsa_kv_resident_min()) + s.page_size - 1) / s.page_size;
+                    if (r < pages) mode = 1;
+                }
+                strata::core::QsaState q{};
+                q.max_cells = o.max_context;
+                q.kv_mode = mode;
+                q.n_pages = pages;
+                q.kv_q4 = strata::core::qsa_kv_q4();
+                q.kv_hybrid = strata::core::qsa_kv_hybrid();
+                q.kv_int8 = strata::core::qsa_kv_int8() && !q.kv_q4;
+                strata::core::SessionState ss{};
+                ss.max_cells = o.max_context;
+                ss.qsa_states = &q;
+                // The streamed ring has a separate budget. Do not count
+                // its default allocation against a stage's expert cache.
+                return strata::prefill::Prefill::bytes_needed_no_ring(g, ss, chunk);
+            });
         };
         struct PartStat { int64_t lb, le; int64_t used; int64_t cnt; int64_t cap; };
         auto can_start = [&](const std::vector<PartStat>& parts) -> bool {
@@ -7977,8 +7958,8 @@ int main(int argc, char** argv) {
             return true;
         };
         // participant stats for a candidate, from the fill `predict` just computed (ns==2/3 + proportional)
-        auto parts_of = [&](const std::vector<int64_t>& at) {
-            std::vector<PartStat> parts((size_t) ns);
+        std::vector<PartStat> parts((size_t) ns);
+        auto parts_of = [&](const std::vector<int64_t>& at) -> const std::vector<PartStat>& {
             for (int i = 0; i < ns; ++i) {
 #if defined(STRATA_MIXED_SPLIT)
                 parts[i].lb = i == 0 ? front_lb : at[i - 1];
@@ -8018,12 +7999,16 @@ int main(int argc, char** argv) {
             ++tried;
             if (ns <= 3) priced.emplace_back(ms, at);
             const double mx = stage_max(at);
-            if (rank_mass && (!gate_on || can_start(parts_of(at))))
+            // A rank-mass candidate that could become the ordinary best
+            // previously ran the same startability test a second time.
+            const bool improves = ms < best_ms - tie_eps || (ms <= best_ms + tie_eps && mx < best_max - tie_eps);
+            const bool startable = !gate_on || (!(rank_mass || improves) ? true : can_start(parts_of(at)));
+            if (rank_mass && startable)
                 mass_windows.push_back({at.front(),held,hm,ms,mx});
-            if (ms < best_ms - tie_eps || (ms <= best_ms + tie_eps && mx < best_max - tie_eps)) {
+            if (improves) {
                 // feasibility gate: mirrors the serve path (`fits_one` + own_fits) for the 512-token last resort;
                 // a placement the prompt path cannot start is not chosen (#1094) - unless nothing can start, below
-                if (gate_on && !can_start(parts_of(at))) return;
+                if (!startable) return;
                 best = at; best_ms = std::min(ms, best_ms); best_mass = hm; best_held = held; best_max = mx;
             }
         };
@@ -8094,8 +8079,9 @@ int main(int argc, char** argv) {
                         if (l < lb || l >= le) continue;
                         tm += mass[r];
                         if (full) continue;
-                        if (used + cost(l) > room) { full = true; continue; }   // the fill stops exactly where predict's does
-                        used += cost(l);
+                        const int64_t bytes = cost(l);
+                        if (room < used || bytes > room - used) { full = true; continue; }   // same first non-fitting pair
+                        used += bytes;
                         hm += mass[r];
                         ++cnt;
                     }
@@ -8307,7 +8293,14 @@ int main(int argc, char** argv) {
                     for (size_t i = 0; i < pc.second.size() && i < best.size(); ++i)
                         dist = std::max<int64_t>(dist, std::llabs(pc.second[i] - best[i]));
                     if (dist < 3) continue;   // the neighbour one layer over is not a different split
-                    if (gate_on && !can_start(parts_of(pc.second))) continue;
+                    if (gate_on) {
+                        // parts_of reads the candidate's just-scored fill.
+                        // The previous loop left the last enumerated cut's
+                        // stats here, which could bless an unstartable cut.
+                        double hm; int64_t held;
+                        (void) predict(pc.second, hm, held);
+                        if (!can_start(parts_of(pc.second))) continue;
+                    }
                     alt = &pc.second;
                     alt_ms = pc.first;
                 }
@@ -16655,7 +16648,7 @@ int main(int argc, char** argv) {
         // come from Q8_1 x Q8_0 MMQ rather than mmvq: drafts may differ, the target's tokens never.
         const bool split_mtp_batch = strata::program::draft_kv::split_env_on(std::getenv("STRATA_SPLIT_MTP_BATCH"));
         const bool snapshot_verify_env = env_is_set("STRATA_SNAPSHOT_VERIFY");
-        std::vector<int32_t> sp_chunk_nxt, sp_chunk_tk;
+        strata::program::draft_kv::ChunkTokens sp_chunk_tokens;
         sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
             // KVA: a chunk the late layers did not compute has no real final rows: its draft cells are neither built
             // nor read (the floor rises before the cells are built, so they are skipped)
@@ -16664,9 +16657,8 @@ int main(int argc, char** argv) {
             // read runs through prompt_run's chunk loop, which only aborts when this returns false, and the decode
             // loop's own stop check is the first to see it otherwise - after the whole prompt has been read.
             if (stop_req.load()) { e = "cancelled"; return false; }
-            auto& nxt = sp_chunk_nxt;
-            nxt.resize((size_t) T);
-            for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
+            const auto tokens = sp_chunk_tokens.prepare(cur.data(), p0, T, use_mtp, use_df2);
+            const int32_t* nxt = tokens.next;
             // E-9: batched through the prompt path when it can (a layer split: only with STRATA_SPLIT_MTP_BATCH=1)
             bool batched = false;
             const strata::program::draft_kv::Plan dkv = strata::program::draft_kv::plan(
@@ -16674,7 +16666,7 @@ int main(int argc, char** argv) {
             if (dkv.try_batched || dkv.why != nullptr) {
                 strata::prefill::Prefill& dsp = multi_gpu ? stages.back()->sp : sp;   // the drafter's stage
                 const char* why = dkv.why;
-                if (dkv.try_batched) batched = dsp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e, &why);
+                if (dkv.try_batched) batched = dsp.draft_kv(mtp, R_rows, nxt, T, p0, e, &why);
                 if (multi_gpu) {   // once per process: what this env did
                     static bool said = false;
                     if (!said && (batched || (e.empty() && why != nullptr))) {
@@ -16688,12 +16680,10 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (!e.empty() || (use_mtp && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
+            if (!e.empty() || (use_mtp && !batched && !mtp.prefill(R_rows, nxt, T, p0, e))) return false;
 #if defined(STRATA_HAVE_DFLASH2)
             if (use_df2) {
-                sp_chunk_tk.resize((size_t) T);
-                for (int64_t t = 0; t < T; ++t) sp_chunk_tk[(size_t) t] = (int32_t) cur[(size_t) (p0 + t)];
-                df2.note_rows(sp_chunk_tk.data(), T, p0);
+                df2.note_rows(tokens.current, T, p0);
             }
 #endif
             if (use_mtp && snapshot_verify_env)
@@ -26902,15 +26892,13 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
             }
-            std::vector<int32_t> prefill_nxt;
-            prefill.on_chunk = [&, prefill_nxt = std::move(prefill_nxt)](const float* R_rows, int64_t T, int64_t p0, std::string& e) mutable -> bool {
+            strata::program::draft_kv::ChunkTokens prefill_tokens;
+            prefill.on_chunk = [&, prefill_tokens = std::move(prefill_tokens)](const float* R_rows, int64_t T, int64_t p0, std::string& e) mutable -> bool {
                 if (mtp.cell_floor_enabled() && prefill.kva_floor() > mtp.cell_floor()) mtp.set_cell_floor(prefill.kva_floor());   // KVA
                 // cell i pairs R_i with the token at i + 1 (every such token is in the prompt)
-                auto& nxt = prefill_nxt;
-                nxt.resize((size_t) T);
-                for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) o.tokens[(size_t) (p0 + t + 1)];
-                if (prefill.draft_kv(mtp, R_rows, nxt.data(), T, p0, e)) return true;   // E-9
-                return e.empty() && mtp.prefill(R_rows, nxt.data(), T, p0, e);
+                const auto tokens = prefill_tokens.prepare(o.tokens.data(), p0, T, true, false);
+                if (prefill.draft_kv(mtp, R_rows, tokens.next, T, p0, e)) return true;   // E-9
+                return e.empty() && mtp.prefill(R_rows, tokens.next, T, p0, e);
             };
         }
 #if defined(STRATA_HAVE_DFLASH2)

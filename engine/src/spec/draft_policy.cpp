@@ -12,6 +12,7 @@
 #include <iomanip>
 #include <locale>
 #include <string_view>
+#include <span>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -82,10 +83,10 @@ inline bool is_valid_ms(double ms) { return std::isfinite(ms) && ms > 0.0; }
 inline double sanitize_prob(double p) { return std::isfinite(p) ? std::clamp(p, 0.0, 1.0) : 0.0; }
 
 thread_local std::vector<float> tls_scratch;
-thread_local std::vector<float> tls_pool;
+
 
 // Samples grow one round at a time. Exact reserve(n) at every new high-water
-// mark reallocated both scratch vectors repeatedly during cost learning.
+// mark reallocated the scratch vector repeatedly during cost learning.
 void prepare_scratch(std::vector<float>& buf, size_t n) {
     buf.clear();
     if (buf.capacity() < n) {
@@ -110,12 +111,26 @@ struct ScopedStateEffectHint {
     ~ScopedStateEffectHint() { tls_se_hint = prev; }
 };
 
-size_t fill_finite_scratch(const float* data, size_t n) {
-    if (data == nullptr || n == 0) return 0;
-    prepare_scratch(tls_scratch, n);
-    for (size_t i = 0; i < n; ++i)
-        if (std::isfinite(data[i])) tls_scratch.push_back(data[i]);
-    return tls_scratch.size();
+// CostLearner::add is the sole writer and stores only positive finite floats.
+// Keep fresh and late together logically (in that order); no pooled scratch or
+// repeated validation is needed. Subranges keep the original drift split.
+struct Samples {
+    std::span<const float> fresh, late;
+    size_t size() const { return fresh.size() + late.size(); }
+    Samples slice(size_t offset, size_t count) const {
+        const size_t begin = std::min(offset, fresh.size());
+        const size_t nf = std::min(count, fresh.size() - begin);
+        return {fresh.subspan(begin, nf), late.subspan(offset - begin, count - nf)};
+    }
+    void fill_scratch() const {
+        prepare_scratch(tls_scratch, size());
+        if (!fresh.empty()) tls_scratch.insert(tls_scratch.end(), fresh.begin(), fresh.end());
+        if (!late.empty()) tls_scratch.insert(tls_scratch.end(), late.begin(), late.end());
+    }
+};
+
+Samples pool_slice(const std::vector<float>& f, const std::vector<float>& l, bool pooled) {
+    return {f, pooled ? std::span<const float>(l) : std::span<const float>{}};
 }
 
 inline void ema_step(double& avg, double& n, double alpha, double sample) {
@@ -123,15 +138,17 @@ inline void ema_step(double& avg, double& n, double alpha, double sample) {
     n += 1.0;
 }
 
-double trimmed_mean(const float* data, size_t n) {
-    const size_t m = fill_finite_scratch(data, n);
+double trimmed_mean(Samples data) {
+    const size_t m = data.size();
     if (m == 0) return 0.0;
     const size_t k = (size_t) ((double) m * CostLearner::kTrim);
     if (k == 0 || 2 * k >= m) {
         double s = 0.0;
-        for (size_t i = 0; i < m; ++i) s += tls_scratch[i];
+        for (float x : data.fresh) s += x;
+        for (float x : data.late) s += x;
         return s / (double) m;
     }
+    data.fill_scratch();
     auto beg = tls_scratch.begin();
     const auto lo = beg + (std::ptrdiff_t) k;
     const auto hi = beg + (std::ptrdiff_t) (m - k);
@@ -142,15 +159,16 @@ double trimmed_mean(const float* data, size_t n) {
     return s / (double) (m - 2 * k);
 }
 
-double trimmed_mean(const std::vector<float>& v) { return trimmed_mean(v.data(), v.size()); }
+double trimmed_mean(const std::vector<float>& v) { return trimmed_mean(Samples{v, {}}); }
 
 // Computes trimmed mean, median, and >2*median spike count from a single scratch pass
 // (avoids re-copying and re-filtering data in CostLearner::check).
-double trimmed_mean_with_median_and_spikes(const float* data, size_t n,
+double trimmed_mean_with_median_and_spikes(Samples data,
                                            double& out_med, size_t& out_spikes) {
     out_med = 0.0;
     out_spikes = 0;
-    const size_t m = fill_finite_scratch(data, n);
+    const size_t m = data.size();
+    data.fill_scratch();
     if (m == 0) return 0.0;
     const size_t k = (size_t) ((double) m * CostLearner::kTrim);
     auto beg = tls_scratch.begin();
@@ -185,24 +203,15 @@ double trimmed_mean_with_median_and_spikes(const float* data, size_t n,
 }
 
 
-double exact_median(const float* data, size_t n) {
-    const size_t m = fill_finite_scratch(data, n);
+double exact_median(Samples data) {
+    const size_t m = data.size();
+    data.fill_scratch();
     if (m == 0) return 0.0;
     const auto mid = tls_scratch.begin() + (std::ptrdiff_t) (m / 2);
     std::nth_element(tls_scratch.begin(), mid, tls_scratch.end());
     if (m & 1u) return (double) *mid;
     const float lo = *std::max_element(tls_scratch.begin(), mid);
     return 0.5 * ((double) lo + (double) *mid);
-}
-
-// Returns a pointer + count for bucket/t without allocating a 16-vector copy of the entire bucket.
-inline std::pair<const float*, size_t> pool_slice(const std::vector<float>& fresh, const std::vector<float>& late, bool pooled) {
-    if (!pooled || late.empty()) return {fresh.data(), fresh.size()};
-    if (fresh.empty()) return {late.data(), late.size()};
-    prepare_scratch(tls_pool, fresh.size() + late.size());
-    tls_pool.insert(tls_pool.end(), fresh.begin(), fresh.end());
-    tls_pool.insert(tls_pool.end(), late.begin(), late.end());
-    return {tls_pool.data(), tls_pool.size()};
 }
 
 }  // namespace
@@ -218,7 +227,8 @@ void CostLearner::add(int bucket, int t, double ms, double busy_age_s) {
     bucket = std::clamp(bucket, 0, kCtxBuckets - 1);
     t = std::clamp(t, 1, kMaxT);
     const bool late = std::isfinite(busy_age_s) && busy_age_s > kFreshS;   // a GPU that has been busy for long can run in another state than a request after a pause finds it
-    ++(late ? late_ : rounds_);
+    auto& counter = late ? late_ : rounds_;
+    if (counter < std::numeric_limits<int64_t>::max()) ++counter;
     auto& v = (late ? late_s_ : s_)[(size_t) bucket][(size_t) t];
     if ((int) v.size() < kKeep) {
         if (v.empty()) v.reserve(64);
@@ -301,8 +311,8 @@ std::vector<double> CostLearner::table(int bucket, int min_n, int upto) const {
         const size_t total_cnt = f.size() + (pooled ? l.size() : 0);
         if (total_cnt > 0) top = t;
         if ((int) total_cnt >= need) {
-            const auto [ptr, cnt] = pool_slice(f, l, pooled);
-            const double tm = trimmed_mean(ptr, cnt);
+            const auto data = pool_slice(f, l, pooled);
+            const double tm = trimmed_mean(data);
             if (is_valid_ms(tm)) {
                 got[(size_t) t] = tm;
                 seen[n_seen++] = t;
@@ -339,8 +349,8 @@ std::vector<double> CostLearner::table(int bucket, int min_n, int upto) const {
         const auto& l = late_s_[(size_t) bucket][(size_t) t];
         const size_t total_cnt = f.size() + (pooled ? l.size() : 0);
         if ((int) total_cnt >= kWeakN) {   // a few rounds: their median counts when it is not below the trend and not far above it (a stalled handful does not)
-            const auto [ptr, cnt] = pool_slice(f, l, pooled);
-            const double med = exact_median(ptr, cnt);
+            const auto data = pool_slice(f, l, pooled);
+            const double med = exact_median(data);
             if (std::isfinite(med) && med >= v && med <= kWeakMax * v) {
                 v = med;
                 got[(size_t) t] = med;
@@ -377,12 +387,14 @@ CostLearner::Verdict CostLearner::check(int64_t min_rounds, int min_n) const {
             has = has || total_cnt > 0;
             if ((int) total_cnt < need) continue;
             measured = true;
-            const auto [ptr, cnt] = pool_slice(f, l, !eff);
+            if (!v.why.empty()) continue;  // still count coverage; only the first disturbance is reported
+            const auto data = pool_slice(f, l, !eff);
+            const size_t cnt = total_cnt;
             double med = 0.0;
             size_t spikes = 0;
             const double tm = (cnt >= 2u * static_cast<size_t>(need))
-                                  ? trimmed_mean_with_median_and_spikes(ptr, cnt, med, spikes)
-                                  : trimmed_mean(ptr, cnt);
+                                  ? trimmed_mean_with_median_and_spikes(data, med, spikes)
+                                  : trimmed_mean(data);
             if (!is_valid_ms(tm)) continue;
             if (prev_t > 0 && tm < prev_ms * (1.0 - kOrderSlack) && v.why.empty()) {
                 std::snprintf(b, sizeof b, "bucket %d: T%d %.2f ms below T%d %.2f ms", k, t, tm, prev_t, prev_ms);
@@ -391,10 +403,10 @@ CostLearner::Verdict CostLearner::check(int64_t min_rounds, int min_n) const {
             }
             prev_ms = tm;
             prev_t = t;
-            if (cnt < 2u * static_cast<size_t>(need)) continue;
+            if (!v.why.empty() || cnt < 2u * static_cast<size_t>(need)) continue;
             const size_t h = cnt / 2;
-            const double a = trimmed_mean(ptr, h);
-            const double c = trimmed_mean(ptr + h, cnt - h);
+            const double a = trimmed_mean(data.slice(0, h));
+            const double c = trimmed_mean(data.slice(h, cnt - h));
             if (a > 0.0 && std::fabs(c - a) / a > kDriftMax && v.why.empty()) {
                 std::snprintf(b, sizeof b, "bucket %d: T%d first half %.2f ms, second half %.2f ms", k, t, a, c);
                 v.disturbed = true;
@@ -679,6 +691,7 @@ void DraftPolicy::set_fixed_costs(const double* ms, int n, int bucket) {
     fixed_ = true;
     held_table_ = false;
     held_.clear();
+    held_begin_ = 0;
     bucket = std::clamp(bucket, 0, kCtxBuckets - 1);
     n = ms ? std::clamp(n, 0, kMaxT) : 0;
     fixed_n_[(size_t) bucket] = n;
@@ -1138,6 +1151,7 @@ void DraftPolicy::hold_table() {
     fixed_ = false;
     held_table_ = true;
     held_.clear();
+    held_begin_ = 0;
 }
 
 void DraftPolicy::use_table() {
@@ -1155,6 +1169,7 @@ void DraftPolicy::use_table() {
     fixed_ = true;
     held_table_ = false;
     held_.clear();
+    held_begin_ = 0;
 }
 
 void DraftPolicy::calib_add(int bucket, int t, double ms, double age) {
@@ -1288,7 +1303,7 @@ void DraftPolicy::defer_cost(int64_t end, int t, double round_ms) {
 
 void DraftPolicy::apply_costs(int64_t committed) {
     if (held_.empty()) return;
-    size_t n = 0;
+    size_t n = held_begin_;
     const int bucket_now = bk_;
     for (; n < held_.size() && held_[n].end < committed; ++n) {
         const HeldCost& h = held_[n];
@@ -1303,8 +1318,16 @@ void DraftPolicy::apply_costs(int64_t committed) {
         last_[bk_][h.t] = rounds_;
     }
     bk_ = bucket_now;
-    if (n == held_.size()) held_.clear();
-    else if (n > 0) held_.erase(held_.begin(), held_.begin() + (std::ptrdiff_t) n);
+    if (n == held_.size()) {
+        held_.clear();
+        held_begin_ = 0;
+    } else if (n >= held_.size() - n) {
+        // At most one surviving item moves for each observation consumed.
+        held_.erase(held_.begin(), held_.begin() + static_cast<std::ptrdiff_t>(n));
+        held_begin_ = 0;
+    } else {
+        held_begin_ = n;
+    }
 }
 
 namespace {

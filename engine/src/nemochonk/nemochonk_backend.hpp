@@ -547,6 +547,8 @@ class CpuNemoChonkBackend final : public INemoChonkBackend {
 
 
  private:
+  bool moe_step_routed(uint32_t,const float*,const MoeStepWeights&,float*,MoeStepDiagnostics*,
+                       const std::array<RoutedExpertPick,kMoeTopK>* preselected);
   struct GdpLayerState {
     std::vector<float> conv_state;      // [dim * gdp_conv_kernel]
     std::vector<float> recurrent_state; // [gdp_num_v_heads * gdp_v_dim * gdp_qk_dim]
@@ -637,7 +639,7 @@ class CpuNemoChonkBackend final : public INemoChonkBackend {
   uint64_t packed_parallel_dispatches_=0,packed_parallel_fallbacks_=0;
   bool run_parallel_packed_experts(const MoeStepWeights&,const std::array<RoutedExpertPick,kMoeTopK>&,
                                    uint32_t top_k,uint32_t latent,uint32_t hidden);
-  std::array<std::vector<float>,8> scratch_moe_batch_;
+  std::array<std::vector<float>,7> scratch_moe_batch_;
   std::vector<std::array<RoutedExpertPick,kMoeTopK>> scratch_moe_batch_picks_;
   std::vector<size_t> scratch_moe_batch_routes_;
   std::vector<float> scratch_moe_shared_hidden_;

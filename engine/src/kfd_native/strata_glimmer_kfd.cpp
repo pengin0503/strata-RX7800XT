@@ -2851,22 +2851,19 @@ int main(int argc, char** argv) {
     // takes the extra slice provisioned by prefill_ib_bytes().
     auto hot_ib64 = pf_slice((split_hot && max_prefill_m >= 128) ? 3u : 2u);
     pm4::StaticIB hot_kv64{};
-    pm4::StaticIB row_kv{}, row_kv32{}, row_kv64{}, row_kv128{}, row_kv256{}, row_kv384{}, row_kv512{};
-    // Full-size prompt tiles can precede the entire live draft window.
-    // Save the packet boundaries once. The short KV prefix and the full
-    // stream share the same five captures, all before the final layer.
+    pm4::StaticIB row_kv8{}, row_kv{}, row_kv32{}, row_kv64{}, row_kv128{}, row_kv256{}, row_kv384{}, row_kv512{};
+    // KV-only views share the full IB's captured ranges, but other widths
+    // (including hot/cold streams of the same width) never share offsets.
     using TapRanges = std::array<pm4::IbRange, kTapLayers.size()>;
-    TapRanges prompt_taps{}, hot_taps{}, hot128_taps{};
+    std::array<TapRanges,12> prompt_taps{};
+    const auto* all_taps_env=std::getenv("STRATA_KFD_SKIP_EXPIRED_TAPS");
+    const bool all_tap_widths=all_taps_env&&std::string_view(all_taps_env)=="1";
     const auto emit_prompt_tap = [&](pm4::StaticIB& dst, int tap, uint32_t rows) {
-        const bool full_width = rows == static_cast<uint32_t>(max_prefill_m);
-        const bool cold64 = hot_pf128_mode && rows == 64u && &dst == &row_ib64;
-        const bool hot64_record = (&dst == &hot_ib64);
-        if (!full_width && !cold64 && !hot64_record) return bool(emit_tap(dst, tap, rows));
-        // The PF128 and hot PF64 views can name the same physical slice.
-        const bool hot64_stream = hot64_record;
-        const bool hot128_stream = hot_pf128_mode && (&dst == &row_ib128);
-        auto& range = (hot128_stream ? hot128_taps :
-                       hot64_stream ? hot_taps : prompt_taps)[tap];
+        const bool hot64 = &dst==&hot_ib64;
+        const bool was_recorded = rows==static_cast<uint32_t>(max_prefill_m) ||
+                                  (hot_pf128_mode && rows==64u) || hot64;
+        if(!all_tap_widths && !was_recorded) return bool(emit_tap(dst,tap,rows));
+        auto& range=prompt_taps[prompt_ib_slot(rows,hot64)][tap];
         dst.finalize();
         range.begin = dst.size_dw;
         if (!emit_tap(dst, tap, rows)) return false;
@@ -3115,6 +3112,10 @@ int main(int argc, char** argv) {
         ++count;
         return true;
     };
+    const auto* short_lm_env=std::getenv("STRATA_KFD_SHORT_PREFILL_LAST_LM");
+    const bool compact_short_lm=short_lm_env&&std::string_view(short_lm_env)=="1"&&
+        !k_lm_q6k->kernarg_preload;
+    std::array<uint8_t*,12> lm_input{};
     auto build_rows = [&](pm4::StaticIB& ib, uint32_t rows, pm4::StaticIB* kv_out, uint32_t& dispatches) -> int {
         const int m = static_cast<int>(rows);
         const uint32_t iq_groups = rows == 1 ? 1u : pf64_iq3_groups(static_cast<int32_t>(rows), 8);
@@ -3560,7 +3561,13 @@ int main(int argc, char** argv) {
 
         // Wide tiles are always full. Project only the last hidden row:
         // one LM workgroup in Y covers at most 16 rows, not 32 or 64.
-        const uint32_t logits_rows = rows > 16 ? 1u : rows;
+        const bool short_patched=compact_short_lm&&(rows==8||rows==16);
+        const uint32_t logits_rows = rows>16 || short_patched ? 1u : rows;
+        if(short_patched) {
+            auto* ptr=arena.peek_next_host_ptr<LmHeadQ6kArgmaxArgs>();
+            if(!ptr)return 1;
+            lm_input[prompt_ib_slot(rows)]=ptr+offsetof(LmHeadQ6kArgmaxArgs,d_x_f16);
+        }
         const uint64_t logits_in = d_xf16->gpu_va + uint64_t(rows - logits_rows) * H * sizeof(uint16_t);
         if (!HsacoRegistry::emit_kernel(
             ib, arena, drv, *k_lm_q6k, static_cast<uint32_t>(lm_tiles), 1u, 1u, 64u, 1u, 1u,
@@ -3606,10 +3613,6 @@ int main(int argc, char** argv) {
     // pointer. Change it only after the preceding request has retired.
     const bool combine_tail = (hetero_on || wmma_tail) && tree_mode && !tree32_mode && row_prefill &&
         has_wmma_pf_kernels && !cold && !k_lm_q6k->kernarg_preload;
-    std::array<uint8_t*, 11> lm_input{};
-    auto lm_input_slot = [](uint32_t tile) constexpr noexcept -> size_t {
-        return (tile == 384u) ? 10u : static_cast<size_t>(std::countr_zero(tile));
-    };
     const char* pf_receipt_flag = std::getenv("STRATA_BENCH_FLAG_RECEIPT");
     const bool pf_receipt_on = pf_receipt_flag && (std::strcmp(pf_receipt_flag,"STRATA_KFD_PF_CU_TAIL")==0 || std::strcmp(pf_receipt_flag,"all")==0);
     PrefillSelectionReceipt pf_receipt;
@@ -3950,7 +3953,7 @@ int main(int argc, char** argv) {
         if (combine_tail) {
             auto* ptr=arena.peek_next_host_ptr<LmHeadQ6kArgmaxArgs>();
             if(!ptr)return 1;
-            lm_input[lm_input_slot(rows)]=ptr+offsetof(LmHeadQ6kArgmaxArgs,d_x_f16);
+            lm_input[prompt_ib_slot(rows)]=ptr+offsetof(LmHeadQ6kArgmaxArgs,d_x_f16);
         }
         const uint64_t last_x_f16_va = d_xf16->gpu_va + static_cast<uint64_t>(rows - 1u) * static_cast<uint64_t>(H) * 2ull;
         if (!HsacoRegistry::emit_kernel(
@@ -3981,7 +3984,7 @@ int main(int argc, char** argv) {
     uint32_t hot_dispatches = 0;
     if (vram_kernargs) arena.begin_static();
     if (build_rows(ib, 1, &kv1, total_kernels) ||
-        (row_prefill && tree_mode && build_rows(tail_ib, 8, nullptr, tail_dispatches)) ||
+        (row_prefill && tree_mode && build_rows(tail_ib, 8, &row_kv8, tail_dispatches)) ||
         (row_prefill && build_rows(row_ib, 16, &row_kv, row_dispatches)) ||
         (row_prefill && max_prefill_m >= 32 && build_rows(row_ib32, 32, &row_kv32, d32)) ||
         (split_hot && build_wmma_prefill(hot_ib64, 64, &hot_kv64, hot_dispatches)) ||
@@ -3990,6 +3993,12 @@ int main(int argc, char** argv) {
         (row_prefill && max_prefill_m >= 256 && has_wmma_pf_kernels && build_wmma_prefill(row_ib256, 256, &row_kv256, d256)) ||
         (enable_pf384 && row_prefill && max_prefill_m >= 512 && has_wmma_pf_kernels && build_wmma_prefill(row_ib384, 384, &row_kv384, d384)) ||
         (row_prefill && max_prefill_m >= 512 && has_wmma_pf_kernels && build_wmma_prefill(row_ib512, 512, &row_kv512, d512))) return 1;
+    const std::array<const pm4::StaticIB*,12> prompt_full{
+        &ib,nullptr,nullptr,&tail_ib,&row_ib,&row_ib32,&row_ib64,&row_ib128,
+        &row_ib256,&row_ib512,&hot_ib64,&row_ib384};
+    const std::array<const pm4::StaticIB*,12> prompt_kv{
+        &kv1,nullptr,nullptr,&row_kv8,&row_kv,&row_kv32,&row_kv64,&row_kv128,
+        &row_kv256,&row_kv512,&hot_kv64,&row_kv384};
     // Full command lengths include any shorter KV-only views. In the default
     // compressed mode the hot 64-row stream aliases the unused 128-row slice;
     // port 47 builds the 128-row stream too and gives the hot 64 its own slice.
@@ -4759,7 +4768,7 @@ int main(int argc, char** argv) {
     auto publish_tree32 = [&](const AdaptiveTreeSpec32& tree) {
         tree32_slot->num_nodes = tree.num_nodes;
         tree32_slot->max_depth = static_cast<uint8_t>(tree.max_depth);
-        tree32_slot->max_width = static_cast<uint8_t>(tree.num_nodes > 0u ? (tree.num_nodes - tree.max_depth) : 0u);
+        tree32_slot->max_width = tree.max_width_at_depth;
         for (uint32_t i = 0u; i < 32u; ++i) {
             tree32_slot->btoks[i]          = (i < tree.num_nodes) ? tree.tokens[i] : 0;
             tree32_slot->depth[i]          = (i < tree.num_nodes) ? static_cast<int32_t>(tree.depth[i]) : 0;
@@ -4839,7 +4848,7 @@ int main(int argc, char** argv) {
     const hetero::HeteroStepMode verify_hetero_mode =
         hetero_plan.verify_fp16_d2h ? hetero::HeteroStepMode::I8_F16 : hetero::HeteroStepMode::I8_F32;
 
-    auto run_step = [&](int32_t token_id, int32_t pos, bool logits = true) -> int32_t {
+    auto run_step = [&](int32_t token_id, int32_t pos, bool logits = true, bool need_taps = true) -> int32_t {
         const pm4::StaticIB* eviction = nullptr;
         if (!prepare_store(pos + 1, eviction)) return -1;
         slot->token_id = token_id;
@@ -4847,7 +4856,9 @@ int main(int argc, char** argv) {
         std::atomic_thread_fence(std::memory_order_release);
         const uint32_t target = ++step_seq;
         if (!hetero_arm(hetero::HeteroStepMode::I8_F32, 1, logits ? L : (L - 1u), logits ? 1 : 0, 0)) return -1;
-        if (!submit_store(eviction, logits ? ib : kv1, fence_va, target)) return -1;
+        const std::span<const pm4::IbRange> skips=all_tap_widths && dflash2_on && !need_taps ?
+            std::span<const pm4::IbRange>(prompt_taps[prompt_ib_slot(1)]) : std::span<const pm4::IbRange>{};
+        if (!submit_store(eviction, logits ? ib : kv1, fence_va, target,skips)) return -1;
         if (!spin_wait_gtt_seq(&slot->seq_verify_done, target, 500'000'000u) ||
             !hetero_wait(logits ? slot->argmax : nullptr, logits ? 1 : 0)) {
             std::cerr << "[FAIL] Step timeout at pos=" << pos << "\n";
@@ -5199,7 +5210,7 @@ int main(int argc, char** argv) {
                 ? Df2ContextProjection::first_prefill_offset(pos, rows, projection_prompt_end) : rows;
             const bool project = first_draft < rows;
             if (rows == 1) {
-                next_tok = run_step(req_prompt_ids[static_cast<size_t>(pos)], pos, last);
+                next_tok = run_step(req_prompt_ids[static_cast<size_t>(pos)], pos, last, project);
                 if (next_tok < 0 || (project && !df2_engine.commit_ctx1(pos))) {
                     std::cerr << "[FAIL] Prefill step at pos=" << pos << "\n";
                     return out;
@@ -5217,44 +5228,34 @@ int main(int argc, char** argv) {
                 if (!prepare_store(pos + tile, eviction)) return out;
                 if (tile <= 16) {
                     for (int i = 0; i < 16; ++i) {
-                        slot->btoks[i] = i < rows ? req_prompt_ids[static_cast<size_t>(pos + i)] : 0;
-                        slot->prompt_states[i] = {slot->btoks[i], pos + i};
-                        slot->accepted[i] = i;
+                        const int32_t id=i<rows?req_prompt_ids[static_cast<size_t>(pos+i)]:0;
+                        slot->btoks[i]=id;
+                        slot->prompt_states[i]={id,pos+i};
+                        if(project) slot->accepted[i]=i;
                     }
                 } else {
-                    for (int i = 0; i < tile; ++i) {
-                        pf_btoks_host[i] = i < rows ? req_prompt_ids[static_cast<size_t>(pos + i)] : 0;
-                    }
+                    std::copy_n(req_prompt_ids.data()+pos,rows,pf_btoks_host);
+                    std::fill_n(pf_btoks_host+rows,tile-rows,0);
                 }
                 // Restore the address for full tiles too. The same stream
                 // may have served a shorter final tile in a previous turn.
-                if (combine_tail && last && tile >= 64) {
-                    const uint64_t addr = d_xf16->gpu_va + uint64_t(rows - 1) * H * sizeof(uint16_t);
-                    std::memcpy(lm_input[lm_input_slot(static_cast<uint32_t>(tile))], &addr, sizeof(addr));
+                const auto lm_plan=terminal_prefill_lm(tile,rows,compact_short_lm,combine_tail&&tile>=64);
+                if(last && ((compact_short_lm && tile<=16) || (combine_tail && tile>=64))) {
+                    const uint64_t addr=d_xf16->gpu_va+uint64_t(lm_plan.input_first)*H*sizeof(uint16_t);
+                    std::memcpy(lm_input[prompt_ib_slot(tile)],&addr,sizeof(addr));
                 }
                 slot->accepted_len = rows;
                 slot->pos = pos;
                 std::atomic_thread_fence(std::memory_order_release);
                 const bool hot_tile64 =
                     split_hot && tile == 64 && pos + tile <= glob_fp16_cap;
-                const bool hot_tile128 =
-                    hot_pf128_mode && tile == 128 && pos + tile <= glob_fp16_cap;
-                const bool hot_tile = hot_tile64 || hot_tile128;
-                const auto& stream =
-                    hot_tile64 ? (last ? hot_ib64 : hot_kv64) :
-                    !last      ? (tile == 512 ? row_kv512 : (enable_pf384 && tile == 384) ? row_kv384 : tile == 256 ? row_kv256 : tile == 128 ? row_kv128 : tile == 64 ? row_kv64 : tile == 32 ? row_kv32 : row_kv) :
-                    tile == 512 ? row_ib512 :
-                    (enable_pf384 && tile == 384) ? row_ib384 :
-                    tile == 256 ? row_ib256 :
-                    tile == 128 ? row_ib128 :
-                    tile == 64 ? row_ib64 :
-                    tile == 32 ? row_ib32 :
-                    tile == 16 ? row_ib : tail_ib;
+                const auto ib_slot=prompt_ib_slot(tile,hot_tile64);
+                const auto& stream=*(last?prompt_full:prompt_kv)[ib_slot];
                 const auto t_tile0 = profile_pf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 const bool tile_uses_wmma_pf = (tile >= 64 && has_wmma_pf_kernels);
                 const auto pf_hetero_mode = tile_uses_wmma_pf ? verify_hetero_mode : hetero::HeteroStepMode::I8_F32;
-                const int32_t pf_lm_rows = !last ? 0 : (tile <= 16 ? tile : 1);
-                const int32_t pf_lm_off  = !last ? 0 : (tile <= 16 ? 0 : ((combine_tail && tile >= 64) ? (rows - 1) : (tile - 1)));
+                const int32_t pf_lm_rows = !last ? 0 : lm_plan.rows;
+                const int32_t pf_lm_off  = !last ? 0 : lm_plan.input_first;
                 // The combined final causal tile uses only its live-prefix
                 // outputs. Keep all AMD rows and accepted draft/history rows;
                 // the relay may omit whole, unchanged CUDA suffix chunks.
@@ -5265,9 +5266,8 @@ int main(int argc, char** argv) {
                 std::span<const pm4::IbRange> skips;
                 const bool full_tile =
                     tile == max_prefill_m || (hot_pf128_mode && tile == 64);
-                if (dflash2_on && !project && full_tile) {
-                    skips = (hot_tile128 && tile == 128) ? hot128_taps :
-                            hot_tile ? hot_taps : prompt_taps;
+                if (dflash2_on && !project && (full_tile || all_tap_widths)) {
+                    skips = prompt_taps[ib_slot];
                 }
                 std::span<const pm4::IbRange> actual_skips;
                 if (!submit_store(eviction, stream, tap_fva, tap_seq, skips,
@@ -5353,7 +5353,7 @@ int main(int argc, char** argv) {
                         sub += batch;
                     }
                 }
-                if (last) next_tok = (tile <= 16) ? slot->argmax[rows - 1]
+                if (last) next_tok = (tile <= 16) ? slot->argmax[lm_plan.result_row]
                                                   : slot->pf64_argmax[0];
                 ++blocks;
             } else {
@@ -5517,7 +5517,6 @@ int main(int argc, char** argv) {
                 double round_draft_ms = 0.0;
                 if (copy_only) {
                     if (!df2_engine.wait_ctx_done(last_ctx_seq)) return out;
-                    for (int m = 0; m < 16; ++m) slot->btoks[m] = dec.match.block[m];
                 } else {
                     auto& suffix = slot->suffix;
                     suffix.length = tree_mode && !linear_tree && !tree32_mode && dec.mode == DraftMode::HybridMerge
@@ -5531,12 +5530,13 @@ int main(int argc, char** argv) {
                     if (d_ms < 0.0) return out;
                     round_draft_ms = d_ms;
                     sum_draft_ms += d_ms;
-                    for (int m = 0; m < 16; ++m) slot->btoks[m] = slot->draft_toks[m];
                     if (dec.mode == DraftMode::HybridMerge) {
                         (void)arb.observe_agreement(dec.match, slot->draft_toks[1]);
                     }
                 }
 
+                const int32_t* proposal=copy_only?dec.match.block:slot->draft_toks;
+                if(!tree_mode)std::copy_n(proposal,16,slot->btoks);
                 df2_tree::TreeSpec16 tree{};
                 uint32_t injected_mask = 0;
                 AdaptiveTreeSpec32 adaptive_tree32{};
@@ -5550,11 +5550,11 @@ int main(int argc, char** argv) {
                         tcfg.node_budget = 32u;
                         tcfg.chain_ema_threshold = 5.0f;
                         adaptive_tree32 = build_adaptive_tree<32u>(
-                            anchor_tok, std::span<const int32_t>((copy_only ? slot->btoks : slot->draft_toks) + 1, 15u),
-                            slot->top_ids, slot->top_scores, 15u, copy_only ? 100.0f : arb.neural_accept_ema(), tcfg, copy_suffix);
+                            anchor_tok, std::span<const int32_t>(proposal + 1, 15u),
+                            copy_only?nullptr:slot->top_ids, copy_only?nullptr:slot->top_scores, 15u, copy_only ? 100.0f : arb.neural_accept_ema(), tcfg, copy_suffix);
                         publish_tree32(adaptive_tree32);
                     } else if (copy_only || linear_tree) {
-                        tree = df2_tree::build_chain_tree16(anchor_tok, slot->btoks + 1);
+                        tree = df2_tree::build_chain_tree16(anchor_tok, proposal + 1);
                         publish_tree(tree);
                     } else {
                         if (!slot->gpu_tree_meta[0] || slot->gpu_tree_meta[0] > df2_tree::kMaxTreeNodes) {
@@ -5698,10 +5698,11 @@ int main(int argc, char** argv) {
                 outcome.branch_hit = round_branch_hit;
                 arb.record_outcome(outcome, followed_copy_branch);
 
-                for (int m = 0; m < acc; ++m) {
-                    gen_ids.push_back(output[m]);
-                    history.append(output[m]);
-                    (void)emit_token_delta(output[m]);
+                const std::span accepted(output,static_cast<size_t>(acc));
+                gen_ids.insert(gen_ids.end(),accepted.begin(),accepted.end());
+                history.append_tokens(accepted);
+                if(on_delta)for(auto id:accepted) {
+                    if(!emit_token_delta(id))break;
                 }
                 pos += acc;
                 anchor_tok = output[acc - 1];

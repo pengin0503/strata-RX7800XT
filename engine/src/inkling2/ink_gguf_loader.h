@@ -119,8 +119,7 @@ inline strata::quant::Type ggml_to_quant_type(uint32_t t) noexcept {
 
 // Decode with the same validated row contract used by the CPU experts.
 inline strata::quant::PreparedF32RowDecoder gguf_prepare_row_decode(uint32_t ggml_type, int64_t cols) {
-    int be = 0, bb = 0;
-    if (!strata::block_geometry(ggml_type, be, bb)) return {};
+    // Unlike the raw GPU path, this only needs a validated CPU decoder.
     return strata::quant::prepare_f32_row_decoder(ggml_to_quant_type(ggml_type), cols);
 }
 inline bool gguf_dequant_row_f32(uint32_t ggml_type, const uint8_t* src, float* dst, int64_t cols) {
@@ -367,11 +366,9 @@ struct GgufAdapter {
             return false;
         }
         out.resize(static_cast<size_t>(elements));
-        for (size_t r = 0; r < rows; ++r) {
-            if (!decoder.decode(ptr + r * decoder.row_bytes(), out.data() + r * static_cast<size_t>(cols))) {
-                err = "GGUF: dequant failed for " + name;
-                return false;
-            }
+        if (!decoder.decode_rows(ptr, strata::tensor_wire_payload_bytes(*ti), out.data(), out.size(), rows)) {
+            err = "GGUF: dequant failed for " + name;
+            return false;
         }
         return true;
     }

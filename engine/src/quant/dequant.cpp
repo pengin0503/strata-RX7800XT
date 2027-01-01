@@ -12,6 +12,7 @@
 
 #include "strata/quant/dequant.hpp"
 #include "strata/quant/isa.hpp"
+#include "strata/quant/legacy_block_decode.hpp"
 #include "strata/quant/gguf_wire_layout.hpp"
 
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
@@ -114,6 +115,66 @@ inline void decode_iq4nl_32(float dl, const uint8_t* STRATA_RESTRICT qs, float* 
     }
 }
 
+// The Q1 stream is LSB first; choose a signed scale rather than multiply
+// a decoded +/-1 so that even signed zeros and NaN payloads match ggml.
+void dequant_q1_0(const block_q1_0* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
+    STRATA_DEQUANT_GUARD(QK1_0);
+    for (int64_t b=0; b<nb; ++b) {
+        const float d=fp16_to_fp32(x[b].d);
+        for (auto bits : x[b].qs) {
+            for (unsigned j=0; j<8; ++j) *y++=(bits & (1u<<j)) ? d : -d;
+        }
+    }
+}
+
+// Unlike Strata Q2_0, a TQ2_0 plane spans 32 bytes. The fourth code
+// evaluates to 2*d in ggml even though valid ternary writers do not emit it.
+void dequant_tq2_0(const block_tq2_0* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
+    STRATA_DEQUANT_GUARD(QK_K);
+    for (int64_t b=0; b<nb; ++b) {
+        const float d=fp16_to_fp32(x[b].d);
+        for (int chunk=0; chunk<64; chunk+=32)
+            for (int shift=0; shift<8; shift+=2)
+                for (int j=0; j<32; ++j)
+                    *y++=(int((x[b].qs[chunk+j]>>shift)&3)-1)*d;
+    }
+}
+
+template<unsigned Width,unsigned Planes>
+inline float* expand_trit_planes(const uint8_t* src, float* dst, float scale) {
+    unsigned pow3=1;
+    for (unsigned p=0;p<Planes;++p,pow3*=3) {
+        for (unsigned j=0;j<Width;++j) {
+            const uint8_t rotated=static_cast<uint8_t>(src[j]*pow3);
+            *dst++=(int((unsigned(rotated)*3u)>>8)-1)*scale;
+        }
+    }
+    return dst;
+}
+
+void dequant_tq1_0(const block_tq1_0* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
+    STRATA_DEQUANT_GUARD(QK_K);
+    for (int64_t b=0; b<nb; ++b) {
+        const float d=fp16_to_fp32(x[b].d);
+        y=expand_trit_planes<32,5>(x[b].qs,y,d);
+        y=expand_trit_planes<16,5>(x[b].qs+32,y,d);
+        y=expand_trit_planes<4,4>(x[b].qh,y,d);
+    }
+}
+
+template<typename Block,int Width>
+void dequant_q8_aux(const Block* STRATA_RESTRICT x,float* STRATA_RESTRICT y,int64_t k) {
+    STRATA_DEQUANT_GUARD(Width);
+    for (int64_t b=0;b<nb;++b) {
+        const float d=[](const Block& block) {
+            if constexpr (Width==QK_K) return block.d;
+            else return fp16_to_fp32(block.d);
+        }(x[b]);
+        // s and bsums are activation reductions, not weight values.
+        for (int j=0;j<Width;++j) *y++=d*x[b].qs[j];
+    }
+}
+
 void dequant_q2_0(const block_q2_0* STRATA_RESTRICT x, float* STRATA_RESTRICT y, int64_t k) {
     static constexpr int qk = QK2_0;
     STRATA_DEQUANT_GUARD(qk);
@@ -162,13 +223,7 @@ void dequant_q4_1(const block_q4_1* STRATA_RESTRICT x, float* STRATA_RESTRICT y,
         const float m = fp16_to_fp32(x[i].m);
         const uint8_t* STRATA_RESTRICT qs = x[i].qs;
         float* STRATA_RESTRICT yb = y + i * qk;
-        for (int j = 0; j < qk / 2; ++j) {
-            const uint8_t q = qs[j];
-            const int x0 = (q & 0x0F);
-            const int x1 = (q >>   4);
-            yb[j + 0     ] = x0 * d + m;
-            yb[j + qk / 2] = x1 * d + m;
-        }
+        decode_split_nibbles32<false,true>(qs,0,d,m,yb);
     }
 }
 
@@ -183,15 +238,7 @@ void dequant_q5_0(const block_q5_0* STRATA_RESTRICT x, float* STRATA_RESTRICT y,
         const uint8_t* STRATA_RESTRICT qs = x[i].qs;
         float* STRATA_RESTRICT yb = y + i * qk;
 
-        for (int j = 0; j < qk / 2; ++j) {
-            const uint8_t q = qs[j];
-            const uint8_t xh_0 = ((qh >> (j +  0)) << 4) & 0x10;
-            const uint8_t xh_1 = ((qh >> (j + 12))     ) & 0x10;
-            const int32_t x0 = ((q & 0x0F) | xh_0) - 16;
-            const int32_t x1 = ((q >>   4) | xh_1) - 16;
-            yb[j + 0     ] = x0 * d;
-            yb[j + qk / 2] = x1 * d;
-        }
+        decode_split_nibbles32<true,false>(qs,qh,d,0.f,yb);
     }
 }
 
@@ -207,15 +254,7 @@ void dequant_q5_1(const block_q5_1* STRATA_RESTRICT x, float* STRATA_RESTRICT y,
         const uint8_t* STRATA_RESTRICT qs = x[i].qs;
         float* STRATA_RESTRICT yb = y + i * qk;
 
-        for (int j = 0; j < qk / 2; ++j) {
-            const uint8_t q = qs[j];
-            const uint8_t xh_0 = ((qh >> (j +  0)) << 4) & 0x10;
-            const uint8_t xh_1 = ((qh >> (j + 12))     ) & 0x10;
-            const int x0 = (q & 0x0F) | xh_0;
-            const int x1 = (q >>   4) | xh_1;
-            yb[j + 0     ] = x0 * d + m;
-            yb[j + qk / 2] = x1 * d + m;
-        }
+        decode_split_nibbles32<true,true>(qs,qh,d,m,yb);
     }
 }
 
@@ -686,6 +725,11 @@ constexpr size_t kDequantLutSize = 48;
 struct DequantLut {
     DequantFn fn[kDequantLutSize]{};
     constexpr DequantLut() noexcept {
+        fn[static_cast<size_t>(Type::Q1_0)] = &dequant_adapt<Type::Q1_0, block_q1_0, dequant_q1_0>;
+        fn[static_cast<size_t>(Type::TQ1_0)] = &dequant_adapt<Type::TQ1_0, block_tq1_0, dequant_tq1_0>;
+        fn[static_cast<size_t>(Type::TQ2_0)] = &dequant_adapt<Type::TQ2_0, block_tq2_0, dequant_tq2_0>;
+        fn[static_cast<size_t>(Type::Q8_1)] = &dequant_adapt<Type::Q8_1, block_q8_1, dequant_q8_aux<block_q8_1,QK8_1>>;
+        fn[static_cast<size_t>(Type::Q8_K)] = &dequant_adapt<Type::Q8_K, block_q8_K, dequant_q8_aux<block_q8_K,QK_K>>;
         fn[static_cast<size_t>(Type::Q2_0)]    = &dequant_adapt<Type::Q2_0, block_q2_0,    dequant_q2_0>;
         fn[static_cast<size_t>(Type::Q4_0)]    = &dequant_adapt<Type::Q4_0, block_q4_0,    dequant_q4_0>;
         fn[static_cast<size_t>(Type::Q4_1)]    = &dequant_adapt<Type::Q4_1, block_q4_1,    dequant_q4_1>;
@@ -998,6 +1042,33 @@ void dequant_prepared_q3_K_avx2(const void* src,float* dst,int64_t n) {
         }
     }
 }
+// Gather the low nibble and the corresponding two high bits before
+// widening to FP32. All four 16-lane subgroups reuse one high-bit load.
+__attribute__((target("avx2")))
+void decode_k6_avx2(const void* src,float* dst,int64_t n) {
+    using B=block_q6_K;
+    const auto* raw=static_cast<const uint8_t*>(src);
+    for(int64_t i=0;i<n;i+=QK_K,raw+=sizeof(B)) {
+        const uint16_t h=load_half_bits(raw+offsetof(B,d));
+        if(nonfinite_half(h)) [[unlikely]] {
+            B local; std::memcpy(&local,raw,sizeof(B)); dequant_q6_K(&local,dst+i,QK_K); continue;
+        }
+        const float d=fp16_to_fp32(h);
+        for(int half=0;half<2;++half) for(int k=0;k<32;k+=16) {
+            const auto* low=raw+offsetof(B,ql)+half*64+k;
+            const __m128i a=_mm_loadu_si128(reinterpret_cast<const __m128i*>(low));
+            const __m128i b=_mm_loadu_si128(reinterpret_cast<const __m128i*>(low+32));
+            const __m128i high=_mm_loadu_si128(reinterpret_cast<const __m128i*>(raw+offsetof(B,qh)+half*32+k));
+            const auto* sc=raw+offsetof(B,scales)+half*8+k/16;
+            for(int p=0;p<4;++p) {
+                const auto l=(p&1)?b:a;
+                const auto nib=_mm_and_si128(p<2?l:_mm_srli_epi16(l,4),_mm_set1_epi8(15));
+                const auto codes=_mm_sub_epi8(_mm_or_si128(nib,_mm_slli_epi16(kquant_plane16(high,p*2),4)),_mm_set1_epi8(32));
+                store_scaled16(codes,_mm256_set1_ps(d*static_cast<int8_t>(sc[p*2])),dst+i+half*128+p*32+k);
+            }
+        }
+    }
+}
 DequantFn prepared_quant_avx2(Type type) noexcept {
     switch(type) {
     // Q8_0 / Q4_0's existing scalar loops are already efficiently
@@ -1007,6 +1078,7 @@ DequantFn prepared_quant_avx2(Type type) noexcept {
     case Type::NVFP4: return dequant_prepared_nvfp4_avx2;
     case Type::IQ4_XS: return dequant_prepared_iq4_xs_avx2;
     case Type::Q2_0: return dequant_prepared_q2_0_avx2;
+    case Type::Q6_K: return decode_k6_avx2;
     case Type::Q2_K: return dequant_prepared_q2_K_avx2;
     case Type::Q3_K: return dequant_prepared_q3_K_avx2;
     default: return nullptr;

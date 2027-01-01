@@ -24,6 +24,41 @@ int g_fails = 0;
 int main() {
     using namespace strata::spec;
 
+    {   // Token-by-token acceptance and chunked prompt ingestion must agree even
+        // if a single append crosses many slide boundaries (odd/even windows).
+        for (const size_t window : {1024u, 1025u}) {
+            SamDrafter batched(0, window), single(0, window);
+            std::mt19937 gen(91);
+            for (size_t n : {4u, 513u, 512u, 1024u, 1u, 2049u, 16389u}) {
+                std::vector<int32_t> input(n);
+                for (auto& t : input) t = int32_t(gen() % 23);
+                for (auto t : input) single.extend(t);
+                batched.append(input.data(), input.size());
+                CHECK(batched.history() == single.history());
+                CHECK(batched.match_len() == single.match_len());
+                CHECK(batched.draft(19) == single.draft(19));
+                for (int j = 0; j < 7; ++j) {
+                    int32_t a[17]{}, b[17]{}; int x=0, y=0;
+                    const int k=batched.propose_after(input.data(), std::min<int>(j,n), 17, a, &x);
+                    CHECK(k == single.propose_after(input.data(), std::min<int>(j,n), 17, b, &y));
+                    CHECK(x == y && std::equal(a, a+k, b));
+                }
+            }
+            const auto own = single.history(); // public history can be used as input
+            single.append(own.data(), own.size());
+            batched.append(batched.history().data(), batched.size());
+            CHECK(batched.history() == single.history());
+            CHECK(batched.match_len() == single.match_len());
+        }
+        SamDrafter stream(0, 4096);
+        size_t growths = 0, cap = 0;
+        for (int i=0; i<1024; ++i) {
+            const int32_t t = i%37;
+            stream.append(&t,1);
+            if (stream.history().capacity() != cap) { ++growths; cap=stream.history().capacity(); }
+        }
+        CHECK(growths < 32); // geometric, not one relocation per accepted token
+    }
     {   // Fresh replay of each retained half must restore the exact cursor
         // and the same prior occurrence through many sliding wraps.
         SamDrafter sliding(1024, 1024), fresh(4096, 65536);

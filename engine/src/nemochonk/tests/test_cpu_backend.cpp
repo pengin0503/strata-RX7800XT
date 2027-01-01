@@ -1,5 +1,6 @@
 #include "nemochonk_test_util.hpp"
 #include "nemochonk_backend.hpp"
+#include "nemochonk_dsa_lightning_indexer.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -882,7 +883,12 @@ void test_dsa_lazy_capacity_and_causal_overwrite() {
   auto w=model.dsa_layers[0].view();
   const auto full=w;
   w.w_idx_q=nullptr; // selection is all positions until top-k is exceeded
-  CHECK(a.dsa_sparse_mqa_step(0,0,x.data(),w,y.data()));
+  w.w_q=nullptr; // one selected value has probability 1 at every head
+  DsaStepDiagnostics first{};
+  CHECK(a.dsa_sparse_mqa_step(0,0,x.data(),w,y.data(),&first));
+  CHECK(first.selected_positions==std::vector<uint32_t>{0U});
+  CHECK(!a.dsa_sparse_mqa_step(0,1,x.data(),w,y.data())); // now two candidates need Q
+  w.w_q=full.w_q;
   CHECK(b.dsa_sparse_mqa_step(0,0,x.data(),full,ref.data()));
   CHECK(std::memcmp(y.data(),ref.data(),y.size()*sizeof(float))==0);
   CHECK(a.stats().dsa_kv_allocated_bytes < 64*1024U);
@@ -924,6 +930,37 @@ void test_dsa_lazy_capacity_and_causal_overwrite() {
   CHECK(fresh.stats().dsa_kv_allocated_bytes >=
     uint64_t(dims.dsa_page_size_tokens)*(2*dims.dsa_head_dim+dims.dsa_indexer_head_dim)*sizeof(float));
   CHECK(fresh.stats().dsa_kv_allocated_bytes < 64*1024U);
+  for(bool fp8:{false,true}) {
+    auto one=dims;one.dsa_top_k=1;opts.fp8_dsa_kv=fp8;
+    CpuNemoChonkBackend tiled,serial;CHECK(tiled.init(one,opts)&&serial.init(one,opts));
+    auto no_q=full;no_q.w_q=nullptr;
+    std::vector<float> xs(6*one.dim),ys(xs.size()),expected(xs.size());
+    for(size_t i=0;i<xs.size();++i)xs[i]=float(int(i%39)-19)/16.f;
+    CHECK(tiled.dsa_sparse_mqa_batch(0,0,xs,no_q,ys));
+    for(uint32_t t=0;t<6;++t) {
+      DsaStepDiagnostics di{};
+      CHECK(serial.dsa_sparse_mqa_step(0,t,xs.data()+size_t(t)*one.dim,full,expected.data()+size_t(t)*one.dim,&di));
+      CHECK(di.selected_count==1&&di.selected_positions.size()==1&&di.selected_positions[0]<=t);
+    }
+    CHECK(std::memcmp(ys.data(),expected.data(),ys.size()*sizeof(float))==0);
+  }
+  // A valid tiny FP32 cache row must not vanish merely because its
+  // reciprocal scale exceeds FP32 or its ideal scale is subnormal.
+  opts.fp8_dsa_kv=true;
+  CpuNemoChonkBackend tiny;CHECK(tiny.init(dims,opts));
+  std::vector<float> wv(size_t(dims.dsa_head_dim)*dims.dim,0.f);
+  wv[0]=1.f;
+  auto tiny_w=full;tiny_w.w_v=wv.data();
+  std::fill(x.begin(),x.end(),0.f);
+  for(float value:{std::ldexp(448.f,-130),std::numeric_limits<float>::denorm_min()}) {
+    x[0]=value;
+    CHECK(tiny.dsa_sparse_mqa_step(0,0,x.data(),tiny_w,y.data()));
+    CHECK(tiny.snapshot_state(snap));
+    const float stored=snap.dsa_v_scales[0][0];
+    const auto code=snap.dsa_v_fp8[0][0];
+    CHECK(stored>0.f && code!=0U);
+    CHECK(strata::nemochonk::kFp8E4m3Decode[code]*stored==value);
+  }
   std::printf("[PASS] test_dsa_lazy_capacity_and_causal_overwrite\n");
 }
 

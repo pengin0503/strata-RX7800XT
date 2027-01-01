@@ -15,6 +15,7 @@
 #include <optional>
 #include <utility>
 #include <span>
+#include <stdexcept>
 #include <vector>
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
@@ -198,7 +199,7 @@ struct DraftDynamicTopKPlan {
 // Select recent prompt groups first and fill every other slot in vocabulary
 // order. Strictly increasing tile IDs preserve the top-k tie break.
 struct DraftTileWorkspace {
-    std::vector<uint8_t> chosen;
+    std::vector<uint64_t> chosen; // one bit per 16-token tile
     std::vector<int32_t> tiles;
 };
 // Fill reusable host scratch. No GPU mapping reads are needed.
@@ -210,34 +211,54 @@ inline void build_draft_tiles(int32_t vocab, int32_t rows,
     // The runner prepends BOS even for raw text. It gives no evidence of
     // which vocabulary the request needs. Later occurrences still count.
     const auto prompt = prompt_with_bos.subspan(1);
-    if (std::none_of(prompt.begin(), prompt.end(), [=](int32_t id) {
-            return id >= rows && id < vocab;
-        })) return;
-
-    const int32_t count = rows / 16;
-    const int32_t fixed = count - count / 3;
+    const int32_t count=rows/16, fixed=count-count/3;
+    if(count==fixed)return;
+    // Only the most recent distinct dynamic tiles matter. A prompt made
+    // solely of fixed-prefix tokens needs neither a bitmap nor a remap.
+    const auto eligible=[=](int32_t id){return id>=fixed*16 && id<vocab;};
     auto& chosen=ws.chosen;
-    chosen.assign(static_cast<size_t>(vocab/16),0);
-    int32_t left = count - fixed;
-    for (auto it = prompt.rbegin(); it != prompt.rend() && left; ++it) {
-        if (*it < fixed * 16 || *it >= vocab) continue;
-        auto& selected = chosen[static_cast<size_t>(*it / 16)];
-        if (!selected) {
-            selected = 1;
-            --left;
+    const size_t words=(size_t(vocab/16)+63u)/64u;
+    bool initialized=false;
+    int32_t left=count-fixed, highest=0;
+    for(size_t end=prompt.size();end && left;) {
+        const size_t begin=end>=64?end-64:0;
+        // Reduce rather than branching per token: most tokens in a long
+        // prompt belong to the fixed prefix. GCC/Clang vectorize this scan.
+        unsigned any=0;
+        for(size_t j=begin;j<end;++j)any|=unsigned(eligible(prompt[j]));
+        if(any) {
+            if(!initialized){chosen.assign(words,0);initialized=true;}
+            for(size_t j=end;j>begin && left;){
+                const int32_t id=prompt[--j];
+                if(!eligible(id))continue;
+                const int32_t tile=id/16;
+                auto& word=chosen[size_t(tile)/64];
+                const uint64_t bit=uint64_t{1}<<(tile%64);
+                if(!(word&bit)){word|=bit;--left;highest=std::max(highest,tile);}
+            }
         }
+        end=begin;
     }
+    if(highest<count)return; // selection and lowest-ID fill produce identity
+    tiles.resize(fixed);
+    std::iota(tiles.begin(),tiles.end(),0);
     tiles.reserve(count);
-    // Once count slots are present, every selected high ID has necessarily
-    // been emitted (fixed + selected + left == count). Stop scanning vocab.
-    for (int32_t i = 0; i < vocab / 16 && tiles.size()<static_cast<size_t>(count); ++i) {
-        if (i < fixed || chosen[i]) tiles.push_back(i);
-        else if (left) {
-            tiles.push_back(i);
-            --left;
+    // Fill the lowest unselected dynamic IDs first, then emit the rest by
+    // set-bit traversal. No per-tile probes across unused vocabulary gaps.
+    int32_t cursor=fixed;
+    for(;left;++cursor) {
+        tiles.push_back(cursor);
+        left-=int32_t(!(chosen[size_t(cursor)/64]&(uint64_t{1}<<(cursor%64))));
+    }
+    for(size_t wi=size_t(cursor)/64;wi<=size_t(highest)/64;++wi) {
+        uint64_t bits=chosen[wi];
+        if(wi==size_t(cursor)/64)bits&=(~uint64_t{0})<<(cursor%64);
+        while(bits) {
+            tiles.push_back(static_cast<int32_t>(wi*64+std::countr_zero(bits)));
+            bits&=bits-1;
         }
     }
-    if (tiles.size()!=static_cast<size_t>(count)||tiles.back()==count-1)tiles.clear();
+
 }
 [[nodiscard]] inline std::vector<int32_t> draft_tiles(
     int32_t vocab,int32_t rows,std::span<const int32_t> prompt_with_bos) {
@@ -254,15 +275,30 @@ struct DraftTilePublication {
     bool primed{};
     const int32_t* owner{};
     size_t owner_size{};
-    // The GPU consumes the immutable map but never writes it. Skip only
-    // an identical, already published map, including identity transitions.
+    // The GPU never writes the resident map. For the same allocation compare
+    // the host representations, and never touch unchanged GTT prefix/suffix.
+    static std::pair<size_t,size_t> dirty_span(std::span<const int32_t> a,
+            std::span<const int32_t> b,size_t n) noexcept {
+        if(a.empty()&&b.empty())return {n,n};
+        auto value=[](auto v,size_t i){return v.empty()?int32_t(i):v[i];};
+        size_t first=0,last=n;
+        while(first<last && value(a,first)==value(b,first))++first;
+        while(last>first && value(a,last-1)==value(b,last-1))--last;
+        return {first,last};
+    }
     bool prepare(std::span<int32_t> resident,int32_t vocab,
                  std::span<const int32_t> prompt,bool skip_identical) {
         if (resident.size()>size_t(INT32_MAX)/16 || resident.empty()) return false;
         build_draft_tiles(vocab,static_cast<int32_t>(resident.size()*16),prompt,work);
-        if(skip_identical&&primed&&owner==resident.data()&&owner_size==resident.size()&&published==work.tiles)return false;
-        if(work.tiles.empty())std::iota(resident.begin(),resident.end(),0);
-        else std::copy(work.tiles.begin(),work.tiles.end(),resident.begin());
+        size_t first=0,last=resident.size();
+        if(skip_identical&&primed&&owner==resident.data()&&owner_size==resident.size()) {
+            auto dirty=dirty_span(published,work.tiles,resident.size());
+            first=dirty.first;last=dirty.second;
+            if(first==last)return false;
+        }
+        auto out=resident.subspan(first,last-first);
+        if(work.tiles.empty())std::iota(out.begin(),out.end(),static_cast<int32_t>(first));
+        else std::copy_n(work.tiles.begin()+static_cast<std::ptrdiff_t>(first),out.size(),out.begin());
         published.swap(work.tiles);
         primed=true;owner=resident.data();owner_size=resident.size();
         return true;
@@ -477,10 +513,10 @@ public:
         heads_.assign(new_buckets, 0u);
         const uint32_t mask = static_cast<uint32_t>(new_buckets - 1u);
         const uint32_t n = static_cast<uint32_t>(tokens_.size());
-        for (uint32_t end = 4u; end <= n; ++end) {
-            auto& head = heads_[hash4(end) & mask];
-            prev_[end - 1u] = head;
-            head = end;
+        for (uint32_t i = 3u; i < n; ++i) {
+            auto& head = heads_[hash4(i+1u) & mask];
+            prev_[i] = head;
+            head = i+1u;
         }
     }
 
@@ -498,6 +534,7 @@ public:
     // messages. Rewind links newest-first, only after validating the prefix.
     // Bucket count affects bounded searches, so match a fresh index exactly.
     size_t prepare_prompt(std::span<const int32_t> prompt, size_t capacity, size_t reuse_hint) {
+        if(prompt.size()>UINT32_MAX)throw std::length_error("history link range");
         const size_t buckets = bucket_count(capacity);
         size_t keep = std::min({reuse_hint, prompt.size(), tokens_.size()});
         if (!keep || buckets != heads_.size() || keep < tokens_.size() / 2 ||
@@ -535,12 +572,36 @@ public:
                 heads_[bucket] = n;
             }
         } else {
-            for (auto t : prompt.subspan(keep)) append(t);
+            append_tokens(prompt.subspan(keep));
         }
         return keep;
     }
 
+    // Install a contiguous committed block in one pass. For bulk initial
+    // prompts with an underestimated capacity, build the final bucket
+    // directory once rather than rebuilding at every crossed power of two.
+    void append_tokens(std::span<const int32_t> block) {
+        if(block.empty())return;
+        const auto base=tokens_.size();
+        if(block.size()>size_t(UINT32_MAX)-base)throw std::length_error("history link range");
+        const auto total=base+block.size();
+        tokens_.insert(tokens_.end(),block.begin(),block.end());
+        if(total>heads_.size()&&heads_.size()<kMaxBuckets) {
+            prev_.resize(total);
+            rehash(bucket_count(total));
+            return;
+        }
+        if(base<3u)prev_.resize(std::min<size_t>(total,3u));
+        const auto mask=static_cast<uint32_t>(heads_.size()-1u);
+        for(size_t j=std::max<size_t>(base,3u);j<total;++j) {
+            const auto n=static_cast<uint32_t>(j+1);
+            auto& head=heads_[hash4(n)&mask];
+            prev_.push_back(head);head=n;
+        }
+    }
+
     void append(int32_t token) {
+        if(tokens_.size()==UINT32_MAX)throw std::length_error("history link range");
         tokens_.push_back(token);
         prev_.push_back(0);
         const auto n = static_cast<uint32_t>(tokens_.size());
@@ -603,6 +664,16 @@ public:
         for (unsigned hop = 0; end && hop < kChainLimit; ++hop) {
             consider(end);
             if (!best.common_len && best.match_len == cfg.max_match_len) break;
+            // A capped chain is never trusted for consensus. Once the
+            // incumbent already has the maximum possible match length, later
+            // candidates cannot change the winning ID/length; if the tail
+            // exceeds the search budget, follow links instead of comparing
+            // hundreds of token windows. Short chains still get exact ties.
+            if(hop==15u && best.match_len==cfg.max_match_len) {
+                auto look=end;
+                for(unsigned j=hop;look && j<kChainLimit;++j)look=prev_[look-1u];
+                if(look)break;
+            }
             end = prev_[end - 1u];
         }
         if (best.match_len == 0) return best;

@@ -2,7 +2,7 @@
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/df2_topk_lane.hpp"
 #include "strata/kernels/df2_topk_sorted_runs.hpp"
-#include "strata/kernels/df2_sm86_work_plan.hpp"
+#include "strata/kernels/df2_sm86_live_work.hpp"
 #include "strata/kernels/dflash2_mask.hpp"
 
 #include "strata/kernels/dp4a.hpp"
@@ -404,6 +404,19 @@ __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* __res
 #include "dflash2_conv_rms_body.inl"
 }
 
+#if !defined(__HIPCC__)
+template<bool Planar>
+__global__ void __launch_bounds__(1024) final_rms_sm86_kernel(
+        const float* __restrict__ x, const float* __restrict__ dyn, int dyn_stride,
+        const float* __restrict__ base, float* __restrict__ h,const float* __restrict__ gamma,
+        float* __restrict__ xn,int H,int group,float eps,int8_t* __restrict__ xq,float* __restrict__ xd) {
+    constexpr int Begin=1;
+#define STRATA_DF2_TERMINAL_RMS 1
+#include "dflash2_conv_rms_body.inl"
+#undef STRATA_DF2_TERMINAL_RMS
+}
+#endif
+
 #if defined(__HIP_PLATFORM_AMD__) && defined(__linux__)
 template<int Begin, bool Planar>
 __global__ void __launch_bounds__(1024) swift_final_rms_kernel(const float* __restrict__ x, const float* __restrict__ dyn,
@@ -592,6 +605,34 @@ __global__ void __launch_bounds__(256) topk_part_kernel(const float* __restrict_
     }
 }
 
+#if !defined(__HIPCC__)
+__global__ void __launch_bounds__(256) topk_wide_part_sm86_kernel(const float* logits,int n,float* cv,int32_t* ci) {
+    const int row=blockIdx.x,blk=blockIdx.y,tid=threadIdx.x;
+    const int64_t start=int64_t(n)*blk/kDf2TopBlocks,end=int64_t(n)*(blk+1)/kDf2TopBlocks;
+    Df2WideStripe stripe;
+    for(int64_t i=start+tid;i<end;i+=256)stripe.offer(logits[size_t(row)*n+i],int(i));
+    int cursor=0;
+    __shared__ float ws[8];
+    __shared__ int wi[8],winner;
+    for(int k=0;k<kDf2TopK;++k) {
+        float v=cursor<stripe.size?stripe.score[cursor]:-INFINITY;
+        int id=cursor<stripe.size?stripe.id[cursor]:INT_MAX;
+        df2_topk_step<16>(v,id);df2_topk_step<8>(v,id);df2_topk_step<4>(v,id);df2_topk_step<2>(v,id);df2_topk_step<1>(v,id);
+        if(!(tid&31)){ws[tid/32]=v;wi[tid/32]=id;}
+        __syncthreads();
+        if(tid<32){
+            v=tid<8?ws[tid]:-INFINITY;id=tid<8?wi[tid]:INT_MAX;
+            df2_topk_step<4>(v,id);df2_topk_step<2>(v,id);df2_topk_step<1>(v,id);
+            if(!tid){
+                const size_t o=(size_t(row)*kDf2TopBlocks+blk)*kDf2TopK+k;
+                cv[o]=v;ci[o]=id!=INT_MAX?id:-1;winner=id;
+            }
+        }
+        __syncthreads();
+        if(cursor<stripe.size && stripe.id[cursor]==winner)++cursor;
+    }
+}
+#endif
 __global__ void __launch_bounds__(256) topk_merge_kernel(const float* __restrict__ cval, const int32_t* __restrict__ cidx, const int32_t* __restrict__ idx_map,
                                   float* __restrict__ val, int32_t* __restrict__ tok) {
     constexpr int NC = kDf2TopBlocks * kDf2TopK;
@@ -682,7 +723,7 @@ __device__ __forceinline__ float q4row_at(const uint8_t* row, int i) {
     return (float) ((j < 16 ? (byte & 15) : (byte >> 4)) - 8) * d;
 }
 
-template <bool Q4>
+template <bool Q4,bool SuccQ4=Q4>
 __global__ void __launch_bounds__(256) select_kernel(const float* __restrict__ hp, const float* __restrict__ unary, const int32_t* __restrict__ tok,
                               const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb, int rank, int rows,
                               const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok, float* __restrict__ out_prob) {
@@ -699,7 +740,7 @@ __global__ void __launch_bounds__(256) select_kernel(const float* __restrict__ h
         for (int j = w * 2; j < w * 2 + 2; ++j) {
             const int t = tok[(size_t) i * kDf2TopK + j];
             float acc = 0.0f;
-            if constexpr (Q4) {
+            if constexpr (SuccQ4) {
                 const uint8_t* row = reinterpret_cast<const uint8_t*>(succ_cb) + (size_t) t * (rank / 32 * 18);
 #pragma unroll
                 for (int e = 0; e < 8; ++e) acc = fmaf(q4row_at(row, lane * 8 + e), vp[lane * 8 + e], acc);
@@ -790,7 +831,7 @@ void df2_rope_table(const int32_t* pos, int rows, float theta, float* table, voi
 
 static void df2_attention_impl(const float* q, const void* kring, const void* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch,
-                   int nh, int nkv, bool causal, int live_queries, bool skip_empty, bool general_tc, bool packed_ring) {
+                   int nh, int nkv, bool causal, int live_queries, bool skip_empty, bool general_tc, bool packed_ring,bool tight=false) {
     // This controls only queries and merge output. Keep all key tiles,
     // including masked V lanes; zero*Inf must not change to zero*zero.
     const bool prefix = causal && live_queries > 0 && live_queries < kDf2Rows;
@@ -817,7 +858,7 @@ static void df2_attention_impl(const float* q, const void* kring, const void* vr
     const bool tc_env_ok = df2_env_attn_tc_ok();
     const Df2DevicePropsEntry* props = tc_env_ok ? df2_current_device_props() : nullptr;
     if (props != nullptr && props->cc_major >= 8 && ((nh == 32 && nkv == 8) || general_tc)) {
-        const dim3 grid(n_qgrp,kDf2MaxChunks);
+        const dim3 grid(n_qgrp,df2_part_chunks(window,skip_empty,tight));
         const bool generic = nh!=32 || nkv!=8;
 #define DF2_TC_LAUNCH(G,E,P) attn_part_tc_kernel<G,E,P><<<grid,128,0,(cudaStream_t)stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, attn_variant, tag, epoch, causal, nh, nkv)
 #define DF2_TC_SELECT(P) do { \
@@ -840,7 +881,7 @@ static void df2_attention_impl(const float* q, const void* kring, const void* vr
         if (packed_ring) throw std::runtime_error("df2_attention_sm86_bf16: required Tensor Core route unavailable");
 #if !defined(__HIPCC__)
         if (skip_empty)
-            attn_part_kernel<true><<<dim3(n_qgrp,kDf2MaxChunks),128,0,(cudaStream_t)stream>>>(q,krf,vrf,kblk,vblk,anchor_pos,ring_slots,window,part,attn_variant,tag,epoch,nh,nkv,causal);
+            attn_part_kernel<true><<<dim3(n_qgrp,df2_part_chunks(window,true,tight)),128,0,(cudaStream_t)stream>>>(q,krf,vrf,kblk,vblk,anchor_pos,ring_slots,window,part,attn_variant,tag,epoch,nh,nkv,causal);
         else
 #endif
             attn_part_kernel<false><<<dim3(n_qgrp, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, krf, vrf, kblk, vblk, anchor_pos, ring_slots, window, part, attn_variant, tag, epoch, nh, nkv, causal);
@@ -867,15 +908,25 @@ void df2_attention(const float* q,const float* kring,const float* vring,const fl
     df2_attention_impl(q,kring,vring,kblk,vblk,anchor_pos,ring_slots,window,part,xq,xd,stream,tag,epoch,nh,nkv,causal,live_queries,false,false,false);
 }
 #if !defined(__HIPCC__)
+void df2_final_rms_sm86(const float* x,const float* dyn,int dyn_stride,const float* base,float* h,
+        const float* gamma,float* fn,int rows,int H,int group,float eps,void* xq,float* xd,void* stream) {
+    if(rows<=0 || rows>=kDf2Rows || H<=0 || H>3072 || H%32 || group<=0 || H%group ||
+       !x || !dyn || !base || !h || !gamma || !fn || ((xq==nullptr)!=(xd==nullptr)))
+        throw std::invalid_argument("df2_final_rms_sm86: invalid rows/geometry or output");
+    auto cs=static_cast<cudaStream_t>(stream);
+    if(xq)final_rms_sm86_kernel<true><<<rows,1024,0,cs>>>(x,dyn,dyn_stride,base,h,gamma,fn,H,group,eps,static_cast<int8_t*>(xq),xd);
+    else final_rms_sm86_kernel<false><<<rows,1024,0,cs>>>(x,dyn,dyn_stride,base,h,gamma,fn,H,group,eps,nullptr,nullptr);
+    check("final_rms_sm86");
+}
 void df2_attention_sm86(const float* q,const float* kring,const float* vring,const float* kblk,const float* vblk,const int32_t* anchor_pos,
                    int ring_slots,int window,float* part,void* xq,float* xd,void* stream,const int64_t* tag,const int32_t* epoch,
-                   int nh,int nkv,bool causal,int live_queries,bool skip_empty,bool general_tc) {
-    df2_attention_impl(q,kring,vring,kblk,vblk,anchor_pos,ring_slots,window,part,xq,xd,stream,tag,epoch,nh,nkv,causal,live_queries,skip_empty,general_tc,false);
+                   int nh,int nkv,bool causal,int live_queries,bool skip_empty,bool general_tc,bool tight) {
+    df2_attention_impl(q,kring,vring,kblk,vblk,anchor_pos,ring_slots,window,part,xq,xd,stream,tag,epoch,nh,nkv,causal,live_queries,skip_empty,general_tc,false,tight);
  }
 void df2_attention_sm86_bf16(const float* q,const uint16_t* kring,const uint16_t* vring,const float* kblk,const float* vblk,const int32_t* anchor_pos,
                    int ring_slots,int window,float* part,void* xq,float* xd,void* stream,const int64_t* tag,const int32_t* epoch,
-                   int nh,int nkv,bool causal,int live_queries,bool skip_empty,bool general_tc) {
-    df2_attention_impl(q,kring,vring,kblk,vblk,anchor_pos,ring_slots,window,part,xq,xd,stream,tag,epoch,nh,nkv,causal,live_queries,skip_empty,general_tc,true);
+                   int nh,int nkv,bool causal,int live_queries,bool skip_empty,bool general_tc,bool tight) {
+    df2_attention_impl(q,kring,vring,kblk,vblk,anchor_pos,ring_slots,window,part,xq,xd,stream,tag,epoch,nh,nkv,causal,live_queries,skip_empty,general_tc,true,tight);
 }
 #endif
 
@@ -950,6 +1001,18 @@ void df2_rope_table_inv(const int32_t* pos, int rows, const double* inv, float* 
 }
 
 #if !defined(__HIPCC__)
+__global__ void __launch_bounds__(64) iota_rope_sm86_kernel(
+        int32_t* __restrict__ pos,int32_t pos0,const double* __restrict__ inv,float* __restrict__ table) {
+    const int row=blockIdx.x, i=threadIdx.x, p=pos0+row;
+    if (!i) pos[row]=p;
+    df2_rope_write_cos_sin_f32(static_cast<float>(inv[i]),p,table,row,i);
+}
+void df2_iota_rope_sm86(int32_t* pos,int32_t pos0,int rows,const double* inv,float* table,void* stream) {
+    if (rows<=0 || !pos || !inv || !table || pos0<0 || rows-1>INT32_MAX-pos0)
+        throw std::invalid_argument("df2_iota_rope_sm86: invalid position span");
+    iota_rope_sm86_kernel<<<rows,64,0,(cudaStream_t)stream>>>(pos,pos0,inv,table);
+    check("iota_rope_sm86");
+}
 __global__ void __launch_bounds__(64) rope_table_inv_sm86_live_kernel(
     const int32_t* __restrict__ pos, int live_context, const double* __restrict__ inv, float* __restrict__ table) {
     const int r=df2_sm86_rope_slot(blockIdx.x,live_context), i=threadIdx.x;
@@ -1258,7 +1321,18 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
 #if !defined(__HIP_PLATFORM_AMD__)
 void df2_topk_sm86(const float* logits, int n, const int32_t* idx_map, int rows,
                    uint32_t* scratch, float* val, int32_t* tok, void* stream,
-                   bool lane_winners, bool sorted_merge) {
+                   bool lane_winners, bool sorted_merge,bool wide) {
+    if(wide && n>kDf2TopBlocks*TK_CHUNK_MAX) {
+        if(rows<=0 || !logits || !scratch || !val || !tok)return;
+        auto cs=static_cast<cudaStream_t>(stream);
+        float* cv=reinterpret_cast<float*>(scratch);
+        int32_t* ci=reinterpret_cast<int32_t*>(scratch+size_t(rows)*kDf2TopBlocks*kDf2TopK);
+        topk_wide_part_sm86_kernel<<<dim3(rows,kDf2TopBlocks),256,0,cs>>>(logits,n,cv,ci);
+        check("topk_wide_part_sm86");
+        topk_merge_sorted_sm86_kernel<<<rows,64,0,cs>>>(cv,ci,idx_map,val,tok);
+        check("topk_wide_merge_sm86");
+        return;
+    }
     if (!lane_winners && !sorted_merge)
         return df2_topk(logits,n,idx_map,rows,scratch,val,tok,stream,false);
     if (rows<=0 || n<=0 || !logits || !scratch || !val || !tok) return;
@@ -1289,6 +1363,17 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
     check("select");
 }
 
+#if !defined(__HIPCC__)
+void df2_select_sm86(const float* hp,const float* unary,const int32_t* tok,const uint16_t* pred_cb,const uint16_t* succ_cb,
+                     int rank,int rows,const int32_t* anchor_tok,int32_t* out_tok,float* out_prob,void* stream,bool pred_q4,bool succ_q4) {
+    if(pred_q4==succ_q4) return df2_select(hp,unary,tok,pred_cb,succ_cb,rank,rows,anchor_tok,out_tok,out_prob,stream,pred_q4);
+    if(rank!=256)throw std::invalid_argument("df2_select_sm86: selector rank must be 256");
+    if(rows<=0 || !hp || !unary || !tok || !pred_cb || !succ_cb || !anchor_tok || !out_tok || !out_prob)return;
+    if(pred_q4)select_kernel<true,false><<<1,256,0,(cudaStream_t)stream>>>(hp,unary,tok,pred_cb,succ_cb,rank,rows,anchor_tok,out_tok,out_prob);
+    else select_kernel<false,true><<<1,256,0,(cudaStream_t)stream>>>(hp,unary,tok,pred_cb,succ_cb,rank,rows,anchor_tok,out_tok,out_prob);
+    check("mixed selector");
+}
+#endif
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream) {
     if (rows <= 0 || n_embd <= 0 || hc <= 0 || !R || !out) return;
     tap_rows_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(R, out, out_stride, n_embd, hc);

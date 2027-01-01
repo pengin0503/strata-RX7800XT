@@ -9,6 +9,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <cstdint>
@@ -21,8 +22,10 @@
 
 #if __has_include("strata/quant/scalar_codecs.hpp")
 #include "strata/quant/scalar_codecs.hpp"
+#include "strata/quant/legacy_block_decode.hpp"
 #else
 #include "../../../include/strata/quant/scalar_codecs.hpp"
+#include "../../../include/strata/quant/legacy_block_decode.hpp"
 #endif
 
 namespace fnx {
@@ -41,6 +44,19 @@ inline void scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
     ::strata::quant::unpack_q4_k_scales_mins(q, j, d, m);
 }
 
+template<bool FiveBit,bool Affine>
+inline void dequant_nibbles32(const uint8_t* src,size_t n,float* dst) {
+    constexpr size_t head=Affine?4:2, qb=head+(FiveBit?4:0), block=qb+16;
+    for(size_t i=0;i<n;i+=32,src+=block) {
+        uint16_t hd; std::memcpy(&hd,src,2);
+        float m=0.f;
+        if constexpr(Affine) { uint16_t hm; std::memcpy(&hm,src+2,2); m=h2f(hm); }
+        uint32_t high=0;
+        if constexpr(FiveBit) std::memcpy(&high,src+head,4);
+        ::strata::quant::decode_split_nibbles32<FiveBit,Affine>(src+qb,high,h2f(hd),m,dst+i);
+    }
+}
+
 // n values (a whole number of blocks) of `type` at `src`, as floats; throws on a type it has no reader for
 inline void dequantize(uint32_t type, const uint8_t* src, size_t n, float* y) {
     switch (type) {
@@ -51,15 +67,20 @@ inline void dequantize(uint32_t type, const uint8_t* src, size_t n, float* y) {
     case T_BF16:
         for (size_t i = 0; i < n; ++i) { uint16_t h; std::memcpy(&h, src + 2 * i, 2); y[i] = bf2f(h); }
         return;
-    case T_Q8_0:
+    case T_Q4_1: dequant_nibbles32<false,true>(src,n,y); return;
+    case T_Q5_0: dequant_nibbles32<true,false>(src,n,y); return;
+    case T_Q5_1: dequant_nibbles32<true,true>(src,n,y); return;
+    case T_Q8_0: case T_Q8_1: {
+        const size_t offset=type==T_Q8_0?2:4;
         for (size_t b = 0; b < n / 32; ++b) {
-            const uint8_t* p = src + b * 34;
+            const uint8_t* p = src + b * (offset+32);
             uint16_t dh;
             std::memcpy(&dh, p, 2);
             const float d = h2f(dh);
-            for (int j = 0; j < 32; ++j) y[b * 32 + j] = d * (float) (int8_t) p[2 + j];
+            for (int j = 0; j < 32; ++j) y[b * 32 + j] = d * (float) (int8_t) p[offset + j];
         }
         return;
+    }
     case T_Q4_0:
         for (size_t b = 0; b < n / 32; ++b) {
             const uint8_t* p = src + b * 18;
@@ -227,30 +248,71 @@ inline uint32_t wanted_type(const std::string& name) {
     return 0xFFFFFFFFu;
 }
 
+// A caller may supply a Tensor outside the GGUF loader. Never size an
+// output, or read an input, from unchecked dimensions or a partial block.
+inline size_t checked_source_elements(const Tensor& t, const TypeInfo& from) {
+    size_t n=1;
+    for (const int64_t dim : t.ne) {
+        if (dim<=0 || uint64_t(dim)>std::numeric_limits<size_t>::max()/n)
+            throw std::runtime_error(t.name+": invalid conversion shape");
+        n*=static_cast<size_t>(dim);
+    }
+    if (t.ne[0]%from.block || !t.data || t.nbytes%from.bytes || t.nbytes/from.bytes!=n/from.block)
+        throw std::runtime_error(t.name+": inconsistent conversion payload");
+    return n;
+}
+
 // `t` converted to `target` (Q8_0 or F32) into `out`; the Tensor then points at `out`
 inline void convert(Tensor& t, uint32_t target, std::vector<uint8_t>& out) {
-    size_t n = 1;
-    for (int d = 0; d < 4; ++d) n *= (size_t) t.ne[d];
     const TypeInfo from = type_info(t.type);
-    if (t.ne[0] % from.block) throw std::runtime_error(t.name + ": rows are not a whole number of blocks");
+    const size_t n = checked_source_elements(t, from);
     if (target == T_Q8_0 && t.ne[0] % 32) throw std::runtime_error(t.name + ": rows are not a whole number of Q8_0 blocks");
     if (target != T_F32 && target != T_Q8_0)
         throw std::runtime_error("tensor_convert: target type " + std::to_string(target));
     const TypeInfo to = type_info(target);
     if (n / to.block > std::numeric_limits<size_t>::max() / to.bytes)
         throw std::runtime_error(t.name + ": converted tensor is too large");
+    // A caller can convert an owned result again using the same output
+    // buffer. Growing it would invalidate its own source before the read.
+    if (t.data == out.data() && target != t.type) {
+        std::vector<uint8_t> fresh;
+        convert(t,target,fresh);
+        out.swap(fresh);
+        return;
+    }
     out.resize(n / to.block * to.bytes);
 
-    // All supported input blocks divide 256, and the Q8_0 scale is local to each group of 32.
-    // Keep at most 64 KiB of FP32 scratch per worker, not a second full copy of the embedding table.
-    constexpr size_t chunk = 16 * 1024;
-    std::vector<float> f(std::min(n, chunk));
-    for (size_t off = 0; off < n; off += chunk) {
-        const size_t count = std::min(chunk, n - off);
-        dequantize(t.type, t.data + off / from.block * from.bytes, count, f.data());
-        uint8_t* dst = out.data() + off / to.block * to.bytes;
-        if (target == T_F32) std::memcpy(dst, f.data(), count * sizeof(float));
-        else quantize_q8_0(f.data(), count, dst);
+    if (target == t.type) {
+        if (out.data()!=t.data) std::memcpy(out.data(),t.data,t.nbytes);
+    } else if (target == T_F32 && (t.type == T_BF16 || t.type == T_F16)) {
+        // Write bytes rather than aliasing vector<uint8_t> storage as float.
+        // BF16 is exactly an FP32 high word, including NaN payloads.
+        const uint8_t* source=t.data;
+        uint8_t* dest=out.data();
+        if (t.type == T_BF16) {
+            for(size_t i=0;i<n;++i) {
+                uint16_t h; std::memcpy(&h,source+2*i,2);
+                const uint32_t x=uint32_t(h)<<16; std::memcpy(dest+4*i,&x,4);
+            }
+        } else {
+            for(size_t i=0;i<n;++i) {
+                uint16_t h; std::memcpy(&h,source+2*i,2);
+                const float x=h2f(h); std::memcpy(dest+4*i,&x,4);
+            }
+        }
+    } else {
+        // Every physical input block divides 256, and scales on the target
+        // are independent per 32 values. One L1-resident uninitialized tile,
+        // no separate heap allocation and zero-fill per tensor.
+        constexpr size_t chunk = 512;
+        std::array<float,chunk> f;
+        for (size_t off = 0; off < n; off += chunk) {
+            const size_t count = std::min(chunk, n - off);
+            dequantize(t.type, t.data + off / from.block * from.bytes, count, f.data());
+            uint8_t* dst = out.data() + off / to.block * to.bytes;
+            if (target == T_F32) std::memcpy(dst, f.data(), count * sizeof(float));
+            else quantize_q8_0(f.data(), count, dst);
+        }
     }
     t.type = target;
     t.data = out.data();
@@ -264,17 +326,37 @@ inline void convert(Tensor& t, uint32_t target, std::vector<uint8_t>& out) {
 // Lossless: nibble = code + 7 gives (code + 7 - 8) * d, the same product. The engine's Q4_0 kernels then read it (the draft layer's
 // experts.bin goes the same way, model.cpp Mtp::experts). Twice the bytes.
 inline void repack_q2_0_to_q4_0(Tensor& t, std::vector<uint8_t>& out) {
-    if (t.ne[0] % 64) throw std::runtime_error(t.name + ": rows are not a whole number of Q2_0 blocks");
-    const size_t nb = t.nbytes / 18;
+    if (t.type != T_Q2_0) throw std::runtime_error(t.name+": expected Q2_0 source");
+    const size_t nb=checked_source_elements(t,type_info(t.type))/64;
+    if (nb>out.max_size()/36) throw std::runtime_error(t.name+": repack is too large");
+    if (t.data == out.data()) {
+        std::vector<uint8_t> fresh;
+        repack_q2_0_to_q4_0(t,fresh);
+        out.swap(fresh);
+        return;
+    }
     out.resize(nb * 36);
+    // Four bytes containing four independent low nibbles. Shifting the
+    // entire word by four cannot carry between bytes (each is at most 10).
+    static constexpr auto lanes=[] {
+        std::array<std::array<uint8_t,4>,256> table{};
+        for(unsigned b=0;b<256;++b)
+            for(unsigned j=0;j<4;++j) table[b][j]=uint8_t(7+((b>>(2*j))&3));
+        return table;
+    }();
     for (size_t b = 0; b < nb; ++b) {
-        const uint8_t* in = t.data + b * 18;
-        auto code = [&](int j) { return (in[2 + j / 4] >> (2 * (j % 4))) & 3; };
-        for (int h = 0; h < 2; ++h) {
-            uint8_t* o = out.data() + (2 * b + (size_t) h) * 18;
-            o[0] = in[0];
-            o[1] = in[1];
-            for (int i = 0; i < 16; ++i) o[2 + i] = (uint8_t) ((code(32 * h + i) + 7) | ((code(32 * h + 16 + i) + 7) << 4));
+        const uint8_t* in=t.data+b*18;
+        for(unsigned h=0;h<2;++h) {
+            uint8_t* o=out.data()+(2*b+h)*18;
+            std::memcpy(o,in,2);
+            const uint8_t* qs=in+2+h*8;
+            for(unsigned j=0;j<4;++j) {
+                uint32_t lo,hi;
+                std::memcpy(&lo,lanes[qs[j]].data(),4);
+                std::memcpy(&hi,lanes[qs[4+j]].data(),4);
+                const uint32_t packed=lo|(hi<<4);
+                std::memcpy(o+2+j*4,&packed,4);
+            }
         }
     }
     t.type = T_Q4_0;

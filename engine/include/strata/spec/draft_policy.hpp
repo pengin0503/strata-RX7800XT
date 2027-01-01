@@ -369,6 +369,7 @@ private:
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> tried_{};      // lookup windows of that size run with no time yet
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> delayed_n_{};  // of cost_n_: times applied by apply_costs (not new probes)
     struct HeldCost { int64_t end; int bucket; int t; double ms; double age; };
+    std::size_t held_begin_ = 0;  // first unapplied observation
     std::vector<HeldCost> held_;                                          // defer_cost, oldest first
 };
 

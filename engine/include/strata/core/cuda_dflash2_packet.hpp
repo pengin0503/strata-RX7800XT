@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "strata/artifact/gguf_block_geometry.hpp"
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/df2_sm86_work_plan.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -33,8 +34,13 @@ struct Df2CudaPackGeometry {
     int q_width{}, kv_width{}, tap_width{}, dyn_width{}, block_quant_width{}, context_quant_width{};
     constexpr bool valid() const noexcept { return q_width > 0; }
     static constexpr Df2CudaPackGeometry make(int N,int NH,int NKV,int HD,int I,int group,
-                                               size_t taps,int window,int64_t vocab) noexcept {
-        if (!((N==2048 && NH==16 && NKV==2) || (N==2560 && NH==32 && NKV==8)) ||
+                                               size_t taps,int window,int64_t vocab,bool allow_generic=false) noexcept {
+        const bool measured=(N==2048 && NH==16 && NKV==2) || (N==2560 && NH==32 && NKV==8);
+        // Actual tiled K=512 and RMS (3 x 1024) contract. Q/K normalization
+        // uses CUDA grid.y=NH+NKV and attention schedules four query heads/CTA.
+        const bool generic=allow_generic && N>0 && N<=3072 && N%512==0 &&
+            strata::kernels::df2_tc_group_geometry(NH,NKV) && int64_t(NH)+NKV<=65535;
+        if ((!measured && !generic) ||
             HD!=128 || I<=0 || I%512!=0 || I>INT32_MAX/8 ||
             group<=0 || N%group!=0 || taps==0 || taps>16 || window<=0 || window>kDf2CudaWindowRows ||
             vocab<=0 || vocab>INT32_MAX) return {};

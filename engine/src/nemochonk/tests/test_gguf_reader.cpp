@@ -1197,6 +1197,17 @@ void test_packed_cpu_matrix_and_moe(const ScopedTempDir& dir) {
     for(size_t t=0;t<9;++t)CHECK(backend.dense_ffn_step(xs.data()+t*D,fp,serial.data()+t*D));
     CHECK(std::memcmp(result.data(),serial.data(),result.size()*sizeof(float))==0);
   }
+  // Equal shapes alone do not imply a tied gate. Reuse only the exact
+  // physical row interval, format and scale table. Compare against a
+  // separately decoded equal-valued but independently owned gate.
+  PackedGgufCpuMatrix twin_up;CHECK(twin_up.load(reader,"dense_up",dense_up.payload.size(),&err));
+  CHECK(du.matrix().same_storage(du.matrix())&&!du.matrix().same_storage(twin_up.matrix()));
+  CHECK(!du.matrix().subrows(0,64).same_storage(du.matrix().subrows(64,64)));
+  std::vector<float> gate_x(3*D),tied_y(gate_x.size()),twin_y(gate_x.size());
+  for(size_t i=0;i<gate_x.size();++i)gate_x[i]=float(int(i%23)-11)*0.25f;
+  packed_ff.gate=twin_up.matrix();CHECK(backend.dense_ffn_batch(gate_x,fp,twin_y));
+  packed_ff.gate=du.matrix();CHECK(backend.dense_ffn_batch(gate_x,fp,tied_y));
+  CHECK(std::memcmp(twin_y.data(),tied_y.data(),tied_y.size()*sizeof(float))==0);
   packed_ff.gate=dd.matrix();CHECK(!backend.dense_ffn_step(x.data(),fp,y.data()));
 
   std::vector<float> logits1(128),logits2(128),lb(128,0.125f);
@@ -1527,6 +1538,16 @@ void test_packed_attention_and_moe_projections(const ScopedTempDir& dir) {
   cfg.sampling.max_tokens=2;cfg.sampling.temperature=0;cfg.dsa_kv.max_context_tokens=64;
   auto result=loop.run(std::vector<TokenId>(prompt.begin(),prompt.end()),cfg);
   CHECK(result.ok&&result.output_tokens.size()==2&&batched.position()>=prompt.size());
+  // Intermediate prefill results are never sampled; state-only chunks
+  // must produce the same subsequent tokens regardless of chunk boundary.
+  const auto reference_output=result.output_tokens;
+  batched.reset();cfg.prefill_chunk_size=2;
+  auto chunked=loop.run(std::vector<TokenId>(prompt.begin(),prompt.end()),cfg);
+  CHECK(chunked.ok&&chunked.output_tokens==reference_output);
+  CHECK(batched.head_rows_projected()==2); // final prompt and one decode
+  batched.reset();cfg.sampling.max_tokens=0;
+  const auto prefill_only=loop.run(std::vector<TokenId>(prompt.begin(),prompt.end()),cfg);
+  CHECK(prefill_only.ok&&batched.position()==prompt.size()&&batched.head_rows_projected()==0);
   // Actual target logits are used for every verification. The test drafter
   // proposes either a previously observed greedy target token or a wrong
   // ID to exercise both the new commit hook and rollback/replay hook.

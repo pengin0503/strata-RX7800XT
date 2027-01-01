@@ -9,6 +9,7 @@
 
 #include <cstdio>
 #include <initializer_list>
+#include <cstdint>
 
 namespace dkv = strata::program::draft_kv;
 
@@ -57,6 +58,25 @@ int main() {
             check(!p.try_batched && p.why == nullptr, "no draft layer: nothing tried, nothing said");
         }
 
+    // The actual chunk consumers overlap by all but the first/last token.
+    // No draft route must not even read an input; both routes share one copy.
+    {
+        dkv::ChunkTokens scratch;
+        auto neither = scratch.prepare(nullptr, 0, 17, false, false);
+        check(neither.current == nullptr && neither.next == nullptr && scratch.size() == 0, "no draft consumers need no conversion");
+        const int64_t prompt[] = {900, 11, 12, 13, 14, 901};
+        auto mtp = scratch.prepare(prompt, 1, 3, true, false);
+        check(mtp.current == nullptr && mtp.next && scratch.size() == 3 &&
+              mtp.next[0] == 12 && mtp.next[2] == 14, "MTP receives exactly the next-token rows");
+        auto df = scratch.prepare(prompt, 1, 3, false, true);
+        check(df.next == nullptr && df.current && scratch.size() == 3 &&
+              df.current[0] == 11 && df.current[2] == 13, "DFlash receives exactly the current-token rows");
+        auto both = scratch.prepare(prompt, 1, 3, true, true);
+        check(both.current && both.next == both.current + 1 && scratch.size() == 4 &&
+              both.current[0] == 11 && both.next[2] == 14, "both consumers share T+1 instead of 2*T conversions");
+        both = scratch.prepare(prompt, 3, 1, true, true);
+        check(both.current[0] == 13 && both.next[0] == 14 && scratch.size() == 2, "short subsequent chunk cannot reference the old buffer tail");
+    }
     std::printf(g_fail == 0 ? "draft_kv_plan_test: all ok\n" : "draft_kv_plan_test: %d FAILED\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

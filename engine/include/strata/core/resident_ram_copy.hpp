@@ -18,6 +18,34 @@
 
 namespace strata::core {
 
+// A borrowed RAM exchange buffer can be written asynchronously even if
+// a subsequent driver call fails. Track the device+stream before each
+// submission and fence every touched stream before leaving its owner.
+// A failed fence never short-circuits the other streams.
+template<class Home, class Fence>
+class PendingResidentCopies {
+public:
+    explicit PendingResidentCopies(Fence fence) : fence_(std::move(fence)) {}
+    PendingResidentCopies(const PendingResidentCopies&) = delete;
+    PendingResidentCopies& operator=(const PendingResidentCopies&) = delete;
+    ~PendingResidentCopies() { (void) finish(); }
+    void track(const Home& h) {
+        for (const auto& prior : homes_)
+            if (prior.dev == h.dev && prior.stream == h.stream) return;
+        homes_.push_back(h);
+    }
+    bool finish() {
+        bool ok = true;
+        for (const auto& home : homes_)
+            if (!fence_(home)) ok = false;
+        homes_.clear();
+        return ok;
+    }
+private:
+    Fence fence_;
+    std::vector<Home> homes_;
+};
+
 inline constexpr std::size_t kZen5CacheLineBytes = 64u;
 inline constexpr uint64_t kUbuntuDisplayVramCapMiB = 15360u;
 inline constexpr const char* kEnvLearnedExpertPlacement = "STRATA_LEARNED_EXPERT_PLACEMENT";
@@ -103,6 +131,7 @@ inline std::vector<std::pair<int32_t, int32_t>> plan_learned_expert_placement(
         double utility;
         double hit_prob;
         uint64_t aligned_bytes;
+        uint32_t layer_slot; // compact ordinal among actual candidates
     };
 
     std::vector<ScoredItem> items;
@@ -116,7 +145,7 @@ inline std::vector<std::pair<int32_t, int32_t>> plan_learned_expert_placement(
         if (aligned < c.expert_bytes || aligned > budget_bytes) continue;
         const double p = std::isfinite(c.hit_prob) ? std::clamp(c.hit_prob, 0.0, 1.0) : 0.0;
         const double u = latency_weighted_placement_utility(p, c.miss_latency_us, c.expert_bytes);
-        items.push_back(ScoredItem{c.layer, c.expert, u, p, aligned});
+        items.push_back(ScoredItem{c.layer, c.expert, u, p, aligned, 0});
     }
     if (items.empty()) return selected;
 
@@ -135,12 +164,20 @@ inline std::vector<std::pair<int32_t, int32_t>> plan_learned_expert_placement(
         return better(a, b);
     });
     std::size_t uniq = 0;
+    uint32_t distinct_layers = 0;
+    uint64_t min_bytes = budget_bytes;
     for (std::size_t i = 0; i < items.size(); ++i) {
         if (uniq == 0 || items[i].layer != items[uniq - 1].layer || items[i].expert != items[uniq - 1].expert) {
+            if (uniq == 0 || items[i].layer != items[uniq - 1].layer) ++distinct_layers;
+            items[i].layer_slot = distinct_layers - 1;
+            min_bytes = std::min(min_bytes, items[i].aligned_bytes);
             items[uniq++] = items[i];
         }
     }
     items.resize(uniq);
+    // Every chosen expert consumes at least this much RAM. Bound reserve
+    // by the actual deduplicated profile, not the declared model geometry.
+    selected.reserve(static_cast<size_t>(std::min<uint64_t>(uniq, budget_bytes / min_bytes)));
 
     std::sort(items.begin(), items.end(), better);
     std::vector<uint8_t> taken(items.size(), 0u);
@@ -149,13 +186,17 @@ inline std::vector<std::pair<int32_t, int32_t>> plan_learned_expert_placement(
     // Pass 1: round-robin per-layer residency floor (level 0..per_layer_floor-1) so every layer
     // gets its 1st resident expert before any layer claims a 2nd floor slot under tight budgets.
     if (per_layer_floor > 0) {
-        std::vector<int64_t> layer_kept(static_cast<std::size_t>(n_layers), 0);
+        std::vector<int64_t> layer_kept(distinct_layers, 0);
+        // When a budget cannot fit even the smallest remaining expert
+        // no later floor or global fill can add a row.
+
         for (int64_t level = 0; level < per_layer_floor; ++level) {
+            if (budget_bytes - used_bytes < min_bytes) return selected;
             bool placed_in_level = false;
             for (std::size_t i = 0; i < items.size(); ++i) {
                 if (taken[i] != 0u) continue;
                 const auto& it = items[i];
-                auto& kept = layer_kept[static_cast<std::size_t>(it.layer)];
+                auto& kept = layer_kept[it.layer_slot];
                 if (kept > level) continue;
                 if (it.aligned_bytes > budget_bytes - used_bytes) continue;
                 taken[i] = 1u;
@@ -170,6 +211,7 @@ inline std::vector<std::pair<int32_t, int32_t>> plan_learned_expert_placement(
 
     // Pass 2: global latency-weighted utility fill.
     for (std::size_t i = 0; i < items.size(); ++i) {
+        if (budget_bytes - used_bytes < min_bytes) break;
         if (taken[i] != 0u) continue;
         const auto& it = items[i];
         if (it.aligned_bytes > budget_bytes - used_bytes) continue;

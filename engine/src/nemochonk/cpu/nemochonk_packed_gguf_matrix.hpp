@@ -28,6 +28,10 @@ namespace strata::nemochonk::cpu {
 class PackedGgufCpuMatrixView {
  public:
   bool valid() const noexcept { return data_ && (decoder_||grid_lut_) && rows_ && cols_; }
+  bool same_storage(const PackedGgufCpuMatrixView& o) const noexcept {
+    return valid()&&data_==o.data_&&rows_==o.rows_&&cols_==o.cols_&&
+           wire_type_==o.wire_type_&&grid_lut_==o.grid_lut_&&adjacent_mxfp4_==o.adjacent_mxfp4_;
+  }
   uint32_t rows() const noexcept { return rows_; }
   uint32_t cols() const noexcept { return cols_; }
   size_t row_bytes() const noexcept { return grid_lut_?cols_:decoder_.row_bytes(); }

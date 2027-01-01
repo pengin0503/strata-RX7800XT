@@ -110,6 +110,34 @@ float log_pos_tau(int pos, int n_floor, float alpha) noexcept {
     return 1.0f + alpha * std::log(std::max(1.0f, r));
 }
 
+template<class Row>
+static void mix_normalized(Row&& row,size_t n_states,const float* queries,size_t n_queries,
+                           size_t D,float* scores,float* out,float* const* scattered) noexcept {
+    const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(D));
+
+
+    for (size_t q = 0; q < n_queries; ++q) {
+        const float* qv = queries + q * D;
+        float mx = -1e30f;
+        for (size_t s = 0; s < n_states; ++s) {
+            scores[s] = dot_f32(row(s), qv, D) * inv_sqrt_d;
+            if (scores[s] > mx) mx = scores[s];
+        }
+        float sum = 0.0f;
+        for (size_t s = 0; s < n_states; ++s) {
+            scores[s] = std::exp(scores[s] - mx);
+            sum += scores[s];
+        }
+        const float inv_sum = 1.0f / sum;
+        float* dst = scattered ? scattered[q] : out + q * D;
+        std::memset(dst, 0, D * sizeof(float));
+        for (size_t s = 0; s < n_states; ++s) {
+            const float w = scores[s] * inv_sum;
+            const float* sv = row(s);
+            for (size_t d = 0; d < D; ++d) dst[d] += w * sv[d];
+        }
+    }
+}
 void attn_res_mix_f32(
     const std::vector<const float*>& blocks,
     const float* cur,
@@ -124,30 +152,22 @@ void attn_res_mix_f32(
     }
     rms_norm_f32(cur, nullptr, normed.data() + blocks.size() * D, D, kInklingRmsEps);
 
-    const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(D));
     std::vector<float> scores(n_states);
+    mix_normalized([&](size_t s){return normed.data()+s*D;}, n_states,queries,n_queries,D,scores.data(),out,nullptr);
+}
 
-    for (size_t q = 0; q < n_queries; ++q) {
-        const float* qv = queries + q * D;
-        float mx = -1e30f;
-        for (size_t s = 0; s < n_states; ++s) {
-            scores[s] = dot_f32(normed.data() + s * D, qv, D) * inv_sqrt_d;
-            if (scores[s] > mx) mx = scores[s];
-        }
-        float sum = 0.0f;
-        for (size_t s = 0; s < n_states; ++s) {
-            scores[s] = std::exp(scores[s] - mx);
-            sum += scores[s];
-        }
-        const float inv_sum = 1.0f / sum;
-        float* dst = out + q * D;
-        std::memset(dst, 0, D * sizeof(float));
-        for (size_t s = 0; s < n_states; ++s) {
-            const float w = scores[s] * inv_sum;
-            const float* sv = normed.data() + s * D;
-            for (size_t d = 0; d < D; ++d) dst[d] += w * sv[d];
-        }
+void attn_res_bank_f32(const std::vector<std::vector<float>>& bank,size_t offset,
+                       const float* cur,bool normalized,const float* queries,size_t n_queries,
+                       size_t D,float* out,float* const* scattered) noexcept {
+    const size_t n=bank.size();
+    std::vector<float> scratch(n+1+(normalized?0:D));
+    if(!normalized){
+        float* norm=scratch.data()+n+1;
+        rms_norm_f32(cur,nullptr,norm,D,kInklingRmsEps);
+        cur=norm;
     }
+    mix_normalized([&](size_t s){return s==n?cur:bank[s].data()+offset;},
+                   n+1,queries,n_queries,D,scratch.data(),out,scattered);
 }
 
 void loop_control_f32(
@@ -159,17 +179,17 @@ void loop_control_f32(
     size_t D,
     size_t rank,
     float* out) noexcept {
-    std::vector<float> cat(2 * D);
+    std::vector<float> cat(2 * D+rank);
     rms_norm_f32(cur, nullptr, cat.data(), D, kInklingRmsEps);
     rms_norm_f32(msg, nullptr, cat.data() + D, D, kInklingRmsEps);
 
-    std::vector<float> gate(rank);
+    float* gate=cat.data()+2*D;
     for (size_t r = 0; r < rank; ++r) {
         gate[r] = dot_f32(w_down + r * (2 * D), cat.data(), 2 * D);
     }
     for (size_t d = 0; d < D; ++d) {
-        const float g = std::tanh(dot_f32(w_gain + d * rank, gate.data(), rank));
-        const float f = std::tanh(dot_f32(w_forget + d * rank, gate.data(), rank));
+        const float g = std::tanh(dot_f32(w_gain + d * rank, gate, rank));
+        const float f = std::tanh(dot_f32(w_forget + d * rank, gate, rank));
         out[d] = (1.0f - f) * cur[d] + g * msg[d];
     }
 }
@@ -232,7 +252,8 @@ void eval_inkling2_expert_batch(
     const GgufExpertView* view) noexcept {
     if (m == 0) return;
     std::vector<float> gu(m * 2 * inter);
-    std::vector<float> act(m * inter);
+    // SITU compacts two adjacent GU values forward into one; consumed rows are dead.
+    float* const act = gu.data();
 
     // 1. w13 projection [2*inter, hidden] (interleaved: even rows = gate, odd rows = up)
     if (gu_code == SkCode::GGUF_RAW) {
@@ -399,7 +420,7 @@ void eval_inkling2_expert_batch(
     // 2. SITU(beta=4.0, lb=25.0) on interleaved (even=gate, odd=up)
     for (size_t t = 0; t < m; ++t) {
         const float* gt = gu.data() + t * (2 * inter);
-        float* at = act.data() + t * inter;
+        float* at = act + t * inter;
         for (size_t j = 0; j < inter; ++j) {
             at[j] = situ_scalar(gt[2 * j], gt[2 * j + 1], kSituBeta, kSituLb);
         }
@@ -427,7 +448,7 @@ void eval_inkling2_expert_batch(
         if (g.ok) {
             std::vector<uint8_t> qa(m * act_rb);
             for (size_t t = 0; t < m; ++t) {
-                ak->fn(act.data() + t * inter, qa.data() + t * act_rb, static_cast<int64_t>(inter));
+                ak->fn(act + t * inter, qa.data() + t * act_rb, static_cast<int64_t>(inter));
             }
             size_t r = 0;
             if (dk4) {
@@ -458,7 +479,7 @@ void eval_inkling2_expert_batch(
                 const uint8_t* src = w2_base + r * row_b;
                 (void)g.decoder.decode(src, wrow.data());
                 for (size_t t = 0; t < m; ++t) {
-                    y_out[t * hidden + r] = dot_f32(wrow.data(), act.data() + t * inter, inter) * hdr.dn_scale;
+                    y_out[t * hidden + r] = dot_f32(wrow.data(), act + t * inter, inter) * hdr.dn_scale;
                 }
             }
         }
@@ -471,14 +492,14 @@ void eval_inkling2_expert_batch(
         const uint8_t* w2_s = w2_p + w2_p_bytes;
         if (m == 1) {
             for (size_t r = 0; r < hidden; ++r) {
-                y_out[r] = dot_sf4_f32_row(w2_p + r * (inter / 2), w2_s + r * (inter / 16), w2_outer, act.data(), inter);
+                y_out[r] = dot_sf4_f32_row(w2_p + r * (inter / 2), w2_s + r * (inter / 16), w2_outer, act, inter);
             }
         } else {
             std::vector<float> wrow(inter);
             for (size_t r = 0; r < hidden; ++r) {
                 dequant_sf4_row(w2_p + r * (inter / 2), w2_s + r * (inter / 16), w2_outer, wrow.data(), inter);
                 for (size_t t = 0; t < m; ++t) {
-                    y_out[t * hidden + r] = dot_f32(wrow.data(), act.data() + t * inter, inter);
+                    y_out[t * hidden + r] = dot_f32(wrow.data(), act + t * inter, inter);
                 }
             }
         }
@@ -488,14 +509,14 @@ void eval_inkling2_expert_batch(
         const uint8_t* w2_s = w2_w + w2_w_bytes;
         if (m == 1) {
             for (size_t r = 0; r < hidden; ++r) {
-                y_out[r] = dot_mx8_f32_row(w2_w + r * inter, w2_s + r * (inter / 32), act.data(), inter);
+                y_out[r] = dot_mx8_f32_row(w2_w + r * inter, w2_s + r * (inter / 32), act, inter);
             }
         } else {
             std::vector<float> wrow(inter);
             for (size_t r = 0; r < hidden; ++r) {
                 dequant_mx8_row(w2_w + r * inter, w2_s + r * (inter / 32), wrow.data(), inter);
                 for (size_t t = 0; t < m; ++t) {
-                    y_out[t * hidden + r] = dot_f32(wrow.data(), act.data() + t * inter, inter);
+                    y_out[t * hidden + r] = dot_f32(wrow.data(), act + t * inter, inter);
                 }
             }
         }
@@ -510,7 +531,7 @@ void eval_inkling2_expert_batch(
         const size_t a_stride = inter / SUB_G;
         std::vector<BlockQ8_1_G64> qact(m * a_stride);
         for (size_t t = 0; t < m; ++t) {
-            float* at = act.data() + t * inter;
+            float* at = act + t * inter;
             for (size_t j = 0; j < inter; ++j) at[j] *= inv_s[j];
             quantize_q8_1_g64(at, qact.data() + t * a_stride, inter);
         }

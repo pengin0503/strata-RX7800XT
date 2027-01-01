@@ -456,13 +456,20 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
   const bool snap_enabled = cfg.enable_prefix_cache && cfg.enable_snapshot_prefix_cache &&
                             snapshot_prefix_cache_ && snapshot_prefix_cache_->is_valid();
   RequestSnapshotState req_snap_state{};
-  std::vector<TokenId> snap_token_seq;
+  const bool snap_decode=snap_enabled && snapshot_prefix_cache_->mode()==PrefixCachingMode::Snapshot;
+  const uint32_t snap_blk=snap_enabled ? snapshot_prefix_cache_->block_size_tokens() : 0;
+  std::vector<TokenId> snap_tail; // Only the incomplete block needs tokens; completed blocks have digests.
   uint32_t snap_matched_tokens = 0U;
   bool snap_finalized = false;
 
   auto finalize_snapshot_cache = [&]() {
     if (!snap_enabled || snap_finalized) return;
     snap_finalized = true;
+    if(req_snap_state.has_decode_candidate) {
+      auto& cand=req_snap_state.decode_candidate;
+      const auto end=req_snap_state.active_kv_blocks.begin()+static_cast<std::ptrdiff_t>(cand.token_pos/snap_blk);
+      cand.full_kv_blocks.assign(req_snap_state.active_kv_blocks.begin(),end);
+    }
     (void)snapshot_prefix_cache_->cache_blocks_on_free(req_snap_state);
     phase6_telemetry_.snapshot_commits = snapshot_prefix_cache_->stats().commits;
   };
@@ -584,7 +591,6 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
 
   // SnapshotPrefixCache (vllm#74749) right-to-left lookup & hit pinning.
   if (snap_enabled && prompt_len > 1U) {
-    const uint32_t snap_blk = snapshot_prefix_cache_->block_size_tokens();
     if (prompt_len - 1U >= snap_blk) {
       req_snap_state.prefix_hashes = compute_chained_prefix_hashes(prompt_tokens, snap_blk);
       const SnapshotMatchResult snap_match =
@@ -652,6 +658,12 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
 
   std::vector<float> last_logits;
   uint32_t pos = result.cached_prefix_tokens;
+  // A current-state checksum must be taken while the backend cursor is
+  // exactly at the snapshot boundary, not after forwarding an unaligned tail.
+  const uint32_t snapshot_at=snap_enabled && cfg.cache_prompt_prefix ? (prompt_len/snap_blk)*snap_blk : 0U;
+  std::optional<uint64_t> snapshot_checksum;
+  if(backend_.compute_gdp_checksum && snapshot_at>snap_matched_tokens && pos==snapshot_at)
+    snapshot_checksum=backend_.compute_gdp_checksum(pos);
 
   while (pos < prompt_len) {
     uint32_t chunk_end = pos + std::min(cfg.prefill_chunk_size, prompt_len - pos);
@@ -668,11 +680,17 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
       chunk_end = std::min<uint32_t>(chunk_end, next_snap_pos);
     }
 
+    if(backend_.compute_gdp_checksum && snapshot_at>snap_matched_tokens && pos<snapshot_at)
+      chunk_end=std::min(chunk_end,snapshot_at);
     const uint32_t chunk_start = pos;
     const uint32_t chunk_len = chunk_end - pos;
     std::span<const TokenId> chunk_span(prompt_tokens.data() + pos, chunk_len);
     std::vector<std::vector<float>> chunk_logits;
-    if (!backend_.step_forward(pos, chunk_span, /*return_all_logits=*/false, chunk_logits)) {
+    const bool need_logits=chunk_end==prompt_len && cfg.sampling.max_tokens!=0;
+    const bool advanced=!need_logits && backend_.prefill_state_only
+        ? backend_.prefill_state_only(pos,chunk_span)
+        : backend_.step_forward(pos,chunk_span,/*return_all_logits=*/false,chunk_logits);
+    if (!advanced) {
       return fail("Backend step_forward failed during chunked prefill.");
     }
     if (!session.checkpoint().advance_commit(chunk_len)) {
@@ -697,13 +715,16 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
     result.prefilled_tokens += chunk_len;
     ++result.prefill_chunks;
     pos = chunk_end;
+    if(backend_.compute_gdp_checksum && snapshot_at>snap_matched_tokens && pos==snapshot_at)
+      snapshot_checksum=backend_.compute_gdp_checksum(pos);
 
     if (should_cache_prefix && cache_page_size > 0U && pos > result.cached_prefix_tokens &&
         (pos % cache_page_size == 0U)) {
       const uint32_t cur_page = pos / cache_page_size;
       if ((cur_page % cache_stride == 0U) || (pos == aligned_prompt_len)) {
         const uint64_t checksum =
-            backend_.compute_gdp_checksum ? backend_.compute_gdp_checksum(pos) : 0ULL;
+            (snapshot_checksum && pos==snapshot_at) ? *snapshot_checksum :
+            (backend_.compute_gdp_checksum ? backend_.compute_gdp_checksum(pos) : 0ULL);
         const std::span<const TokenId> prefix_slice(prompt_tokens.data(),pos);
         const PrefixInsertResult ins = prefix_cache_->insert_prefix(
             prefix_slice,checksum,/*terminal_snapshot_only=*/true,backend_.prefix_page_table_required);
@@ -718,7 +739,7 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
       }
     }
 
-    if (pos == prompt_len) {
+    if (need_logits) {
       if (chunk_logits.empty() || chunk_logits.back().empty()) {
         return fail("Backend step_forward returned empty logits at end of prefill.");
       }
@@ -728,22 +749,26 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
 
   // Prepare SnapshotPrefixCache prefill boundary candidate (committed on free).
   if (snap_enabled) {
-    snap_token_seq = prompt_tokens;
-    const uint32_t snap_blk = snapshot_prefix_cache_->block_size_tokens();
     const uint32_t aligned_blocks = prompt_len / snap_blk;
+    if(snap_decode) {
+      if(req_snap_state.prefix_hashes.size()<aligned_blocks)
+        req_snap_state.prefix_hashes=compute_chained_prefix_hashes(prompt_tokens,snap_blk);
+      snap_tail.assign(prompt_tokens.begin()+static_cast<std::ptrdiff_t>(aligned_blocks*snap_blk),prompt_tokens.end());
+    }
     while (req_snap_state.active_kv_blocks.size() < static_cast<size_t>(aligned_blocks)) {
       const BlockId kv_id = snapshot_prefix_cache_->allocate_kv_block();
       if (kv_id == kInvalidBlockId) break;
       req_snap_state.active_kv_blocks.push_back(kv_id);
     }
     const uint32_t aligned_tokens = aligned_blocks * snap_blk;
-    if (cfg.cache_prompt_prefix && aligned_blocks > 0U && aligned_tokens > snap_matched_tokens &&
+    if (cfg.cache_prompt_prefix && (!backend_.compute_gdp_checksum || snapshot_checksum) &&
+        aligned_blocks > 0U && aligned_tokens > snap_matched_tokens &&
         req_snap_state.active_kv_blocks.size() >= static_cast<size_t>(aligned_blocks)) {
       const BlockId st_id = snapshot_prefix_cache_->allocate_state_block();
       if (st_id != kInvalidBlockId) {
         req_snap_state.active_state_blocks.push_back(st_id);
         if (req_snap_state.prefix_hashes.size() < aligned_blocks)
-          req_snap_state.prefix_hashes = compute_chained_prefix_hashes(snap_token_seq, snap_blk);
+          req_snap_state.prefix_hashes = compute_chained_prefix_hashes(prompt_tokens, snap_blk);
         if (req_snap_state.prefix_hashes.size() >= static_cast<size_t>(aligned_blocks)) {
           SnapshotCandidate cand{};
           cand.prefix_hash = req_snap_state.prefix_hashes[static_cast<size_t>(aligned_blocks - 1U)];
@@ -752,9 +777,7 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
               req_snap_state.active_kv_blocks.begin(),
               req_snap_state.active_kv_blocks.begin() + static_cast<std::ptrdiff_t>(aligned_blocks));
           cand.gdp_state_block = st_id;
-          cand.gdp_state_checksum = backend_.compute_gdp_checksum
-                                        ? backend_.compute_gdp_checksum(aligned_tokens)
-                                        : static_cast<uint64_t>(aligned_tokens);
+          cand.gdp_state_checksum = snapshot_checksum.value_or(static_cast<uint64_t>(aligned_tokens));
           req_snap_state.has_prefill_snapshot = true;
           req_snap_state.prefill_snapshot = std::move(cand);
         }
@@ -860,59 +883,48 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
   };
 
   // Helper to update SnapshotPrefixCache decode-boundary candidate after committed decode tokens.
+  auto append_snapshot_token = [&](TokenId token) {
+    snap_tail.push_back(token);
+    if(snap_tail.size()==snap_blk) {
+      auto& hashes=req_snap_state.prefix_hashes;
+      hashes.push_back(detail::chain_block_hash(hashes.empty()?kPrefixRootHash:hashes.back(),snap_tail.data(),snap_blk));
+      snap_tail.clear();
+    }
+  };
   auto advance_snapshot_decode_candidate = [&]() {
-    if (!snap_enabled) return;
-    const uint32_t snap_blk = snapshot_prefix_cache_->block_size_tokens();
-    const uint32_t total_blocks = static_cast<uint32_t>(snap_token_seq.size()) / snap_blk;
-    while (req_snap_state.active_kv_blocks.size() < static_cast<size_t>(total_blocks)) {
-      const BlockId kv_id = snapshot_prefix_cache_->allocate_kv_block();
-      if (kv_id == kInvalidBlockId) return;
+    // An accepted MTP batch may cross an aligned frontier. Its current
+    // GDP state is newer; keep the prior exact candidate rather than
+    // publishing a made-up historical checksum or changing draft decisions.
+    if(!snap_tail.empty())return;
+    const size_t total_blocks=req_snap_state.prefix_hashes.size();
+    const uint32_t aligned_tokens=static_cast<uint32_t>(total_blocks)*snap_blk;
+    const uint32_t prev_pos=req_snap_state.has_decode_candidate ? req_snap_state.decode_candidate.token_pos :
+        req_snap_state.has_prefill_snapshot ? req_snap_state.prefill_snapshot.token_pos : snap_matched_tokens;
+    if(aligned_tokens<=prev_pos)return;
+    while(req_snap_state.active_kv_blocks.size()<total_blocks) {
+      const BlockId kv_id=snapshot_prefix_cache_->allocate_kv_block();
+      if(kv_id==kInvalidBlockId)return;
       req_snap_state.active_kv_blocks.push_back(kv_id);
     }
-    const uint32_t aligned_tokens = total_blocks * snap_blk;
-    const uint32_t prev_pos =
-        req_snap_state.has_decode_candidate
-            ? req_snap_state.decode_candidate.token_pos
-            : (req_snap_state.has_prefill_snapshot ? req_snap_state.prefill_snapshot.token_pos
-                                                   : snap_matched_tokens);
-    if (total_blocks > 0U && aligned_tokens > prev_pos &&
-        req_snap_state.active_kv_blocks.size() >= static_cast<size_t>(total_blocks)) {
-      const BlockId st_id = snapshot_prefix_cache_->allocate_state_block();
-      if (st_id != kInvalidBlockId) {
-        req_snap_state.active_state_blocks.push_back(st_id);
-        auto& hashes = req_snap_state.prefix_hashes;
-        constexpr PrefixHash128 root_hash{0x243F6A8885A308D3ULL, 0x13198A2E03707344ULL};
-        PrefixHash128 parent = hashes.empty() ? root_hash : hashes.back();
-        for (size_t b = hashes.size(); b < total_blocks; ++b) {
-          parent = detail::chain_block_hash(parent, snap_token_seq.data() + b * snap_blk, snap_blk);
-          hashes.push_back(parent);
-        }
-        if (req_snap_state.prefix_hashes.size() >= static_cast<size_t>(total_blocks)) {
-          SnapshotCandidate cand{};
-          cand.prefix_hash = req_snap_state.prefix_hashes[static_cast<size_t>(total_blocks - 1U)];
-          cand.token_pos = aligned_tokens;
-          cand.full_kv_blocks.assign(
-              req_snap_state.active_kv_blocks.begin(),
-              req_snap_state.active_kv_blocks.begin() + static_cast<std::ptrdiff_t>(total_blocks));
-          cand.gdp_state_block = st_id;
-          cand.gdp_state_checksum = backend_.compute_gdp_checksum
-                                        ? backend_.compute_gdp_checksum(aligned_tokens)
-                                        : static_cast<uint64_t>(aligned_tokens);
-          if (req_snap_state.has_decode_candidate) {
-            const auto old = req_snap_state.decode_candidate.gdp_state_block;
-            (void)snapshot_prefix_cache_->pool().dec_ref(old);
-            auto& blocks = req_snap_state.active_state_blocks;
-            blocks.erase(std::remove(blocks.begin(), blocks.end(), old), blocks.end());
-          }
-          req_snap_state.has_decode_candidate = true;
-          req_snap_state.decode_candidate = std::move(cand);
-        }
-      }
+    // The latest decode candidate is private until finalization. Reuse its
+    // state block; requiring a third spare block can strand a valid frontier.
+    auto& cand=req_snap_state.decode_candidate;
+    if(!req_snap_state.has_decode_candidate) {
+      cand.gdp_state_block=snapshot_prefix_cache_->allocate_state_block();
+      if(cand.gdp_state_block==kInvalidBlockId)return;
+      req_snap_state.active_state_blocks.push_back(cand.gdp_state_block);
     }
+    cand.prefix_hash=req_snap_state.prefix_hashes.back();
+    cand.token_pos=aligned_tokens;
+    cand.gdp_state_checksum=backend_.compute_gdp_checksum ?
+        backend_.compute_gdp_checksum(aligned_tokens) : static_cast<uint64_t>(aligned_tokens);
+    req_snap_state.has_decode_candidate=true;
   };
 
   bool stopped = false;
   TokenId current_token = sample_fn(last_logits, cfg.sampling);
+  // Release the prefill row before allocating speculative decode logits.
+  std::vector<float>().swap(last_logits);
   emit_token(current_token, &stopped);
 
   uint32_t normal_steps_since_disable = 0;
@@ -976,12 +988,10 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
 
     const uint32_t actual_k = static_cast<uint32_t>(drafts.size());
     if (actual_k > 0U) {
-      std::vector<TokenId> verify_batch;
-      verify_batch.reserve(1U + actual_k);
-      verify_batch.push_back(current_token);
-      for (TokenId d : drafts) {
-        verify_batch.push_back(d);
-      }
+      // want_k is bounded by the three proposal slots above.
+      std::array<TokenId,4> verify_ids{current_token};
+      std::copy(drafts.begin(),drafts.end(),verify_ids.begin()+1);
+      const std::span<const TokenId> verify_batch(verify_ids.data(),size_t(actual_k)+1);
 
       if (!run_shortcut_guard_step(current_token, cur_seq)) {
         return fail("Mistral5#13 MTP shortcut pre-norm ordering invariant failed during MTP step.");
@@ -1092,11 +1102,10 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
 
       // Publish only committed inputs, once after rollback. No speculative
       // vector copies, page allocation, state snapshots or later undo.
-      if (snap_enabled) {
-        snap_token_seq.push_back(current_token);
-        snap_token_seq.insert(snap_token_seq.end(), drafts.begin(),
-                              drafts.begin() + emitted_accepted);
-        if (rolled_back > 0U) ++phase6_telemetry_.snapshot_mtp_rollbacks;
+      if(snap_enabled && rolled_back>0U)++phase6_telemetry_.snapshot_mtp_rollbacks;
+      if (snap_decode) {
+        append_snapshot_token(current_token);
+        for(uint32_t i=0;i<emitted_accepted;++i)append_snapshot_token(drafts[i]);
         advance_snapshot_decode_candidate();
       }
 
@@ -1141,8 +1150,8 @@ NemoChonkResult NemoChonkLoop::run_session(NemoChonkSession& session,
         return fail("HybridStateCheckpoint failed to commit single decode token.");
       }
 
-      if (snap_enabled) {
-        snap_token_seq.push_back(current_token);
+      if (snap_decode) {
+        append_snapshot_token(current_token);
         advance_snapshot_decode_candidate();
       }
 

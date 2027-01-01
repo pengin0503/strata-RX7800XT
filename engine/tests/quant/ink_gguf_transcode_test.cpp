@@ -153,6 +153,20 @@ static bool test_prepared_row_decoder() {
     ok &= !sq::prepare_f32_row_decoder(sq::Type::Q4_K, 257);
     ok &= !sq::prepare_f32_row_decoder(static_cast<sq::Type>(43), 256);
     ok &= !sq::prepare_f32_row_decoder(sq::Type::F32, INT64_MAX);
+    // Host decodability, not the GPU admission list, decides CPU fallback.
+    for (uint32_t wire : {9u, 15u, 34u, 35u, 41u}) {
+        const auto plan=ink2::gguf_detail::gguf_prepare_row_decode(wire,256);
+        if (!plan) return false;
+        std::vector<uint8_t> payload(3*plan.row_bytes(),0x23);
+        std::vector<float> rowwise(768), batch(769,123.f);
+        for(size_t i=0;i<3;++i) ok &= plan.decode(payload.data()+i*plan.row_bytes(),rowwise.data()+i*256);
+        ok &= !plan.decode_rows(payload.data(),payload.size()-1,batch.data(),768,3);
+        ok &= !plan.decode_rows(payload.data(),payload.size(),batch.data(),767,3);
+        ok &= !plan.decode_rows(payload.data(),payload.size(),batch.data(),768,SIZE_MAX);
+        ok &= batch.front()==123.f;
+        ok &= plan.decode_rows(payload.data(),payload.size(),batch.data(),768,3);
+        ok &= !std::memcmp(batch.data(),rowwise.data(),768*sizeof(float)) && batch.back()==123.f;
+    }
     strata::TensorInfo ti;
     ti.shape={256,4};
     ok &= ink2::gguf_detail::gguf_has_rows(ti,3,256);
@@ -246,7 +260,7 @@ static bool test_prepared_row_decoder() {
     // K-quant scales are at the END of Q2_K and Q3_K blocks, unlike
     // the other tested codecs. Include both finite extremes and every
     // combination of non-finite/negative-zero Q2_K scale/minimum.
-    for (auto type : {sq::Type::Q2_K,sq::Type::Q3_K}) {
+    for (auto type : {sq::Type::Q2_K,sq::Type::Q3_K,sq::Type::Q4_K,sq::Type::Q5_K,sq::Type::Q6_K}) {
         const auto* info=sq::type_info(type);
         constexpr size_t nb=110;
         const int64_t cols=int64_t(info->blck)*nb;
@@ -257,9 +271,10 @@ static bool test_prepared_row_decoder() {
         for(size_t block=0;block<nb;++block) {
             const auto h=half_scales[block%10];
             auto* raw=weights.data()+block*info->bytes;
-            const size_t offset=info->bytes-(type==sq::Type::Q2_K?4:2);
+            const bool leading=type==sq::Type::Q4_K || type==sq::Type::Q5_K;
+            const size_t offset=leading?0:info->bytes-(type==sq::Type::Q2_K?4:2);
             std::memcpy(raw+offset,&h,2);
-            if(type==sq::Type::Q2_K) {
+            if(leading || type==sq::Type::Q2_K) {
                 const auto m=half_scales[(block/10)%10];
                 std::memcpy(raw+offset+2,&m,2);
             }

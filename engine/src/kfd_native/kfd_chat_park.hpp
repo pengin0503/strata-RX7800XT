@@ -250,8 +250,12 @@ public:
         // Pick the parked conversation with the longest valid strict-prefix and SWA-covered reuse.
         std::list<Slot>::iterator best = slots_.end();
         glimmer::serve_prefix::PrefixReuseDecision best_d{};
-        for (auto it = slots_.begin(); it != slots_.end(); ++it) {
-            if (it->saved.lora_epoch != cache.lora_epoch ||
+        // The final prompt row always runs to produce logits. Once its
+        // strict-prefix upper bound is reached no later slot can improve it.
+        const size_t ceiling=prompt.empty()?0u:prompt.size()-1u;
+        for (auto it = slots_.begin(); ceiling>=2048 && d.reuse_len<ceiling &&
+             it!=slots_.end() && best_d.reuse_len<ceiling; ++it) {
+            if (it->saved.cached_tokens.size()<2048 || it->saved.lora_epoch != cache.lora_epoch ||
                 it->saved.cached_tokens.size() <= std::max(best_d.reuse_len, d.reuse_len)) continue;
             const auto candidate = it->rings.plan(it->saved, prompt);
             if (candidate.reuse_len > best_d.reuse_len && candidate.reuse_len > d.reuse_len &&

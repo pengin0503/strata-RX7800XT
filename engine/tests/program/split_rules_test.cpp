@@ -2,6 +2,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
+#include <random>
+#include <limits>
 
 #include "strata/program/split_rules.hpp"
 #include "strata/program/stage_reserve.hpp"
@@ -19,6 +21,74 @@ int main() {
         std::reverse(x.begin(),x.end());
         CHECK(routed_window(x) && routed_window(x)->cut==9);
         CHECK(!routed_window({{1,99,0,1,1},{1,99,.97,-1,1}}));
+    }
+    // Exercise the exact historical rank-fill formula as well as the reusable workspaces.
+    // Every stored intermediate matters to placement selection, including the order of double additions.
+    {
+        std::mt19937 rng(1234);
+        for (bool coverage : {false, true}) for (size_t n : {size_t(0), size_t(1), size_t(700)}) {
+            const auto curve = make_rank_mass(n, coverage, 2.75);
+            double total = 0;
+            for (size_t r = 0; r < n; ++r) {
+                const double m = coverage
+                    ? std::pow(1.0 - double(r) / double(n), 2.75) -
+                      std::pow(1.0 - double(r + 1) / double(n), 2.75)
+                    : std::pow(double(r) + 1.0, -1.2);
+                CHECK(curve.mass[r] == m);
+                total += m;
+            }
+            CHECK(curve.total == total);
+            std::vector<std::pair<int32_t, int32_t>> profile(n);
+            std::vector<int64_t> costs(67);
+            for (auto& r : profile) r = {int32_t(rng() % costs.size()), 0};
+            for (auto& c : costs) c = 1 + rng() % 500;
+            for (int ns : {2, 3, 5}) {
+                RankedFillScratch work(costs.size(), ns);
+                std::vector<int64_t> cuts(ns - 1), caps(ns), used(ns), cnt(ns);
+                for (int i = 0; i < 100; ++i) {
+                    for (auto& k : cuts) k = rng() % costs.size(); // include empty stages
+                    std::sort(cuts.begin(), cuts.end());
+                    for (auto& c : caps) c = int64_t(rng() % 100000) - 32;
+                    double hm = 0; int64_t held = 0;
+                    std::vector<double> mi(ns), hi(ns);
+                    std::vector<uint8_t> full(ns);
+                    std::fill(used.begin(), used.end(), 0);
+                    std::fill(cnt.begin(), cnt.end(), 0);
+                    for (size_t r = 0; r < n; ++r) {
+                        const auto l = profile[r].first;
+                        int st = 0;
+                        while (st + 1 < ns && l >= cuts[st]) ++st;
+                        mi[st] += curve.mass[r];
+                        if (full[st]) continue;
+                        if (used[st] + costs[l] > caps[st]) { full[st] = 1; continue; }
+                        used[st] += costs[l]; hm += curve.mass[r]; hi[st] += curve.mass[r]; ++held; ++cnt[st];
+                    }
+                    work.fill(profile, curve.mass, costs, cuts, caps);
+                    CHECK(work.used == used);
+                    CHECK(work.count == cnt);
+                    CHECK(work.mass == mi);
+                    CHECK(work.held_mass == hi);
+                    CHECK(work.total_held_mass == hm);
+                    CHECK(work.total_held == held);
+                }
+            }
+        }
+        RankedFillScratch work(2, 1);
+        work.fill({{0,0},{1,0},{1,1}}, {1.0, 2.0, 4.0},
+                  {INT64_MAX,1}, {}, {INT64_MAX});
+        CHECK(work.used[0] == INT64_MAX && work.count[0] == 1);
+        CHECK(work.mass[0] == 7.0 && work.held_mass[0] == 1.0);
+    }
+    // Budget quotes are cached only for an exact resident-KV configuration and geometry.
+    {
+        RangeQuotes quotes;
+        int calls = 0;
+        auto calc = [&](int64_t a, int64_t b) { ++calls; return uint64_t(a * 100 + b); };
+        CHECK(quotes.get(0, 3, 5, calc) == 305);
+        CHECK(quotes.get(0, 3, 5, calc) == 305 && calls == 1);
+        CHECK(quotes.get(20480, 3, 5, calc) == 305 && calls == 2);
+        CHECK(quotes.get(20480, 3, 6, calc) == 306 && calls == 3);
+        CHECK(quotes.get(0, 3, 5, calc) == 305 && calls == 3);
     }
     // the reporter's 4-GPU pick on a 48-layer model: layers 0-1, 2, 3-19, 20-47 -> cuts 2,3,20
     CHECK(smallest_stage({2, 3, 20}, 48) == 1);

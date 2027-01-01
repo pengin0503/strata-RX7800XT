@@ -125,15 +125,28 @@ struct CpuProjection {
     if(packed)return packed->gemv_batch(xs,ys,scratch);
     const size_t n=xs.size()/cols;
     const bool finite=std::all_of(xs.begin(),xs.end(),[](float v){return std::isfinite(v);});
-    // Matrix row stays cache-resident across the token tile.
-    for(uint32_t r=0;r<rows;++r) {
-      const float* w=fp32+size_t(r)*cols;
-      for(size_t t=0;t<n;++t) {
-        const float* x=xs.data()+t*cols;
-        const float v=finite?dot_f32<true>(w,x,cols):dot_f32(w,x,cols);
-        ys[t*rows+r]=sanitize_f32(v+0.0f);
+    // A row element is shared by the four independent FP64 accumulators.
+    // The addition order within each token stays identical to dot_f32.
+    auto run=[&]<bool Finite>() {
+      for(uint32_t r=0;r<rows;++r) {
+        const float* w=fp32+size_t(r)*cols;
+        size_t t=0;
+        for(;n-t>=4;t+=4) {
+          std::array<double,4> sums{};
+          const float* x=xs.data()+t*cols;
+          for(size_t i=0;i<cols;++i) {
+            const double a=sanitize_f32(w[i]);
+            for(size_t j=0;j<4;++j)
+              sums[j]+=a*double(Finite?x[j*cols+i]:sanitize_f32(x[j*cols+i]));
+          }
+          for(size_t j=0;j<4;++j)
+            ys[(t+j)*rows+r]=sanitize_f32(sanitize_f32(static_cast<float>(sums[j]))+0.0f);
+        }
+        for(;t<n;++t)
+          ys[t*rows+r]=sanitize_f32(dot_f32<Finite>(w,xs.data()+t*cols,cols)+0.0f);
       }
-    }
+    };
+    if(finite)run.template operator()<true>();else run.template operator()<false>();
     return true;
   }
 };
@@ -211,6 +224,18 @@ inline void quantize_finite_vec_fp8_e4m3fn(const float* src,
     if (v > max_abs) max_abs = v;
   }
   const float scale = (max_abs > 0.0f) ? (max_abs / kFp8E4M3Max) : 1.0f;
+  if(max_abs>0.f && max_abs<=kFp8E4M3Max/std::numeric_limits<float>::max()) {
+    // The reciprocal cannot be represented in float, even for valid finite
+    // KV. Normalize against the scale actually stored, including subnormals.
+    const float stored=std::max(scale,std::numeric_limits<float>::denorm_min());
+    const bool nearest=std::fegetround()==FE_TONEAREST;
+    *scale_out=stored;
+    for(uint32_t i=0;i<n;++i) {
+      const float v=static_cast<float>(double(src[i])/double(stored));
+      dst_fp8[i]=nearest?f32_to_fp8_e4m3(v):f32_to_fp8_e4m3fn(v);
+    }
+    return;
+  }
   const float inv_scale = (max_abs > 0.0f) ? (kFp8E4M3Max / max_abs) : 0.0f;
   *scale_out = scale;
   // Normal nearest-even mode uses the canonical bit encoder. Preserve
@@ -804,14 +829,15 @@ bool CpuNemoChonkBackend::dsa_sparse_mqa_step(uint32_t dsa_layer_idx,
   const auto oproj=resolve_projection(weights.w_o,pw,&PD::o,dim,n_heads*head_dim);
   const auto iq=resolve_projection(weights.w_idx_q,pw,&PD::idx_q,idx_heads*idx_dim,dim);
   const auto ik=resolve_projection(weights.w_idx_k,pw,&PD::idx_k,idx_dim,dim);
-  if(!qproj.valid()||!kproj.valid()||!vproj.valid()||!oproj.valid()||!ik.valid()||
+  const bool need_q=std::min(new_len,dims_.dsa_top_k)>1;
+  if(((need_q||qproj.present())&&!qproj.valid())||!kproj.valid()||!vproj.valid()||!oproj.valid()||!ik.valid()||
      (score_indexer&&!iq.valid()) ||
      !prepare_projection_scratch(scratch_wire_row_,{qproj,kproj,vproj,oproj,ik,score_indexer?iq:CpuProjection{}})||
      !ensure_dsa_rows(cache,new_len))return false;
 
   // Stage 1: Decode rows in the actual Q/K/V and indexer tensor formats.
   // Indexer Q remains genuinely unused while the causal set fits Top-K.
-  if(!qproj.project(x_in,scratch_dsa_q_.data(),scratch_wire_row_) ||
+  if((need_q&&!qproj.project(x_in,scratch_dsa_q_.data(),scratch_wire_row_)) ||
      !kproj.project(x_in,scratch_dsa_k_.data(),scratch_wire_row_) ||
      !vproj.project(x_in,scratch_dsa_v_.data(),scratch_wire_row_) ||
      !ik.project(x_in,scratch_dsa_idx_k_.data(),scratch_wire_row_))return false;
@@ -840,8 +866,12 @@ bool CpuNemoChonkBackend::dsa_sparse_mqa_step(uint32_t dsa_layer_idx,
 
   if (diag_out != nullptr) {
     diag_out->seq_len = new_len;
-    diag_out->selected_count = static_cast<uint32_t>(scratch_dsa_selected_.size());
-    diag_out->selected_positions = scratch_dsa_selected_;
+    diag_out->selected_count = std::min(new_len,dims_.dsa_top_k);
+    if(score_indexer)diag_out->selected_positions=scratch_dsa_selected_;
+    else {
+      diag_out->selected_positions.resize(diag_out->selected_count);
+      std::iota(diag_out->selected_positions.begin(),diag_out->selected_positions.end(),0U);
+    }
   }
   ++state_epoch_;
   return true;
@@ -859,7 +889,8 @@ bool CpuNemoChonkBackend::dsa_attention(DsaLayerKvCache& cache,uint32_t pos,
   const auto& active_index_heads=scratch_dsa_active_index_heads_;
   // Stage 2: Apply RoPE (theta = dims_.rope_theta == 10000) to Q and single-KV-head K
   if (weights.apply_rope) {
-    if (!rope_apply(q_values.data(), n_heads, head_dim, pos, dims_.rope_theta)) return false;
+    if (std::min(new_len,dims_.dsa_top_k)>1 &&
+        !rope_apply(q_values.data(), n_heads, head_dim, pos, dims_.rope_theta)) return false;
     if (!rope_apply(k_values.data(), 1U, head_dim, pos, dims_.rope_theta)) return false;
   }
 
@@ -893,12 +924,9 @@ bool CpuNemoChonkBackend::dsa_attention(DsaLayerKvCache& cache,uint32_t pos,
   // Stage 4: Indexer scores are unnecessary while every causal position
   // fits in the selected set. Still store indexer K for subsequent long turns.
   auto& selected=scratch_dsa_selected_;
-  if (!score_indexer) {
-    // Zero weighted indexer heads give exactly tied scores. Choose the
-    // same earliest IDs as DsaScoreFrontier, with no historical scan.
-    selected.resize(std::min(new_len,dims_.dsa_top_k));
-    std::iota(selected.begin(),selected.end(),0U);
-  } else {
+  // A dense/tied prefix has implicit positions 0..ns-1; materialize
+  // them only for an explicit diagnostic, not for each head/token.
+  if (score_indexer) {
   scratch_dsa_frontier_.reset(dims_.dsa_top_k);
   auto& idx_k_deq = scratch_dsa_idx_k_deq_;
   for (uint32_t t = 0U; t < new_len; ++t) {
@@ -942,7 +970,21 @@ bool CpuNemoChonkBackend::dsa_attention(DsaLayerKvCache& cache,uint32_t pos,
   auto& k_deq=scratch_dsa_k_deq_;
   auto& v_deq=scratch_dsa_v_deq_;
   auto& attn_logits=scratch_dsa_attn_logits_;
-  const size_t ns=selected.size();
+  const size_t ns=std::min(new_len,dims_.dsa_top_k);
+  const auto position=[&](size_t i){return score_indexer?selected[i]:static_cast<uint32_t>(i);};
+  if(ns==1) {
+    // Softmax of one finite (sanitized) score is exactly 1. Read the
+    // stored value (including actual FP8 rounding), not the input V.
+    const uint32_t row=position(0);
+    for(uint32_t d=0;d<head_dim;++d) {
+      const size_t at=size_t(row)*head_dim+d;
+      const float v=opts_.fp8_dsa_kv?fp8_e4m3fn_to_f32(cache.v_fp8[at])*cache.v_scales[row]:
+                    sanitize_f32(cache.v_f32[at]);
+      heads[d]=sanitize_f32(0.0f+v);
+    }
+    for(uint32_t h=1;h<n_heads;++h)std::copy_n(heads.data(),head_dim,heads.data()+size_t(h)*head_dim);
+    return true;
+  }
   attn_logits.resize(size_t(n_heads)*ns);
   auto& maxima=scratch_dsa_max_logits_;
   std::fill(maxima.begin(),maxima.end(),-std::numeric_limits<float>::infinity());
@@ -950,7 +992,7 @@ bool CpuNemoChonkBackend::dsa_attention(DsaLayerKvCache& cache,uint32_t pos,
   // MQA shares K/V across all query heads. Decode each selected row once;
   // every head keeps its original per-position reduction order.
   for(size_t si=0;si<ns;++si) {
-    const uint32_t t=selected[si];
+    const uint32_t t=position(si);
     const float* key;
     if(opts_.fp8_dsa_kv) {
       const uint8_t* kp=cache.k_fp8.data()+size_t(t)*head_dim;
@@ -984,7 +1026,7 @@ bool CpuNemoChonkBackend::dsa_attention(DsaLayerKvCache& cache,uint32_t pos,
     scratch_dsa_inv_sum_[h]=sum_exp>0.0 ? static_cast<float>(1.0/sum_exp) : 0.0f;
   }
   for(size_t si=0;si<ns;++si) {
-    const uint32_t t=selected[si];
+    const uint32_t t=position(si);
     const float* value;
     if(opts_.fp8_dsa_kv) {
       const uint8_t* vp=cache.v_fp8.data()+size_t(t)*head_dim;
@@ -1040,12 +1082,13 @@ bool CpuNemoChonkBackend::dsa_sparse_mqa_batch(uint32_t layer,uint32_t pos,
   const auto o=resolve_projection(weights.w_o,pw,&PD::o,dim,n_heads*head_dim);
   const auto iq=resolve_projection(weights.w_idx_q,pw,&PD::idx_q,idx_heads*idx_dim,dim);
   const auto ik=resolve_projection(weights.w_idx_k,pw,&PD::idx_k,idx_dim,dim);
-  if(!q.valid()||!k.valid()||!v.valid()||!o.valid()||!ik.valid()||(indexed&&!iq.valid())||
+  const size_t skip_q=dims_.dsa_top_k==1?count:(pos==0?1U:0U);
+  if(((skip_q<count||q.present())&&!q.valid())||!k.valid()||!v.valid()||!o.valid()||!ik.valid()||(indexed&&!iq.valid())||
      !prepare_projection_scratch(scratch_wire_row_,{q,k,v,o,ik,indexed?iq:CpuProjection{}}))return false;
   const uint32_t widths[]={q.rows,k.rows,v.rows,ik.rows,iq.rows,o.cols};
   try {
     for(size_t i=0;i<6;++i) {
-      const size_t n=i==4?indexed:count;
+      const size_t n=i==4?indexed:(i==0?count-skip_q:count);
       if(n>SIZE_MAX/widths[i])return false;
       scratch_dsa_batch_[i].resize(n*widths[i]);
     }
@@ -1059,7 +1102,8 @@ bool CpuNemoChonkBackend::dsa_sparse_mqa_batch(uint32_t layer,uint32_t pos,
   }catch(const std::bad_alloc&){return false;}
    catch(const std::length_error&){return false;}
   const CpuProjection projs[]={q,k,v,ik};
-  for(size_t i=0;i<4;++i)
+  if(skip_q<count && !q.project_batch(inputs.subspan(skip_q*dim),scratch_dsa_batch_[0],scratch_wire_row_))return false;
+  for(size_t i=1;i<4;++i)
     if(!projs[i].project_batch(inputs,scratch_dsa_batch_[i],scratch_wire_row_))return false;
   if(indexed) {
     const auto sparse_inputs=inputs.subspan(dense_count*dim);
@@ -1082,7 +1126,7 @@ bool CpuNemoChonkBackend::dsa_sparse_mqa_batch(uint32_t layer,uint32_t pos,
     auto row=[&](size_t i,size_t index){return std::span<float>(scratch_dsa_batch_[i]).subspan(index*widths[i],widths[i]);};
     const bool score=indexed&&t>=dense_count;
     const auto iq_row=score?row(4,t-dense_count):std::span<float>{};
-    if(!dsa_attention(cache,pos+static_cast<uint32_t>(t),weights,row(0,t),row(1,t),row(2,t),
+    if(!dsa_attention(cache,pos+static_cast<uint32_t>(t),weights,t<skip_q?std::span<float>{}:row(0,t-skip_q),row(1,t),row(2,t),
                       iq_row,row(3,t),row(5,t),score))return false;
     ++state_epoch_;
   }
@@ -1180,6 +1224,12 @@ bool CpuNemoChonkBackend::moe_512_top10_step(uint32_t moe_layer_idx,
                                              const MoeStepWeights& weights,
                                              float* y_out,
                                              MoeStepDiagnostics* diag_out) {
+  return moe_step_routed(moe_layer_idx,x_in,weights,y_out,diag_out,nullptr);
+}
+
+bool CpuNemoChonkBackend::moe_step_routed(uint32_t moe_layer_idx,const float* x_in,
+    const MoeStepWeights& weights,float* y_out,MoeStepDiagnostics* diag_out,
+    const std::array<RoutedExpertPick,kMoeTopK>* preselected) {
   if (!initialized_ || moe_layer_idx >= dims_.num_moe_layers) return false;
   if (!x_in || !y_out || (!weights.routed_experts && weights.packed_cpu_experts.empty())) {
     return false;
@@ -1209,10 +1259,13 @@ bool CpuNemoChonkBackend::moe_512_top10_step(uint32_t moe_layer_idx,
      !prepare_projection_scratch(scratch_wire_row_,{router,ld,lu,su,sd}))return false;
 
   // Stage 1: Router logits + NORMALIZED_SIGMOID Top-10 selection
-  scratch_moe_logits_.resize(num_experts);
-  if(!router.project(x_in,scratch_moe_logits_.data(),scratch_wire_row_))return false;
-
-  const auto picks=cpu_moe_route(scratch_moe_logits_.data(),weights,num_experts,top_k);
+  std::array<RoutedExpertPick,kMoeTopK> own_picks;
+  if(!preselected) {
+    scratch_moe_logits_.resize(num_experts);
+    if(!router.project(x_in,scratch_moe_logits_.data(),scratch_wire_row_))return false;
+    own_picks=cpu_moe_route(scratch_moe_logits_.data(),weights,num_experts,top_k);
+  }
+  const auto& picks=preselected?*preselected:own_picks;
 
   if(wire_cpu)for(uint32_t p=0;p<top_k;++p) {
     if(picks[p].weight!=0.0f &&
@@ -1282,7 +1335,9 @@ bool CpuNemoChonkBackend::moe_512_top10_step(uint32_t moe_layer_idx,
   }
 
   // Stage 4: Up-project routed bottleneck sum back to [dim]
-  if(!lu.project(scratch_moe_latent_accum_.data(),scratch_moe_routed_out_.data(),scratch_wire_row_))return false;
+  const bool direct_output=!has_shared && !(weights.apply_shortcut_moe_pos1 && weights.shortcut_residual);
+  if(!lu.project(scratch_moe_latent_accum_.data(),direct_output?y_out:scratch_moe_routed_out_.data(),
+                 scratch_wire_row_))return false;
 
   // Stage 5: Shared expert. Resolve its independent physical formats.
   // The up projection now checks the common activation once instead of
@@ -1296,7 +1351,7 @@ bool CpuNemoChonkBackend::moe_512_top10_step(uint32_t moe_layer_idx,
   }
 
   // Stage 6: Combine Routed + Shared + Shortcut-MoE (shortcut_moe_pos1)
-  for (uint32_t i = 0U; i < dim; ++i) {
+  if(!direct_output)for (uint32_t i = 0U; i < dim; ++i) {
     float val = scratch_moe_routed_out_[i];
     if (has_shared) {
       val += scratch_moe_shared_out_[i];
@@ -1328,11 +1383,12 @@ bool CpuNemoChonkBackend::moe_512_top10_batch(uint32_t layer,std::span<const flo
     return !s.empty()&&lt(s.data(),outputs.data()+outputs.size())&&lt(outputs.data(),s.data()+s.size());
   };
   if(overlaps(inputs)||overlaps(shortcuts))return false;
-  auto serial=[&]() {
+  auto serial=[&](bool reuse_routes=false) {
     auto w=weights;
     for(size_t t=0;t<n;++t) {
       if(!shortcuts.empty())w.shortcut_residual=shortcuts.data()+t*dim;
-      if(!moe_512_top10_step(layer,inputs.data()+t*dim,w,outputs.data()+t*dim))return false;
+      if(!moe_step_routed(layer,inputs.data()+t*dim,w,outputs.data()+t*dim,nullptr,
+                          reuse_routes?&scratch_moe_batch_picks_[t]:nullptr))return false;
     }
     return true;
   };
@@ -1360,7 +1416,8 @@ bool CpuNemoChonkBackend::moe_512_top10_batch(uint32_t layer,std::span<const flo
     scratch_moe_batch_routes_.clear();scratch_moe_batch_routes_.reserve(n*top_k);
     if(!router.project_batch(inputs,scratch_moe_batch_[0],scratch_wire_row_))return false;
     std::array<size_t,kMoeNumRoutedExperts+1> counts{};
-    size_t unique=0;
+    size_t unique=0,max_group=0;
+    std::array<uint32_t,kMoeNumRoutedExperts> ids{};
     for(size_t t=0;t<n;++t) {
       auto& picks=scratch_moe_batch_picks_[t];
       picks=cpu_moe_route(scratch_moe_batch_[0].data()+t*experts,weights,experts,top_k);
@@ -1369,30 +1426,27 @@ bool CpuNemoChonkBackend::moe_512_top10_batch(uint32_t layer,std::span<const flo
         if(e>=experts)return false;
         if(sanitize_f32(picks[p].weight)==0.f)continue;
         if(!weights.packed_cpu_experts[e].compatible(latent,hidden))return false;
-        if(counts[e+1]++==0)++unique;
+        if(counts[e+1]++==0)ids[unique++]=e;
+        max_group=std::max(max_group,counts[e+1]);
       }
     }
     for(uint32_t e=0;e<experts;++e)counts[e+1]+=counts[e];
     const size_t active=counts[experts];
     // Disjoint routing gives scarce row reuse and can favor the existing
     // per-token parallel CPU pool. This is a dispatch choice, not admission.
-    if(opts_.cpu_threads!=1&&active-unique<active/4)return serial();
+    if(opts_.cpu_threads!=1&&active-unique<active/4)return serial(true);
     auto cursor=counts;
     scratch_moe_batch_routes_.resize(active);
     for(size_t t=0;t<n;++t)for(uint32_t p=0;p<top_k;++p) {
       const auto& pick=scratch_moe_batch_picks_[t][p];
       if(sanitize_f32(pick.weight)!=0.f)scratch_moe_batch_routes_[cursor[pick.expert_id]++]=t*top_k+p;
     }
-    size_t max_group=0;
-    for(uint32_t e=0;e<experts;++e)max_group=std::max(max_group,counts[e+1]-counts[e]);
     // Per-route latent result slots preserve exact token-local reduction
     // order independent of the expert-major execution order.
     if(max_group>SIZE_MAX/hidden)return false;
     scratch_moe_batch_[1].resize(n*latent);scratch_moe_batch_[2].resize(n*top_k*latent);
-    scratch_moe_batch_[3].resize(max_group*latent);scratch_moe_batch_[4].resize(max_group*hidden);
-    scratch_moe_batch_[5].resize(n*latent);
     if(has_shared) {
-      scratch_moe_batch_[6].resize(n*sh_hidden);scratch_moe_batch_[7].resize(n*dim);
+      scratch_moe_batch_[5].resize(n*sh_hidden);scratch_moe_batch_[6].resize(n*dim);
     }
     if(!ld.project_batch(inputs,scratch_moe_batch_[1],scratch_wire_row_))return false;
     auto run_group=[&](uint32_t e,std::vector<float>& latent_scratch,
@@ -1400,18 +1454,27 @@ bool CpuNemoChonkBackend::moe_512_top10_batch(uint32_t layer,std::span<const flo
       const size_t first=counts[e],count=counts[e+1]-first;
       if(!count)return true;
       const auto& expert=weights.packed_cpu_experts[e];
-      auto latent_tile=std::span<float>(latent_scratch).first(count*latent);
+      // Grouped routes are in increasing token/slot order. Contiguous input
+      // rows and result slots can be handed directly to the projections.
+      const auto routes=std::span<const size_t>(scratch_moe_batch_routes_).subspan(first,count);
+      const size_t token0=routes.front()/top_k,slot0=routes.front();
+      const bool direct_in=routes.back()/top_k-token0==count-1;
+      const bool direct_out=routes.back()-slot0==count-1;
       auto hidden_tile=std::span<float>(hidden_scratch).first(count*hidden);
-      for(size_t i=0;i<count;++i) {
-        const size_t token=scratch_moe_batch_routes_[first+i]/top_k;
-        std::copy_n(scratch_moe_batch_[1].data()+token*latent,latent,latent_tile.data()+i*latent);
+      std::span<const float> src;
+      if(direct_in)src=std::span<const float>(scratch_moe_batch_[1]).subspan(token0*latent,count*latent);
+      else {
+        for(size_t i=0;i<count;++i)
+          std::copy_n(scratch_moe_batch_[1].data()+(routes[i]/top_k)*latent,latent,latent_scratch.data()+i*latent);
+        src=std::span<const float>(latent_scratch).first(count*latent);
       }
-      if(!expert.up.gemv_batch(latent_tile,hidden_tile,wire_scratch))return false;
+      if(!expert.up.gemv_batch(src,hidden_tile,wire_scratch))return false;
       for(float& x:hidden_tile)x=squared_relu_tanh_clamp16(x);
-      if(!expert.down.gemv_batch(hidden_tile,latent_tile,wire_scratch))return false;
-      for(size_t i=0;i<count;++i)
-        std::copy_n(latent_tile.data()+i*latent,latent,
-                    scratch_moe_batch_[2].data()+scratch_moe_batch_routes_[first+i]*latent);
+      auto dst=direct_out ? std::span<float>(scratch_moe_batch_[2]).subspan(slot0*latent,count*latent)
+                          : std::span<float>(latent_scratch).first(count*latent);
+      if(!expert.down.gemv_batch(hidden_tile,dst,wire_scratch))return false;
+      if(!direct_out)for(size_t i=0;i<count;++i)
+        std::copy_n(dst.data()+i*latent,latent,scratch_moe_batch_[2].data()+routes[i]*latent);
       return true;
     };
     bool parallel=false;
@@ -1426,9 +1489,7 @@ bool CpuNemoChonkBackend::moe_512_top10_batch(uint32_t layer,std::span<const flo
         }
         // Only nonempty groups are submitted; the same worker team handles
         // ordinary token experts and grouped prefill experts.
-        std::array<uint32_t,kMoeNumRoutedExperts> ids{};
-        uint32_t jobs=0;
-        for(uint32_t e=0;e<experts;++e)if(counts[e+1]!=counts[e])ids[jobs++]=e;
+        const uint32_t jobs=static_cast<uint32_t>(unique);
         for(uint32_t w=0;w<std::min(wanted,jobs);++w) {
           auto& scratch=packed_worker_scratch_[w];
           scratch.latent.resize(max_group*latent);scratch.hidden.resize(max_group*hidden);
@@ -1458,31 +1519,33 @@ bool CpuNemoChonkBackend::moe_512_top10_batch(uint32_t layer,std::span<const flo
     if(!parallel) {
       // Worker failure can only affect scratch, so rerun the complete
       // groups on the same physical CPU path before reduction/publication.
-      for(uint32_t e=0;e<experts;++e)
-        if(!run_group(e,scratch_moe_batch_[3],scratch_moe_batch_[4],scratch_wire_row_))return false;
+      scratch_moe_batch_[3].resize(max_group*latent);scratch_moe_batch_[4].resize(max_group*hidden);
+      for(size_t j=0;j<unique;++j)
+        if(!run_group(ids[j],scratch_moe_batch_[3],scratch_moe_batch_[4],scratch_wire_row_))return false;
     }
-    std::fill(scratch_moe_batch_[5].begin(),scratch_moe_batch_[5].end(),0.f);
+    std::fill(scratch_moe_batch_[1].begin(),scratch_moe_batch_[1].end(),0.f);
     for(size_t t=0;t<n;++t)for(uint32_t p=0;p<top_k;++p) {
       const float weight=sanitize_f32(scratch_moe_batch_picks_[t][p].weight);
       if(weight==0.f)continue;
       const float* expert=scratch_moe_batch_[2].data()+(t*top_k+p)*latent;
-      float* accum=scratch_moe_batch_[5].data()+t*latent;
+      float* accum=scratch_moe_batch_[1].data()+t*latent;
       for(uint32_t i=0;i<latent;++i)accum[i]=sanitize_f32(accum[i]+weight*expert[i]);
     }
     // Ownership remains explicit CPU/RAM; count logical expert uses, not
     // pretend that repeated physical reads are independent VRAM hits.
     packed_cpu_expert_reads_+=n*top_k;
-    if(!lu.project_batch(scratch_moe_batch_[5],outputs,scratch_wire_row_))return false;
+    if(!lu.project_batch(scratch_moe_batch_[1],outputs,scratch_wire_row_))return false;
     if(has_shared) {
-      if(!su.project_batch(inputs,scratch_moe_batch_[6],scratch_wire_row_))return false;
-      for(float& x:scratch_moe_batch_[6])x=squared_relu_tanh_clamp16(x);
-      if(!sd.project_batch(scratch_moe_batch_[6],scratch_moe_batch_[7],scratch_wire_row_))return false;
+      if(!su.project_batch(inputs,scratch_moe_batch_[5],scratch_wire_row_))return false;
+      for(float& x:scratch_moe_batch_[5])x=squared_relu_tanh_clamp16(x);
+      if(!sd.project_batch(scratch_moe_batch_[5],scratch_moe_batch_[6],scratch_wire_row_))return false;
     }
+    if(!has_shared && !(weights.apply_shortcut_moe_pos1 && (!shortcuts.empty()||weights.shortcut_residual)))return true;
     for(size_t t=0;t<n;++t) {
       const float* shortcut=shortcuts.empty()?weights.shortcut_residual:shortcuts.data()+t*dim;
       for(uint32_t i=0;i<dim;++i) {
         float val=outputs[t*dim+i];
-        if(has_shared)val+=scratch_moe_batch_[7][t*dim+i];
+        if(has_shared)val+=scratch_moe_batch_[6][t*dim+i];
         if(weights.apply_shortcut_moe_pos1&&shortcut)val+=sanitize_f32(shortcut[i]);
         outputs[t*dim+i]=sanitize_f32(val);
       }
@@ -1504,7 +1567,9 @@ bool CpuNemoChonkBackend::dense_ffn_step(const float* x_in,
     const auto& w=*weights.packed_wire;
     if(!w.compatible(dim,hid) ||
        !w.up.gemv(std::span<const float>(x_in,dim),scratch_dense_hidden_,scratch_wire_row_))return false;
-    if(w.gate) {
+    if(w.gate&&w.up.same_storage(*w.gate)) {
+      for(float& x:scratch_dense_hidden_)x=sanitize_f32(squared_relu_tanh_clamp16(x)*x);
+    }else if(w.gate) {
       scratch_dense_gate_.resize(hid);
       if(!w.gate->gemv(std::span<const float>(x_in,dim),scratch_dense_gate_,scratch_wire_row_))return false;
       for(uint32_t i=0;i<hid;++i)
@@ -1516,7 +1581,13 @@ bool CpuNemoChonkBackend::dense_ffn_step(const float* x_in,
   }
 
   const bool finite=std::all_of(x_in,x_in+dim,[](float x){return std::isfinite(x);});
-  if (weights.w_gate != nullptr) {
+  if (weights.w_gate==weights.w_up) {
+    for(uint32_t j=0;j<hid;++j) {
+      const float* up=weights.w_up+size_t(j)*dim;
+      const float v=finite?dot_f32<true>(up,x_in,dim):dot_f32(up,x_in,dim);
+      scratch_dense_hidden_[j]=sanitize_f32(squared_relu_tanh_clamp16(v)*v);
+    }
+  }else if (weights.w_gate != nullptr) {
     for(uint32_t j=0;j<hid;++j) {
       const float* up=weights.w_up+size_t(j)*dim;
       const float* gate=weights.w_gate+size_t(j)*dim;
@@ -1556,13 +1627,16 @@ bool CpuNemoChonkBackend::dense_ffn_batch(std::span<const float> x,const DenseFf
                       down{weights.w_down,w?&w->down:nullptr,dim,hid},
                       gate{w?nullptr:weights.w_gate,w&&w->gate?&*w->gate:nullptr,hid,dim};
   if(!up.valid()||!down.valid()||n>SIZE_MAX/hid)return false;
+  const bool tied=w->gate&&w->up.same_storage(*w->gate);
   try {
     scratch_dense_hidden_batch_.resize(n*hid);
-    if(gate.present())scratch_dense_gate_batch_.resize(n*hid);
+    if(gate.present()&&!tied)scratch_dense_gate_batch_.resize(n*hid);
   }catch(const std::bad_alloc&){return false;}
    catch(const std::length_error&){return false;}
   if(!up.project_batch(x,scratch_dense_hidden_batch_,scratch_wire_row_))return false;
-  if(gate.present()) {
+  if(tied) {
+    for(float& v:scratch_dense_hidden_batch_)v=sanitize_f32(squared_relu_tanh_clamp16(v)*v);
+  }else if(gate.present()) {
     if(!gate.project_batch(x,scratch_dense_gate_batch_,scratch_wire_row_))return false;
     for(size_t i=0;i<scratch_dense_hidden_batch_.size();++i)
       scratch_dense_hidden_batch_[i]=sanitize_f32(squared_relu_tanh_clamp16(scratch_dense_gate_batch_[i])*
@@ -1619,7 +1693,7 @@ bool CpuNemoChonkBackend::wide_residual_mix(float* streams_flat,
   const std::less<const void*> lt{};
   const bool update_alias=lt(streams_flat,sublayer_out+dim)&&lt(sublayer_out,streams_flat+total);
   try {
-    scratch_wide_inputs_.resize(num_streams);
+    if(num_streams!=3)scratch_wide_inputs_.resize(num_streams);
     scratch_wide_inject_.resize(num_streams);
     scratch_wide_coeffs_.resize(coeffs);
     if(update_alias)scratch_wide_update_.assign(sublayer_out,sublayer_out+dim);
@@ -1636,6 +1710,22 @@ bool CpuNemoChonkBackend::wide_residual_mix(float* streams_flat,
     for(uint32_t k=0;k<num_streams;++k)
       scratch_wide_coeffs_[size_t(s)*num_streams+k]=mix_matrix?
           sanitize_f32(mix_matrix[size_t(s)*num_streams+k]):(s==k?retention:off_diag);
+  }
+  if(num_streams==3) {
+    // Three physical streams: read the three inputs once per column into
+    // registers before overwriting any. Preserve reference FP64 add order.
+    const auto* c=scratch_wide_coeffs_.data();
+    const auto* inj=scratch_wide_inject_.data();
+    for(uint32_t d=0;d<dim;++d) {
+      const double x=sanitize_f32(streams_flat[d]),y=sanitize_f32(streams_flat[size_t(dim)+d]),
+                   z=sanitize_f32(streams_flat[2*size_t(dim)+d]),u=sanitize_f32(update[d]);
+      for(size_t j=0;j<3;++j) {
+        double acc=double(inj[j])*u;
+        acc+=double(c[3*j])*x;acc+=double(c[3*j+1])*y;acc+=double(c[3*j+2])*z;
+        streams_flat[j*dim+d]=std::isfinite(acc)?static_cast<float>(acc):0.f;
+      }
+    }
+    return true;
   }
   for(uint32_t d=0;d<dim;++d) {
     const double u=static_cast<double>(sanitize_f32(update[d]));

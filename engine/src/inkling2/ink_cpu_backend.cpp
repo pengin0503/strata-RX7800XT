@@ -20,6 +20,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
+#include <numeric>
 #include <unordered_map>
 #include <vector>
 
@@ -85,18 +87,46 @@ void matmul_f32(const float* x, const float* w, float* y, int M, int N, int K, c
     }
 }
 
-void apply_half_rope_vec(float* x, int n_heads, int head_dim, int pos, float theta) noexcept {
-    const int half = head_dim / 2;
-    for (int j = 0; j < half; ++j) {
-        const float freq = 1.0f / std::pow(theta, static_cast<float>(2 * j) / static_cast<float>(head_dim));
-        const float ang = static_cast<float>(pos) * freq;
-        const float c = std::cos(ang), s = std::sin(ang);
-        for (int h = 0; h < n_heads; ++h) {
-            float* xh = x + h * head_dim;
-            float a = xh[j], b = xh[j + half];
-            xh[j]        = a * c - b * s;
-            xh[j + half] = a * s + b * c;
+// Share the very same scalar sin/cos pairs across draft layers, Q and K.
+std::vector<float> half_rope_phases(int count,int hd,int first,const std::vector<float>& freq) {
+    const int half=hd/2;
+    std::vector<float> phases(size_t(count)*half*2);
+    for(int i=0;i<count;++i) for(int j=0;j<half;++j){
+        const float angle=float(int64_t(first)+i)*freq[j];
+        phases[(size_t(i)*half+j)*2]=std::cos(angle);
+        phases[(size_t(i)*half+j)*2+1]=std::sin(angle);
+    }
+    return phases;
+}
+void apply_half_rope_vec(float* x,int n_heads,int head_dim,const float* phases) noexcept {
+    const int half=head_dim/2;
+    for (int j=0;j<half;++j) {
+        const float c=phases[2*j],s=phases[2*j+1];
+        for(int h=0;h<n_heads;++h) {
+            float* xh=x+h*head_dim;
+            const float a=xh[j],b=xh[j+half];
+            xh[j]=a*c-b*s; xh[j+half]=a*s+b*c;
         }
+    }
+}
+
+// Histories are owned by this backend and already rounded to BF16 on
+// insertion. Shift their original bits rather than materializing and
+// re-rounding three FP32 vectors on every token, visit and sublayer.
+void shortconv_bf16(const float* cur,const float* weight,const float* dynamic,
+                    size_t C,size_t n_heads,uint16_t* hist,float* out) noexcept {
+    const float scale=dynamic ? (1.0f/3.0f) : (1.0f/std::sqrt(5.0f));
+    const size_t head_dim=dynamic && n_heads ? C/n_heads : C;
+    for(size_t c=0;c<C;++c) {
+        const float h0=bf16_to_f32(hist[c]),h1=bf16_to_f32(hist[C+c]),h2=bf16_to_f32(hist[2*C+c]);
+        const float* sw=weight+4*c; const float x=cur[c];
+        float acc=h0*sw[0]+h1*sw[1]+h2*sw[2]+x*sw[3];
+        if(dynamic) {
+            const float* dt=dynamic+4*(c/head_dim);
+            acc+=x*dt[0]+h2*dt[1]+h1*dt[2]+h0*dt[3];
+        }
+        out[c]=(x+acc)*scale;
+        hist[c]=hist[C+c]; hist[C+c]=hist[2*C+c]; hist[2*C+c]=f32_to_bf16(x);
     }
 }
 
@@ -105,7 +135,34 @@ struct CpuSlot {
     int max_ctx = 0;
     SlotKvPages kv;
     SlotShortConvState sconv;
-    std::vector<SlotShortConvState> sconv_snaps;  // [0..8] exact post-step ShortConv snapshots for DSpark partial-accept rollback!
+    std::vector<SlotShortConvState> sconv_snaps;  // Step-indexed exact post-token state; grow only for an actual verify batch.
+    struct SwaUndo {
+        std::vector<uint8_t> bytes;
+        std::vector<float> scales;
+        void copy(SlotKvPages& kv, int pos, int slot, bool save) {
+            const int rpos=pos % kv.swa_win, pi=slot*kv.max_swa_pages+rpos/kKvPageTokens, off=rpos%kKvPageTokens;
+            const size_t kb=kv.k_row_bytes(), vb=kv.v_row_bytes(), ks=kv.k_scales_per_tok(), vs=kv.v_scales_per_tok();
+            if (save && bytes.empty()) {
+                bytes.resize(size_t(kv.n_swa_visits)*(kb+vb));
+                scales.resize(size_t(kv.n_swa_visits)*(ks+vs));
+            }
+            auto transfer=[save](auto* journal,auto* live,size_t n) {
+                if(save) std::memcpy(journal,live,n*sizeof(*live)); else std::memcpy(live,journal,n*sizeof(*live));
+            };
+            auto* buf=bytes.data()+size_t(slot)*(kb+vb);
+            transfer(buf,kv.swa_k_pages[pi].data()+off*kb,kb);
+            transfer(buf+kb,kv.swa_v_pages[pi].data()+off*vb,vb);
+            if (ks || vs) {
+                auto* sc=scales.data()+size_t(slot)*(ks+vs);
+                if(ks) transfer(sc,kv.swa_k_scales[pi].data()+off*ks,ks);
+                if(vs) transfer(sc+ks,kv.swa_v_scales[pi].data()+off*vs,vs);
+            }
+        }
+        void restore(SlotKvPages& kv,int pos) {
+            if(!bytes.empty()) for(int s=0;s<kv.n_swa_visits;++s) copy(kv,pos,s,false);
+        }
+    };
+    std::vector<SwaUndo> swa_undo;
     int snap_seq_len = -1;
     bool recording_snaps = false;
 
@@ -141,7 +198,7 @@ public:
 
     BackendStats stats() const override {
         BackendStats st;
-        st.ram_experts_loaded = expert_bodies_.size();
+        st.ram_experts_loaded = resident_experts_;
         st.total_experts = model_ ? model_->expert_directory().size() : 0;
         st.max_slots = static_cast<int>(slots_.size());
         for (const auto& s : slots_) if (s.allocated) ++st.active_slots;
@@ -226,10 +283,27 @@ public:
         // 0.2.23 (owner decision 11-27): the CPU-only engine keeps its built-in DSpark drafter as in 0.2.22 (it has no DFlash 2 port); every GPU backend stays DFlash 2 only. Control's first-start measurement keeps it only where it is faster.
         has_dspark_ = opts.enable_dspark && dspark_cfg_.present;
         if (has_dspark_) {
+            rope_freq_.resize(dspark_cfg_.head_dim/2);
+            for(size_t j=0;j<rope_freq_.size();++j)
+                rope_freq_[j]=1.0f/std::pow(dspark_cfg_.rope_theta,float(2*j)/float(dspark_cfg_.head_dim));
             for (const auto& kv : model.m.dspark_tensors) {
                 std::string k = kv.first;
                 if (k.rfind("dspark.", 0) == 0) k = k.substr(7);
                 dspark_f32_[k] = decode_section1_tensor(sec1.data(), kv.second);
+            }
+            auto it=dspark_f32_.find("fuse_weight");
+            if(it==dspark_f32_.end())
+                it=std::find_if(dspark_f32_.begin(),dspark_f32_.end(),[](const auto& kv){ return kv.first.find("fuse")!=std::string::npos; });
+            fuse_mix_.clear();
+            if(it!=dspark_f32_.end() && dspark_cfg_.n_layers>=0 &&
+               size_t(dspark_cfg_.n_layers)+1<=it->second.size()/4) {
+                fuse_mix_.resize((size_t(dspark_cfg_.n_layers)+1)*4);
+                for(size_t r=0;r<fuse_mix_.size();r+=4) {
+                    float mx=-1e30f,sum=0;
+                    for(int k=0;k<4;++k) mx=std::max(mx,it->second[r+k]);
+                    for(int k=0;k<4;++k) {fuse_mix_[r+k]=std::exp(it->second[r+k]-mx);sum+=fuse_mix_[r+k];}
+                    for(int k=0;k<4;++k) fuse_mix_[r+k]/=sum;
+                }
             }
         }
 
@@ -263,7 +337,9 @@ public:
             } else if (ram_cap_bytes == 0) {
                 preload_cap = 0;
                 cold_ring_bytes = 256ULL << 20;  // minimum bounded LRU ring when --ram-experts-gb 0
-            } else {
+            } else if (model.is_native_strata()) {
+                // Only Section-4 file offsets use the direct-I/O ring. Adapters
+                // must not lose otherwise usable RAM to a nonexistent ring.
                 cold_ring_bytes = std::min<size_t>(512ULL << 20, std::max<size_t>(128ULL << 20, ram_cap_bytes / 4));
                 preload_cap = (ram_cap_bytes > cold_ring_bytes) ? (ram_cap_bytes - cold_ring_bytes) : 0;
             }
@@ -272,12 +348,13 @@ public:
         size_t n_loaded = 0;
         for (uint16_t idx : model.vram_load_order) {
             if (idx >= dir.size()) continue;
-            if (loaded_bytes + dir[idx].body_bytes > preload_cap) continue;
+            if (!expert_bodies_[idx].empty() || dir[idx].body_bytes > preload_cap - loaded_bytes) continue;
             if (!model.read_expert_body(idx, expert_bodies_[idx], err)) return false;
             loaded_bytes += dir[idx].body_bytes;
             ++n_loaded;
         }
-        if (n_loaded < dir.size() && max_exp_bytes > 0) {
+        resident_experts_ = n_loaded;
+        if (model.is_native_strata() && n_loaded < dir.size() && max_exp_bytes > 0) {
             std::vector<InkColdExpertDesc> cdescs(dir.size());
             const uint64_t sec4_off = model.rd.header().sections[4].file_offset;
             for (size_t i = 0; i < dir.size(); ++i) {
@@ -323,6 +400,8 @@ public:
         sl.kv.init(c_.n_swa_visits, c_.n_global_visits, c_.n_kv * c_.head_dim, c_.swa_win, kv_dtype);
         sl.sconv.init(c_.n_visits, c_.n_kv * c_.head_dim, c_.hidden);
         sl.sconv_snaps.clear();
+        sl.swa_undo.clear();
+        sl.ckpt_valid = false;
         sl.snap_seq_len = -1;
         sl.recording_snaps = false;
         sl.dspark_k.assign(dspark_cfg_.n_layers, {});
@@ -343,6 +422,7 @@ public:
         slots_[slot].sconv.reset();
         slots_[slot].recording_snaps = false;
         slots_[slot].snap_seq_len = -1;
+        slots_[slot].swa_undo.clear();
         slots_[slot].dspark_len = 0;
         slots_[slot].ckpt_valid = false;
     }
@@ -350,6 +430,7 @@ public:
     bool save_prompt_checkpoint(int slot, int seq_len) override {
         if (slot < 0 || slot >= static_cast<int>(slots_.size()) || !slots_[slot].allocated || seq_len <= 0) return false;
         auto& sl = slots_[slot];
+        if (seq_len != sl.kv.seq_len) return false;
         sl.ckpt_seq_len = seq_len;
         sl.ckpt_sconv = sl.sconv;
         sl.ckpt_swa_k_pages = sl.kv.swa_k_pages;
@@ -374,17 +455,16 @@ public:
         sl.dspark_len = std::min(sl.ckpt_dspark_len, seq_len);
         sl.recording_snaps = false;
         sl.snap_seq_len = -1;
+        sl.swa_undo.clear();
         return true;
     }
 
     void snapshot_slot(int slot) override {
         if (slot < 0 || slot >= static_cast<int>(slots_.size()) || !slots_[slot].allocated) return;
         auto& sl = slots_[slot];
-        if (sl.sconv_snaps.empty()) {
-            sl.sconv_snaps.resize(9);
-            for (auto& sn : sl.sconv_snaps) sn.init(c_.n_visits, c_.n_kv * c_.head_dim, c_.hidden);
-        }
+        if (sl.sconv_snaps.empty()) sl.sconv_snaps.emplace_back();
         sl.sconv_snaps[0] = sl.sconv;
+        sl.swa_undo.clear();
         sl.snap_seq_len = sl.kv.seq_len;
         sl.recording_snaps = true;
     }
@@ -392,6 +472,16 @@ public:
     void rollback_slot(int slot, int keep_len) override {
         if (slot < 0 || slot >= static_cast<int>(slots_.size()) || !slots_[slot].allocated) return;
         auto& sl = slots_[slot];
+        if (keep_len < 0 || keep_len > sl.kv.seq_len) return;
+        if (sl.snap_seq_len >= 0 && keep_len >= sl.snap_seq_len) {
+            // A rejected speculative write may have overwritten a still-live
+            // SWA ring row. Restore packed bytes/scales, newest writes first.
+            for (size_t j = sl.swa_undo.size(); j > size_t(keep_len - sl.snap_seq_len); --j)
+                sl.swa_undo[j-1].restore(sl.kv, sl.snap_seq_len + int(j-1));
+        }
+        // The checkpoint owns SWA/ShortConv, not a private copy of all
+        // global KV rows. Divergence before its prefix invalidates it.
+        if (sl.ckpt_valid && keep_len < sl.ckpt_seq_len) sl.ckpt_valid = false;
         sl.kv.seq_len = keep_len;
         sl.dspark_len = std::min(sl.dspark_len, keep_len);
         if (sl.snap_seq_len >= 0 && keep_len >= sl.snap_seq_len) {
@@ -401,24 +491,53 @@ public:
             }
         }
         sl.recording_snaps = false;
+        sl.snap_seq_len = -1;
+        sl.swa_undo.clear();
     }
 
     bool forward_batch(const StepBatch& batch, float* logits_out, TapCapture* taps_out, std::string& err) override {
         const int B = batch.n_tokens;
-        if (B <= 0) return true;
+        if (B == 0) return true;
+        if (B < 0 || size_t(B) > batch.slot_ids.size() || size_t(B) > batch.pos.size() ||
+            size_t(B) > batch.img_embed_idx.size() || size_t(B) > batch.token_ids.size() ||
+            size_t(B) > batch.want_logits.size()) {
+            err = "incomplete CPU step batch"; return false;
+        }
         const int D = c_.hidden;
         const int kv_dim = c_.n_kv * c_.head_dim;
         const int q_dim = c_.n_head * c_.head_dim;
 
-        // Validate slots
+        // Validate physical indices before writing any slot. Text ids address the
+        // actual loaded embedding, not a model name or a guessed vocabulary.
+        const auto& emb_pk = packed_trunk_.at("model.llm.embed.weight");
+        int next_pos[kMaxParallelSlots];
+        std::fill_n(next_pos,slots_.size(),-1);
         for (int b = 0; b < B; ++b) {
             int s = batch.slot_ids[b];
             if (s < 0 || s >= static_cast<int>(slots_.size()) || !slots_[s].allocated) {
                 err = "unallocated slot " + std::to_string(s);
                 return false;
             }
+            const auto& sl = slots_[s];
+            // ShortConv and attention read the existing contiguous sequence.
+            // Holes cannot be reconstructed from zero/unallocated KV pages.
+            if (next_pos[s]<0) next_pos[s]=sl.kv.seq_len;
+            if (batch.pos[b] != next_pos[s] || batch.pos[b] >= sl.max_ctx ||
+                (batch.img_embed_idx[b] >= 0 ? !batch.img_embeds :
+                 (batch.token_ids[b] < 0 || batch.token_ids[b] >= emb_pk.info.rows()))) {
+                err = "CPU step position or embedding row is out of range"; return false;
+            }
+            ++next_pos[s];
         }
-
+        // Only the actual number of outstanding proposals needs ShortConv
+        // history storage. No implicit eight-step rollback limit.
+        for (int b = 0; b < B; ++b) {
+            auto& sl=slots_[batch.slot_ids[b]];
+            if (!sl.recording_snaps || batch.pos[b] < sl.snap_seq_len) continue;
+            const size_t st=size_t(batch.pos[b]-sl.snap_seq_len)+1;
+            while (sl.sconv_snaps.size()<=st)
+                sl.sconv_snaps.emplace_back().init(c_.n_visits,kv_dim,D);
+        }
         // Stage 0 capture is single-sequence: the capture format has no slot
         // id, so only a batch whose tokens all belong to one slot is recorded.
         bool capture_batch = (kvq_dump_ != nullptr) && B > 0;
@@ -432,16 +551,15 @@ public:
         struct IdleGuard { InkColdStore& cs; ~IdleGuard() { if (cs.is_open()) cs.notify_idle(); } } idle_guard{cold_store_};
         std::vector<float> cur(static_cast<size_t>(B) * D);
         const float* emb_nw = trunk_f32_.at("model.llm.embed_norm.weight").data();
-        const auto& emb_pk = packed_trunk_.at("model.llm.embed.weight");
-        std::vector<float> raw_row(D);
         for (int b = 0; b < B; ++b) {
             if (batch.img_embed_idx[b] >= 0 && batch.img_embeds != nullptr) {
                 std::memcpy(cur.data() + static_cast<size_t>(b) * D,
                             batch.img_embeds + static_cast<size_t>(batch.img_embed_idx[b]) * D,
                             D * sizeof(float));
             } else {
-                decode_packed_row(emb_pk, batch.token_ids[b], raw_row.data());
-                rms_norm_f32(raw_row.data(), emb_nw, cur.data() + static_cast<size_t>(b) * D, D, c_.rms_eps);
+                auto* row = cur.data() + static_cast<size_t>(b) * D;
+                decode_packed_row(emb_pk, batch.token_ids[b], row);
+                rms_norm_f32(row, emb_nw, row, D, c_.rms_eps);
             }
         }
 
@@ -450,9 +568,17 @@ public:
         for (int b = 0; b < B; ++b) tau[b] = log_pos_tau(batch.pos[b], c_.log_scale_floor, c_.log_scale_alpha);
 
         // Attention-Residual block bank (shared depth schedule across all B tokens!)
+        // A depth block is consumed only through its RMS-normalized rows.
+        // Normalize once when ownership becomes immutable, never per query/visit.
+        auto freeze=[&](std::vector<float>& state){
+            for(int b=0;b<B;++b){
+                float* row=state.data()+size_t(b)*D;
+                rms_norm_f32(row,nullptr,row,D,kInklingRmsEps);
+            }
+        };
         std::vector<std::vector<float>> blocks;
         std::vector<float> prelude;
-        std::vector<std::vector<float>> prelude_blocks;
+
         std::vector<std::vector<float>> bank;
         std::vector<float> bank_out;
 
@@ -479,8 +605,11 @@ public:
             const bool is_swa = c_.is_swa[ip] != 0;
             const int kv_slot = c_.visit_kv_slot[visit];
 
-            std::vector<float> residual = cur;
-            std::vector<float> in0(B * D), in1(B * D), in2(B * D);
+            const bool shared_input = is_swa && !msgs;
+            const size_t rows = size_t(B) * D;
+            std::vector<float> in0(rows), k_input(shared_input ? 0 : rows), v_input(shared_input ? 0 : rows);
+            auto& in1 = shared_input ? in0 : k_input;
+            auto& in2 = shared_input ? in0 : v_input;
 
             // k1: Attention Residuals depth mix + optional Rank-64 loop controller + input RMSNorm
             if (ip > 0) {
@@ -490,22 +619,22 @@ public:
                 #pragma omp parallel for schedule(static) if (B > 1)
 #endif
                 for (int b = 0; b < B; ++b) {
-                    std::vector<const float*> blk_ptrs(blocks.size());
-                    for (size_t k = 0; k < blocks.size(); ++k) blk_ptrs[k] = blocks[k].data() + static_cast<size_t>(b) * D;
-                    std::vector<float> mx(nq * D);
-                    attn_res_mix_f32(blk_ptrs, cur.data() + static_cast<size_t>(b) * D, q_res.data(), nq, D, mx.data());
+
+                    auto* first = in0.data() + size_t(b) * D;
                     if (is_swa) {
-                        std::memcpy(in0.data() + static_cast<size_t>(b) * D, mx.data(), D * sizeof(float));
-                        std::memcpy(in1.data() + static_cast<size_t>(b) * D, mx.data(), D * sizeof(float));
-                        std::memcpy(in2.data() + static_cast<size_t>(b) * D, mx.data(), D * sizeof(float));
+                        attn_res_bank_f32(blocks,size_t(b)*D,cur.data()+size_t(b)*D,false,q_res.data(),1,D,first);
+                        if (!shared_input) {
+                            std::copy_n(first,D,in1.data()+size_t(b)*D);
+                            std::copy_n(first,D,in2.data()+size_t(b)*D);
+                        }
                     } else {
-                        std::memcpy(in0.data() + static_cast<size_t>(b) * D, mx.data() + 0 * D, D * sizeof(float));
-                        std::memcpy(in1.data() + static_cast<size_t>(b) * D, mx.data() + 1 * D, D * sizeof(float));
-                        std::memcpy(in2.data() + static_cast<size_t>(b) * D, mx.data() + 2 * D, D * sizeof(float));
+                        float* dests[]={first, in1.data()+size_t(b)*D,in2.data()+size_t(b)*D};
+                        attn_res_bank_f32(blocks,size_t(b)*D,cur.data()+size_t(b)*D,false,
+                                         q_res.data(),nq,D,nullptr,dests);
                     }
                 }
             } else {
-                in0 = cur; in1 = cur; in2 = cur;
+                in0 = cur; if (!shared_input) { in1 = cur; in2 = cur; }
             }
 
             if (msgs != nullptr) {
@@ -520,11 +649,10 @@ public:
                     #pragma omp parallel for schedule(static) if (B > 1)
 #endif
                     for (int b = 0; b < B; ++b) {
-                        std::vector<float> out_c(D);
-                        loop_control_f32(ins[j]->data() + static_cast<size_t>(b) * D,
+                        float* row=ins[j]->data()+static_cast<size_t>(b)*D;
+                        loop_control_f32(row,
                                          msgs->data() + (static_cast<size_t>(b) * 4 + j) * D,
-                                         wd, wg, wf, D, c_.gate_rank, out_c.data());
-                        std::memcpy(ins[j]->data() + static_cast<size_t>(b) * D, out_c.data(), D * sizeof(float));
+                                         wd, wg, wf, D, c_.gate_rank, row);
                     }
                 }
             }
@@ -536,9 +664,6 @@ public:
                     if (msgs != nullptr) {
                         rms_norm_f32(in1.data() + static_cast<size_t>(b) * D, an, in1.data() + static_cast<size_t>(b) * D, D, c_.rms_eps);
                         rms_norm_f32(in2.data() + static_cast<size_t>(b) * D, an, in2.data() + static_cast<size_t>(b) * D, D, c_.rms_eps);
-                    } else {
-                        std::memcpy(in1.data() + static_cast<size_t>(b) * D, in0.data() + static_cast<size_t>(b) * D, D * sizeof(float));
-                        std::memcpy(in2.data() + static_cast<size_t>(b) * D, in0.data() + static_cast<size_t>(b) * D, D * sizeof(float));
                     }
                 }
             } else {
@@ -588,7 +713,7 @@ public:
             }
 
             std::vector<float> attn_out(B * q_dim, 0.0f);
-            std::vector<float> k_conv(kv_dim), v_conv(kv_dim), h_tmp(3 * kv_dim);
+            std::vector<float> k_conv(kv_dim), v_conv(kv_dim);
             std::vector<float> k_mem(kv_dim), v_mem(kv_dim);
             std::vector<float> rel_tab(c_.n_head * (c_.rel_extent + 1));
             std::vector<float> h_max(c_.n_head), h_sum(c_.n_head);
@@ -603,11 +728,9 @@ public:
                 // ShortConv on K & V
                 uint16_t* kh_ptr = sl.sconv.k_hist.data() + static_cast<size_t>(visit) * 3 * kv_dim;
                 uint16_t* vh_ptr = sl.sconv.v_hist.data() + static_cast<size_t>(visit) * 3 * kv_dim;
-                SlotShortConvState::load_3lag(kh_ptr, h_tmp.data(), kv_dim);
-                shortconv4_step_f32(k_raw.data() + static_cast<size_t>(b) * kv_dim, k_sw,
+                shortconv_bf16(k_raw.data() + static_cast<size_t>(b) * kv_dim, k_sw,
                                     is_swa ? nullptr : (k_dyn.data() + static_cast<size_t>(b) * c_.n_kv * 4),
-                                    kv_dim, c_.n_kv, h_tmp.data(), k_conv.data());
-                SlotShortConvState::store_3lag(h_tmp.data(), kh_ptr, kv_dim);
+                                    kv_dim, c_.n_kv, kh_ptr, k_conv.data());
                 if (sl.recording_snaps) {
                     const int st = pos_b - sl.snap_seq_len + 1;
                     if (st >= 1 && st < static_cast<int>(sl.sconv_snaps.size())) {
@@ -616,11 +739,9 @@ public:
                     }
                 }
 
-                SlotShortConvState::load_3lag(vh_ptr, h_tmp.data(), kv_dim);
-                shortconv4_step_f32(v_raw.data() + static_cast<size_t>(b) * kv_dim, v_sw,
+                shortconv_bf16(v_raw.data() + static_cast<size_t>(b) * kv_dim, v_sw,
                                     is_swa ? nullptr : (v_dyn.data() + static_cast<size_t>(b) * c_.n_kv * 4),
-                                    kv_dim, c_.n_kv, h_tmp.data(), v_conv.data());
-                SlotShortConvState::store_3lag(h_tmp.data(), vh_ptr, kv_dim);
+                                    kv_dim, c_.n_kv, vh_ptr, v_conv.data());
                 if (sl.recording_snaps) {
                     const int st = pos_b - sl.snap_seq_len + 1;
                     if (st >= 1 && st < static_cast<int>(sl.sconv_snaps.size())) {
@@ -648,7 +769,14 @@ public:
                 }
 
                 // Store into paged SWA / Global KV
-                if (is_swa) sl.kv.store_swa(kv_slot, pos_b, k_conv.data(), v_conv.data());
+                if (is_swa) {
+                    if (sl.recording_snaps && pos_b >= sl.kv.swa_win && pos_b >= sl.snap_seq_len) {
+                        const size_t i = size_t(pos_b-sl.snap_seq_len);
+                        if(sl.swa_undo.size()<=i) sl.swa_undo.resize(i+1);
+                        sl.swa_undo[i].copy(sl.kv,pos_b,kv_slot,true);
+                    }
+                    sl.kv.store_swa(kv_slot, pos_b, k_conv.data(), v_conv.data());
+                }
                 else        sl.kv.store_global(kv_slot, pos_b, k_conv.data(), v_conv.data());
 
                 if (capture_batch && !is_swa) {
@@ -681,7 +809,7 @@ public:
 
                 // Compute relative-position bias table[h, d] for d in 0..min(pos_b, rel_extent)
                 const int k_start = is_swa ? std::max(0, pos_b - c_.swa_win + 1) : 0;
-                const int max_d = std::min(pos_b, c_.rel_extent - 1);
+                const int max_d = std::min(pos_b-k_start, c_.rel_extent - 1);
                 for (int h = 0; h < c_.n_head; ++h) {
                     const float* rh = rb + h * c_.d_rel;
                     float* th = rel_tab.data() + h * (c_.rel_extent + 1);
@@ -739,14 +867,12 @@ public:
             std::vector<float> o_proj(B * D);
             matmul_f32(attn_out.data(), trunk_f32_.at(p + ".attn.wo_ud.weight").data(), o_proj.data(), B, D, q_dim);
             const float* attn_sw = static_sconv_.at(p + ".attn_sconv").data();
-            std::vector<float> a_sconv(B * D), h_d(3 * D);
+            std::vector<float> a_sconv(B * D);
             for (int b = 0; b < B; ++b) {
                 auto& sl = slots_[batch.slot_ids[b]];
                 uint16_t* ah_ptr = sl.sconv.attn_hist.data() + static_cast<size_t>(visit) * 3 * D;
-                SlotShortConvState::load_3lag(ah_ptr, h_d.data(), D);
-                shortconv4_step_f32(o_proj.data() + static_cast<size_t>(b) * D, attn_sw, nullptr, D, 0, h_d.data(),
+                shortconv_bf16(o_proj.data() + static_cast<size_t>(b) * D, attn_sw, nullptr, D, 0, ah_ptr,
                                     a_sconv.data() + static_cast<size_t>(b) * D);
-                SlotShortConvState::store_3lag(h_d.data(), ah_ptr, D);
                 if (sl.recording_snaps) {
                     const int st = batch.pos[b] - sl.snap_seq_len + 1;
                     if (st >= 1 && st < static_cast<int>(sl.sconv_snaps.size())) {
@@ -758,23 +884,23 @@ public:
 
             // Attention-Residual block boundary rule
             if (ip % c_.block_size == 0) {
-                blocks.push_back(residual);
+                freeze(cur);
+                blocks.push_back(std::move(cur));
                 cur = std::move(a_sconv);
             } else {
-                for (size_t i = 0; i < cur.size(); ++i) cur[i] = residual[i] + a_sconv[i];
+                for (size_t i = 0; i < cur.size(); ++i) cur[i] += a_sconv[i];
             }
 
             // MoE sublayer: AttnRes mix + optional FFN loop controller + mlp_norm
-            residual = cur;
+
             const auto& mlp_q = trunk_f32_.at("model.llm.attn_res.mlp_queries." + std::to_string(ip));
             std::vector<float> mlp_in(B * D);
 #ifdef _OPENMP
             #pragma omp parallel for schedule(static) if (B > 1)
 #endif
             for (int b = 0; b < B; ++b) {
-                std::vector<const float*> blk_ptrs(blocks.size());
-                for (size_t k = 0; k < blocks.size(); ++k) blk_ptrs[k] = blocks[k].data() + static_cast<size_t>(b) * D;
-                attn_res_mix_f32(blk_ptrs, cur.data() + static_cast<size_t>(b) * D, mlp_q.data(), 1, D,
+
+                attn_res_bank_f32(blocks,size_t(b)*D,cur.data()+size_t(b)*D,false, mlp_q.data(), 1, D,
                                  mlp_in.data() + static_cast<size_t>(b) * D);
             }
             if (msgs != nullptr) {
@@ -786,11 +912,10 @@ public:
                 #pragma omp parallel for schedule(static) if (B > 1)
 #endif
                 for (int b = 0; b < B; ++b) {
-                    std::vector<float> out_c(D);
-                    loop_control_f32(mlp_in.data() + static_cast<size_t>(b) * D,
+                    float* row=mlp_in.data()+static_cast<size_t>(b)*D;
+                    loop_control_f32(row,
                                      msgs->data() + (static_cast<size_t>(b) * 4 + 3) * D,
-                                     wd, wg, wf, D, c_.gate_rank, out_c.data());
-                    std::memcpy(mlp_in.data() + static_cast<size_t>(b) * D, out_c.data(), D * sizeof(float));
+                                     wd, wg, wf, D, c_.gate_rank, row);
                 }
             }
             const float* mn = trunk_f32_.at(p + ".mlp_norm.weight").data();
@@ -897,14 +1022,17 @@ public:
 
             // Pre-issue all demand NVMe reads for cold experts in this visit (bounded by cold_store slot count)
             const size_t n_act = active_exps.size();
-            const size_t wave_cap = cold_store_.is_open()
+            const bool use_cold = cold_store_.is_open();
+            const size_t wave_cap = use_cold
                 ? static_cast<size_t>(std::max(1, cold_store_.num_slots() - 4))
                 : n_act;
             for (size_t w0 = 0; w0 < n_act; w0 += wave_cap) {
                 const size_t w1 = std::min(n_act, w0 + wave_cap);
-                std::vector<const uint8_t*> wave_ptrs(w1 - w0, nullptr);
-                std::vector<int> wave_slots(w1 - w0, -1);
-                if (cold_store_.is_open()) {
+                std::vector<const uint8_t*> wave_ptrs;
+                std::vector<int> wave_slots;
+                if (use_cold) {
+                    wave_ptrs.assign(w1-w0,nullptr);
+                    wave_slots.assign(w1-w0,-1);
                     for (size_t wi = w0; wi < w1; ++wi) {
                         const int dir_idx = model_->dir_index_of[ip * c_.n_experts + active_exps[wi]];
                         if (dir_idx >= 0 && expert_bodies_[dir_idx].empty()) {
@@ -923,13 +1051,21 @@ public:
                     const auto& ent = dir[dir_idx];
                     const auto& tok_list = exp_tokens[eid];
                     const size_t m = tok_list.size();
-                    std::vector<float> xe(m * D);
-                    for (size_t t = 0; t < m; ++t) {
-                        std::memcpy(xe.data() + t * D, mlp_in.data() + static_cast<size_t>(tok_list[t].first) * D, D * sizeof(float));
+                    // Assignments are appended in increasing batch-row order.
+                    const auto first=size_t(tok_list.front().first);
+                    const float* expert_input=mlp_in.data()+first*D;
+                    std::vector<float> gathered;
+                    if (size_t(tok_list.back().first)-first+1 != m) {
+                        gathered.resize(m*D);
+                        for (size_t t=0;t<m;++t)
+                            std::copy_n(mlp_in.data()+size_t(tok_list[t].first)*D,D,gathered.data()+t*D);
+                        expert_input=gathered.data();
                     }
                     const uint8_t* body_ptr = nullptr;
                     std::vector<uint8_t> disk_buf;
-                    const int cslot = wave_slots[static_cast<size_t>(wi) - w0];
+                    const int cslot = use_cold ? wave_slots[static_cast<size_t>(wi)-w0] : -1;
+                    strata::quant::sk::GgufExpertView view{};
+                    bool mapped=false;
                     struct DownWaitCtx { InkColdStore* cs; int slot; bool ok; };
                     DownWaitCtx dw_ctx{&cold_store_, cslot, true};
                     auto dw_cb = +[](void* p) {
@@ -949,25 +1085,30 @@ public:
                             { io_ok = false; io_err = "cold NVMe gate+up read failed"; }
                         }
                     } else {
+                        std::string view_err;
+                        if(ent.gu_code_id==F_GGUF_RAW && ent.dn_code_id==F_GGUF_RAW)
+                            mapped=model_->native_expert_view(dir_idx,view,view_err);
+                        if (!mapped) {
 #ifdef _OPENMP
-                        #pragma omp critical
+                            #pragma omp critical
 #endif
-                        {
-                            std::string e2;
-                            if (!model_->read_expert_body(dir_idx, disk_buf, e2)) {
-                                io_ok = false;
-                                io_err = e2;
+                            {
+                                std::string e2;
+                                if (!model_->read_expert_body(dir_idx, disk_buf, e2)) {
+                                    io_ok = false;
+                                    io_err = e2;
+                                }
                             }
+                            if (!disk_buf.empty()) body_ptr = disk_buf.data();
                         }
-                        if (!disk_buf.empty()) body_ptr = disk_buf.data();
                     }
-                    if (body_ptr) {
+                    if (body_ptr || mapped) {
                         exp_y[wi].resize(m * D);
                         eval_inkling2_expert_batch(body_ptr,
                                                    static_cast<SkCode>(ent.gu_code_id),
                                                    static_cast<SkCode>(ent.dn_code_id),
-                                                   ent.dn_offset, xe.data(), m, D, c_.inter, exp_y[wi].data(),
-                                                   cslot >= 0 ? dw_cb : nullptr, &dw_ctx);
+                                                   ent.dn_offset, expert_input, m, D, c_.inter, exp_y[wi].data(),
+                                                   cslot >= 0 ? dw_cb : nullptr, &dw_ctx, mapped ? &view : nullptr);
                         if (cslot >= 0 && !dw_ctx.ok) {
 #ifdef _OPENMP
                             #pragma omp critical
@@ -982,12 +1123,14 @@ public:
 
             // Deterministic scatter-add of active expert outputs in ascending expert_id order
             // (so pe128 Order-A NVMe I/O ordering stays bitwise identical to full-RAM summation!)
-            std::vector<size_t> scatter_ord(active_exps.size());
-            for (size_t ai = 0; ai < active_exps.size(); ++ai) scatter_ord[ai] = ai;
-            std::sort(scatter_ord.begin(), scatter_ord.end(), [&](size_t a, size_t b) {
-                return active_exps[a] < active_exps[b];
-            });
-            for (size_t ai : scatter_ord) {
+            std::vector<size_t> scatter_ord;
+            if (cold_store_.is_open() && B>1 && !std::is_sorted(active_exps.begin(),active_exps.end())) {
+                scatter_ord.resize(active_exps.size());
+                std::iota(scatter_ord.begin(),scatter_ord.end(),size_t{0});
+                std::sort(scatter_ord.begin(),scatter_ord.end(),[&](size_t a,size_t b){return active_exps[a]<active_exps[b];});
+            }
+            for (size_t i=0;i<active_exps.size();++i) {
+                const size_t ai=scatter_ord.empty()?i:scatter_ord[i];
                 const auto& tok_list = exp_tokens[active_exps[ai]];
                 const auto& ye = exp_y[ai];
                 if (ye.empty()) continue;
@@ -1006,10 +1149,8 @@ public:
             for (int b = 0; b < B; ++b) {
                 auto& sl = slots_[batch.slot_ids[b]];
                 uint16_t* mh_ptr = sl.sconv.mlp_hist.data() + static_cast<size_t>(visit) * 3 * D;
-                SlotShortConvState::load_3lag(mh_ptr, h_d.data(), D);
-                shortconv4_step_f32(moe_out.data() + static_cast<size_t>(b) * D, mlp_sw, nullptr, D, 0, h_d.data(),
+                shortconv_bf16(moe_out.data() + static_cast<size_t>(b) * D, mlp_sw, nullptr, D, 0, mh_ptr,
                                     m_sconv.data() + static_cast<size_t>(b) * D);
-                SlotShortConvState::store_3lag(h_d.data(), mh_ptr, D);
                 if (sl.recording_snaps) {
                     const int st = batch.pos[b] - sl.snap_seq_len + 1;
                     if (st >= 1 && st < static_cast<int>(sl.sconv_snaps.size())) {
@@ -1018,7 +1159,7 @@ public:
                     }
                 }
             }
-            for (size_t i = 0; i < cur.size(); ++i) cur[i] = residual[i] + m_sconv[i];
+            for (size_t i = 0; i < cur.size(); ++i) cur[i] += m_sconv[i];
             ++visit;
             return true;
         };
@@ -1029,14 +1170,17 @@ public:
         }
 
         // Looped Core: physical layers 6..17 x 3 passes
-        prelude = cur;
-        prelude_blocks = blocks;
+        if(c_.num_passes>1) prelude = cur;
+        const size_t prelude_end = blocks.size();
         for (int p_idx = 0; p_idx < c_.num_passes; ++p_idx) {
             if (p_idx > 0) {
-                bank.assign(blocks.begin() + static_cast<ptrdiff_t>(prelude_blocks.size() + 1), blocks.end());
-                bank_out = cur;
+                const size_t from=std::min(blocks.size(),prelude_end+1);
+                bank.assign(std::make_move_iterator(blocks.begin()+static_cast<ptrdiff_t>(from)),
+                            std::make_move_iterator(blocks.end()));
+                bank_out.swap(cur);
+                freeze(bank_out);
                 cur = prelude;
-                blocks = prelude_blocks;
+                blocks.resize(prelude_end);
             }
             for (int ip = c_.core_start; ip < c_.core_end; ++ip) {
                 std::vector<float> msgs;
@@ -1048,9 +1192,8 @@ public:
                     #pragma omp parallel for schedule(static) if (B > 1)
 #endif
                     for (int b = 0; b < B; ++b) {
-                        std::vector<const float*> bank_ptrs(bank.size());
-                        for (size_t k = 0; k < bank.size(); ++k) bank_ptrs[k] = bank[k].data() + static_cast<size_t>(b) * D;
-                        attn_res_mix_f32(bank_ptrs, bank_out.data() + static_cast<size_t>(b) * D,
+
+                        attn_res_bank_f32(bank,size_t(b)*D,bank_out.data()+size_t(b)*D,true,
                                          mq, 4, D, msgs.data() + static_cast<size_t>(b) * 4 * D);
                     }
                     msgs_ptr = &msgs;
@@ -1067,16 +1210,23 @@ public:
         // 3. Output depth mix + output_norm
         const auto& out_q = trunk_f32_.at("model.llm.attn_res.output_query");
         const auto& out_nw = trunk_f32_.at("model.llm.norm.weight");
-        std::vector<float> h_norm(static_cast<size_t>(B) * D);
+        const auto& tv=dspark_cfg_.target_visits;
+        const auto te=tv.begin()+std::min<size_t>(tv.size(),4);
+        const bool final_tap=need_taps && std::find(tv.begin(),te,c_.n_visits)!=te;
+        std::vector<int> want_idx;
+        if (logits_out) for (int b=0; b<B; ++b) if (batch.want_logits[b]) want_idx.push_back(b);
+        // Unembed consumes compact wanted rows in request order. Preserve full
+        // token order only when a tap actually needs the entire output.
+        const int n_norm=final_tap ? B : static_cast<int>(want_idx.size());
+        std::vector<float> h_norm(size_t(n_norm)*D);
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static) if (B > 1)
+        #pragma omp parallel for schedule(static) if (n_norm > 1)
 #endif
-        for (int b = 0; b < B; ++b) {
-            std::vector<const float*> blk_ptrs(blocks.size());
-            for (size_t k = 0; k < blocks.size(); ++k) blk_ptrs[k] = blocks[k].data() + static_cast<size_t>(b) * D;
-            std::vector<float> h_out(D);
-            attn_res_mix_f32(blk_ptrs, cur.data() + static_cast<size_t>(b) * D, out_q.data(), 1, D, h_out.data());
-            rms_norm_f32(h_out.data(), out_nw.data(), h_norm.data() + static_cast<size_t>(b) * D, D, c_.rms_eps);
+        for (int i=0; i<n_norm; ++i) {
+            const int b=final_tap ? i : want_idx[i];
+            float* row = h_norm.data() + size_t(i)*D;
+            attn_res_bank_f32(blocks,size_t(b)*D,cur.data()+size_t(b)*D,false,out_q.data(),1,D,row);
+            rms_norm_f32(row,out_nw.data(),row,D,c_.rms_eps);
         }
         maybe_tap(c_.n_visits, h_norm);
 
@@ -1099,8 +1249,6 @@ public:
             const int V = c_.vocab_unpadded;
             const float cap = c_.logit_softcap;
             const float inv_cap = 1.0f / cap;
-            std::vector<int> want_idx;
-            for (int b = 0; b < B; ++b) if (batch.want_logits[b]) want_idx.push_back(b);
             const int n_want = static_cast<int>(want_idx.size());
             if (n_want > 0) {
 #ifdef _OPENMP
@@ -1114,7 +1262,7 @@ public:
                     for (int v = 0; v < V; ++v) {
                         decode_packed_row(unemb_pk, v, wrow.data());
                         for (int wi = 0; wi < n_want; ++wi) {
-                            const float* hb = h_norm.data() + static_cast<size_t>(want_idx[wi]) * D;
+                            const float* hb = h_norm.data() + size_t(final_tap ? want_idx[wi] : wi) * D;
                             const float z = dot_f32_fast(hb, wrow.data(), D);
                             logits_out[static_cast<size_t>(wi) * V + v] = cap * std::tanh(z * inv_cap);
                         }
@@ -1133,7 +1281,9 @@ public:
             return 0;
         }
         auto& sl = slots_[slot];
-        if (anchor_pos < 1 || sl.dspark_len < anchor_pos) return 0;
+        if (anchor_pos < 1 || sl.dspark_len < anchor_pos || !out_ids || anchor_tok < 0 ||
+            anchor_tok >= packed_trunk_.at("model.llm.embed.weight").info.rows() || dspark_cfg_.markov_rank<=0 ||
+            size_t(anchor_tok)>=dspark_f32_.at("markov_head.markov_w1.weight").size()/dspark_cfg_.markov_rank) return 0;
 
         const int B = dspark_cfg_.block_size;  // 8
         const int n_draft = std::min(max_draft, B - 1);
@@ -1145,12 +1295,12 @@ public:
         const int q_dim = H * hd;
         const int inter = dspark_cfg_.inter;
         const int rank = dspark_cfg_.markov_rank;
+        const auto phases=half_rope_phases(B,hd,anchor_pos,rope_freq_);
 
         // Build draft block [B, D]: slot 0 = rms(embed(anchor_tok)), slots 1..B-1 = mask_embed
         std::vector<float> cur(B * D);
-        std::vector<float> raw_emb(D);
-        decode_packed_row(packed_trunk_.at("model.llm.embed.weight"), anchor_tok, raw_emb.data());
-        rms_norm_f32(raw_emb.data(), trunk_f32_.at("model.llm.embed_norm.weight").data(), cur.data(), D, c_.rms_eps);
+        decode_packed_row(packed_trunk_.at("model.llm.embed.weight"), anchor_tok, cur.data());
+        rms_norm_f32(cur.data(), trunk_f32_.at("model.llm.embed_norm.weight").data(), cur.data(), D, c_.rms_eps);
         const float* mask_e = dspark_f32_.at("mask_embed").data();
         for (int i = 1; i < B; ++i) std::memcpy(cur.data() + i * D, mask_e, D * sizeof(float));
 
@@ -1160,7 +1310,7 @@ public:
         // 3 non-causal block-attention layers (attending to ctx < anchor_pos + its own B draft tokens)
         for (int il = 0; il < dspark_cfg_.n_layers; ++il) {
             const std::string p = "layers." + std::to_string(il);
-            std::vector<float> res = cur, h(B * D);
+            std::vector<float> h(B * D);
             const float* in_ln = dspark_f32_.at(p + ".input_layernorm.weight").data();
             for (int i = 0; i < B; ++i) rms_norm_f32(cur.data() + i * D, in_ln, h.data() + i * D, D, dspark_cfg_.rms_eps);
 
@@ -1174,8 +1324,8 @@ public:
             for (int i = 0; i < B; ++i) {
                 for (int hh = 0; hh < H; ++hh) rms_norm_f32(q.data() + (i * H + hh) * hd, qnw, q.data() + (i * H + hh) * hd, hd, dspark_cfg_.rms_eps);
                 for (int kh = 0; kh < KV; ++kh) rms_norm_f32(kd.data() + (i * KV + kh) * hd, knw, kd.data() + (i * KV + kh) * hd, hd, dspark_cfg_.rms_eps);
-                apply_half_rope_vec(q.data() + i * q_dim, H, hd, anchor_pos + i, dspark_cfg_.rope_theta);
-                apply_half_rope_vec(kd.data() + i * kv_dim, KV, hd, anchor_pos + i, dspark_cfg_.rope_theta);
+                apply_half_rope_vec(q.data() + i * q_dim, H, hd, phases.data()+size_t(i)*(hd/2)*2);
+                apply_half_rope_vec(kd.data() + i * kv_dim, KV, hd, phases.data()+size_t(i)*(hd/2)*2);
             }
 
             const int c0 = dspark_cfg_.is_swa[il] ? std::max(0, anchor_pos - dspark_cfg_.swa_win + 1) : 0;
@@ -1221,9 +1371,9 @@ public:
 
             std::vector<float> o_out(B * D);
             matmul_f32(attn_out.data(), dspark_f32_.at(p + ".self_attn.o_proj.weight").data(), o_out.data(), B, D, q_dim);
-            for (int i = 0; i < B * D; ++i) cur[i] = res[i] + o_out[i];
+            for (int i = 0; i < B * D; ++i) cur[i] += o_out[i];
 
-            res = cur;
+
             const float* post_ln = dspark_f32_.at(p + ".post_attention_layernorm.weight").data();
             for (int i = 0; i < B; ++i) rms_norm_f32(cur.data() + i * D, post_ln, h.data() + i * D, D, dspark_cfg_.rms_eps);
             std::vector<float> mg(B * inter), mu(B * inter);
@@ -1234,16 +1384,14 @@ public:
                 mg[i] = (g / (1.0f + std::exp(-g))) * mu[i];
             }
             matmul_f32(mg.data(), dspark_f32_.at(p + ".mlp.down_proj.weight").data(), o_out.data(), B, D, inter);
-            for (int i = 0; i < B * D; ++i) cur[i] = res[i] + o_out[i];
+            for (int i = 0; i < B * D; ++i) cur[i] += o_out[i];
         }
 
         // Final norm -> unembed base logits for slots 1..n_draft + 7-step Recurrent Markov head!
         const float* fnw = dspark_f32_.at("norm.weight").data();
-        for (int i = 0; i < B; ++i) rms_norm_f32(cur.data() + i * D, fnw, cur.data() + i * D, D, dspark_cfg_.rms_eps);
+        for (int i = 1; i <= n_draft; ++i) rms_norm_f32(cur.data() + i * D, fnw, cur.data() + i * D, D, dspark_cfg_.rms_eps);
 
-        std::vector<float> context(D);
         const uint16_t* fr_src = sl.dspark_frnn.data() + static_cast<size_t>(anchor_pos - 1) * D;
-        for (int d = 0; d < D; ++d) context[d] = bf16_to_f32(fr_src[d]);
 
         const float* mw1 = dspark_f32_.at("markov_head.markov_w1.weight").data();
         const float* rpw = dspark_f32_.at("markov_head.rnn_proj.weight").data();
@@ -1254,13 +1402,15 @@ public:
         const int V = c_.vocab_unpadded;
 
         std::vector<float> state(rank, 0.0f);
-        std::vector<float> joint(2 * rank + 2 * D), proj(3 * rank), latent(rank), corr(D), combined(D);
+        std::vector<float> joint(2 * rank + 2 * D), proj(3 * rank), combined(D);
+        float* latent=proj.data()+2*rank;
+        for(int d=0;d<D;++d) joint[2*rank+D+d]=bf16_to_f32(fr_src[d]);
         int32_t prev_tok = anchor_tok;
         for (int step = 1; step <= n_draft; ++step) {
             std::memcpy(joint.data(), state.data(), rank * sizeof(float));
             std::memcpy(joint.data() + rank, mw1 + static_cast<size_t>(prev_tok) * rank, rank * sizeof(float));
             std::memcpy(joint.data() + 2 * rank, cur.data() + step * D, D * sizeof(float));
-            std::memcpy(joint.data() + 2 * rank + D, context.data(), D * sizeof(float));
+
             for (int r = 0; r < 3 * rank; ++r) {
                 proj[r] = dot_f32_fast(rpw + static_cast<size_t>(r) * (2 * rank + 2 * D), joint.data(), 2 * rank + 2 * D) + rpb[r];
             }
@@ -1271,9 +1421,9 @@ public:
                 latent[r] = std::tanh(proj[2 * rank + r]);
             }
             for (int d = 0; d < D; ++d) {
-                corr[d] = dot_f32_fast(how + static_cast<size_t>(d) * rank, latent.data(), rank) + hob[d];
+                const float corr = dot_f32_fast(how + static_cast<size_t>(d) * rank, latent, rank) + hob[d];
                 // Notice: base_logits + unembed @ corr == unembed @ (cur[step] + corr)! Exact linear identity saves 2x unembed GEMV!
-                combined[d] = cur[step * D + d] + corr[d];
+                combined[d] = cur[step * D + d] + corr;
             }
             // Deterministic first-max argmax over unpadded vocab (softcap is strictly monotone!)
             int32_t best_id = 0;
@@ -1403,6 +1553,8 @@ private:
     std::vector<std::vector<float>> msg_queries_;
     std::unordered_map<std::string, std::vector<float>> dspark_f32_;
     std::vector<std::vector<uint8_t>> expert_bodies_;
+    size_t resident_experts_ = 0;
+    std::vector<float> rope_freq_, fuse_mix_;
     InkColdStore cold_store_;
     std::unique_ptr<InkKvqDump> kvq_dump_;
     uint64_t step_gen_ = 0;
@@ -1414,6 +1566,9 @@ private:
         if (pk.info.fmt == F_BF16) {
             const uint16_t* p = reinterpret_cast<const uint16_t*>(base) + static_cast<size_t>(row) * cols;
             for (size_t c = 0; c < cols; ++c) dst[c] = bf16_to_f32(p[c]);
+        } else if (pk.info.fmt == F_F16) {
+            const uint16_t* p=reinterpret_cast<const uint16_t*>(base)+size_t(row)*cols;
+            for(size_t c=0;c<cols;++c) dst[c]=fp16_to_f32(p[c]);
         } else if (pk.info.fmt == F_F32) {
             std::memcpy(dst, base + static_cast<size_t>(row) * cols * 4, cols * 4);
         } else if (pk.info.fmt == F_Q8ROW) {
@@ -1434,20 +1589,10 @@ private:
         const int hd = dspark_cfg_.head_dim;
         const int kv_dim = KV * hd;
 
-        // Locate fuse_weight [4, 4]
-        const float* fw = nullptr;
-        auto it = dspark_f32_.find("fuse_weight");
-        if (it != dspark_f32_.end()) fw = it->second.data();
-        else {
-            for (const auto& kv : dspark_f32_) if (kv.first.find("fuse") != std::string::npos) { fw = kv.second.data(); break; }
-        }
-        if (!fw) return;
-
-        auto mix_row = [&](int row, const std::string& norm_k, std::vector<float>& out) {
-            float w[4], mx = -1e30f, sum = 0.0f;
-            for (int i = 0; i < 4; ++i) mx = std::max(mx, fw[row * 4 + i]);
-            for (int i = 0; i < 4; ++i) { w[i] = std::exp(fw[row * 4 + i] - mx); sum += w[i]; }
-            for (int i = 0; i < 4; ++i) w[i] /= sum;
+        if(fuse_mix_.empty()) return;
+        const auto phases=half_rope_phases(1,hd,pos,rope_freq_);
+        auto mix_row = [&](int row,const std::string& norm_k,std::vector<float>& out){
+            const float* w=fuse_mix_.data()+4*row;
             out.assign(D, 0.0f);
             for (int i = 0; i < 4; ++i) {
                 const float* tp = taps[i].data() + static_cast<size_t>(b) * D;
@@ -1464,7 +1609,7 @@ private:
             matmul_f32(ctx.data(), dspark_f32_.at(p + ".self_attn.v_proj_ctx.weight").data(), vc.data(), 1, kv_dim, D);
             const float* knw = dspark_f32_.at(p + ".self_attn.k_norm_ctx.weight").data();
             for (int kh = 0; kh < KV; ++kh) rms_norm_f32(kc.data() + kh * hd, knw, kc.data() + kh * hd, hd, dspark_cfg_.rms_eps);
-            apply_half_rope_vec(kc.data(), KV, hd, pos, dspark_cfg_.rope_theta);
+            apply_half_rope_vec(kc.data(), KV, hd, phases.data());
 
             const size_t need = static_cast<size_t>(pos + 1) * kv_dim;
             if (sl.dspark_k[il].size() < need) {

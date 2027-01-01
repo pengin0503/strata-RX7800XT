@@ -16,6 +16,7 @@
 #include "kfd_model_contract.hpp"
 #include <array>
 #include <map>
+#include <set>
 #include <vector>
 #include "strata/gfx1101/rdna_fast_mmvq_rows.hpp"
 #include <cassert>
@@ -611,7 +612,76 @@ static void test_df2_dynamic_topk_geometry() {
  assert(!df2_bf16_wire(14));
 
 }
+
+static void test_terminal_lm_plan() {
+ using namespace strata::kfd;
+ for (const int tile:{8,16,32,64,128,256,384,512}) for (int live=1;live<=tile;++live) {
+    const bool short_tile=tile<=16;
+    const auto compact=terminal_prefill_lm(tile,live,true,true);
+    assert(compact.rows==1 && compact.input_first==live-1 && compact.result_row==0);
+    const auto ordinary=terminal_prefill_lm(tile,live,false,false);
+    assert(ordinary.rows==(short_tile?tile:1));
+    assert(ordinary.input_first==(short_tile?0:tile-1));
+    assert(ordinary.result_row==(short_tile?live-1:0));
+ }
+ // A non-terminal 8-row checkpoint tile must use its OWN 8-row KV prefix,
+ // not the next wider 16-row IB (which would write eight future KV rows).
+ const auto stream=[](int tile,bool hot) {return prompt_ib_slot(tile,hot);};
+ assert(stream(8,false)!=stream(16,false) && stream(64,true)!=stream(64,false));
+ for(const int t:{1,8,16,32,64,128,256,384,512})for(const int u:{1,8,16,32,64,128,256,384,512})
+    assert((stream(t,false)==stream(u,false))==(t==u));
+}
+
+
+static void test_df2_shortlist_and_history_bulk() {
+ using namespace strata::kfd;
+ // Independent slow set oracle: most recent distinct tiles after the fixed
+ // prefix; lowest missing IDs fill holes. BOS is not evidence.
+ std::uint32_t seed=28291;
+ auto rnd=[&]() {return seed=seed*1664525u+1013904223u;};
+ DraftTileWorkspace ws;
+ for(int i=0;i<700;++i) {
+   const int groups=int(rnd()%1500)+2,k=int(rnd()%(groups-1))+1;
+   std::vector<int32_t> prompt{int(rnd())};
+   for(unsigned j=0,n=rnd()%330;j<n;++j)prompt.push_back(int(rnd()%(16*groups+100))-50);
+   build_draft_tiles(16*groups,16*k,prompt,ws);
+   std::set<int> oracle;
+   const int fixed=k-k/3;
+   for(int j=0;j<fixed;++j)oracle.insert(j);
+   for(size_t j=prompt.size();j-- >1 && oracle.size()<size_t(k);)
+     if(prompt[j]>=0&&prompt[j]<16*groups)oracle.insert(prompt[j]/16);
+   for(int j=0;oracle.size()<size_t(k);++j)oracle.insert(j);
+   std::vector<int> expected(oracle.begin(),oracle.end());
+   if(expected.back()==k-1)expected.clear();
+   assert(ws.tiles==expected);
+ }
+ // Resident GTT only needs the changed interval. Empty maps are identities.
+ const std::vector<int32_t> x{0,1,5,7,9},y{0,1,6,7,9},v{0,1,2,3,4};
+ assert((DraftTilePublication::dirty_span(x,y,5)==std::pair<size_t,size_t>{2,3}));
+ assert((DraftTilePublication::dirty_span({},v,5)==std::pair<size_t,size_t>{5,5}));
+ assert((DraftTilePublication::dirty_span(x,{},5)==std::pair<size_t,size_t>{2,5}));
+ assert((DraftTilePublication::dirty_span({},x,5)==std::pair<size_t,size_t>{2,5}));
+ std::vector<int> prompt(3700);
+ for(auto& tok:prompt)tok=int(rnd()%15);
+ OnlineSuffixIndex scalar,bulk;
+ for(size_t n=0;n<prompt.size();) {
+   const size_t step=std::min<size_t>((rnd()%1500)+1,prompt.size()-n);
+   for(auto tok:std::span(prompt).subspan(n,step))scalar.append(tok);
+   bulk.append_tokens(std::span(prompt).subspan(n,step));
+   const auto a=scalar.find({}), b=bulk.find({});
+   assert(a.found==b.found && a.match_len==b.match_len && a.common_len==b.common_len &&
+          a.recency_dist==b.recency_dist && std::ranges::equal(a.block,b.block));
+   n+=step;
+ }
+ const auto tail=std::span(prompt).last(300);
+ bulk.append_tokens(tail);
+ for(auto t:tail)scalar.append(t);
+ assert(bulk.find({}).recency_dist==scalar.find({}).recency_dist);
+}
+
 int main() {
+ test_df2_shortlist_and_history_bulk();
+ test_terminal_lm_plan();
  test_df2_dynamic_topk_geometry();
  test_generic_kv_and_head_bounds();
  test_live_verify_resources();

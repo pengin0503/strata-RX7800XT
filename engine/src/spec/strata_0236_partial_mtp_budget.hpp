@@ -122,8 +122,6 @@ inline uint32_t select_prior_sorted_hot_experts(
         return 0u;
     }
     const uint32_t k = std::min(num_experts, hot_k);
-    std::vector<uint32_t> order(num_experts);
-    std::iota(order.begin(), order.end(), 0u);
 
     auto prior_better = [prior_freq](uint32_t a, uint32_t b) noexcept {
         const float fa = prior_freq[a];
@@ -139,10 +137,27 @@ inline uint32_t select_prior_sorted_hot_experts(
         return a < b;  // lowest expert ID tie-break
     };
 
-    std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(k), order.end(), prior_better);
-    for (uint32_t i = 0u; i < k; ++i) {
-        out_ids[i] = order[i];
+    // The caller already owns k rows. Keep the worst selected expert at
+    // the heap root; every discarded row costs just one comparison.
+    std::iota(out_ids, out_ids+k, 0u);
+    if (k == num_experts) {
+        std::sort(out_ids, out_ids+k, prior_better);
+        return k;
     }
+    if (k == 1) {
+        uint32_t best = 0;
+        for (uint32_t i=1; i<num_experts; ++i) if (prior_better(i,best)) best=i;
+        out_ids[0] = best;
+        return k;
+    }
+    std::make_heap(out_ids, out_ids+k, prior_better);
+    for (uint32_t i=k; i<num_experts; ++i) {
+        if (!prior_better(i,out_ids[0])) continue;
+        std::pop_heap(out_ids, out_ids+k, prior_better);
+        out_ids[k-1] = i;
+        std::push_heap(out_ids, out_ids+k, prior_better);
+    }
+    std::sort_heap(out_ids, out_ids+k, prior_better);
     return k;
 }
 

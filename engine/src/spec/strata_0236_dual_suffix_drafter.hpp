@@ -19,6 +19,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <unordered_map>
 #include <vector>
 
@@ -214,13 +216,13 @@ public:
             if (prompt_len >= kLongOrder) {
                 long_idx.reserve(prompt_len);
             }
-            for (size_t i = kShortOrder - 1; i < prompt_len; ++i) {
-                short_idx[key_n(history_.data() + i + 1 - kShortOrder, kShortOrder)]
-                    .push(static_cast<int32_t>(i));
-                if (i + 1 >= kLongOrder) {
-                    long_idx[key_n(history_.data() + i + 1 - kLongOrder, kLongOrder)]
-                        .push(static_cast<int32_t>(i));
-                }
+            const auto* h = history_.data();
+            for (size_t i = 0; i + kShortOrder <= prompt_len; ++i) {
+                const auto sk = key_n(h+i, kShortOrder);
+                short_idx[sk].push(static_cast<int32_t>(i+kShortOrder-1));
+                if (i+kLongOrder <= prompt_len)
+                    long_idx[extend_key(sk, h+i, kShortOrder, kLongOrder)]
+                        .push(static_cast<int32_t>(i+kLongOrder-1));
             }
         }
     }
@@ -266,10 +268,9 @@ public:
         if (max_draft == 0 || history_.size() < kShortOrder) {
             return {};
         }
-        std::vector<int32_t> out(max_draft);
-        const size_t written = propose_into(out.data(), max_draft, out_meta);
-        out.resize(written);
-        return out;
+        const Span result = proposal_span(max_draft, out_meta);
+        if (!result.count) return {};
+        return {history_.data() + result.begin, history_.data() + result.begin + result.count};
     }
 
     /// Zero-allocation overload writing up to `max_draft` continuation tokens into `out_draft`.
@@ -280,7 +281,9 @@ public:
         if (out_draft == nullptr || max_draft == 0 || history_.size() < kShortOrder) {
             return 0;
         }
-        return propose_into(out_draft, max_draft, out_meta);
+        const Span result = proposal_span(max_draft, out_meta);
+        if (result.count) std::copy_n(history_.data() + result.begin, result.count, out_draft);
+        return result.count;
     }
 
     /// Non-mutating MTP / DFlash-2 tail extension (Strata 0.2.36 `propose_after`).
@@ -305,6 +308,7 @@ public:
         }
 
         const size_t base_n = history_.size();
+        if (mtp_len > std::numeric_limits<size_t>::max() - base_n) return 0;
         const size_t tot = base_n + mtp_len;
         if (tot < kShortOrder || base_n < kShortOrder) {
             return 0;
@@ -326,8 +330,13 @@ public:
             if (end >= base_n || end + 1 >= base_n || end >= cur) {
                 return;
             }
+            const size_t limit = std::min(kMaxMatchLen, end + 1);
+            if (best_len) {
+                const size_t need = best_len + (end_i32 <= best_end);
+                if (need > limit || history_[end-(need-1)] != at(cur-(need-1))) return;
+            }
             size_t len = 0;
-            while (len < kMaxMatchLen && len <= end && len <= cur) {
+            while (len < limit) {
                 if (history_[end - len] != at(cur - len)) {
                     break;
                 }
@@ -349,16 +358,25 @@ public:
         };
 
         bool used_long = false;
-        std::array<int32_t, kLongOrder> tail_buf{};
+        const size_t width = std::min(tot, kLongOrder);
+        std::array<int32_t, kLongOrder> seam;
+        const int32_t* tail;
+        if (mtp_len >= width) {
+            tail = mtp_tail + (mtp_len - width);
+        } else if (mtp_len == 0) {
+            tail = history_.data() + (base_n - width);
+        } else {
+            const size_t committed = width - mtp_len;
+            std::copy_n(history_.data() + (base_n - committed), committed, seam.data());
+            std::copy_n(mtp_tail, mtp_len, seam.data() + committed);
+            tail = seam.data();
+        }
 
         // 1. Long-order (8-gram) exact match takes strict precedence.
         if (tot >= kLongOrder) {
-            for (size_t i = 0; i < kLongOrder; ++i) {
-                tail_buf[i] = at(tot - kLongOrder + i);
-            }
-            const uint64_t lk = key_n(tail_buf.data(), kLongOrder);
+            const uint64_t lk = key_n(tail, kLongOrder);
             if (const auto it = gen_long_idx_.find(lk); it != gen_long_idx_.end()) scan_table(it->second);
-            scan_table(candidates(prompt_long_idx_, tail_buf.data(), kLongOrder, lk));
+            scan_table(candidates(prompt_long_idx_, tail, kLongOrder, lk));
             if (best_end >= 0 && best_len >= kLongOrder) {
                 used_long = true;
             }
@@ -366,12 +384,10 @@ public:
 
         // 2. Fall back to short-order (3-gram) only if no long-order match was found.
         if (!used_long) {
-            for (size_t i = 0; i < kShortOrder; ++i) {
-                tail_buf[i] = at(tot - kShortOrder + i);
-            }
-            const uint64_t sk = key_n(tail_buf.data(), kShortOrder);
+            const int32_t* short_tail = tail + (width - kShortOrder);
+            const uint64_t sk = key_n(short_tail, kShortOrder);
             if (const auto it = gen_short_idx_.find(sk); it != gen_short_idx_.end()) scan_table(it->second);
-            scan_table(candidates(prompt_short_idx_, tail_buf.data(), kShortOrder, sk));
+            scan_table(candidates(prompt_short_idx_, short_tail, kShortOrder, sk));
         }
 
         if (best_end < 0 || best_len < kShortOrder) {
@@ -381,9 +397,7 @@ public:
         const size_t start = static_cast<size_t>(best_end) + 1;
         const size_t avail = base_n - start;
         const size_t out_n = std::min(max_ext, avail);
-        for (size_t i = 0; i < out_n; ++i) {
-            out_ext[i] = history_[start + i];
-        }
+        std::memmove(out_ext, history_.data() + start, out_n * sizeof(*out_ext));
 
         if (out_meta != nullptr) {
             out_meta->match_len = best_len;
@@ -403,7 +417,8 @@ public:
     const std::vector<int32_t>& history() const noexcept { return history_; }
 
 private:
-    size_t propose_into(int32_t* out_draft, size_t max_draft, MatchMeta* out_meta) {
+    struct Span { size_t begin, count; };
+    Span proposal_span(size_t max_draft, MatchMeta* out_meta) {
         const size_t n = history_.size();
         const size_t cur = n - 1;
 
@@ -414,9 +429,6 @@ private:
                 const size_t start = static_cast<size_t>(cur_pos_);
                 const size_t avail = n - start;
                 const size_t out_n = std::min(max_draft, avail);
-                for (size_t i = 0; i < out_n; ++i) {
-                    out_draft[i] = history_[start + i];
-                }
                 if (out_meta != nullptr) {
                     out_meta->match_len = cur_len_;
                     out_meta->end_pos = static_cast<int64_t>(end);
@@ -424,7 +436,7 @@ private:
                     out_meta->from_cursor = true;
                     out_meta->in_prompt = cur_in_prompt_;
                 }
-                return out_n;
+                return {start, out_n};
             }
             cur_pos_ = -1;
             cur_len_ = 0;
@@ -440,8 +452,13 @@ private:
                 if (end_i32 < 0) continue;
                 const size_t end = static_cast<size_t>(end_i32);
                 if (end + 1 >= n) continue;
+                const size_t limit = std::min(kMaxMatchLen, end + 1);
+                if (best_len) {
+                    const size_t need = best_len + (end_i32 <= best_end);
+                    if (need > limit || history_[end-(need-1)] != history_[cur-(need-1)]) continue;
+                }
                 size_t len = 0;
-                while (len < kMaxMatchLen && len <= end && len <= cur) {
+                while (len < limit) {
                     if (history_[end - len] != history_[cur - len]) {
                         break;
                     }
@@ -472,7 +489,7 @@ private:
         }
 
         if (best_end < 0 || best_len < kShortOrder) {
-            return 0;
+            return {};
         }
 
         cur_pos_ = best_end + 1;
@@ -482,9 +499,6 @@ private:
         const size_t start = static_cast<size_t>(cur_pos_);
         const size_t avail = n - start;
         const size_t out_n = std::min(max_draft, avail);
-        for (size_t i = 0; i < out_n; ++i) {
-            out_draft[i] = history_[start + i];
-        }
 
         if (out_meta != nullptr) {
             out_meta->match_len = best_len;
@@ -493,7 +507,7 @@ private:
             out_meta->from_cursor = false;
             out_meta->in_prompt = cur_in_prompt_;
         }
-        return out_n;
+        return {start, out_n};
     }
 
     std::vector<int32_t> history_;

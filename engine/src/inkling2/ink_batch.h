@@ -72,7 +72,8 @@ inline uint16_t f32_to_fp16(float f) noexcept {
         return static_cast<uint16_t>(sign | ((mant + (1u << (shift - 1))) >> shift));
     }
     if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x1000u) >> 13));
+    // A rounded mantissa of 1024 carries into the exponent, even if its low bit is already set.
+    return static_cast<uint16_t>(sign | ((static_cast<uint32_t>(exp) << 10) + ((mant + 0x1000u) >> 13)));
 }
 
 // IEEE-style FP8 E4M3FN (max finite 448.0, zero NaN emission on clamp)
@@ -239,7 +240,7 @@ struct SlotKvPages {
     }
     size_t v_row_bytes() const noexcept {
         if (dtype == KvDtype::FP16) return static_cast<size_t>(kv_dim) * 2u;
-        if (dtype == KvDtype::K8V4) return static_cast<size_t>(kv_dim) / 2u;
+        if (dtype == KvDtype::K8V4) return (static_cast<size_t>(kv_dim)+1) / 2u;
         return static_cast<size_t>(kv_dim);
     }
     size_t k_scales_per_tok() const noexcept {
@@ -295,7 +296,7 @@ struct SlotKvPages {
         // K8V4 V path: per-64 asymmetric 4-bit (0..15) with FP16-rounded (scale, min)
         const int ng = (kv_dim + kGroupSize - 1) / kGroupSize;
         float* sc_row = scales + static_cast<size_t>(slot_in_page) * (2u * ng);
-        uint8_t* dst = page + static_cast<size_t>(slot_in_page) * (kv_dim / 2);
+        uint8_t* dst = page + static_cast<size_t>(slot_in_page) * v_row_bytes();
         for (int g = 0; g < ng; ++g) {
             const int i0 = g * kGroupSize;
             const int i1 = std::min(kv_dim, i0 + kGroupSize);
@@ -345,7 +346,7 @@ struct SlotKvPages {
         }
         const int ng = (kv_dim + kGroupSize - 1) / kGroupSize;
         const float* sc_row = scales + static_cast<size_t>(slot_in_page) * (2u * ng);
-        const uint8_t* src = page + static_cast<size_t>(slot_in_page) * (kv_dim / 2);
+        const uint8_t* src = page + static_cast<size_t>(slot_in_page) * v_row_bytes();
         for (int g = 0; g < ng; ++g) {
             const int i0 = g * kGroupSize;
             const int i1 = std::min(kv_dim, i0 + kGroupSize);

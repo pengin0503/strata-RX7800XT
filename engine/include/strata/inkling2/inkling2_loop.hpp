@@ -58,6 +58,12 @@ void attn_res_mix_f32(
     size_t D,
     float* out) noexcept;  // [n_queries, D]
 
+// Reuse immutable RMS-normalized depth blocks. Current row can be raw or already
+// normalized; optional scattered destinations avoid materializing a Q/K/V slab.
+void attn_res_bank_f32(const std::vector<std::vector<float>>& bank,size_t row_offset,
+                       const float* cur,bool normalized,const float* queries,size_t n_queries,
+                       size_t D,float* out,float* const* scattered=nullptr) noexcept;
+
 // Rank-64 tanh Gain/Forget Loop Message Controller:
 // gate = down([rms(cur); rms(msg)]), gain = tanh(W_gain @ gate), forget = tanh(W_forget @ gate)
 // out = (1 - forget) * cur + gain * msg

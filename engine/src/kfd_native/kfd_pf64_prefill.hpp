@@ -101,6 +101,22 @@ static_assert(kInt8Wmma64x64x128.scratch_bytes == 0u);
     return static_cast<int32_t>(std::min<uint64_t>((bounded+15u)&~uint64_t{15},capacity));
 }
 
+// Select a compiled prompt stream by physical tile, not by the live row
+// count. Hot and compressed 64-row streams have different packet offsets.
+[[nodiscard]] constexpr unsigned prompt_ib_slot(unsigned tile,bool hot64=false) noexcept {
+    return hot64 ? 10u : tile==384u ? 11u : std::countr_zero(tile);
+}
+
+struct TerminalPrefillLm { int rows, input_first, result_row; };
+// A terminal prompt consumes one next-token ID. Narrow row streams normally
+// project every physical row; when their argument record is mutable, both
+// the native and relay projections can start at the actual last live row.
+[[nodiscard]] constexpr TerminalPrefillLm terminal_prefill_lm(
+        int tile,int live,bool compact_short,bool patch_wide) noexcept {
+    if (tile<=16 && !compact_short) return {tile,0,live-1};
+    return {1,(tile<=16 || patch_wide) ? live-1 : tile-1,0};
+}
+
 struct WindowKvPlan {
     int32_t window, capacity;
 };

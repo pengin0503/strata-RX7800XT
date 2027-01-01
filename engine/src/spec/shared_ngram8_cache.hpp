@@ -42,12 +42,12 @@ public:
         std::array<int32_t, kOrder> key{};
         std::array<int32_t, kMaxCont> cont{};
         uint8_t cont_len = 0;
-        uint8_t used = 0;
+        uint64_t generation = 0;
     };
 
     static_assert(sizeof(Slot) <= 128, "SharedNgram8Cache::Slot should stay compact (~112 B)");
 
-    SharedNgram8Cache() : table_(kTableSize) {}
+    SharedNgram8Cache() = default;
 
     /// Global singleton for --serve cross-request reuse.
     static SharedNgram8Cache& global() {
@@ -111,17 +111,20 @@ public:
     void insert(const int32_t* tokens, size_t n) {
         if (tokens == nullptr || n <= static_cast<size_t>(kOrder)) return;
         std::unique_lock<std::shared_mutex> lock(mu_);
+        if (table_.empty()) table_.resize(kTableSize);
         for (size_t pos = static_cast<size_t>(kOrder); pos < n; ++pos) {
             const int32_t* key = tokens + (pos - static_cast<size_t>(kOrder));
             const uint64_t h = hash_ngram(key, kOrder);
             const size_t base = static_cast<size_t>(h) & kTableMask;
             size_t target = base;
+            bool same_key = false;
             uint64_t min_seq = table_[base].seq;
             for (size_t p = 0; p < kMaxProbes; ++p) {
                 const size_t idx = (base + p) & kTableMask;
                 const Slot& s = table_[idx];
-                if (!s.used ||
-                    (s.hash == h && std::memcmp(s.key.data(), key, sizeof(int32_t) * kOrder) == 0)) {
+                if (s.generation != generation_) { target = idx; break; }
+                if (s.hash == h && std::memcmp(s.key.data(), key, sizeof(int32_t) * kOrder) == 0) {
+                    same_key = true;
                     target = idx;
                     break;
                 }
@@ -133,12 +136,14 @@ public:
             Slot& dst = table_[target];
             const size_t rem = n - pos;
             const uint8_t len = static_cast<uint8_t>(std::min<size_t>(static_cast<size_t>(kMaxCont), rem));
-            dst.hash = h;
+            if (!same_key) {
+                dst.hash = h;
+                std::memcpy(dst.key.data(), key, sizeof(int32_t) * kOrder);
+                dst.generation = generation_;
+            }
             dst.seq = ++seq_;
-            std::memcpy(dst.key.data(), key, sizeof(int32_t) * kOrder);
             std::memcpy(dst.cont.data(), tokens + pos, static_cast<size_t>(len) * sizeof(int32_t));
             dst.cont_len = len;
-            dst.used = 1;
         }
     }
 
@@ -158,9 +163,10 @@ public:
         const uint64_t h = hash_ngram(key, kOrder);
         const size_t base = static_cast<size_t>(h) & kTableMask;
         std::shared_lock<std::shared_mutex> lock(mu_);
+        if (table_.empty()) return 0;
         for (size_t p = 0; p < kMaxProbes; ++p) {
             const Slot& s = table_[(base + p) & kTableMask];
-            if (!s.used) break;
+            if (s.generation != generation_) break;
             if (s.hash == h && std::memcmp(s.key.data(), key, sizeof(int32_t) * kOrder) == 0) {
                 const int k = std::min<int>(max_len, static_cast<int>(s.cont_len));
                 if (k <= 0) return 0;
@@ -176,8 +182,8 @@ public:
     /// Marks contiguous = false on hit so callers preserve non-contiguous strong-match rules.
     bool fallback_propose(const std::vector<int32_t>& history, int max_k, int32_t* copy_buf,
                           int& copy_k, int& match_len, bool& contiguous) const {
-        if (!enabled() || copy_buf == nullptr || match_len >= kOrder ||
-            history.size() < static_cast<size_t>(kOrder)) {
+        if (copy_buf == nullptr || max_k <= 0 || match_len >= kOrder ||
+            history.size() < static_cast<size_t>(kOrder) || !enabled()) {
             return false;
         }
         const int n = lookup(history.data(), history.size(), copy_buf, max_k);
@@ -190,12 +196,18 @@ public:
 
 private:
     void clear_locked() noexcept {
-        std::fill(table_.begin(), table_.end(), Slot{});
+        // Logical invalidation: epoch labels may be reused, internal
+        // generations may not. Pay for a full wipe only on counter wrap.
+        if (++generation_ == 0) {
+            std::fill(table_.begin(), table_.end(), Slot{});
+            generation_ = 1;
+        }
         seq_ = 0;
     }
 
     alignas(64) mutable std::shared_mutex mu_;
     alignas(64) std::vector<Slot> table_;
+    uint64_t generation_ = 1;
     uint64_t seq_ = 0;
     uint64_t epoch_ = 0;
 };

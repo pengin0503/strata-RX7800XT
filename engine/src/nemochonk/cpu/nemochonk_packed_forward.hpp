@@ -63,12 +63,18 @@ class PackedCpuForwardRunner {
 
   bool forward_tokens(uint32_t start,std::span<const TokenId> tokens,bool all_logits,
                       std::vector<float>& logits) {
-    if(!valid()||tokens.empty()||start!=cursor_||cursor_>limit_||
+    return forward_impl(start,tokens,all_logits,&logits);
+  }
+
+ private:
+  bool forward_impl(uint32_t start,std::span<const TokenId> tokens,bool all_logits,
+                    std::vector<float>* logits) {
+    if(!valid()||(!logits&&mark_active_)||tokens.empty()||start!=cursor_||cursor_>limit_||
        tokens.size()>limit_-cursor_||
        (backend_->dims().num_dsa_layers&&backend_->current_seq_len()!=cursor_))return false;
     const auto& dims=backend_->dims();
     for(TokenId t:tokens)if(t>=dims.vocab_size)return false;
-    const size_t count=all_logits?tokens.size():1U;
+    const size_t count=!logits?0U:(all_logits?tokens.size():1U);
     if(count>std::numeric_limits<size_t>::max()/dims.dim||
        count>std::numeric_limits<size_t>::max()/dims.vocab_size)return false;
     if(mark_active_&&(!pending_.empty()||tokens.size()!=expected_verify_))return false;
@@ -78,7 +84,7 @@ class PackedCpuForwardRunner {
       // operators. A prefill chunk needs only its final normalized row.
       prepare_scratch();
       hidden_batch_.resize(count*dims.dim);
-      logits.resize(count*dims.vocab_size);
+      if(logits)logits->resize(count*dims.vocab_size);
       if(mark_active_)pending_.assign(tokens.begin(),tokens.end());
       // The tile controls CPU scratch, not the maximum admitted context.
       // Each recurrent layer advances causally within the tile. The same
@@ -87,7 +93,7 @@ class PackedCpuForwardRunner {
       if(tile>1)prepare_tile(tile);
       for(size_t i=0;i<tokens.size();) {
         const size_t n=std::min(tile,tokens.size()-i);
-        float* head_input=all_logits?hidden_batch_.data()+i*dims.dim:
+        float* head_input=!logits?nullptr:all_logits?hidden_batch_.data()+i*dims.dim:
                           (i+n==tokens.size()?hidden_batch_.data():nullptr);
         entered_operator=true;
         if(n==1) {
@@ -96,7 +102,7 @@ class PackedCpuForwardRunner {
         i+=n;
       }
       // Decode each head matrix row once for a multi-token verification.
-      if(!backend_->lm_head_logits_packed_batch(hidden_batch_,plan_->head,plan_->head_bias,logits))
+      if(logits&&!backend_->lm_head_logits_packed_batch(hidden_batch_,plan_->head,plan_->head_bias,*logits))
         return fail_forward();
       head_rows_projected_+=count;
       return true;
@@ -109,6 +115,7 @@ class PackedCpuForwardRunner {
     }
   }
 
+ public:
   bool begin_speculative(uint32_t pos,uint32_t drafts) {
     if(!valid()||mark_active_||pos!=cursor_||drafts==UINT32_MAX)return false;
     const uint32_t verify=drafts+1;
@@ -163,6 +170,9 @@ class PackedCpuForwardRunner {
   // owner; no fabricated neural draft/prefix restore is advertised.
   NemoChonkBackend loop_hooks() {
     NemoChonkBackend result{};
+    result.prefill_state_only=[this](uint32_t pos,std::span<const TokenId> ids) {
+      return forward_impl(pos,ids,false,nullptr);
+    };
     result.step_forward=[this](uint32_t pos,std::span<const TokenId> ids,bool all,std::vector<std::vector<float>>& out) {
       const size_t n=all?ids.size():1U,v=backend_->dims().vocab_size;
       if(!valid()||ids.empty()||pos!=cursor_||cursor_>limit_||ids.size()>limit_-cursor_||
@@ -174,6 +184,9 @@ class PackedCpuForwardRunner {
         for(auto& row:out)row.resize(v);
       }catch(const std::bad_alloc&){return false;}
        catch(const std::length_error&){return false;}
+      // AR and terminal-only prefill: project directly into the caller's
+      // owning row. Multi-row verification still shares one batched head.
+      if(n==1)return forward_tokens(pos,ids,all,out.front());
       if(!forward_tokens(pos,ids,all,hook_flat_))return false;
       for(size_t i=0;i<n;++i)std::copy_n(hook_flat_.data()+i*v,v,out[i].data());
       return true;
@@ -211,7 +224,7 @@ class PackedCpuForwardRunner {
   void prepare_scratch() {
     const auto& d=backend_->dims();
     streams_.resize(size_t(d.wide_residuals)*d.dim);
-    embedding_.resize(d.dim);normed_.resize(d.dim);update_.resize(d.dim);
+    normed_.resize(d.dim);update_.resize(d.dim);
     if(need_previous_mixer_)previous_mixer_.resize(d.dim);
   }
 
@@ -240,12 +253,14 @@ class PackedCpuForwardRunner {
       for(size_t t=0;t<n;++t)
         if(!backend_->rmsnorm(streams.data()+t*span+size_t(l.read_stream)*d.dim,
                l.norm.empty()?nullptr:l.norm.data(),norm.data()+t*d.dim,d.dim,d.rms_eps))return false;
+      auto dest=need_previous_mixer_&&l.op.index()<2
+          ?std::span<float>(previous_mixer_tile_).first(n*d.dim):update;
       switch(l.op.index()) {
         case 0:
-          if(!backend_->gdp_linear_batch(gdp++,norm,std::get<GdpStepWeights>(l.op),update))return false;
+          if(!backend_->gdp_linear_batch(gdp++,norm,std::get<GdpStepWeights>(l.op),dest))return false;
           break;
         case 1:
-          if(!backend_->dsa_sparse_mqa_batch(dsa++,cursor_,norm,std::get<DsaStepWeights>(l.op),update))return false;
+          if(!backend_->dsa_sparse_mqa_batch(dsa++,cursor_,norm,std::get<DsaStepWeights>(l.op),dest))return false;
           break;
         case 2:{
           const auto& w=std::get<MoeStepWeights>(l.op);
@@ -259,10 +274,8 @@ class PackedCpuForwardRunner {
           break;
         default:return false;
       }
-      if(need_previous_mixer_&&l.op.index()<2)
-        std::copy(update.begin(),update.end(),previous_mixer_tile_.begin());
       for(size_t t=0;t<n;++t)
-        if(!backend_->wide_residual_mix(streams.data()+t*span,d.wide_residuals,update.data()+t*d.dim,
+        if(!backend_->wide_residual_mix(streams.data()+t*span,d.wide_residuals,dest.data()+t*d.dim,
                             l.mix.empty()?nullptr:l.mix.data(),l.inject.empty()?nullptr:l.inject.data(),d.dim))return false;
     }
     if(head_input) {
@@ -277,17 +290,19 @@ class PackedCpuForwardRunner {
 
   bool execute_token(TokenId token,float* head_input) {
     const auto& d=backend_->dims();
-    if(!plan_->embedding.decode_row(token,embedding_))return false;
-    for(uint32_t s=0;s<d.wide_residuals;++s)
-      std::copy(embedding_.begin(),embedding_.end(),streams_.begin()+static_cast<std::ptrdiff_t>(size_t(s)*d.dim));
+    // Stream zero is the embedding destination; broadcast only to siblings.
+    if(!plan_->embedding.decode_row(token,std::span<float>(streams_).first(d.dim)))return false;
+    for(uint32_t s=1;s<d.wide_residuals;++s)
+      std::copy_n(streams_.data(),d.dim,streams_.data()+size_t(s)*d.dim);
     uint32_t gdp=0,dsa=0,moe=0;
     for(const auto& l:plan_->layers) {
       if(!backend_->rmsnorm(streams_.data()+size_t(l.read_stream)*d.dim,l.norm.empty()?nullptr:l.norm.data(),
                             normed_.data(),d.dim,d.rms_eps))return false;
       bool ok=false;
+      float* dest=need_previous_mixer_&&l.op.index()<2?previous_mixer_.data():update_.data();
       switch(l.op.index()) {
-        case 0:ok=backend_->gdp_linear_step(gdp++,normed_.data(),std::get<GdpStepWeights>(l.op),update_.data());break;
-        case 1:ok=backend_->dsa_sparse_mqa_step(dsa++,cursor_,normed_.data(),std::get<DsaStepWeights>(l.op),update_.data());break;
+        case 0:ok=backend_->gdp_linear_step(gdp++,normed_.data(),std::get<GdpStepWeights>(l.op),dest);break;
+        case 1:ok=backend_->dsa_sparse_mqa_step(dsa++,cursor_,normed_.data(),std::get<DsaStepWeights>(l.op),dest);break;
         case 2:{
           auto w=std::get<MoeStepWeights>(l.op);
           if(l.shortcut_from_previous_mixer)w.shortcut_residual=previous_mixer_.data();
@@ -298,8 +313,7 @@ class PackedCpuForwardRunner {
         default:return false;
       }
       if(!ok)return false;
-      if(need_previous_mixer_&&l.op.index()<2)std::copy(update_.begin(),update_.end(),previous_mixer_.begin());
-      if(!backend_->wide_residual_mix(streams_.data(),d.wide_residuals,update_.data(),
+      if(!backend_->wide_residual_mix(streams_.data(),d.wide_residuals,dest,
          l.mix.empty()?nullptr:l.mix.data(),l.inject.empty()?nullptr:l.inject.data(),d.dim))return false;
     }
     if(head_input&&!backend_->rmsnorm(streams_.data()+size_t(plan_->final_read_stream)*d.dim,
@@ -320,7 +334,7 @@ class PackedCpuForwardRunner {
   uint64_t head_rows_projected_=0,replayed_tokens_=0;
   bool valid_=false,failed_=false,mark_active_=false,need_previous_mixer_=false;
   std::vector<TokenId> pending_;
-  std::vector<float> embedding_,streams_,normed_,update_,previous_mixer_,hidden_batch_,hook_flat_;
+  std::vector<float> streams_,normed_,update_,previous_mixer_,hidden_batch_,hook_flat_;
   std::vector<float> streams_tile_,normed_tile_,update_tile_,previous_mixer_tile_;
 };
 

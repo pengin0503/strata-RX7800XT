@@ -53,14 +53,18 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
 /// Native CUDA SM86 extension. Empty chunks may leave stale partial bytes;
 /// merge derives the live prefix from the exact same immutable anchor/window.
 /// General TC is a separate, unmeasured BF16 candidate for other GQA shapes.
+void df2_final_rms_sm86(const float* x,const float* dyn,int dyn_stride,const float* base,float* h,
+        const float* gamma,float* fn,int rows,int H,int group,float eps,void* xq,float* xd,void* stream);
+void df2_iota_rope_sm86(int32_t* pos,int32_t pos0,int rows,const double* inv,float* table,void* stream);
+
 void df2_attention_sm86(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch,
-                   int nh, int nkv, bool causal, int live_queries, bool skip_empty, bool general_tc);
+                   int nh, int nkv, bool causal, int live_queries, bool skip_empty, bool general_tc,bool tight=false);
 /// Native TC-only attention with preconverted BF16 ring planes. No scalar
 /// fallback may consume these pointers; invalid TC capability fails closed.
 void df2_attention_sm86_bf16(const float* q,const uint16_t* kring,const uint16_t* vring,const float* kblk,const float* vblk,const int32_t* anchor_pos,
                    int ring_slots,int window,float* part,void* xq,float* xd,void* stream,const int64_t* tag,const int32_t* epoch,
-                   int nh,int nkv,bool causal,int live_queries,bool skip_empty,bool general_tc);
+                   int nh,int nkv,bool causal,int live_queries,bool skip_empty,bool general_tc,bool tight=false);
 
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
@@ -169,13 +173,16 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
 /// Native CUDA SM86 opt-in: lane-local winner reuse and exact sorted-run merge.
 void df2_topk_sm86(const float* logits, int n, const int32_t* idx_map, int rows,
                    uint32_t* scratch, float* val, int32_t* tok, void* stream,
-                   bool lane_winners, bool sorted_merge);
+                   bool lane_winners, bool sorted_merge,bool wide=false);
 
 /// The candidate selector's walk: for row i = 0..rows-1 the 16 candidates' scores are unary[i][j] + dot(succ[tok[i][j]],
 /// pred[prev] * hp[i]) over `rank` values (codebooks are bf16 rows of `rank`), the pick is the argmax, prev = the pick.  Writes
 /// out_tok[i] and out_prob[i] (the softmax probability of the pick among the 16).  `prev0` is read from *anchor_tok on the device.
 /// `cb_q4`: the codebooks are ggml Q4_0 rows in block order (rank / 32 blocks of 18 bytes a row: fp16 d, 16 bytes, value i in the low nibble of byte i,
 /// value i + 16 in the high nibble; NOT tiled like the matrices), dequantized to fp32 ((q - 8) * d) before the same dot; default: bf16 rows.
+/// CUDA selector can consume predecessor and successor codebooks in independent physical formats.
+void df2_select_sm86(const float* hp,const float* unary,const int32_t* tok,const uint16_t* pred_cb,const uint16_t* succ_cb,
+                     int rank,int rows,const int32_t* anchor_tok,int32_t* out_tok,float* out_prob,void* stream,bool pred_q4,bool succ_q4);
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
                 const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4 = false);
 

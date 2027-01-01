@@ -91,10 +91,18 @@ constexpr size_t df2_q6_head_stage_blocks(size_t blocks,bool bounded) noexcept {
     return bounded && blocks>cap?cap:blocks;
 }
 
+enum class Df2VocabMap { invalid, identity, explicit_ids };
+inline Df2VocabMap df2_vocab_map(int64_t n,int64_t vocab,const int32_t* ids) noexcept {
+    if(n<=0 || vocab<=0 || (!ids && n>vocab)) return Df2VocabMap::invalid;
+    bool identity=true;
+    if(ids)for(int64_t i=0;i<n;++i) {
+        if(ids[i]<0 || ids[i]>=vocab)return Df2VocabMap::invalid;
+        identity &= ids[i]==i;
+    }
+    return identity?Df2VocabMap::identity:Df2VocabMap::explicit_ids;
+}
 inline bool df2_head_mapping_admitted(int64_t rows,int64_t vocab,const int32_t* ids) noexcept {
-    if(rows<=0 || vocab<=0 || (!ids && rows>vocab)) return false;
-    if(ids) for(int64_t i=0;i<rows;++i) if(ids[i]<0 || ids[i]>=vocab) return false;
-    return true;
+    return df2_vocab_map(rows,vocab,ids)!=Df2VocabMap::invalid;
 }
 constexpr bool df2_head_uncharge(uint64_t& total,uint64_t& owned) noexcept {
     if(owned>total) return false;

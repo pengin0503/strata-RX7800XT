@@ -133,6 +133,12 @@ macro(strata_quant_layer)
     if(STRATA_CPU_X86)
       # the run-time ISA tiers of the S_K / SF4 / MX8 codecs against each other: S_K bit-identical (no GPU); run it under qemu -cpu EPYC-Genoa for the avx512 tier
       add_executable(sk_tier_test ${_sq}/tests/quant/sk_tier_test.cpp)
+      # Its scalar reference must round the product before the sum just like
+      # sk_codecs_base. Host -march options may otherwise contract the test
+      # itself to FMA, producing a false failure on an unchanged base tier.
+      if(NOT MSVC)
+        target_compile_options(sk_tier_test PRIVATE -ffp-contract=off)
+      endif()
       target_include_directories(sk_tier_test PRIVATE ${_sq}/src/quant)
       target_link_libraries(sk_tier_test PRIVATE strata_quant)
       add_test(NAME sk_tier_test COMMAND sk_tier_test)

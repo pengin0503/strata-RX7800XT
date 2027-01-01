@@ -123,6 +123,8 @@ inline PrefixHash128 chain_block_hash(PrefixHash128 parent_hash,
 
 } // namespace detail
 
+inline constexpr PrefixHash128 kPrefixRootHash{0x243F6A8885A308D3ULL, 0x13198A2E03707344ULL};
+
 // Compute chained 128-bit prefix hashes for all complete aligned blocks in `tokens`.
 // Output size = tokens.size() / block_size_tokens.
 inline std::vector<PrefixHash128> compute_chained_prefix_hashes(
@@ -131,7 +133,7 @@ inline std::vector<PrefixHash128> compute_chained_prefix_hashes(
   if (block_size_tokens == 0) return out;
   const size_t num_blocks = tokens.size() / static_cast<size_t>(block_size_tokens);
   out.reserve(num_blocks);
-  PrefixHash128 cur{0x243F6A8885A308D3ULL, 0x13198A2E03707344ULL};
+  PrefixHash128 cur=kPrefixRootHash;
   for (size_t b = 0; b < num_blocks; ++b) {
     const size_t offset = b * static_cast<size_t>(block_size_tokens);
     cur = detail::chain_block_hash(cur, tokens.data() + offset,

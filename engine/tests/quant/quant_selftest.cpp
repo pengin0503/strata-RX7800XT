@@ -1,5 +1,8 @@
 // tests/quant/quant_selftest.cpp - the layer without ggml: type table, probe, and every kernel against the reference (selfcheck.hpp).
+#include <algorithm>
+#include <vector>
 #include <cstdio>
+#include "strata/quant/dequant.hpp"
 #include <limits>
 #include <cstring>
 
@@ -22,7 +25,52 @@ static int g_fail = 0;
         }                                              \
     } while (0)
 
+// Use numeric wire IDs on purpose: this is a file-format oracle, independent
+// of the engine's enum. Padded destinations and a misaligned file view catch
+// the last-block and odd-offset cases that occur in packed expert payloads.
+static bool extended_wire_decoders() {
+    struct Codec { int id, elements, bytes, scale; };
+    constexpr Codec codecs[]={{41,128,18,0},{34,256,54,52},{35,256,66,64},
+                              {9,32,36,0},{15,256,292,0}};
+    for (auto c:codecs) {
+        constexpr int blocks=256;
+        const int n=blocks*c.elements;
+        const auto t=static_cast<sq::Type>(c.id);
+        auto decoder=sq::prepare_f32_row_decoder(t,n);
+        if (!decoder || decoder.row_bytes()!=size_t(blocks*c.bytes) ||
+            sq::prepare_f32_row_decoder(t,n-1)) return false;
+        std::vector<uint8_t> buf(1+blocks*c.bytes);
+        std::vector<float> want(n), out(n+2,919.0f);
+        for(int b=0;b<blocks;++b) {
+            uint8_t* p=buf.data()+1+b*c.bytes;
+            for (int j=0;j<c.bytes;++j) p[j]=uint8_t(b+j*97);
+            const float scale=(b&1)?-0.5f:1.f;
+            const uint16_t half=(b&1)?0xb800:0x3c00;
+            if(c.id==15) std::memcpy(p,&scale,4); else std::memcpy(p+c.scale,&half,2);
+            for(int j=0;j<c.elements;++j) {
+                int code;
+                if(c.id==41) code=((p[2+j/8]>>(j%8))&1)?1:-1;
+                else if(c.id==35) code=int((p[(j/128)*32+j%32]>>((j%128/32)*2))&3)-1;
+                else if(c.id==34) {
+                    const int base=j<160?0:j<240?32:48, start=j<160?0:j<240?160:240, span=j<160?32:j<240?16:4;
+                    unsigned x=p[base+(j-start)%span];
+                    for(int k=0;k<(j-start)/span;++k) x=(x*3)&255;
+                    code=int((x*3)>>8)-1;
+                } else code=int(static_cast<int8_t>(p[4+j]));
+                want[b*c.elements+j]=scale*code;
+            }
+        }
+        if (!decoder.decode(buf.data()+1,out.data()+1) ||
+            std::memcmp(want.data(),out.data()+1,size_t(n)*4) || out.front()!=919.f || out.back()!=919.f) return false;
+        std::fill(out.begin()+1,out.end()-1,919.f);
+        if (!sq::dequant_row(t,buf.data()+1,out.data()+1,n) ||
+            std::memcmp(want.data(),out.data()+1,size_t(n)*4)) return false;
+    }
+    return true;
+}
+
 int main() {
+    CHECK(extended_wire_decoders(), "actual bit/ternary/int8 block layouts to FP32");
     const sq::Caps& c = sq::caps();
     // A finite large scale saturates at FP16 max; quant code conversion
     // must saturate before integer casts, not turn +FLT_MAX into -128.

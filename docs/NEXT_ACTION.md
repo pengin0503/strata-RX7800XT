@@ -20,6 +20,7 @@
 | HOST | R20-CORE | MoE加算順序とルーター集約を修正。MoE 1082/1082、W7 42/42、対象HIPコンパイル済み。 | 実機の一致・速度は未確認。修正をやり直さずBOARD-ABへ。 | [R20](research/RX7800XT_RTX3060_COMMON_R20_ARCHITECTURE_2027_01_01.md) |
 | HOST | R20-MIX | FFN＋LMの共同配置は実装済み。81条件で総当たりと一致し、9条件で推定コスト改善。 | 新しい順位付けは既定OFF。2GPU実測ではない。 | [実装・検証範囲](research/RX7800XT_RTX3060_COMMON_R20_ARCHITECTURE_2027_01_01.md) |
 | HOST | R20-DAY0 | GGUFの架空の上限撤廃、実構造判定、uint64 seed・GPU識別・デコードラウンド計測を反映。 | 未知モデルの推論成功を示すものではない。Nano 95Bの重み取得・実機計測は不要な再試行をしない。 | [R20の検証記録](research/RX7800XT_RTX3060_COMMON_R20_ARCHITECTURE_2027_01_01.md) |
+| HOST | R21-ENGINE | 137件の推論エンジン改善（KFD・CUDA・共通量子化・Nano・投機生成・Inkling CPU・混合配置）。 | GPU速度は未確認、新規GPU高速化は既定OFF。実機で各候補を比較し、品質・実測性能で採否判断する。EXEC-PLANの完了とは別。 | [R21実装と検証範囲](research/RX7800XT_RTX3060_ENGINE_R21_2027_01_01.md) |
 | MEASURED | SWIFT-4EF | Swift HIP＋CUDAの長文4E/4Fは17.83/17.30 ms/round、確定3.24/2.19 tok/round、181.72/126.49 tok/s。 | 終端条件が異なり直接の回帰証明ではない。NanoやネイティブKFDの速度に一般化しない。 | [実測台帳](RX7800XT_MEASURED_LEDGER.md) |
 
 ## References

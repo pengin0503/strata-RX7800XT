@@ -120,6 +120,26 @@ int64_t read_int(Cur& c, uint32_t t) {
     throw std::runtime_error("gguf: not an integer type");
 }
 
+// The caller has checked the physical array once. Decode by wire width
+// once per array, not once per vocabulary entry; payloads may be unaligned.
+template<class T> void widen_int_array(const uint8_t* p, std::vector<int64_t>& out) {
+    for (auto& value:out) { T x; std::memcpy(&x,p,sizeof(T)); value=static_cast<int64_t>(x); p+=sizeof(T); }
+}
+void read_int_array(Cur& c,uint32_t type,size_t bytes,std::vector<int64_t>& out) {
+    switch(type) {
+    case 0: case 7: widen_int_array<uint8_t>(c.p,out); break;
+    case 1: widen_int_array<int8_t>(c.p,out); break;
+    case 2: widen_int_array<uint16_t>(c.p,out); break;
+    case 3: widen_int_array<int16_t>(c.p,out); break;
+    case 4: widen_int_array<uint32_t>(c.p,out); break;
+    case 5: widen_int_array<int32_t>(c.p,out); break;
+    case 10: widen_int_array<uint64_t>(c.p,out); break;
+    case 11: if(bytes) std::memcpy(out.data(),c.p,bytes); break;
+    default: throw std::runtime_error("gguf: not an integer array");
+    }
+    c.p+=bytes;
+}
+
 // The calling thread is one of the workers. In particular, small staging reads need no new thread.
 // Join any threads already started if construction of the next worker fails.
 template<class Worker>
@@ -167,11 +187,7 @@ Gguf::Gguf(const std::string& first) {
 // again as Q8_0 (F32 for the small ones), once, here; the routed experts are left as they are. A file without such experts
 // (UD-Q4_K_XL, Q8_0) is not touched at all: the check below is the only difference for it.
 void Gguf::convert_small_tensors() {
-    bool mixed = false;
-    for (const auto& kv : tensors_)
-        mixed |= kv.second.type == T_IQ2_S || kv.second.type == T_IQ3_XXS || kv.second.type == T_IQ3_S || kv.second.type == T_Q2_0;
-    iq_experts_ = mixed;
-    if (!mixed) return;
+    if (!iq_experts_) return;
     // #5800: every tensor is converted on its own (its own input, its own output vector), so the conversions run on several threads: one thread took 62 s of
     // a 122 s cold load of the ISTA IQ3_S set on a 12-core Xeon.  The jobs and their output slots are made in the map's order first, so owned_ holds
     // the same vectors in the same order as before and the bytes do not depend on the thread count.  STRATA_CONVERT_THREADS=1 is the old single-threaded loop.
@@ -280,55 +296,58 @@ void Gguf::load_shard(const std::string& path, bool meta) {
     const uint64_t n_t = c.get<uint64_t>(), n_kv = c.get<uint64_t>();
     uint64_t align = ::strata::common::kGgufDefaultAlignment;
     for (uint64_t i = 0; i < n_kv; ++i) {
-        const std::string key = c.str();
-        if (meta) keys_.insert(key);
+        const std::string_view key = c.view();
+        // Secondary shards keep no metadata, so never copy their keys.
+        const std::string* stored=meta ? &*keys_.emplace(key).first : nullptr;
         const uint32_t vt = c.get<uint32_t>();
         if (vt == 8) {
             const auto v = c.view();
-            if (meta) strs_[key] = v;
+            if (meta) strs_[*stored] = v;
         } else if (vt == 9) {
             const uint32_t et = c.get<uint32_t>();
             const uint64_t n = c.get<uint64_t>();
             if (et == 8) {
-                if (n > (uint64_t) (c.end - c.p) / 8) throw std::runtime_error("gguf: truncated array in " + key);
+                if (n > (uint64_t) (c.end - c.p) / 8) throw std::runtime_error("gguf: truncated array in " + std::string(key));
 #if FNX_27B   // the tokenizer's tokens: the 27B finds its image-pad token there (Flash-Next's GGUF names it)
                 if (meta && key == "tokenizer.ggml.tokens") {
                     std::vector<std::string> v(n);
                     for (uint64_t k = 0; k < n; ++k) v[k] = c.str();
-                    str_arrays_[key] = std::move(v);
+                    str_arrays_[*stored] = std::move(v);
                 } else
 #endif
                 for (uint64_t k = 0; k < n; ++k) c.view();
             } else {
                 const int sz = scalar_size(et);
-                if (sz < 0) throw std::runtime_error("gguf: nested array in " + key);
+                if (sz < 0) throw std::runtime_error("gguf: nested array in " + std::string(key));
                 uint64_t arr_bytes = 0;
                 if (!::strata::common::checked_mul_u64(n, (uint64_t) sz, arr_bytes) || arr_bytes > (uint64_t) (c.end - c.p))
-                    throw std::runtime_error("gguf: truncated array in " + key);
+                    throw std::runtime_error("gguf: truncated array in " + std::string(key));
                 if (meta && et != 6 && et != 12) {
                     std::vector<int64_t> v(n);
-                    for (uint64_t k = 0; k < n; ++k) v[k] = read_int(c, et);
-                    int_arrays_[key] = std::move(v);
+                    read_int_array(c,et,static_cast<size_t>(arr_bytes),v);
+                    int_arrays_[*stored] = std::move(v);
                 } else {
                     c.p += arr_bytes;
                 }
             }
         } else if (vt == 6) {
             const float v = c.get<float>();
-            if (meta) floats_[key] = v;
+            if (meta) floats_[*stored] = v;
         } else if (vt == 12) {
             const double v = c.get<double>();
-            if (meta) floats_[key] = v;
+            if (meta) floats_[*stored] = v;
         } else {
             const int64_t v = read_int(c, vt);
-            if (meta) ints_[key] = v;
+            if (meta) ints_[*stored] = v;
             if (key == "general.alignment") {
                 if (v < 1) throw std::runtime_error("gguf: general.alignment " + std::to_string(v) + " in " + path);
                 align = (uint64_t) v;
             }
         }
     }
-    std::vector<Tensor> ts;
+    // Map nodes remain stable. Keep only one pointer per directory record
+    // until the payload start is known (not a second array of full Tensors).
+    std::vector<Tensor*> ts;
     for (uint64_t i = 0; i < n_t; ++i) {
         Tensor t;
         t.name = c.str();
@@ -345,14 +364,18 @@ void Gguf::load_shard(const std::string& path, bool meta) {
             t.ne[d] = (int64_t) ne;
         }
         t.type = c.get<uint32_t>();
+        iq_experts_ |= t.type == T_IQ2_S || t.type == T_IQ3_XXS || t.type == T_IQ3_S || t.type == T_Q2_0;
         t.offset = c.get<uint64_t>();
-        ts.push_back(std::move(t));
+        auto [where,inserted]=tensors_.try_emplace(t.name,std::move(t));
+        if (!inserted) throw std::runtime_error("gguf: duplicate tensor " + t.name + " in " + path);
+        ts.push_back(&where->second);
     }
     const uint64_t hdr_bytes = (uint64_t) (c.p - (const uint8_t*) mp.base);
     uint64_t data0 = hdr_bytes;
     if (!::strata::common::align_up_u64_checked(hdr_bytes, align, data0))
         throw std::runtime_error("gguf: aligned data offset overflows in " + path);
-    for (Tensor& t : ts) {
+    for (Tensor* entry : ts) {
+        Tensor& t=*entry;
         const TypeInfo ti = type_info(t.type);
         if (t.ne[0] % ti.block) throw std::runtime_error("gguf: tensor " + t.name + " has a partial row block in " + path);
         // element count, byte count and end offset in checked arithmetic: a wrapped product would pass the end check
@@ -369,8 +392,6 @@ void Gguf::load_shard(const std::string& path, bool meta) {
         t.offset += data0;
         t.data = (const uint8_t*) mp.base + t.offset;
         t.shard = (int) maps_.size() - 1;
-        if (!tensors_.try_emplace(t.name, std::move(t)).second)
-            throw std::runtime_error("gguf: duplicate tensor " + t.name + " in " + path);
     }
 }
 

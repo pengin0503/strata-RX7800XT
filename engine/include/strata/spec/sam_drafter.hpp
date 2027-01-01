@@ -15,6 +15,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <functional>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -97,7 +99,7 @@ public:
             }
             if (o.overflow && o.overflow_log2 > 0) {
                 const size_t cap = size_t{1} << o.overflow_log2;
-                overflow = std::make_unique<EdgeEntry[]>(cap);
+                overflow = std::unique_ptr<EdgeEntry[]>(new EdgeEntry[cap]);
                 std::memcpy(overflow.get(), o.overflow.get(), cap * sizeof(EdgeEntry));
             }
         }
@@ -115,7 +117,7 @@ public:
             }
             if (o.overflow && o.overflow_log2 > 0) {
                 const size_t cap = size_t{1} << o.overflow_log2;
-                overflow = std::make_unique<EdgeEntry[]>(cap);
+                overflow = std::unique_ptr<EdgeEntry[]>(new EdgeEntry[cap]);
                 std::memcpy(overflow.get(), o.overflow.get(), cap * sizeof(EdgeEntry));
                 overflow_log2 = o.overflow_log2;
                 overflow_count = o.overflow_count;
@@ -170,7 +172,7 @@ public:
 
         static std::unique_ptr<EdgeEntry[]> alloc_overflow(uint8_t log2_cap) {
             const size_t cap = size_t{1} << log2_cap;
-            auto tbl = std::make_unique<EdgeEntry[]>(cap);
+            std::unique_ptr<EdgeEntry[]> tbl(new EdgeEntry[cap]);
             std::memset(tbl.get(), 0xff, cap * sizeof(EdgeEntry));
             return tbl;
         }
@@ -320,12 +322,41 @@ public:
 
     void append(const int32_t* toks, size_t n) {
         if (!toks || n == 0) return;
-        const size_t rem = (tokens_.size() < max_tokens_) ? (max_tokens_ - tokens_.size()) : 0u;
-        const size_t target_toks = (n >= rem) ? max_tokens_ : (tokens_.size() + n);
-        if (tokens_.capacity() < target_toks) tokens_.reserve(target_toks);
-        const size_t target_states = target_toks * 2 + 1;
-        if (states_.capacity() < target_states) states_.reserve(target_states);
-        for (size_t i = 0; i < n; ++i) extend(toks[i]);
+        if (n == 1) { extend(*toks); return; } // vector geometric growth on the decode path
+        // The input may be a span of our public history. Pin it before any
+        // slide/reserve; comparing unrelated pointers via std::less is defined.
+        if (!tokens_.empty() && !std::less<const int32_t*>{}(toks, tokens_.data()) &&
+            std::less<const int32_t*>{}(toks, tokens_.data() + tokens_.size())) {
+            const std::vector<int32_t> pinned(toks, toks + n);
+            append(pinned.data(), pinned.size());
+            return;
+        }
+        const size_t room = max_tokens_ - tokens_.size();
+        if (n > room) {
+            // Scalar extend discards (W-floor(W/2)) tokens at each wrap,
+            // rebuilding the SAM from the retained suffix. Intermediate
+            // automata from this batch would never be queried. The modulo
+            // avoids overflow of size()+n and preserves odd window sizes.
+            const size_t half = max_tokens_ / 2;
+            const size_t live = half + 1 + (n - room - 1) % (max_tokens_ - half);
+            const size_t take = (std::min)(live, n), old = live - take;
+            tokens_.reserve(live); // reserve before mutating the live window
+            if (old) std::memmove(tokens_.data(), tokens_.data() + tokens_.size() - old,
+                                  old * sizeof(int32_t));
+            tokens_.resize(old);
+            tokens_.insert(tokens_.end(), toks + (n - take), toks + n);
+            reset_index();
+            for (size_t i=0; i<live; ++i) extend_index(tokens_[i], static_cast<int>(i));
+            return;
+        }
+        const size_t first = tokens_.size();
+        // Reserve once for bulk ingestion but avoid exact growth on short
+        // repeated batches (which copies all states for each accepted round).
+        const size_t bound = (first + n) * 2 + 1;
+        if (states_.capacity() < bound)
+            states_.reserve((std::max)(bound, (std::min)(max_tokens_*2+1, states_.capacity()*2)));
+        tokens_.insert(tokens_.end(), toks, toks+n);
+        for (size_t i=first; i<tokens_.size(); ++i) extend_index(tokens_[i], static_cast<int>(i));
     }
 
     /// Extend the automaton with one committed token (amortized O(1)).
@@ -372,19 +403,16 @@ public:
 
         const int end_pos = resolve_end_pos(s, /*allow_tail=*/safe_extra > 0);
         if (end_pos < 0) return 0;
-        int produced = 0;
-        const size_t n_tok = tokens_.size();
-        for (int i = 1; i <= max_k; ++i) {
-            const size_t idx = static_cast<size_t>(end_pos) + static_cast<size_t>(i);
-            if (idx < n_tok) {
-                out[produced++] = tokens_[idx];
-            } else if (safe_extra > 0 && (idx - n_tok) < static_cast<size_t>(safe_extra)) {
-                out[produced++] = extra[idx - n_tok];
-            } else {
-                break;
-            }
-        }
-        if (produced > 0 && out_match) *out_match = l;
+        const size_t start = static_cast<size_t>(end_pos) + 1;
+        const size_t from_history = (std::min)(static_cast<size_t>(max_k), tokens_.size() - start);
+        const size_t from_extra = (std::min)(static_cast<size_t>(max_k) - from_history,
+                                             static_cast<size_t>(safe_extra));
+        // Preserve pending input if the caller is extending in its own
+        // scratch buffer. Copy the pending suffix before writing history.
+        if (from_extra) std::memmove(out + from_history, extra, from_extra * sizeof(int32_t));
+        if (from_history) std::memcpy(out, tokens_.data() + start, from_history * sizeof(int32_t));
+        const int produced = static_cast<int>(from_history + from_extra);
+        if (produced && out_match) *out_match = l;
         return produced;
     }
 
@@ -420,9 +448,8 @@ private:
             states_[cur].link = q;
         } else {
             const int clone = static_cast<int>(states_.size());
-            State cloned = states_[q];
-            cloned.len = states_[p].len + 1;
-            states_.push_back(std::move(cloned));
+            states_.push_back(states_[q]);
+            states_[clone].len = states_[p].len + 1;
             while (p != -1 && states_[p].redirect_edge(tok, q, clone)) {
                 p = states_[p].link;
             }
@@ -564,14 +591,14 @@ struct AdaptiveSpecController {
         const float prev_ema = std::isfinite(ema_accept) ? std::clamp(ema_accept, 0.0f, 1.0f) : 0.70f;
         const float rate = std::clamp(step_accept_rate, 0.0f, 1.0f);
         ema_accept = std::clamp(decay * prev_ema + (1.0f - decay) * rate, 0.0f, 1.0f);
-        ++steps_since_switch;
+        if (steps_since_switch < (std::numeric_limits<int>::max)()) ++steps_since_switch;
         if (steps_since_switch < min_dwell) return current_k;
 
         int target_k = current_k;
         if (sam_strong_match && ema_accept > 0.75f + margin) {
-            target_k = (std::min)(hi, current_k + 1);
+            target_k = current_k + (current_k < hi);
         } else if (ema_accept > 0.80f + margin) {
-            target_k = (std::min)(hi, current_k + 1);
+            target_k = current_k + (current_k < hi);
         } else if (ema_accept < 0.45f - margin) {
             target_k = (std::max)(lo, current_k - 1);
         }
@@ -625,7 +652,7 @@ struct UnbiasedAdaptiveSpecController {
         current_k = std::clamp(current_k, lo, hi);
         if (drafts_offered <= 0) return current_k;
         const int a = std::clamp(accepted, 0, drafts_offered);
-        const int n_eval = (std::min)(drafts_offered, a + 1);
+        const int n_eval = a + (a < drafts_offered);
         const float g = std::isfinite(gamma) ? std::clamp(gamma, 0.0f, 0.9999f) : 0.90f;
         const float sp = std::isfinite(prior_p) ? std::clamp(prior_p, 0.0f, 1.0f) : 0.70f;
         const float sw = (std::isfinite(prior_w) && prior_w > 0.0f) ? prior_w : 4.0f;
@@ -633,7 +660,7 @@ struct UnbiasedAdaptiveSpecController {
         const float prev_eval = (std::isfinite(ema_eval) && ema_eval > 0.0f) ? ema_eval : sw;
         ema_acc = g * prev_acc + static_cast<float>(a);
         ema_eval = g * prev_eval + static_cast<float>(n_eval);
-        ++steps_since_switch;
+        if (steps_since_switch < (std::numeric_limits<int>::max)()) ++steps_since_switch;
         if (steps_since_switch < min_dwell) return current_k;
 
         const float p = estimated_p();

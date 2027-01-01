@@ -13,6 +13,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <map>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace strata::program::split_rules {
@@ -40,6 +43,108 @@ inline int64_t smallest_stage(const std::vector<int64_t>& cuts, int64_t n_layers
 inline bool has_tiny_stage(const std::vector<int64_t>& cuts, int64_t n_layers) {
     return smallest_stage(cuts, n_layers) < kMinStageLayers;
 }
+
+// Model-independent, ranked-profile scoring. Preserve the original
+// accumulation order even when many candidate ranges share the same data.
+struct RankMass {
+    std::vector<double> mass;
+    double total = 0.0;
+};
+
+inline RankMass make_rank_mass(size_t n, bool coverage, double exponent) {
+    RankMass result;
+    result.mass.resize(n);
+    // The previous right endpoint is exactly the next left endpoint.
+    // Compute n+1 powers rather than 2n in the coverage curve.
+    double hi = coverage && n ? std::pow(1.0, exponent) : 0.0;
+    for (size_t r = 0; r < n; ++r) {
+        if (coverage) {
+            const double lo = std::pow(1.0 - double(r + 1) / double(n), exponent);
+            result.mass[r] = hi - lo;
+            hi = lo;
+        } else {
+            result.mass[r] = std::pow(double(r) + 1.0, -1.2);
+        }
+        result.total += result.mass[r];
+    }
+    return result;
+}
+
+// The profile reader validates layer IDs against the actual model and
+// all callers supply one nonnegative stride per referenced layer. Keep
+// one workspace for the search; do not allocate several vectors per cut.
+struct RankedFillScratch {
+    std::vector<int64_t> used, count;
+    std::vector<double> mass, held_mass;
+    double total_held_mass = 0.0;
+    int64_t total_held = 0;
+
+    RankedFillScratch(size_t layers, size_t stages)
+        : used(stages), count(stages), mass(stages), held_mass(stages),
+          owner_(layers), full_(stages) {}
+
+    void fill(const std::vector<std::pair<int32_t, int32_t>>& profile,
+              const std::vector<double>& weights, const std::vector<int64_t>& cost,
+              const std::vector<int64_t>& cuts, const std::vector<int64_t>& capacity) {
+        std::fill(used.begin(), used.end(), 0);
+        std::fill(count.begin(), count.end(), 0);
+        std::fill(mass.begin(), mass.end(), 0.0);
+        std::fill(held_mass.begin(), held_mass.end(), 0.0);
+        std::fill(full_.begin(), full_.end(), 0);
+        total_held_mass = 0.0;
+        total_held = 0;
+        const size_t ns = capacity.size();
+        if (ns > 2) {
+            // Calculate ownership once per layer instead of walking the
+            // boundaries for every expert in every candidate.
+            size_t st = 0;
+            for (size_t l = 0; l < owner_.size(); ++l) {
+                while (st + 1 < ns && int64_t(l) >= cuts[st]) ++st;
+                owner_[l] = st;
+            }
+        }
+        for (size_t r = 0; r < profile.size(); ++r) {
+            const size_t l = size_t(profile[r].first);
+            const size_t st = ns == 1 ? 0 :
+                ns == 2 ? size_t(int64_t(l) >= cuts[0]) : owner_[l];
+            const double weight = weights[r];
+            mass[st] += weight;
+            if (full_[st]) continue;
+            // Stop exactly at the first non-fitting pair, not the first
+            // smaller one after it. Subtraction also avoids signed overflow.
+            if (capacity[st] < used[st] || cost[l] > capacity[st] - used[st]) {
+                full_[st] = 1;
+                continue;
+            }
+            used[st] += cost[l];
+            total_held_mass += weight;
+            held_mass[st] += weight;
+            ++total_held;
+            ++count[st];
+        }
+    }
+private:
+    std::vector<size_t> owner_;
+    std::vector<uint8_t> full_;
+};
+
+// A quote's lifetime is one automatic-placement search. The caller
+// supplies the actual KV window and range or chunk geometry as the key.
+// A fallback to another resident window must not inherit older costs.
+class RangeQuotes {
+public:
+    template<class Calculate>
+    uint64_t get(int64_t resident, int64_t a, int64_t b, Calculate&& calculate) {
+        const auto key = std::make_tuple(resident, a, b);
+        auto it = quotes_.find(key);
+        if (it != quotes_.end()) return it->second;
+        const uint64_t value = calculate(a, b);
+        quotes_.emplace(key, value);
+        return value;
+    }
+private:
+    std::map<std::tuple<int64_t, int64_t, int64_t>, uint64_t> quotes_;
+};
 
 // ---- the trim's credit in the auto search (PR #4522).  At the moment the search runs, CUDA0 holds the dense weights of ALL layers
 // (its arena is built before the split is known) and gives back everything outside its own layers when it reloads trimmed, so its room

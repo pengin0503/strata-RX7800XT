@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -130,12 +131,14 @@ template <uint32_t MaxNodes>
     tree.ancestor_mask[0] = MaskT{1};
     tree.path_logp[0] = 0.0f;
     tree.num_nodes = 1u;
+    tree.max_width_at_depth = 1u;
 
     // Early-fork margin check prevents premature collapse to a linear chain.
     bool high_early_margins = true;
     float margin_sum = 0.0f;
     uint32_t margin_cnt = 0u;
-    if (ids && scores) {
+    const bool chain_ok=cfg.allow_chain_fast_path && copy_suffix.empty() && ema_accept>=cfg.chain_ema_threshold;
+    if ((chain_ok || out_stats) && ids && scores) {
         for (uint32_t d = 0u; d < std::min(3u, max_pos); ++d) {
             if (std::isfinite(scores[d][0]) && std::isfinite(scores[d][1])) {
                 const float m = scores[d][0] - scores[d][1];
@@ -146,8 +149,7 @@ template <uint32_t MaxNodes>
         }
     }
 
-    if (cfg.allow_chain_fast_path && copy_suffix.empty() &&
-        ema_accept >= cfg.chain_ema_threshold && high_early_margins) {
+    if (chain_ok && high_early_margins) {
         const uint32_t chain_n = std::min(budget, max_pos + 1u);
         tree.num_nodes = chain_n;
         for (uint32_t n = 1u; n < chain_n; ++n) {
@@ -192,13 +194,14 @@ template <uint32_t MaxNodes>
     const uint32_t max_cands = std::clamp(cfg.max_candidates_per_pos, 1u, 4u);
     const uint32_t max_ch = std::clamp(cfg.max_children_per_node, 1u, kMaxChoices);
 
-    for (uint32_t n = 1u; n < budget; ++n) {
+    uint32_t frontier = max_pos?1u:0u; // ascending live parents; exact original tie order
+    for (uint32_t n = 1u; n < budget && frontier; ++n) {
         uint32_t winner = 0u;
         float best = -INFINITY;
         bool found = false;
-        for (uint32_t p = 0u; p < n; ++p) {
+        for (auto live=frontier;live;live&=live-1u) {
+            const uint32_t p=std::countr_zero(live);
             const uint32_t d = tree.depth[p];
-            if (d >= max_pos) continue;
             if (count[d] == 0u) {
                 auto& row = choices[d];
                 row[0] = {primary[d], 0.0f, 0u};
@@ -235,6 +238,7 @@ template <uint32_t MaxNodes>
                         max_lp = std::max(max_lp, cdelta);
                     }
                 }
+                if(count[d]>1u) { // singleton softmax is exactly log(1)=0
                 float sum = 0.0f;
                 for (uint32_t i = 0u; i < count[d]; ++i) sum += std::exp(row[i].logp - max_lp);
                 const float z = max_lp + std::log(sum);
@@ -247,8 +251,8 @@ template <uint32_t MaxNodes>
                     while(j && v.logp>row[j-1].logp){row[j]=row[j-1];--j;}
                     row[j]=v;
                 }
+                }
             }
-            if (next_child[p] >= count[d] || next_child[p] >= max_ch) continue;
             if(!score_ready[p]) {
                 next_score[p]=tree.path_logp[p] + choices[d][next_child[p]].logp - cfg.depth_decay_logp;
                 score_ready[p]=true;
@@ -263,6 +267,8 @@ template <uint32_t MaxNodes>
         if (!found) break;
         const uint32_t d = tree.depth[winner];
         const Choice ch = choices[d][next_child[winner]++];
+        if(next_child[winner]>=std::min(count[d],max_ch))frontier&=~(1u<<winner);
+        if(d+1u<max_pos)frontier|=(1u<<n);
         score_ready[winner]=false;
         tree.tokens[n] = ch.token;
         tree.parent[n] = static_cast<uint8_t>(winner);

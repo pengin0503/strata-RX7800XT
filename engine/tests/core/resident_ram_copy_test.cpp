@@ -62,6 +62,47 @@ int main() {
     CHECK(automatic == "strata: the automatic RAM copy of 47.07 GiB does not fit the available RAM (49.49 GiB minus 4 GiB "
                        "headroom and a 0.25 GiB margin); using 45.24 GiB\n");
 
+    // A declaration may have far more layers than the routing profile.
+    // Only layers with actual candidates need per-layer counters.
+    {
+        const std::vector<ExpertPlacementCandidate> candidates{
+            {0, 3, 0.9, 10.0, 64}, {0, 4, 0.8, 10.0, 64},
+            {2147483646, 2, 0.1, 10.0, 64}, {2147483646, 3, 0.05, 10.0, 64}
+        };
+        try {
+            const auto picked = plan_learned_expert_placement(candidates, INT64_MAX, 2, 192);
+            CHECK((picked == std::vector<std::pair<int32_t,int32_t>>{{0,3},{2147483646,2},{0,4}}));
+        } catch (const std::exception&) {
+            CHECK(false && "profile must not allocate counters for unreferenced declared layers");
+        }
+    }
+    // A failed second submission can leave the first DMA running. Even
+    // when a fence reports failure, all other device streams must drain.
+    struct Home { int dev, stream; };
+    std::vector<std::pair<int,int>> drained;
+    auto fence = [&](const Home& h) {
+        drained.emplace_back(h.dev, h.stream);
+        return h.dev != 1;
+    };
+    {
+        PendingResidentCopies<Home, decltype(fence)> copies(fence);
+        copies.track({0, 5}); copies.track({0, 5}); // one stream per device
+        copies.track({1, 5}); copies.track({2, 8}); // same handle, another device
+        CHECK(!copies.finish());
+        CHECK((drained == std::vector<std::pair<int,int>>{{0,5},{1,5},{2,8}}));
+    }
+    CHECK(drained.size() == 3); // no second fence after finish
+    {
+        PendingResidentCopies<Home, decltype(fence)> copies(fence);
+        copies.track({3, 7});
+        // scope exit simulates a failed submission before commit
+    }
+    CHECK(drained.size() == 4 && drained.back().first == 3);
+    {
+        PendingResidentCopies<Home, decltype(fence)> copies(fence);
+        CHECK(copies.finish()); // no copy, no synchronization
+    }
+    CHECK(drained.size() == 4);
     if (failed) { std::fprintf(stderr, "resident_ram_copy_test: %d FAILED\n", failed); return 1; }
     std::printf("resident_ram_copy_test: ok\n");
     return 0;

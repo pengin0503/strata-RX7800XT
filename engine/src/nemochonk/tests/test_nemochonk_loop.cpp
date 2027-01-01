@@ -803,7 +803,7 @@ void test_long_snapshot_frontier_and_missing_rollback() {
   scfg.mode = PrefixCachingMode::Snapshot;
   scfg.block_size_tokens = 64U;
   scfg.max_kv_blocks = 128U;
-  scfg.max_state_blocks = 3U;
+  scfg.max_state_blocks = 2U;
   loop.configure_snapshot_prefix_cache(scfg);
   NemoChonkLoopConfig cfg{};
   cfg.dsa_kv.max_context_tokens = 2048U;
@@ -814,7 +814,7 @@ void test_long_snapshot_frontier_and_missing_rollback() {
   cfg.enable_snapshot_prefix_cache = true;
   cfg.cache_prompt_prefix = true;
   cfg.prefill_chunk_size = 64U;
-  const auto prompt = make_prompt(128, 9);
+  const auto prompt = make_prompt(131, 9);
   const auto res = loop.run(prompt, cfg);
   assert(res.ok && res.generated_tokens == 640U && draft_calls == 0U);
   assert(std::any_of(res.sampling_warnings.begin(), res.sampling_warnings.end(), [](const auto& w) {
@@ -826,6 +826,40 @@ void test_long_snapshot_frontier_and_missing_rollback() {
   assert(match.hit && match.matched_tokens == mock.kv_tokens.size() / 64U * 64U);
   assert(match.gdp_state_checksum == mock.gdp_history[match.matched_tokens]);
   assert(cache.check_invariants());
+
+  // Block mode commits the prompt snapshot only. Decode must neither
+  // allocate/evict cache frontiers nor change the generated sequence.
+  mock=StatefulHybridMockBackend{};
+  unsigned checksums=0;
+  backend.compute_gdp_checksum=[&](uint32_t n){++checksums;return mock.compute_checksum(n);};
+  NemoChonkLoop block_loop(backend,nullptr);
+  scfg.mode=PrefixCachingMode::Block;
+  scfg.max_state_blocks=1;
+  scfg.max_kv_blocks=2;
+  block_loop.configure_snapshot_prefix_cache(scfg);
+  cfg.prefill_chunk_size=57; // an ordinary chunk crosses the final aligned prefill boundary
+  const auto block_res=block_loop.run(prompt,cfg);
+  const auto& block_cache=block_loop.snapshot_prefix_cache();
+  assert(block_res.ok && block_res.output_tokens==res.output_tokens && checksums==1);
+  const auto bm=block_cache.index().match(hashes,static_cast<uint32_t>(mock.kv_tokens.size()));
+  assert(bm.hit && bm.matched_tokens==128 && bm.gdp_state_checksum==mock.gdp_history[128]);
+  assert(block_cache.stats().commits==1 && block_cache.stats().evictions_eligible_lru==0 &&
+         block_cache.stats().evictions_superseded_fifo==0 && block_cache.check_invariants());
+
+  // Speculative acceptance can jump across an aligned position. Only an
+  // actual current state may be measured; this must not alter draft choices.
+  mock=StatefulHybridMockBackend{};
+  backend.rollback_state=[&](uint32_t p){return mock.rollback_state(p);};
+  backend.compute_gdp_checksum=[&](uint32_t p){assert(p==mock.kv_tokens.size());return mock.compute_checksum(p);};
+  scfg.mode=PrefixCachingMode::Snapshot;scfg.max_kv_blocks=128;scfg.max_state_blocks=2;
+  NemoChonkLoop mtp_loop(backend,nullptr);mtp_loop.configure_snapshot_prefix_cache(scfg);
+  cfg.sampling.max_tokens=192;
+  const auto spec=mtp_loop.run(prompt,cfg);
+  assert(spec.ok && draft_calls>0 && mtp_loop.snapshot_prefix_cache().check_invariants());
+  assert(std::equal(spec.output_tokens.begin(),spec.output_tokens.end(),res.output_tokens.begin()));
+  const auto mh=compute_chained_prefix_hashes(mock.kv_tokens,64);
+  const auto sm=mtp_loop.snapshot_prefix_cache().index().match(mh,static_cast<uint32_t>(mock.kv_tokens.size()));
+  assert(sm.hit && sm.matched_tokens>=128 && sm.gdp_state_checksum==mock.gdp_history[sm.matched_tokens]);
 }
 
 void test_phase6_quant_draft_lm_head_live_proposals_and_zero_delta_kld() {

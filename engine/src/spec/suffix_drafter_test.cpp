@@ -262,6 +262,10 @@ void unit_tests() {
         const int32_t expected[] = {1,6,0,20,1,6,1,21};
         check(strata::spec::numeric_progression_draft(history, 0, 80, out) == 80 &&
               std::equal(expected, expected+8, out), "eight-column numeric draft survives a sliding cut");
+        auto alias = history;
+        auto* dest = alias.data()+alias.size()-80;
+        check(strata::spec::numeric_progression_draft(alias, 0, 80, dest) == 80 &&
+              std::equal(dest, dest+80, out), "numeric output can overlap the predictor input window");
         SuffixDrafter d(3,64,1024);
         d.set_numeric(0);
         d.append(history.data(), history.size());

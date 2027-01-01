@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <charconv>
+#include <bit>
+#include <functional>
 #include <climits>
 #include <cstring>
 #include <cstdint>
@@ -170,7 +172,13 @@ int match_plain(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t cur,
             while (len + 16 <= limit) {
                 const __m512i vp512 = _mm512_loadu_si512(reinterpret_cast<const void*>(hp - len - 15));
                 const __m512i vc512 = _mm512_loadu_si512(reinterpret_cast<const void*>(hc - len - 15));
-                if (_mm512_cmpeq_epi32_mask(vp512, vc512) != 0xFFFFu) break;
+                const uint16_t diff = static_cast<uint16_t>(~_mm512_cmpeq_epi32_mask(vp512, vc512));
+                if (diff) {
+                    // We scan backwards: lane 15 is the next token. The mask
+                    // already locates the mismatch; avoid rereading the block.
+                    len += std::countl_zero(diff);
+                    break;
+                }
                 len += 16;
             }
 #endif
@@ -210,8 +218,16 @@ int match_plain(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t cur,
     if (repeat_committed && k < max_k && best_len >= kPeriodicMinMatch && k >= 2 &&
         cur - best_end <= static_cast<size_t>(best_len)) {
         if (repeated) *repeated = true;
-        const int period = k;
-        for (; k < max_k; ++k) out[k] = out[k - period];
+        if (max_k - k < 32) {
+            const int period = k;
+            for (; k < max_k; ++k) out[k] = out[k - period];
+        } else {
+            while (k < max_k) {
+                const int count = (std::min)(k, max_k - k);
+                std::memcpy(out+k, out, static_cast<size_t>(count)*sizeof(*out));
+                k += count;
+            }
+        }
     }
     return k;
 }
@@ -275,6 +291,14 @@ int numeric_progression_draft_span(const int32_t* h, int n, int d0, int max_k, i
     if (h == nullptr || out == nullptr || d0 < 0 || d0 > INT32_MAX - 9 || n < 8 || max_k <= 0) return 0;
     auto isd = [d0](int32_t t) noexcept { return t >= d0 && t <= d0 + 9; };
     const int W = std::min(n, kNumWindow);
+    h += n - W;
+    n = W;
+    std::vector<int32_t> pinned;
+    const auto before = std::less<const int32_t*>{};
+    if (before(out, h+n) && before(h, out+max_k)) {
+        pinned.assign(h, h+n);
+        h = pinned.data();
+    }
 
     // Only the last six samples per column and the last three periods
     // of separators are observable. Keep 48 complete numbers plus a
@@ -317,16 +341,6 @@ int numeric_progression_draft_span(const int32_t* h, int n, int d0, int max_k, i
         if (la != sep_len(b)) return false;
         return la == 0 || std::memcmp(h + segs[a].e, h + segs[b].e, static_cast<size_t>(la) * sizeof(int32_t)) == 0;
     };
-
-    int32_t stack_toks[kStackToksCap];
-    int32_t* toks = stack_toks;
-    if (max_k > kStackToksCap) [[unlikely]] {
-        thread_local std::vector<int32_t> tls_num_toks;
-        if (tls_num_toks.size() < static_cast<size_t>(max_k)) {
-            tls_num_toks.resize(static_cast<size_t>(max_k));
-        }
-        toks = tls_num_toks.data();
-    }
 
     for (int p = 1; p <= kColumns; ++p) {
         if (m < 3 * p + 1) break;
@@ -371,7 +385,7 @@ int numeric_progression_draft_span(const int32_t* h, int n, int d0, int max_k, i
 
         int n_toks = 0;
         auto emit_tok = [&](int32_t tok) noexcept {
-            if (n_toks < max_k) toks[n_toks++] = tok;
+            if (n_toks < max_k) out[n_toks++] = tok;
         };
 
         int idx = m - 1;
@@ -387,9 +401,9 @@ int numeric_progression_draft_span(const int32_t* h, int n, int d0, int max_k, i
             bool pre = true;
             for (int j = 0; j < lp && pre; ++j) pre = (dbuf[j] - '0') == (h[g.s + j] - d0);
             if (!pre) continue;
-            for (int j = lp; j < dlen && n_toks < max_k; ++j) emit_tok(d0 + (dbuf[j] - '0'));
             const int t = tsep_col[col];
             if (t < 0) continue;
+            for (int j = lp; j < dlen && n_toks < max_k; ++j) emit_tok(d0 + (dbuf[j] - '0'));
             const int sl = seplen_col[col];
             for (int j = 0; j < sl && n_toks < max_k; ++j) emit_tok(sep_tok(t, j));
         } else {
@@ -419,7 +433,6 @@ int numeric_progression_draft_span(const int32_t* h, int n, int d0, int max_k, i
         }
 
         if (n_toks <= 0) continue;
-        std::memcpy(out, toks, static_cast<size_t>(n_toks) * sizeof(int32_t));
         return n_toks;
     }
     return 0;
@@ -428,8 +441,9 @@ int numeric_progression_draft_span(const int32_t* h, int n, int d0, int max_k, i
 }  // namespace
 
 int numeric_progression_draft(const std::vector<int32_t>& h, int d0, int max_k, int32_t* out) {
-    if (h.empty() || h.size() > static_cast<size_t>(INT_MAX)) return 0;
-    return numeric_progression_draft_span(h.data(), static_cast<int>(h.size()), d0, max_k, out);
+    if (h.empty()) return 0;
+    const size_t w = std::min(h.size(), static_cast<size_t>(kNumWindow));
+    return numeric_progression_draft_span(h.data() + (h.size()-w), static_cast<int>(w), d0, max_k, out);
 }
 
 int SuffixDrafter::auto_sam_min_from_env() {

@@ -272,6 +272,25 @@ int main() {
             copy.apply_costs(121 + i);
         }
         check(copy.choose(4, 5, 40).t < 6, "delayed: dear measured times shorten the lookup window");
+        DraftPolicy queued(6), immediate(6);
+        for (int i=0; i<2048; ++i) queued.defer_cost(i, 1+i%6, 1.0+(i%17));
+        bool same = true;
+        for (int i=0; i<2048; ++i) {
+            const int t = 1+i%6;
+            immediate.defer_cost(i, t, 1.0+(i%17));
+            immediate.apply_costs(i+1);
+            queued.apply_costs(i+1);
+            same &= queued.cost_ms(t)==immediate.cost_ms(t);
+            if (i==127) {
+                DraftPolicy snapshot=queued;
+                snapshot.apply_costs(2048);
+                DraftPolicy replay=immediate;
+                for (int j=i+1; j<2048; ++j) replay.defer_cost(j,1+j%6,1.0+j%17);
+                replay.apply_costs(2048);
+                for(int u=1;u<=6;++u) same &= snapshot.cost_ms(u)==replay.cost_ms(u);
+            }
+        }
+        check(same, "deferred queue: incremental frontiers and mid-queue copies are exact");
         DraftPolicy fresh(6);
         fresh.observe_committed(true, 6, 5, 40);
         fresh.defer_cost(5, 6, 30.0);

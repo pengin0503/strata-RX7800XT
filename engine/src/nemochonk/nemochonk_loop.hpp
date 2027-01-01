@@ -178,6 +178,9 @@ struct NemoChonkBackend {
   bool prefix_page_table_required=true;
   std::function<bool()> commit_speculative;
   std::function<void()> abort_speculative;
+  // Same state transition as step_forward, without evaluating a logit row
+  // nobody will read. Empty on legacy adapters; never used during verify.
+  std::function<bool(uint32_t,std::span<const TokenId>)> prefill_state_only;
 
 };
 

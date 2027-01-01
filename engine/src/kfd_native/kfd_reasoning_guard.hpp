@@ -145,7 +145,6 @@ public:
         if (cfg_.max_tokens - total_generated_ <= static_cast<int32_t>(bridge)) {
             return ReasoningGuardTrigger::None;
         }
-        const int32_t ngram_hits = push_think_token_and_count_8gram(tok);
 
         if (total_generated_ >= hard_cap_) {
             arm_bridge(ReasoningGuardTrigger::HardCap);
@@ -154,7 +153,13 @@ public:
 
         const bool past_min_ratio =
             static_cast<float>(total_generated_) >= cfg_.min_t_ratio * static_cast<float>(cfg_.max_tokens);
-        if (think_steps_ >= cfg_.min_think_steps && past_min_ratio && ngram_hits >= cfg_.repeat_trigger) {
+        const bool eligible=think_steps_>=cfg_.min_think_steps && past_min_ratio;
+        // Before eligibility, retain the exact hash history without searching
+        // it. Counts outside [1,window] can never depend on the history.
+        int32_t ngram_hits=0;
+        if(cfg_.repeat_trigger>0 && cfg_.repeat_trigger<=int32_t(kHashWindow))
+            ngram_hits=push_think_token_and_count_8gram(tok,eligible);
+        if (eligible && ngram_hits >= cfg_.repeat_trigger) {
             arm_bridge(ReasoningGuardTrigger::Repeat8Gram);
             return ReasoningGuardTrigger::Repeat8Gram;
         }
@@ -209,7 +214,7 @@ private:
         return h;
     }
 
-    constexpr int32_t push_think_token_and_count_8gram(int32_t tok) noexcept {
+    constexpr int32_t push_think_token_and_count_8gram(int32_t tok,bool count) noexcept {
         ring_[ring_pos_] = tok;
         ring_pos_ = (ring_pos_ + 1) % kRingSize;
         if (ring_count_ < kRingSize) ++ring_count_;
@@ -220,6 +225,7 @@ private:
         hash_pos_ = (hash_pos_ + 1) % kHashWindow;
         if (hash_count_ < kHashWindow) ++hash_count_;
 
+        if(!count || hash_count_<static_cast<size_t>(cfg_.repeat_trigger))return 0;
         int32_t hits = 0;
         for (size_t i = 0; i < hash_count_; ++i) {
             if (hash_ring_[i] == h) ++hits;

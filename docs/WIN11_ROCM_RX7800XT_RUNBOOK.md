@@ -1,4 +1,7 @@
 # Windows 11 + AMD HIP SDK / ROCm 運用・検証 Runbook — RX 7800 XT (`gfx1101`)
+
+<!-- docs-status: historical -->
+> **履歴 / Historical reference.** Windows 11 WDDM 記録の再現用。現行の開発・実機構成は Linux。 現行の作業選択は [NEXT_ACTION](NEXT_ACTION.md)、運用条件は [AGENTS](../AGENTS.md)。通常の再開時はこの資料を読む必要はありません。
 # Windows 11 + AMD HIP SDK / ROCm Operations & Verification Runbook — RX 7800 XT (`gfx1101`)
 
 > **Primary Target OS / 主ターゲット OS**: **Windows 11 24H2+** (WDDM 3.x, 100% native — no Linux dual-boot required)  

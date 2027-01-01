@@ -163,6 +163,27 @@ test('experts: no overlapping tab/visibility refreshes or stale draws after stop
   assert.equal(pending.length, 3);
 });
 
+test('expert activity stays hidden without a saved profile, and a requested expert view expands the Monitor card', async () => {
+  const { run, pending } = page();
+  run(source('experts.js'));
+  const app = source('app.js');
+  // Run the shipping connect/disconnect logic rather than matching a DOM source string.
+  run(app.slice(app.indexOf('function connectExperts()'), app.indexOf('}', app.indexOf('function connectExperts()')) + 1));
+  run(`let tab = "monitor", requestedView = "monitor", expertReady = true;
+       const card = $("monitor-experts"); card.querySelector = id => $(id);
+       StrataExperts.init({model:"model", headers:()=>({})}); connectExperts();`);
+  pending[0].reply({ configured: false });
+  await tick();
+  assert.equal(run('card.hidden'), true);
+  run('StrataExperts.reset(); StrataExperts.init({model:"next"}); requestedView = "experts"; card.closest = () => null; card.scrollIntoView = () => {}; connectExperts()');
+  pending[1].reply({ configured: true, layers: 1, experts: 1, rank: [0], ranked: 1 });
+  await tick();
+  assert.equal(run('card.hidden'), false);
+  assert.equal(run('$("expert-detail").hidden'), false);
+  run('tab = "chat"; connectExperts()');
+  assert.equal(run('card.hidden'), true);
+});
+
 test('speed backfill from a previous server run must not contaminate the next run', async () => {
   const { run, pending } = page();
   const app = source('app.js');

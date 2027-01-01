@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,6 +12,17 @@ import audit_shared_align as ASA  # noqa: E402
 
 
 class TestAuditSharedAlign(unittest.TestCase):
+    def test_shipping_gpu_sources_have_no_shared_alignment_findings(self) -> None:
+        # One live CLI scan; the round-specific suites exercise their own wiring.
+        root = Path(__file__).resolve().parents[1]
+        result = subprocess.run(
+            [sys.executable, "tools/audit_shared_align.py", "--fail-on", "P2",
+             "engine/src/kernels", "engine/src/prefill", "engine/src/q4lite"],
+            cwd=root, text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("P0=0 P1=0 P2=0", result.stdout)
+
     def test_p0_p1_p2_and_aligned_clean(self) -> None:
         src_p0 = """
         __global__ void k() {

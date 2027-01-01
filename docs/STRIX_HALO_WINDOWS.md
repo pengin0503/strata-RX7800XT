@@ -1,5 +1,7 @@
 # Strix Halo (Ryzen AI Max, gfx1151) on Windows: install, what you get, what to know
 
+> **Upstream reference.** This page describes upstream Strata packages or source workflows; it is not a release, supported-device list, or install instruction for `pengin0503/strata-RX7800XT`. For this Linux RX 7800 XT + RTX 3060 source fork use [the fork guide](../README.md) and [the documentation index](README.md).
+
 This page is for a Windows PC with a Ryzen AI Max "Strix Halo" chip (Radeon 8060S / 8050S, `gfx1151`). It says what Strata does there out
 of the box, what speed to expect with Qwen3.8-Flash-Next IQ3_S, and the traps on this hardware. The Linux
 build, the toolchain and the opt-in switches are on [STRIX_HALO.md](STRIX_HALO.md).

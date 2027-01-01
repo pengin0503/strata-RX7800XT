@@ -2,7 +2,7 @@
 # All-in-one Linux setup script for Strata RX 7800 XT Desktop App (Ubuntu 24.04 + ROCm 10.2).
 # Steps:
 #   1. Check Linux environment (ROCm / hipcc, TTM pages_limit -> 85% pinned-RAM cap in GiB, node & python3).
-#   2. Run hardware-free repo integrity check (python3 tools/ci_hardware_free_all.py --quick).
+#   2. Optionally run developer checks with --verify-repo (python3 tools/ci_hardware_free_all.py --quick).
 #   3. Validate tools/LAUNCH-TAURI-DESKTOP-LINUX.sh and register XDG .desktop launcher via
 #      tools/INSTALL-DESKTOP-LAUNCHER-LINUX.sh (forwarding --dry-run when requested).
 #   4. Print a Japanese 3-step launch summary.
@@ -13,6 +13,7 @@ DEFAULT_REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="${STRATA_REPO_ROOT:-${DEFAULT_REPO_ROOT}}"
 DRY_RUN=0
 SKIP_BUILD=0
+VERIFY_REPO=0
 
 usage() {
   cat <<'EOF'
@@ -22,7 +23,8 @@ All-in-one Linux setup for the Strata RX 7800 XT Desktop App (Ubuntu 24.04 + ROC
 
 Options:
   --repo-root <dir>   Path to strata-RX7800XT repository root
-  --skip-build        Skip checking/invoking desktop app build step
+  --skip-build        Skip checking for the optional desktop build
+  --verify-repo       Also run the developer hardware-free quick suite (not required for XDG registration)
   --dry-run           Preview checks and forward --dry-run to installer without writing files
   -h, --help          Show this help message
 EOF
@@ -37,6 +39,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --repo-root=*)
       REPO_ROOT="${1#*=}"
+      shift
+      ;;
+    --verify-repo)
+      VERIFY_REPO=1
       shift
       ;;
     --skip-build)
@@ -140,20 +146,22 @@ fi
 echo ""
 
 # ------------------------------------------------------------------
-# Step 2: Repo integrity check (ci_hardware_free_all.py --quick)
+# Step 2: Optional developer suite; it does not qualify a desktop install.
 # ------------------------------------------------------------------
-echo "[Step 2/4] リポジトリ整合性チェック (ci_hardware_free_all.py --quick)"
-CI_SCRIPT="${REPO_ROOT}/tools/ci_hardware_free_all.py"
-if [[ ! -f "${CI_SCRIPT}" ]]; then
-  echo "  [ERROR] Not found: ${CI_SCRIPT}" >&2
-  exit 1
-fi
-
-if [[ "${DRY_RUN}" == "1" ]]; then
-  echo "  [DRY-RUN] Would run: python3 \"${CI_SCRIPT}\" --quick --repo-root \"${REPO_ROOT}\""
+echo "[Step 2/4] 開発用チェック"
+if [[ "${VERIFY_REPO}" == "1" ]]; then
+  CI_SCRIPT="${REPO_ROOT}/tools/ci_hardware_free_all.py"
+  if [[ ! -f "${CI_SCRIPT}" ]]; then
+    echo "  [ERROR] Not found: ${CI_SCRIPT}" >&2
+    exit 1
+  elif [[ "${DRY_RUN}" == "1" ]]; then
+    printf '  [DRY-RUN] Would run: python3 %q --quick\n' "${CI_SCRIPT}"
+  else
+    (cd "${REPO_ROOT}" && python3 tools/ci_hardware_free_all.py --quick)
+    echo "  [OK]   開発用 quick 検証が成功しました。"
+  fi
 else
-  (cd "${REPO_ROOT}" && python3 tools/ci_hardware_free_all.py --quick)
-  echo "  [OK]   ci_hardware_free_all.py --quick passed."
+  echo "  [INFO] 開発用CIは未実行です（必要な場合は --verify-repo）。"
 fi
 echo ""
 

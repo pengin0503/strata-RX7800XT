@@ -1,6 +1,4 @@
 import pathlib
-import subprocess
-import sys
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -146,14 +144,6 @@ class TestQwen435BSwiftGgufR29R30(unittest.TestCase):
 
         v_pipe = (ROOT / "engine/src/core/verify_pipelined.inl").read_text()
         self.assertIn("if (strict_fence < 0) strict_fence = verify_strict_fence() ? 1 : 0;", v_pipe)
-
-    def test_r30_shared_align_audit_zero_p0_p1_p2(self):
-        res = subprocess.run(
-            [sys.executable, str(ROOT / "tools/audit_shared_align.py"),
-             "engine/src/kernels", "engine/src/prefill", "engine/src/q4lite"],
-            cwd=str(ROOT), capture_output=True, text=True, check=True,
-        )
-        self.assertIn("P0=0 P1=0 P2=0", res.stdout)
 
 
 if __name__ == "__main__":

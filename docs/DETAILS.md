@@ -1,5 +1,7 @@
 # Strata engine and server reference
 
+> **Upstream reference.** This page describes upstream Strata packages or source workflows; it is not a release, supported-device list, or install instruction for `pengin0503/strata-RX7800XT`. For this Linux RX 7800 XT + RTX 3060 source fork use [the fork guide](../README.md) and [the documentation index](README.md).
+
 This page is the technical reference for the Qwen engine and its server: measured speed, the HTTP API, the settings in
 `strata-<model>.json`, memory modes and the speed switches. It is for people who run Strata from a source checkout, tune
 an installation or connect their own software. It describes the current release. Dated measurements are in

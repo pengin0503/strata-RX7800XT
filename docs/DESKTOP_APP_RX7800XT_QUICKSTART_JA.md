@@ -14,25 +14,22 @@
 | ストレージ | NVMe SSD（Qwen4 の PLE ダイレクト読み込みに推奨） |
 | ツール | `node`, `python3`, `cargo`, `rustc`, `pkg-config`, WebKitGTK 4.1 |
 
-> **VRAM 予約の自動適用**: Linux ROCm 10.2 では VRAM 予約 **`512 MiB`** が自動適用されます（`STRATA_KV_FP8=0` も強制有効化）。
+> **プリセットの初期設定**: Linux用の既存プリセットはVRAM 512 MiBを予約し、このDesktopランチャーは `STRATA_KV_FP8=0` を設定します。既存MIX-SブリッジのFP8制約は、その実行経路の条件です。全モデル・全エンジンの量子化を一律に禁止する仕様ではありません。
 
 ---
 
-## 1. 最短1コマンドセットアップ
+## 1. セットアップ
+<a id="1-最短1コマンドセットアップ"></a>
 
-リポジトリのルートディレクトリで以下を実行するだけで、**環境チェック → リポジトリ整合性確認 → ランチャー検証 → Ubuntu デスクトップアイコン登録** まで一括完了します。
+リポジトリのルートから、まず環境とランチャーを確認します。導入済みのアプリにアイコンを登録するだけなら、エンジン再ビルドや全CIは不要です。
 
 ```bash
-# まず確認だけ（ファイルは作成しません）
-bash tools/RX7800XT-LINUX-ONECLICK-SETUP.sh --dry-run
-
-# 本番実行（~/.local/share/applications/strata-rx7800xt.desktop を登録）
-bash tools/RX7800XT-LINUX-ONECLICK-SETUP.sh
+bash tools/ROCM-ENV-DOCTOR-LINUX.sh
+bash tools/INSTALL-DESKTOP-LAUNCHER-LINUX.sh --dry-run
+bash tools/INSTALL-DESKTOP-LAUNCHER-LINUX.sh
 ```
 
-オプション:
-- `--skip-build`: デスクトップバイナリのビルド有無チェックをスキップ
-- `--repo-root <dir>`: リポジトリ外から実行する場合にルートディレクトリを指定
+まとめて確認・登録する [`RX7800XT-LINUX-ONECLICK-SETUP.sh`](../tools/RX7800XT-LINUX-ONECLICK-SETUP.sh) も使えます。`--dry-run` は確認のみ、`--verify-repo` は開発時に明示的に追加する検査です。通常の登録や起動に必須ではありません。
 
 ### デスクトップアプリが未ビルドの場合
 
@@ -78,14 +75,14 @@ Glimmer KFD は `build-kfd-native/strata-glimmer-kfd` と対応する HSACO を�
 
 ## 2. 最適化プリセット一覧（4つの定番構成）
 
-RX 7800 XT（16 GB VRAM）向けに調整済みのキュレーション済みプリセットは以下の **4つ** です。いずれも **CPU Vision（`--vision-mode cpu`, VRAM `0.00 GiB`）** と **`STRATA_KV_FP8=0`** を標準適用します。
+UIに用意されているプリセット定義は以下の4つです。CPU VisionやKV形式は各プリセットの初期設定であって、全モデルの必須条件や実機測定済み容量ではありません。実際のGGUF、演算、空きVRAM/RAMで判断します。**Nano 95Bの全重みを使った推論・速度・128K容量は未確認です。** [確認範囲](NEMOCHONK_DESKTOP.md)。
 
-| プリセット名 | 特徴・向いている用途 | KV 形式 | 最大コンテキスト | PLE I/O | Drafter | Vision | 同時実行上限（<=32K / 64K / >=128K） |
+| プリセット名 | 特徴・向いている用途 | KV 形式 | 指定コンテキスト | PLE I/O | Drafter | Vision | プリセット同時実行数（<=32K / 64K / >=128K） |
 |---|---|---|---|---|---|---|---|
-| **Qwen4-35B-A3B 262K 推奨** | 普段使い・コーディング・長文読解（標準推奨） | `k5v4` | 262K (`262144`) | `direct` | `hybrid-dmtp` | CPU (`0.00 GiB`) | 8 / 4 / 1 |
+| **Qwen4-35B-A3B 262K 推奨** | 普段使い・コーディング・長文読解（プリセット名） | `k5v4` | 262K (`262144`) | `direct` | `hybrid-dmtp` | CPU (`0.00 GiB`) | 8 / 4 / 1 |
 | **Muse Glimmer 1.5 30B DFlash-2 256K** | 高速応答・創作・マルチターン対話 | `q8_0` | 256K (`262144`) | `auto` | `dflash2` | CPU (`0.00 GiB`) | 4 / 2 / 1 |
 | **Qwen4-35B-A3B 512K 単一ストリーム** | リポジトリ全体解析・超長文（1セッション専用） | `k5v4` | 512K (`524288`) | `direct` | `hybrid-dmtp` | CPU (`0.00 GiB`) | 1 / 1 / 1 |
-| **NemoChonk-Nano-95B-A7B Compact 16GB ハイブリッド** *(Strata 0.2.36 / 35.53 GiB)* | 95B-A7B 省 VRAM ハイブリッド・マルチモーダル | `k5v4` | 128K (`131072`) | `auto` | **Fast Partial-MTP** (`--drafter dmtp5-partial`) | **CPU Vision** (`0.00 GiB`) | 2 / 1 / 1 |
+| **NemoChonk-Nano-95B-A7B Compact 16GB ハイブリッド** *(Strata 0.2.36 / 35.53 GiB)* | 95B-A7B の構成候補（全重み未検証） | `k5v4` | 128K (`131072`) | `auto` | **Fast Partial-MTP** (`--drafter dmtp5-partial`) | **CPU Vision** (`0.00 GiB`) | 2 / 1 / 1 |
 
 ### Qwen4-35B-A3B の CLI 起動例（参考）
 
@@ -127,16 +124,15 @@ STRATA_NO_ARENA_THP=1 STRATA_KV_FP8=0 \
 
 ## 5. 避けるべき設定（よくある落とし穴）
 
-1. **`--kv fp8` は使わない**: `STRATA_KV_FP8=0` は RX 7800 XT（`gfx1101`）の必須ルールです。代わりに `k5v4`（推奨）または `k8v4` を使用してください。
-2. **262K 常用で `int8` KV を選ばない**: `int8` は 262K で約 `2.95 GiB` 消費し、`k5v4`（約 `1.52 GiB`）より 1.4 GiB 以上多く VRAM を圧迫します。
-3. **16 GB VRAM で 64K×8 並列を動かさない**: プリセットの同時実行上限を守ってください。
-4. **NemoChonk 95B で GPU Vision を強制しない**: 16 GB ハイブリッド構成では必ず **`--vision-mode cpu`（`0.00 GiB VRAM`）** と **`Fast Partial-MTP`（`--drafter dmtp5-partial`）** の組み合わせを維持してください。
-
+1. KV形式や投機方式を変更する場合は、モデルと実行経路が対応することを確認します。上記の基準と異なる量子化が一律に無効という意味ではありません。
+2. 長文・同時実行ではKV、重み、一時領域の合計を見て、空きメモリ不足ならコンテキストや同時実行数を明示的に見直します。
+3. PLE用の明示したストレージと、OSスワップ・意図しないSSD退避を区別します。
+4. Nano 95B の Vision/MTP・長文の構成は実モデルで検証するまで推奨性能を断定しません。
 ---
 
 ## 6. トラブルシューティング
 
 - **アイコンから起動しても反応しない**: `bash tools/LAUNCH-TAURI-DESKTOP-LINUX.sh --dry-run` を実行し、`APP_BIN` が `<not-built-yet>` でないか確認してください。
 - **Wayland / WebKitGTK の描画が崩れる**: ランチャーは自動で `WEBKIT_DISABLE_DMABUF_RENDERER=1` を設定します。改善しない場合は `STRATA_FORCE_CPU_WEBKIT=1 bash tools/LAUNCH-TAURI-DESKTOP-LINUX.sh` を試してください。
-- **TTM 85% プリフライトで警告が出る**: 他アプリを終了して空き RAM を確保するか、より省メモリなプリセット（`NemoChonk-Nano-95B-A7B Compact 16GB` または `Qwen4-35B-A3B 262K 推奨`）に切り替えてください。
+- **TTM 85% プリフライトで警告が出る**: 他アプリを終了して空きRAMを確保し、選択中のモデルの重み・KV・作業領域を見直してください。Nano 95Bを小型・省RAMモデルの代わりとして勧めるものではありません。
 - **VRAM 不足**: 512K プリセットを使っている場合は **Qwen4-35B-A3B 262K 推奨** に切り替え、不要な LoRA をオフにしてください。

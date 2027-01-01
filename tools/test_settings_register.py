@@ -101,6 +101,63 @@ class SettingsRegister(unittest.TestCase):
         self.assertEqual(self.engine, sr.engine_names())
 
 
+class RegisterRefresh(unittest.TestCase):
+    def test_documentation_prefers_live_reference_and_labels_history(self):
+        row = {"doc_mentions": ["docs/history/past.md:10", "docs/KFD_RX7800XT.md:22",
+                                "docs/NEXT_ACTION_ARCHIVE_2027_01_01.md:4"]}
+        links = sr._doc_links(row, limit=2)
+        self.assertTrue(links.startswith("[KFD_RX7800XT.md](KFD_RX7800XT.md)"))
+        self.assertIn("historical", links)
+        self.assertEqual(links.count("]("), 2)
+
+    def test_walk_order_is_stable_regardless_of_filesystem_order(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            def walk(_):
+                dirs = ["y", "b"]
+                yield root / "docs", dirs, ["z.md", "a.md"]
+                for d in dirs:
+                    yield root / "docs" / d, [], ["z.md"]
+            with patch.object(sr, "ROOT", root), patch.object(sr.os, "walk", walk):
+                self.assertEqual([sr._rel(p) for p in sr._files(("docs",), (".md",))],
+                                 ["docs/a.md", "docs/z.md", "docs/b/z.md", "docs/y/z.md"])
+
+    def test_scan_launch_reads_current_terminal_subdirectories(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = ["terminal/strata_control/example.py", "terminal/strata_cli/example.py",
+                     "terminal/serve/example.py"]
+            for rel in paths:
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('env["STRATA_FIXTURE_SETTING"] = "1"\n')
+            with patch.object(sr, "ROOT", root):
+                sets, _, names = sr.scan_launch({"STRATA_FIXTURE_SETTING"})
+            self.assertEqual(names["STRATA_FIXTURE_SETTING"], set(paths))
+            self.assertEqual({x["file"] for x in sets["STRATA_FIXTURE_SETTING"]}, set(paths))
+
+    def test_refresh_keeps_unclassified_orphan_evidence_for_review(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "engine/src/current.cpp"
+            source.parent.mkdir(parents=True)
+            source.write_text('bool current() { return flag_default_off("STRATA_FIXTURE_CURRENT"); }\n')
+            register = root / "terminal/data/settings-register.json"
+            register.parent.mkdir(parents=True)
+            previous = {"name": "STRATA_FIXTURE_OLD", "status": "unsure", "note": "old evidence"}
+            register.write_text(json.dumps({"settings": [previous]}))
+            with patch.object(sr, "ROOT", root), patch.object(sr, "REGISTER", register):
+                result = {e["name"]: e for e in sr.build(with_git=False)["settings"]}
+            self.assertEqual(result["STRATA_FIXTURE_OLD"], previous)
+            self.assertIn("STRATA_FIXTURE_CURRENT", result)
+
+
 class ExtendedReadShapes(unittest.TestCase):
     """Positive and negative unit evidence for each extended scanner pattern (no file I/O)."""
 
@@ -173,6 +230,12 @@ class ExtendedReadShapes(unittest.TestCase):
         # a name literal inside prose or a call argument list is not a name-list read
         self.assertEqual(self.extra('printf("STRATA_DBG_SHAPE_PROSE %s", x);'), [])
         self.assertEqual(self.launcher('print("STRATA_DBG_SHAPE_PROSE", "STRATA_DBG_SHAPE_PROSE_B")'), [])
+
+    def test_conditional_getenv_names_are_both_reads(self):
+        code = 'const char* v = std::getenv(impl_->faulted ? "STRATA_PLE_REFAULT_HINT" : "STRATA_PLE_MMAP_MERGE");'
+        self.assertEqual(self.extra(code), ["STRATA_PLE_REFAULT_HINT", "STRATA_PLE_MMAP_MERGE"])
+        self.assertEqual(self.extra('// ' + code), [])
+        self.assertEqual(self.extra('setenv(flag ? "STRATA_DBG_A" : "STRATA_DBG_B", "1", 1);'), [])
 
     def test_negative_cases_do_not_match(self):
         negatives = (

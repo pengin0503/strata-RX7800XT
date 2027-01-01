@@ -1,5 +1,8 @@
 # RX 7800 XT (`gfx1101`) + Ryzen 7 9700X 次期最適化 網羅調査レポート
 
+<!-- docs-status: historical -->
+> **履歴 / Historical reference.** Windows 11・Inkling・旧コミットの案。現行の優先順位ではない。 現行の作業選択は [NEXT_ACTION](NEXT_ACTION.md)、運用条件は [AGENTS](../AGENTS.md)。通常の再開時はこの資料を読む必要はありません。
+
 調査日: 2026-12-02（ベース: `2f3de354d`・実装変更なし／調査のみ）
 対象構成: Windows 11 / Ryzen 7 9700X (Zen 5, AVX-512) / 32 GB DDR5 / RX 7800 XT 16 GB (`gfx1101`, 60 CU, 64 MB Infinity Cache, 624 GB/s) / `Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-IQ3_S.gguf` + DFlash 2 + KV `fp8` + 128K
 

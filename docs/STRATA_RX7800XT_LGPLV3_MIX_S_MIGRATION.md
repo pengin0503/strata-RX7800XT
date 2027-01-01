@@ -1,5 +1,8 @@
 # `strata-RX7800XT` へのリネーム・GNU LGPL v3 移行・`mix-s` 統合ガイド
 
+<!-- docs-status: historical -->
+> **履歴 / Historical reference.** 移行時点の作業手順と由来。ライセンス正本は現行NOTICEと各ファイルの表記。 現行の作業選択は [NEXT_ACTION](NEXT_ACTION.md)、運用条件は [AGENTS](../AGENTS.md)。通常の再開時はこの資料を読む必要はありません。
+
 本ドキュメントは、本フォークを `pengin0503/strata-RX7800XT` として **GNU LGPL v3 (or later)** へ移行し、`MistVVK/XeStrata` の **`mix-s`（12.44 GiB, FWHT128 + L=12 トレリス量子化）** を合法的かつクリーンに統合するための手順書である。
 
 ## 1. ライセンス整合性（MIT + GNU LGPL v3）

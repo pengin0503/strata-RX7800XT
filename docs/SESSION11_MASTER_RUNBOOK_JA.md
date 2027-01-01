@@ -1,5 +1,8 @@
 # Session 11 マスター ランブック — RX 7800 XT (`gfx1101`) / Ubuntu 24.04.5 LTS + ROCm 10.2
 
+<!-- docs-status: historical -->
+> **履歴 / Historical reference.** Session 11 の実験手順と当時のトグル保存。現行の既定値・採用状態・作業順は実装と実測台帳で確認する。 現行の作業選択は [NEXT_ACTION](NEXT_ACTION.md)、運用条件は [AGENTS](../AGENTS.md)。通常の再開時はこの資料を読む必要はありません。
+
 > `s11p30` Track 9 (2026-12-21) で統合作成。未参照の `docs/SESSION11_PART{15..25}_*_RUNBOOK_JA.md` 全 11 本（計 **1,223 行**）を本ファイルに集約し、全 Wave 1–11 の環境変数トグル（88 変数）・ロック済み RX 7800 XT 不変条件・ROCm 10.2 検証コマンドを保存した。
 >
 > **参照保持のため未削除の関連 Runbook:**

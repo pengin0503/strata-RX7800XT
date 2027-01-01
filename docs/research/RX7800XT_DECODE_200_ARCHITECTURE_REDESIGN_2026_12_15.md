@@ -13,7 +13,7 @@
 
 ## 2. 根拠と現状
 
-出典: [Swift 12/13 実機プロファイル](STRATA_SWIFT_Q4LITE_CROSS_PORT_DESIGN_2026_12_13.md#0-最新の-rocprofv3-ボトルネック内訳ee5cd1799-decode-29-rounds)、[測定台帳](../RX7800XT_MEASURED_LEDGER.md)、[NEXT_ACTION](../NEXT_ACTION.md)。
+出典: [Swift 12/13 実機プロファイル](https://github.com/pengin0503/strata-RX7800XT/blob/ba6b03a057274f3520138962ca73ff81ccd87398/docs/research/STRATA_SWIFT_Q4LITE_CROSS_PORT_DESIGN_2026_12_13.md#0-%E6%9C%80%E6%96%B0%E3%81%AE-rocprofv3-%E3%83%9C%E3%83%88%E3%83%AB%E3%83%8D%E3%83%83%E3%82%AF%E5%86%85%E8%A8%B3ee5cd1799-decode-29-rounds)、[測定台帳](../RX7800XT_MEASURED_LEDGER.md)、[NEXT_ACTION](../NEXT_ACTION.md)。
 
 測定基準は ee5cd1799、Swift GSQ-RCO IQ3_XXS 14.47 GiB、PLE Q8_0 direct、MTP Q4 expert、spec3、Linux display cap 15360 MiB、定格 auto。IQ4 本体の速度を測った値ではない。
 
@@ -95,7 +95,7 @@ w=8、p=0.90、帯域80%、追加2.5msでA=5.695、T≈12.43ms、約458 tok/s。
 
 ### 3.4 容量上限とメモリ効率の第一目標
 
-40層中30 GDN、10 QSA。メインKVを10層分、INT8=1,056 B/cell/layer、K8V4=816、Q4_64=544 として計算 ([Swift KV資料](SWIFT_KV_HOT_WINDOW.md)、[移植設計](STRATA_SWIFT_Q4LITE_CROSS_PORT_DESIGN_2026_12_13.md))。MTP/GDN/indexer/allocator/padding/VRAM cache は別枠。Q4_64全面適用は容量比較の仮定であり、現行の cold prompt 実装と同一ではない。
+40層中30 GDN、10 QSA。メインKVを10層分、INT8=1,056 B/cell/layer、K8V4=816、Q4_64=544 として計算 ([Swift KV資料](https://github.com/pengin0503/strata-RX7800XT/blob/fc902d6b50ee1da7f896dda8b787819f1fbd66c3/docs/research/SWIFT_KV_HOT_WINDOW.md)、[移植設計](https://github.com/pengin0503/strata-RX7800XT/blob/ba6b03a057274f3520138962ca73ff81ccd87398/docs/research/STRATA_SWIFT_Q4LITE_CROSS_PORT_DESIGN_2026_12_13.md))。MTP/GDN/indexer/allocator/padding/VRAM cache は別枠。Q4_64全面適用は容量比較の仮定であり、現行の cold prompt 実装と同一ではない。
 
 | Context | INT8 | K8V4 | Q4_64 |
 |---:|---:|---:|---:|
@@ -172,12 +172,12 @@ API/tokenizer/startup/prefill の改善には独立した価値があるが、�
 ## 5. 実行と受入
 
 1. 最新 HEAD の同一 Swift artifact、PLE/MTP、語彙、サンプラー、文脈、power、実メモリ配置を固定し、JA/code/32K の paired baseline を採取する。通常 decode と MTP/suffix を分離する（native IQ の spec1 制約を尊重）。
-2. 既存 rocprofv3 と [Swift measured campaign](SWIFT_MEASURED_CAMPAIGN_2026_12_14.md) を利用。実際に通る dispatch、critical path、DRAM bytes、PCIe bytes、expert miss、GPU/CPU 待ち、確定数、採択深度、draft/verify/commit 時間、peak VRAM/RAM を記録。帯域・演算は実測校正率との比較を優先する。
+2. 既存 rocprofv3 と [Swift measured campaign](https://github.com/pengin0503/strata-RX7800XT/blob/638da44739cf5fe0b6c636945015b30bb0e1aef6/docs/research/SWIFT_MEASURED_CAMPAIGN_2026_12_14.md) を利用。実際に通る dispatch、critical path、DRAM bytes、PCIe bytes、expert miss、GPU/CPU 待ち、確定数、採択深度、draft/verify/commit 時間、peak VRAM/RAM を記録。帯域・演算は実測校正率との比較を優先する。
 3. 最大の露出コストを消す設計案を実装する。既存コードの削除・置換も可。小さな修正の羅列に戻らない。同種の退行やレビュー指摘が反復するなら設計・所有権・不変条件そのものを見直す。
 4. [実験プロトコル](../ARCHITECTURE_EXPERIMENT_PROTOCOL.md) に従い、同一条件で原則3回以上交互 A/B、median/range、KLD <= 0.006、needle 3/3、安定性、意図しない spill/swap 0 を確認。厳密変更は parity、量子化など品質変更は追加の held-out 品質評価、投機変更は確定出力/分布と rollback を検証。意図的 PLE I/O と spill を分離する。
 5. 優位性が確認できた設計を統合し、不要になった旧実装を撤去する。測定台帳と NEXT_ACTION を更新し、残る critical path を再計測する。性能向上が止まった時は原因と制約を示し、目標値を達成済みとして扱わない。
 
-関連: [次期ロードマップ](SWIFT_NEXT_OPTIMIZATION_ROADMAP_2026_12_13.md)、[Astra 137案レビュー](SWIFT_ASTRA_137_CANDIDATE_REVIEW_2026_12_14.md)。本資料はこれらの追加候補集ではなく、局所最適化から構造改革へ移行するための優先順位と判定原則を定める。
+関連: [次期ロードマップ](https://github.com/pengin0503/strata-RX7800XT/blob/670bc951904955d4fa722acc853513f170d437fb/docs/research/SWIFT_NEXT_OPTIMIZATION_ROADMAP_2026_12_13.md)、[Astra 137案レビュー](https://github.com/pengin0503/strata-RX7800XT/blob/91752e665b424aa60a2de54eb24e391f07e4d120/docs/research/SWIFT_ASTRA_137_CANDIDATE_REVIEW_2026_12_14.md)。本資料はこれらの追加候補集ではなく、局所最適化から構造改革へ移行するための優先順位と判定原則を定める。
 
 2026-12-15 更新（品質向上の共同第一目標を含む）は文書のみ。新規 GPU 測定、コード実装、性能向上の実証は行っていない。旧ファイル名は既存リンク保全のため保持した。本文の第一目標が優先される。
 

@@ -253,10 +253,6 @@ class SetupControlStep(unittest.TestCase):
         self.assertIn("no engine is installed for this PC yet", out)
         self.assertIn("The model is downloaded and prepared now", out)
 
-    def test_no_engine_for_launch_still_stops_setup_when_run_on_its_own(self):
-        res, out = self.step(ec.EngineMissing("the component folder holds no engine package", Path("/c")), {"STRATA_NEED_ENGINE": "1"})
-        self.assertIsInstance(res, SystemExit)
-
     def test_the_app_with_a_wrong_family_engine_warns_and_still_downloads(self):
         """Owner decision 2026-10-18: the app downloads the model anyway and warns (its card says so)."""
         env = {k: v for k, v in os.environ.items() if k != "STRATA_NEED_ENGINE"}

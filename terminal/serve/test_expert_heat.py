@@ -1,6 +1,6 @@
 """#5723: the web page's Experts view. GET /api/expert-heat reads the expert profile the engine saves when the run config has
 "expert_profile_save" (serve/expert_heat.py): ranks per (layer, expert), when it was saved and how often it saves; 404 without the
-key, so the tab stays hidden. Bad files are refused, not read. The page's own helpers (serve/web/experts.js) run in node."""
+key, so the monitor card stays hidden. Bad files are refused, not read. The page's own helpers (serve/web/experts.js) run in node."""
 from __future__ import annotations
 
 import json
@@ -128,13 +128,10 @@ class Page(unittest.TestCase):
         self.assertEqual(out["tip"], "Layer 0, expert 2: rank 1 of 4")
         self.assertEqual(out["none_tip"], "", "a pair the file does not rank gets no rank")
 
-    def test_the_tab_shows_only_when_the_model_saves_its_profile(self):
+    def test_monitor_expert_card_is_hidden_before_its_profile_is_loaded(self):
         html = (WEB / "index.html").read_text(encoding="utf-8")
-        self.assertRegex(html, r'id="tab-btn-experts"[^>]*data-tab="experts" hidden>')
+        self.assertRegex(html, r'<section\b(?=[^>]*\bid="monitor-experts")(?=[^>]*\bhidden\b)[^>]*>')
         self.assertLess(html.index("web/experts.js"), html.index("web/app.js"))
-        app = (WEB / "app.js").read_text(encoding="utf-8")
-        self.assertIn('$("tab-btn-experts").hidden = !on;', app)
-        self.assertIn('if (tab === "experts") StrataExperts.start($("view-experts")); else StrataExperts.stop();', app)
 
 
 if __name__ == "__main__":

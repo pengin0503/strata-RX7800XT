@@ -39,7 +39,7 @@ import hashlib
 import itertools
 import operator
 from array import array
-from io import BytesIO
+from io import BufferedReader, BytesIO
 import json
 import math
 import os
@@ -4324,14 +4324,54 @@ class Vision:
     #: lines kept from a reader's output before its answer (and written to the log): enough to see what it said, not a flood
     STRAY_KEEP = 20
 
-    def _await_ready(self, timeout: float | None, strays: list) -> str:
-        """The reader's answer to its start: "READY ..." or "ERR ..." (what strata-vision prints on stdout; everything else it says goes to stderr),
-        or "" when it has ended.  Any other line on stdout is a stray line - a debugger a crashing reader started, a library's banner - and is not an
-        answer: it is kept in `strays` (the last STRAY_KEEP), written to the log, and the wait goes on.  A reader that is only printing is never killed.
-        The wait has ONE deadline of `timeout` s (None: for ever); on it the reader is killed and the read raises RuntimeError, as `_readline` does.  A
-        reader whose process has ended while a debugger or a child still holds its pipe open counts as ended after READY_GRACE_S.  The thread that
-        reads stops at the answer, so the encode answers that follow are never taken by it."""
-        proc = self.proc
+    @staticmethod
+    def _startup_line_reader(proc):
+        # Only this reader touches stdout before READY. On POSIX a second
+        # thread blocked in TextIOWrapper.readline() would also block close()
+        # when the encoder exits but a descendant inherits its pipe.
+        buf = getattr(proc.stdout, "buffer", None)
+        if hasattr(select, "poll") and isinstance(buf, BufferedReader):
+            poller = select.poll()
+            poller.register(buf.fileno(), select.POLLIN)
+            pending = bytearray()
+            buffered = 0
+            newline = re.compile(rb"[\r\n]")
+
+            def line(timeout):
+                nonlocal buffered
+                end = time.monotonic() + timeout
+                while True:
+                    if not buffered:
+                        ms = math.ceil((end - time.monotonic()) * 1000)
+                        if ms <= 0 or not poller.poll(ms):
+                            raise queue.Empty
+                    # Peek can read ahead. Consume only up to the newline:
+                    # the next protocol reply stays in the very same buffer
+                    # for the ordinary TextIOWrapper used after startup.
+                    data = buf.peek(1)
+                    if pending.endswith(b"\r"):
+                        # CR at the end of the previous block: consume an LF
+                        # if present, leaving any other next-line byte alone.
+                        take, complete = int(data.startswith(b"\n")), True
+                    else:
+                        mark = newline.search(data)
+                        take = mark.end() if mark else len(data)
+                        complete = not data
+                        if mark:
+                            if mark[0] == b"\r":
+                                complete = take < len(data)
+                                take += int(data[take:take + 1] == b"\n")
+                            else:
+                                complete = True
+                    pending.extend(buf.read(take))
+                    buffered = len(data) - take
+                    if complete:
+                        result = pending.decode("utf-8", "replace")
+                        pending.clear()
+                        return result.replace("\r\n", "\n").replace("\r", "\n")
+            return line
+
+        # Non-pollable streams (Windows pipes and in-memory test doubles).
         got: queue.Queue = queue.Queue()
 
         def read():
@@ -4345,6 +4385,17 @@ class Vision:
                     return
 
         threading.Thread(target=read, daemon=True).start()
+        return got.get
+
+    def _await_ready(self, timeout: float | None, strays: list) -> str:
+        """The reader's answer to its start: "READY ..." or "ERR ..." (what strata-vision prints on stdout; everything else it says goes to stderr),
+        or "" when it has ended.  Any other line on stdout is a stray line - a debugger a crashing reader started, a library's banner - and is not an
+        answer: it is kept in `strays` (the last STRAY_KEEP), written to the log, and the wait goes on.  A reader that is only printing is never killed.
+        The wait has ONE deadline of `timeout` s (None: for ever); on it the reader is killed and the read raises RuntimeError, as `_readline` does.  A
+        reader whose process has ended while a debugger or a child still holds its pipe open counts as ended after READY_GRACE_S.  The startup reader
+        stops at the answer, so the encode answers that follow are never taken by it."""
+        proc = self.proc
+        get_line = self._startup_line_reader(proc)
         deadline = None if timeout is None else time.monotonic() + timeout
         ended_at = None
         said = 0
@@ -4354,7 +4405,7 @@ class Vision:
                 self._reap_proc(proc)
                 raise RuntimeError(f"the vision encoder did not start: it said nothing for {timeout:.0f} s")
             try:
-                line = got.get(timeout=0.25 if deadline is None else max(0.01, min(0.25, deadline - now)))
+                line = get_line(timeout=0.25 if deadline is None else max(0.01, min(0.25, deadline - now)))
             except queue.Empty:
                 code = proc.poll() if hasattr(proc, "poll") else None
                 if code is not None:

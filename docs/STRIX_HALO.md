@@ -1,5 +1,7 @@
 # Strix Halo (Ryzen AI Max, gfx1151)
 
+> **Upstream reference.** This page describes upstream Strata packages or source workflows; it is not a release, supported-device list, or install instruction for `pengin0503/strata-RX7800XT`. For this Linux RX 7800 XT + RTX 3060 source fork use [the fork guide](../README.md) and [the documentation index](README.md).
+
 This page is for people with a Ryzen AI Max "Strix Halo" PC (Radeon 8060S / 8050S, RDNA 3.5, `gfx1151`, one pool of LPDDR5X
 shared by the CPU and the GPU). Strata runs there through the same HIP backend as the Radeon cards in [AMD_HIP.md](AMD_HIP.md).
 **Status: experimental.**

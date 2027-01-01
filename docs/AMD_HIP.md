@@ -1,5 +1,7 @@
 # AMD Radeon: the HIP backend
 
+> **Upstream reference.** This page describes upstream Strata packages or source workflows; it is not a release, supported-device list, or install instruction for `pengin0503/strata-RX7800XT`. For this Linux RX 7800 XT + RTX 3060 source fork use [the fork guide](../README.md) and [the documentation index](README.md).
+
 Strata runs on AMD Radeon cards through its HIP backend, the same engine as on NVIDIA compiled for AMD. This page is for
 people with an RX 6000, 7000 or 9000 card or a Radeon AI PRO R9700, and for anyone building the engine from source.
 The Ryzen AI Max "Strix Halo" APU has its own page: [STRIX_HALO.md](STRIX_HALO.md). Integrated Radeon chips in mini PCs are

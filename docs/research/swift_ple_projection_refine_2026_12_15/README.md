@@ -17,7 +17,7 @@
 
 ## 再現
 
-既存の [projection fit 資料](../swift_ple_projection_fit_2026_12_15.md) と [weight-only fit 資料](../swift_ple_q8_fit_2026_12_15.md) にある固定リビジョンとHTTP 206範囲だけを使用する。全モデルは不要。後者の上から4行を ple.0.bin ～ ple.3.bin、下4行を held.5.bin / held.63.bin / held.79.bin / held.127.bin とする。前者の新規6パネルを r2/fresh.<n-gram shard>.bf16 とし、K/Vの4範囲は r2/key.<0〜3>.<0=校正,1=未使用>.bf16 および r2/value.<0〜3>.<0=校正,1=未使用>.bf16 とする。各ファイルの期待サイズは、PLE行が16,384 B、K/Vチャネル範囲が524,288 B。スクリプトはファイルを読み取るだけで量子化済みモデルを出力しない。
+既存の [projection fit 資料](https://github.com/pengin0503/strata-RX7800XT/blob/30e5bd8110b21dd8b5b6501cbe355b1515afb0f5/docs/research/swift_ple_projection_fit_2026_12_15.md) と [weight-only fit 資料](https://github.com/pengin0503/strata-RX7800XT/blob/c5021102aa1e71172a285acd1843225dafaccba7/docs/research/swift_ple_q8_fit_2026_12_15.md) にある固定リビジョンとHTTP 206範囲だけを使用する。全モデルは不要。後者の上から4行を ple.0.bin ～ ple.3.bin、下4行を held.5.bin / held.63.bin / held.79.bin / held.127.bin とする。前者の新規6パネルを r2/fresh.<n-gram shard>.bf16 とし、K/Vの4範囲は r2/key.<0〜3>.<0=校正,1=未使用>.bf16 および r2/value.<0〜3>.<0=校正,1=未使用>.bf16 とする。各ファイルの期待サイズは、PLE行が16,384 B、K/Vチャネル範囲が524,288 B。スクリプトはファイルを読み取るだけで量子化済みモデルを出力しない。
 
 ```sh
 export OPENBLAS_NUM_THREADS=1

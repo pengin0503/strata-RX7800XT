@@ -379,25 +379,19 @@ print(f"PAGE_SIZE={page_size}")
 PY
 }
 
-patch_touches_protected_headers() {
-  local patch_path="$1"
-  if grep -qE '^(diff --git .*engine/include/strata/|--- [ab]/engine/include/strata/|\+\+\+ [ab]/engine/include/strata/)' "${patch_path}"; then
-    return 0
+# Inspect exactly the bytes that will be checked and applied. Keep the snapshot
+# in the parent shell cleanup list; a subshell assignment would lose the trap.
+prepare_plain_patch() {
+  local input_path="$1" out_path="$2"
+  if [[ "${input_path}" == *.gz ]]; then
+    gzip -dc -- "${input_path}" > "${out_path}"
+  else
+    cat -- "${input_path}" > "${out_path}"
   fi
-  return 1
 }
 
-prepare_plain_patch() {
-  local input_path="$1"
-  local out_path=""
-  if [[ "${input_path}" == *.gz ]]; then
-    out_path="$(mktemp /tmp/strata-patch-XXXXXX.patch)"
-    TMP_FILES+=("${out_path}")
-    gzip -dc "${input_path}" > "${out_path}"
-  else
-    out_path="${input_path}"
-  fi
-  printf '%s\n' "${out_path}"
+check_patch_evidence() {
+  python3 "${SCRIPT_DIR}/ci_hardware_free_all.py" --repo-root "${REPO_ROOT}" --check-patch "$1"
 }
 
 # ------------------------------------------------------------------
@@ -408,14 +402,14 @@ action_apply_patch() {
     cat <<EOF
 [DRY-RUN] Action (a): パッチ (.patch.gz / .patch) を選んで自動適用
   - UI file filter : *.patch.gz *.patch
-  - Safety guard   : reject patches modifying engine/include/strata/
+  - Safety guard   : preserve historical evidence; allow engine source/header changes
   - Pre-flight     : git -C "${REPO_ROOT}" apply --check <decompressed.patch>
   - Apply          : git -C "${REPO_ROOT}" apply <decompressed.patch>
 EOF
     return 0
   fi
 
-  if [[ ! -d "${REPO_ROOT}/.git" ]]; then
+  if [[ ! -d "${REPO_ROOT}/.git" && ! -f "${REPO_ROOT}/.git" ]]; then
     ui_error "リポジトリが見つかりません（.git がありません）:\n${REPO_ROOT}"
     return 1
   fi
@@ -432,13 +426,16 @@ EOF
   fi
 
   local plain_patch=""
-  if ! plain_patch="$(prepare_plain_patch "${selected}")"; then
+  plain_patch="$(mktemp /tmp/strata-patch-XXXXXX.patch)"
+  TMP_FILES+=("${plain_patch}")
+  if ! prepare_plain_patch "${selected}" "${plain_patch}"; then
     ui_error "パッチファイルの展開に失敗しました:\n${selected}"
     return 1
   fi
 
-  if patch_touches_protected_headers "${plain_patch}"; then
-    ui_error "安全ガードにより中断しました。\n\nこのパッチは保護領域 engine/include/strata/ を変更するため適用できません:\n${selected}"
+  local evidence_detail=""
+  if ! evidence_detail="$(check_patch_evidence "${plain_patch}" 2>&1)"; then
+    ui_error "証拠の保持を確認できないため、パッチを適用しません。\n\n${evidence_detail}"
     return 1
   fi
 
@@ -676,53 +673,47 @@ run_self_test() {
     fail "TTM 85% calculation unexpected: ${ttm_out}"
   fi
 
-  # 4. Protected header guard (engine/include/strata/) & .patch.gz handling
+  # 4. A native header edit is valid; deleting archived evidence is not.
   local tmp_dir
   tmp_dir="$(mktemp -d /tmp/strata-gui-selftest-XXXXXX)"
   local bad_patch="${tmp_dir}/bad.patch"
   cat > "${bad_patch}" <<'EOF'
-diff --git a/engine/include/strata/foo.h b/engine/include/strata/foo.h
---- a/engine/include/strata/foo.h
-+++ b/engine/include/strata/foo.h
-@@ -1 +1 @@
--a
-+b
+diff --git a/PROGRESS.md b/PROGRESS.md
+deleted file mode 100644
+--- a/PROGRESS.md
++++ /dev/null
+@@ -1 +0,0 @@
+-evidence
 EOF
-  if patch_touches_protected_headers "${bad_patch}"; then
-    pass "Protected header guard blocks engine/include/strata/"
+  if check_patch_evidence "${bad_patch}" >/dev/null 2>&1; then
+    fail "Evidence deletion was allowed"
   else
-    fail "Protected header guard failed to block engine/include/strata/"
+    pass "Protected evidence deletion blocked"
   fi
 
   local good_patch="${tmp_dir}/good.patch"
   cat > "${good_patch}" <<'EOF'
-diff --git a/hello.txt b/hello.txt
---- a/hello.txt
-+++ b/hello.txt
+diff --git a/engine/include/strata/foo.h b/engine/include/strata/foo.h
+--- a/engine/include/strata/foo.h
++++ b/engine/include/strata/foo.h
 @@ -1 +1 @@
 -old
 +new
 EOF
-  local good_gz="${tmp_dir}/good.patch.gz"
+  local good_gz="${tmp_dir}/good.patch.gz" unpacked="${tmp_dir}/unpacked.patch"
   gzip -c "${good_patch}" > "${good_gz}"
-  local unpacked=""
-  unpacked="$(prepare_plain_patch "${good_gz}")"
-  if [[ -f "${unpacked}" ]] && ! patch_touches_protected_headers "${unpacked}"; then
-    mkdir -p "${tmp_dir}/repo"
+  if prepare_plain_patch "${good_gz}" "${unpacked}" && check_patch_evidence "${unpacked}"; then
+    mkdir -p "${tmp_dir}/repo/engine/include/strata"
     git -C "${tmp_dir}/repo" init -q
-    printf 'old\n' > "${tmp_dir}/repo/hello.txt"
-    git -C "${tmp_dir}/repo" add hello.txt
-    if git -C "${tmp_dir}/repo" apply --check "${unpacked}" && git -C "${tmp_dir}/repo" apply "${unpacked}"; then
-      if [[ "$(cat "${tmp_dir}/repo/hello.txt")" == "new" ]]; then
-        pass ".patch.gz decompress + git apply --check + git apply succeeded"
-      else
-        fail ".patch.gz apply did not produce expected content"
-      fi
+    printf 'old\n' > "${tmp_dir}/repo/engine/include/strata/foo.h"
+    if git -C "${tmp_dir}/repo" apply --check "${unpacked}" && git -C "${tmp_dir}/repo" apply "${unpacked}" &&
+       [[ "$(cat "${tmp_dir}/repo/engine/include/strata/foo.h")" == "new" ]]; then
+      pass "Compressed header patch passed retention and git apply --check and was applied"
     else
-      fail ".patch.gz git apply failed"
+      fail ".patch.gz header apply failed"
     fi
   else
-    fail ".patch.gz unpack or guard failed"
+    fail ".patch.gz unpack or retention check failed"
   fi
   rm -rf "${tmp_dir}"
 

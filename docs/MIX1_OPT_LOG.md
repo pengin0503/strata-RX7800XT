@@ -1,5 +1,8 @@
 # Strata `MIX1 v1` (`Qwen4-35B-A3B-mix-s.mix`) RX 7800 XT Optimization Log
 
+<!-- docs-status: historical -->
+> **履歴 / Historical reference.** MIX1 の当時の実験・既定値の記録。最新の実験をここに移して別の運用台帳を作らない。 現行の作業選択は [NEXT_ACTION](NEXT_ACTION.md)、運用条件は [AGENTS](../AGENTS.md)。通常の再開時はこの資料を読む必要はありません。
+
 > On-demand external context for `strata-mix` (`engine/src/mix/mix_main.cpp` + `engine/src/kernels/cuda/mix_mad1_gfx1101.cu`).
 > **Maintenance Rule**: Always **overwrite** Sections 1–4 with the latest verified state; **append** compact 1-line summaries to Section 5 and dead ends to Section 6. Keep total size <= 15 KB.
 

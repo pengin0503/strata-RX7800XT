@@ -1,109 +1,36 @@
-# Strata guides
+# Strata RX 7800 XT + RTX 3060 資料一覧
 
-**New here? Start with [Install Strata](INSTALL.md).** Download the one installer for your system (Windows, Linux or Mac), or install the Terminal with one line. Both use released engine packages. This documentation is for version 0.2.24.
+このフォークは Linux の RX 7800 XT + RTX 3060 向けです。まず [概要・導入・実機実績](../README.md) を参照して、目的に合う資料を選んでください。
 
-## RX 7800 XT + RTX 3060 2-GPU branch (`rx7800xt-opt`)
+## 使う
 
-> **Authoritative SSOT:** Read [`AGENTS.md`](../AGENTS.md) first (Ubuntu 24.04.5 LTS ONLY · RX 7800 XT 16 GB `gfx1101` headless `15,872 MiB` + RTX 3060 12 GB `sm_86` OCuLink Gen3 x4 `--gpu2` = 28 GB 2-GPU hetero · `ΔKLD <= 0.005` / hard cap `0.006` · zero frozen engine paths).
-
-### Getting started
-- [Repository README and headline measurements](../README.md)
-- [Current priorities and next actions](NEXT_ACTION.md)
-- [Desktop app quickstart for Ubuntu (JA)](DESKTOP_APP_RX7800XT_QUICKSTART_JA.md)
-
-### Measured results
-- [Measured ledger (RX 7800 XT results and dead ends)](RX7800XT_MEASURED_LEDGER.md)
-- [Swift long-context paired A/B suite](SWIFT_LONG_AB.md)
-- [Swift Q4Lite paired A/B suite](SWIFT_Q4LITE_AB.md)
-
-### Design and research
-- [Primary performance and quality specification](research/RX7800XT_DECODE_200_ARCHITECTURE_REDESIGN_2026_12_15.md)
-- [Architecture experiment protocol](ARCHITECTURE_EXPERIMENT_PROTOCOL.md)
-- [Glimmer ports 36–47 design](research/RX7800XT_GLIMMER_PORTS_36_47.md)
-- [Glimmer ports 01–35 review](research/RX7800XT_GLIMMER_PORTS_REVIEW_01_35.md)
-
-### Runbooks
-- [Single-GPU native KFD guide](KFD_RX7800XT.md)
-- [KFD 2-GPU relay](KFD_2GPU_RELAY.md)
-- [iGPU headless Linux guide](RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md)
-- [NVMe SSD KV cache guide (JA)](KV_DISK_RX7800XT_GUIDE_JA.md)
-- [Linux cold-start playbook](AGY_LINUX_COLDSTART_PLAYBOOK.md)
-- [ROCm 10.2 verification runbook](AGY_LINUX_ROCM102_VERIFICATION_RUNBOOK.md)
-
-### Historical status indexes
-- [2026-12-22 master index and status ledger](RX7800XT_MASTER_INDEX.md)
-
-## Use Strata
-
-| I want to… | Guide |
+| 目的 | 手順 |
 | --- | --- |
-| Install or update | [Desktop app and Terminal](INSTALL.md) |
-| Choose a model and check memory | [Models and quantizations](MODELS.md) |
-| See which model runs on which hardware | [Model and hardware table](CAPABILITIES.md) |
-| Start from the command line | [Terminal launch](TERMINAL_LAUNCH.md) |
-| Connect a coding tool | [Tool connections](TERMINAL_LAUNCH.md#connect-your-apps-strata-connect) |
-| Fix an install or startup problem | [Troubleshooting](TROUBLESHOOTING.md) |
-| Check privacy, downloads and network access | [Safety and privacy](SAFETY.md) |
+| Desktopを使う・起動できない | [Linux Desktopクイックスタート](DESKTOP_APP_RX7800XT_QUICKSTART_JA.md) |
+| GlimmerをCLIで動かす | [KFD単体・ビルド](KFD_RX7800XT.md) / [2-GPU](KFD_2GPU_RELAY.md) |
+| SwiftのGGUF、PLE、MTPを準備する | [Swift GGUF](SWIFT_Q4LITE_AB.md) / [HIP＋CUDA](SWIFT_MIXED_NATIVE_CONFIG.md) |
+| 新しいGGUFモデル・量子化を試す | [汎用Desktop経路](GENERIC_GGUF_DESKTOP_TARGET.md) / [Nano 95B接続例](NEMOCHONK_DESKTOP.md) |
+| iGPU画面出力でVRAMを確保 | [iGPU固定](ASUS_B650_TUF_IGPU_HEADLESS_BIOS_GUIDE.md) / [Headless Linux](RX7800XT_IGPU_HEADLESS_LINUX_GUIDE.md) |
+| SSDに明示的にKVを置く | [NVMe KVガイド](KV_DISK_RX7800XT_GUIDE_JA.md)（自動スワップとは別） |
 
-## Hardware
+## 測定・技術・開発（必要な範囲だけ）
 
-Use the guide for your GPU and operating system. Model and feature support can differ between backends.
+- 実機結果：[RX7800XT測定台帳](RX7800XT_MEASURED_LEDGER.md)、[生データ索引](bench-results/README.md)、[Swift長文比較](SWIFT_LONG_AB.md)。
+- 新規の測定：[実験プロトコル](ARCHITECTURE_EXPERIMENT_PROTOCOL.md)、[一般ベンチマーク手順](BENCHMARK_PROTOCOL.md)。
+- 作業再開は [AGENTS.md](../AGENTS.md) と [NEXT_ACTION.md](NEXT_ACTION.md) の2つだけ。詳細は選んだ作業から [技術・証拠の索引](RX7800XT_MASTER_INDEX.md) を開く。
+- [研究資料](research/)・[履歴](history/README.md)は参照専用。過去の測定や設計を現在の採用状態とはみなさない。
 
-| Hardware | Guide |
+## 上流Strata参考資料（このフォークのインストーラーではありません）
+
+既存の上流パッケージ/ハードウェア情報を比較用に保持します。This documentation is for version 0.2.24. この版番号は下記の上流リリース資料のものであり、フォークのリリースを表しません。
+
+| 目的 | 参考資料 |
 | --- | --- |
-| NVIDIA RTX 20 / 30 / 40 / 50 | [Install](INSTALL.md#what-you-need) |
-| AMD Radeon (RX and AI PRO R9700) | [AMD / HIP](AMD_HIP.md) |
-| AMD Ryzen AI Max / Strix Halo | [Strix Halo](STRIX_HALO.md), [on Windows](STRIX_HALO_WINDOWS.md) |
-| Intel Arc on Linux | [Intel Arc](INTEL_ARC.md) |
-| Apple Silicon | [Mac / Metal](MAC.md) |
-| More than one GPU | [Multiple GPUs](MULTI_GPU.md) |
-| Two cards: one reads the prompt, one makes the answer (opt-in) | [Split serving](SPLIT_SERVE.md) |
-| Older GPUs | [Experimental hardware](OLDER_GPUS.md) |
+| パッケージ導入・更新・ソース | [Install](INSTALL.md) / [Source install](SOURCE_INSTALL.md) / [Docker](DOCKER.md) |
+| モデル・量子化・対応マトリクス | [Models](MODELS.md) / [Capabilities (generated)](CAPABILITIES.md) |
+| 上流Terminal・外部ツール接続 | [Terminal launch](TERMINAL_LAUNCH.md) / [Terminal reference](TERMINAL.md) |
+| GPU別 | [AMD HIP](AMD_HIP.md) / [Strix Halo](STRIX_HALO.md) / [Windows](STRIX_HALO_WINDOWS.md) / [Intel Arc](INTEL_ARC.md) / [Mac](MAC.md) / [Older GPUs](OLDER_GPUS.md) / [Multi-GPU](MULTI_GPU.md) / [Split serving](SPLIT_SERVE.md) |
+| 技術・利用状況 | [Troubleshooting](TROUBLESHOOTING.md) / [Safety](SAFETY.md) / [Engine details](DETAILS.md) / [How it works](HOW_IT_WORKS.md) / [KVA](KVA.md) |
+| 開発・公開向け | [Contribution](../.github/CONTRIBUTING.md) / [App development](../app/host/README.md) / [Packaging](../tools/packaging/README.md) / [Community benchmarks](COMMUNITY_BENCHMARKS.md) / [AI Setup](AI_SETUP.md) / [AI Reference](AI_REFERENCE.md) / [Media Kit](MEDIA_KIT.md) |
 
-## Developers and contributors
-
-- [Build or run from a source checkout](SOURCE_INSTALL.md)
-- [Docker](DOCKER.md)
-- [Contribution rules](../.github/CONTRIBUTING.md)
-- [Community benchmarks](COMMUNITY_BENCHMARKS.md) and the [standard benchmark protocol](BENCHMARK_PROTOCOL.md)
-- [How the engine works](HOW_IT_WORKS.md), [technical reference](DETAILS.md) and [Terminal reference](TERMINAL.md)
-- [KVA: approximate prompt processing for the late layers (experimental, opt-in)](KVA.md)
-- [App development](../app/host/README.md) and [packaging](../tools/packaging/README.md)
-
-## AI tools and media
-
-- [Install for a user](AI_SETUP.md)
-- [Verified facts, model availability and API reference](AI_REFERENCE.md)
-- [Articles and videos](MEDIA_KIT.md)
-- [Repository instructions for agents](../AGENTS.md)
-
-## Which instructions apply?
-
-`strata launch` belongs to the installed Terminal. `START-HERE.bat`, `SETUP.bat`, `UPDATE.bat` and `setup.sh`
-belong to a **source checkout**. Raw engine commands are a third interface. Their flags are not interchangeable:
-Terminal launch uses `--gpu` and `--vision on|off`; source setup uses `--gpus` and `--vision yes|no`.
-
-Release notes, design proposals and benchmark reports describe their named versions and machines. They remain
-available as historical evidence; use the guides above for a new installation. A published result on one GPU
-does not establish support or speed on every GPU.
-
-## Writing a guide page
-
-- Installation steps live in [INSTALL.md](INSTALL.md), source steps in [SOURCE_INSTALL.md](SOURCE_INSTALL.md). The public READMEs stay short.
-- Check command examples against the parser and filenames against the release assets.
-- A guide describes the current release. Version history, fixed bugs and superseded settings go in a closing
-  **History / older measurements** section, in `docs/bench-results`, or in the release notes. Do not mix them into instructions.
-
-Every guide page has this shape:
-
-| Part | Content |
-| --- | --- |
-| Title | `# Name of the task or topic` |
-| Purpose | One to three lines: what the page is for and who it is for |
-| Quick start or Steps | The shortest working path, commands in code blocks |
-| Details | `##` sections; option and flag lists as tables; short paragraphs |
-| History / older measurements | Optional, last. Dated numbers only |
-
-Label every measurement the same way, directly above the number or table:
-
-> **Measured on:** hardware (GPU, CPU, RAM), model or set, Strata version, workload.
+上流のインストール済み `strata launch`、ソースの `setup.sh`、直接エンジンを起動するCLIでは引数が異なります。別の経路のコマンドや測定値をそのまま混用しないでください。

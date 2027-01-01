@@ -1,5 +1,8 @@
 # PR #24 CI 失敗原因の調査結果・修正内容・実機向け残課題まとめ
 
+<!-- docs-status: historical -->
+> **履歴 / Historical reference.** PR #24 の調査時点のCI結果と課題。現行CIや未処理PRの状態ではない。 現行の作業選択は [NEXT_ACTION](NEXT_ACTION.md)、運用条件は [AGENTS](../AGENTS.md)。通常の再開時はこの資料を読む必要はありません。
+
 - **対象 PR**: `pengin0503/strata-RX7800XT` [PR #24](https://github.com/pengin0503/strata-RX7800XT/pull/24)（`docs/reorganize-rx7800xt-blueprint`、**OPEN 維持・未マージ**）
 - **調査ベース HEAD**: `360e3f7c447046983f7b70807d6ce7dfe3c63e0a`（147 コミット、17 チェック中 6 PASS / 11 FAIL）
 

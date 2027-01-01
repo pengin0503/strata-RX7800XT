@@ -73,12 +73,14 @@ class TestWaveS11P59Optimizations(unittest.TestCase):
     def test_runner_e2e_wiring_and_hip_graph_guard(self) -> None:
         runner = (REPO_ROOT / "engine/src/glimmer/glimmer_e2e_runner.cpp").read_text(encoding="utf-8")
         self.assertIn('#include "glimmer_cpu_embd_lookup.hpp"', runner)
-        self.assertIn(
-            "use_hip_graph_ = graph_env_on && !embd_cpu_resident_ &&\n"
-            "                     (qtype_tok_embd_ == 8U || qtype_tok_embd_ == 12U ||\n"
-            "                      qtype_tok_embd_ == 14U || qtype_tok_embd_ == 30U);",
-            runner,
-        )
+        # GPU-resident, opt-in-capable capture must keep the supported input
+        # encodings. Future verified encodings may be added, not vetoed by this test.
+        expr = re.search(r"use_hip_graph_\s*=\s*graph_env_on\s*&&\s*!embd_cpu_resident_\s*&&\s*\(([^;]+)\)\s*;", runner)
+        self.assertIsNotNone(expr, "main graph must remain gated by GPU-resident embedding and graph policy")
+        terms = expr.group(1).split("||")
+        self.assertTrue(all(re.fullmatch(r"\s*qtype_tok_embd_\s*==\s*\d+U\s*", term) for term in terms))
+        allowed = {int(re.search(r"(\d+)U", term).group(1)) for term in terms}
+        self.assertLessEqual({8, 12, 14, 21, 30}, allowed)
         self.assertIn("upload_cpu_embd_row(", runner)
         self.assertIn("dispatch_gemv_mixed_f32(", runner)
         self.assertIn("dispatch_proj_batched_by_qtype(", runner)

@@ -228,8 +228,14 @@ class LedgerFiles(unittest.TestCase):
 
         with mock.patch.object(vram_ledger.os, "replace", spy):
             led.entries()
-        self.assertEqual(len(seen), 1)
-        self.assertTrue(seen[0].startswith("gpu0.json.") and seen[0].endswith(".tmp"))
+            self.assertEqual(seen, [], "reading an unchanged ledger must not rewrite it")
+            for purpose in ("video", "audio"):
+                self.assertIsNotNone(led.reserve(10, purpose, 8000, pid=os.getpid()))
+        self.assertEqual(len(seen), 2)
+        self.assertNotEqual(*seen)
+        for name in seen:
+            self.assertTrue(name.startswith("gpu0.json.") and name.endswith(".tmp"), name)
+        self.assertEqual(list(root.glob("*.tmp")), [])
 
     def test_a_planted_folder_is_refused(self):
         root = self.folder / f"strata-vram-{vram_ledger.private_user()}"

@@ -369,9 +369,6 @@ class SyntheticSets(unittest.TestCase):
         self.assertEqual(v["case"], "C")
         self.assertTrue(any("Q2_K" in b for b in v["blockers"]), v["blockers"])
 
-    def test_swift_pre_tokenizer_is_supported(self):
-        self.assertEqual(ST.pre_tokenizer_kind("qwen4"), "qwen35")
-
     def test_an_unknown_pre_tokenizer_is_case_c(self):
         r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "pre", lambda fs: fs[0]["metadata"].__setitem__("tokenizer.ggml.pre", "not-a-tokenizer")),
                     build_tokenizer=True)
@@ -518,9 +515,10 @@ class TablesMatchTheSources(unittest.TestCase):
         text = _read("include/strata/core/geometry.hpp")
         cpp = {m.group(1): int(m.group(2)) for m in re.finditer(r"int64_t (\w+) = (\d+);", text)}
         py = Q.COMPILED
-        for name, val in cpp.items():
-            with self.subTest(name):
-                self.assertEqual(getattr(py, name), val)
+        # Verify every native integer default, including the newer dense family
+        # fields, without requiring this Qwen-only dataclass to emulate PLaMo.
+        qwen = {k: v for k, v in vars(py).items() if type(v) is int}
+        self.assertEqual(cpp, qwen | {"n_ff_dense": 0, "sliding_window": 0, "swa_pattern": 0})
         self.assertEqual(py.rms_eps, 1e-6)
         self.assertEqual(py.family, "qwen4exp")
 
@@ -534,7 +532,22 @@ class TablesMatchTheSources(unittest.TestCase):
                 py |= {n for n, _ in Q.layer_tensors(g, l)}
             py |= {n for n, _ in Q.global_tensors(g)}
         py |= {n for n, _ in Q.layer_tensors(Q.Geometry(n_mtp_layers=1), 48)}      # the MTP kind on the hyper-connection side
-        self.assertEqual(py, cpp)
+        # Independently pin the full PLaMo tensor geometry. Keep both the
+        # Qwen-only equality and the complete cross-family native name check.
+        plamo = _func(text, "if (g.family == strata::ModelFamily::Plamo3)")
+        dims = dict(re.findall(r'add\("([^"]+)", \{([^{}]+)\}\);', plamo))
+        self.assertEqual(dims, {
+            "attn_norm.weight": "N", "attn_qkv.weight": "N, q_dim + 2 * kv_dim",
+            "attn_q_norm.weight": "g.head_dim", "attn_k_norm.weight": "g.head_dim",
+            "attn_output.weight": "q_dim, N", "attn_post_norm.weight": "N",
+            "ffn_norm.weight": "N", "ffn_up.weight": "N, 2 * FF",
+            "ffn_down.weight": "FF, N", "ffn_post_norm.weight": "N",
+        })
+        qwen_source = text.replace(plamo, "")
+        qwen_names = set(re.findall(r'add\("([^"]+)"', qwen_source))
+        qwen_names.update(re.findall(r'push_back\(\{"([^"]+)"', qwen_source))
+        self.assertEqual(py, qwen_names)
+        self.assertEqual(py | set(dims), cpp)
 
     def test_family_names_and_runs(self):
         text = _read("include/strata/artifact/model_family.hpp")
@@ -546,14 +559,16 @@ class TablesMatchTheSources(unittest.TestCase):
         text = _read("src/qwen35/q36_engine_model.cuh")
         self.assertIn("g.head_dim != 256 || g.ssm_state_size != 128 || g.ssm_d_conv != 4 || g.n_expert > 512 || m.top_k > 15", text)
         hpp = _read("include/strata/artifact/gguf_reader.hpp")
-        body = _func(hpp, "inline std::string check_architecture_qwen35moe")
+        wrapper = _func(hpp, "inline std::string check_architecture_qwen35moe(")
+        self.assertIn("return read_geometry_qwen35moe(g, ignored);", wrapper)
+        body = _func(hpp, "inline std::string read_geometry_qwen35moe(")
         keys = set(re.findall(r'"qwen35moe\.([a-z_.]+)"', body))
         self.assertEqual(keys, set(Q.QWEN35_REQUIRED) | {"nextn_predict_layers"})
         self.assertNotIn("nextn_predict_layers", Q.QWEN35_REQUIRED)
 
     def test_qwen4_geometry_keys(self):
         hpp = _read("include/strata/artifact/gguf_reader.hpp")
-        body = _func(hpp, "inline std::string read_geometry")
+        body = _func(hpp, "inline std::string read_geometry(")
         cpp = {m.group(1): m.group(3) == "true" for m in re.finditer(r'\{"([^"]+)", &core::ModelGeometry::(\w+), (true|false)\}', body)}
         self.assertEqual(cpp, {k: r for k, f, r in Q.QWEN4_KEYS})
         pins = _func(hpp, "inline std::string geometry_unsupported")

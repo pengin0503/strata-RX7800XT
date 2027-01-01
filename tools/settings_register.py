@@ -35,6 +35,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+if __package__:
+    from . import doc_pages
+else:
+    import doc_pages
+
 ROOT = Path(__file__).resolve().parent.parent
 REGISTER = ROOT / "terminal" / "data" / "settings-register.json"
 SETTINGS_PAGE = "docs/SETTINGS.md"
@@ -42,7 +47,7 @@ SETTINGS_PAGE = "docs/SETTINGS.md"
 HANDOFF_PAGES = {"docs/NEXT_ACTION.md", "docs/AGY_LAST_HANDOFF.md"}
 
 ENGINE_DIRS = ("engine/src", "engine/include", "engine/metal/src", "engine/sycl/src", "terminal/tools/image/sdcpp_native")
-LAUNCH_PATHS = ("strata_control", "strata_cli", "terminal/setup.py", "app/host/server", "serve")
+LAUNCH_PATHS = ("terminal/strata_control", "terminal/strata_cli", "terminal/setup.py", "app/host/server", "terminal/serve")
 LAUNCH_READ_FILES = ("terminal/strata_control/hy4_flash.py", "terminal/strata_cli/launch/cmd.py", "terminal/strata_cli/launch/runner.py")
 DOC_PATHS = ("docs", "README.md", "AGENTS.md")
 LAUNCH_EXT = (".py", ".mjs", ".js", ".cjs", ".ts")
@@ -99,8 +104,8 @@ def _files(rel_paths, exts=None):
             yield base
             continue
         for dirpath, dirnames, filenames in os.walk(base):
-            dirnames[:] = [d for d in dirnames if d not in ("node_modules", "__pycache__", ".git")]
-            for fn in filenames:
+            dirnames[:] = sorted(d for d in dirnames if d not in ("node_modules", "__pycache__", ".git"))
+            for fn in sorted(filenames):
                 if exts and not fn.endswith(exts):
                     continue
                 yield Path(dirpath) / fn
@@ -132,12 +137,21 @@ _NAME_LIST_LINE_RE = re.compile(
 _NAME_LIT_RE = re.compile(r'"(STRATA_[A-Z0-9_]+)"')
 
 
+# A runtime choice between two literal environment names reads either name.  The
+# condition must be inside getenv's argument, not a ternary after the result.
+_CONDITIONAL_GETENV_RE = re.compile(
+    r'\bgetenv\s*\(\s*[^"();?]+\?\s*"(STRATA_[A-Z0-9_]+)"\s*:\s*"(STRATA_[A-Z0-9_]+)"\s*\)'
+)
+
+
 def extra_engine_names(line: str) -> list[tuple[str, str, int]]:
     """[(name, fn, col)] for extended engine read shapes on one (already masked) source line."""
     out = []
     for rx in EXTRA_ENGINE_RES:
         for m in rx.finditer(line):
             out.append((m.group("name"), m.group("fn").split("::")[-1], m.start("fn")))
+    for m in _CONDITIONAL_GETENV_RE.finditer(line):
+        out.extend((m.group(i), "getenv", m.start()) for i in (1, 2))
     if _NAME_LIST_LINE_RE.match(line):
         out.extend((m.group(1), "getenv_list", m.start(1)) for m in _NAME_LIT_RE.finditer(line))
     return out
@@ -545,8 +559,7 @@ def scan_launch(names):
 
 # ---------------------------------------------------------------- engine default tables
 
-DEFAULT_TABLE_FILES = ("engine/src/core/arch_defaults.cpp", "engine/src/core/nv_defaults.cpp", "src/core/amd_community.cpp", "src/core/gfx12_extra.cpp",
-                       "src/core/defaults_026.cpp")
+DEFAULT_TABLE_FILES = ("engine/src/core/arch_defaults.cpp", "engine/src/core/nv_defaults.cpp")
 
 
 _ARCH_LABELS = (
@@ -670,15 +683,17 @@ def _kind(e):
 
 
 def _doc_links(e, limit=3):
-    seen, out = set(), []
-    for m in e["doc_mentions"]:
-        f = m.rsplit(":", 1)[0]
-        if f in seen or f in HANDOFF_PAGES or f.startswith(("docs/work", "docs/paper")):
-            continue
-        seen.add(f)
-        out.append(f"[{os.path.basename(f)}]({os.path.relpath(f, 'docs').replace(os.sep, '/') if f.startswith('docs/') else '../' + f})")
-        if len(out) == limit:
-            break
+    # Prefer live evidence, while preserving explicit historical links as a
+    # fallback. Filesystem traversal order must not determine the public guide.
+    sources = {m.rsplit(":", 1)[0] for m in e["doc_mentions"]}
+    sources = {f for f in sources if f not in HANDOFF_PAGES and not f.startswith(("docs/work", "docs/paper"))}
+    out = []
+    for f in sorted(sources, key=lambda f: (doc_pages.is_archived(f), f))[:limit]:
+        label = os.path.basename(f)
+        if doc_pages.is_archived(f):
+            label += " (historical)"
+        target = os.path.relpath(f, "docs").replace(os.sep, "/") if f.startswith("docs/") else "../" + f
+        out.append(f"[{label}]({target})")
     return ", ".join(out) or "-"
 
 
@@ -693,7 +708,8 @@ def render_page(entries):
         "The engine reads its settings from environment variables whose names start with `STRATA_`. The Terminal and the app choose what",
         "your hardware needs, so most people never set one. This page lists the ones meant for people: switches that are off until you",
         "turn them on, and switches that take a newer default back to the earlier behaviour. The other settings are for measuring and",
-        "debugging and are kept in `terminal/data/settings-register.json`.",
+        "debugging and are kept in `terminal/data/settings-register.json`. Retired records preserve historical evidence, not live native readers.",
+        "Some may still be forwarded to an external engine; registry status never disables a runtime setting.",
         "",
         "A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`",
         "puts it in the model's run configuration.",
@@ -786,9 +802,10 @@ def build(with_git=True):
         for k in HAND_FIELDS:
             e[k] = old.get(nm, {}).get(k, "")
         entries.append(e)
-    # entries that the engine no longer reads but were retired on purpose stay (status "retired" with retired_in)
+    # A scan is not a retirement decision. Keep previous reads, notes and status
+    # until reviewed; --check continues to flag unread non-retired entries.
     for nm, o in sorted(old.items()):
-        if nm not in names and o.get("status") == "retired" and o.get("retired_in"):
+        if nm not in names:
             entries.append(o)
     entries.sort(key=lambda e: e["name"])
     return {"version": 1, "scanned": list(ENGINE_DIRS), "launch": list(LAUNCH_PATHS), "statuses": list(STATUSES), "settings": entries}

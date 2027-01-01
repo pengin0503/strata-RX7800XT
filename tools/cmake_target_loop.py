@@ -203,14 +203,53 @@ def matching_defines(values,want):
     return all(values.get(k)==v for k,v in want.items())
 
 
-def run(source,build,defines,targets,jobs,force=False,launch=subprocess.run):
+def compile_object_targets(source, build, tus):
+    """Ask a configured Ninja build for every direct object of each requested TU.
+
+    Never replay command strings or guess a target from a basename. Headers,
+    unity/custom builds, missing per-config outputs and unsupported generators
+    must use the normal target/integration loop instead of a false success.
+    """
+    wanted = {p: set() for p in tus}
+    try:
+        rows = json.loads(stable_bytes(build / "compile_commands.json"))
+        if not isinstance(rows, list):
+            raise ValueError("invalid compilation database")
+        for row in rows:
+            wd = Path(row["directory"])
+            if not wd.is_absolute():
+                raise ValueError("invalid compilation working directory")
+            tu = (wd / row["file"]).resolve()
+            if tu not in wanted:
+                continue
+            obj = (wd / row["output"]).resolve().relative_to(build)
+            if obj.suffix != ".o" or str(obj).startswith("-"):
+                raise ValueError("invalid object output")
+            wanted[tu].add(obj.as_posix())
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError("no trustworthy per-object compilation database; use --target for this build") from exc
+    missing = [str(p.relative_to(source)) for p, owners in wanted.items() if not owners]
+    if missing:
+        raise ValueError("TU not directly compiled in this configuration: " + ", ".join(missing)
+                         + "; use its owning --target (e.g. custom HSACO/unity build)")
+    return {str(p.relative_to(source)): sorted(owners) for p, owners in wanted.items()}
+
+
+def run(source,build,defines,targets,jobs,force=False,launch=subprocess.run,*,tus=()):
     source=Path(source).resolve();build=Path(build).resolve()
     if not (source/"CMakeLists.txt").is_file():raise ValueError("source has no CMakeLists.txt")
     if build==source:raise ValueError("out-of-source build required")
-    if jobs<1 or not targets or any(not re.fullmatch(r"[A-Za-z0-9_.+-]+",t) or t.startswith("-") for t in targets):
+    tus = sorted({(source / p).resolve() for p in tus})
+    if any(not p.is_file() or not p.is_relative_to(source) or
+           p.suffix.lower() not in {".c", ".cc", ".cpp", ".cxx", ".cu", ".hip"} for p in tus):
+        raise ValueError("--tu requires existing translation units under --source; use --target for headers/shared edits")
+    if jobs<1 or not (targets or tus) or (targets and tus) or any(not re.fullmatch(r"[A-Za-z0-9_.+-]+",t) or t.startswith("-") for t in targets):
         raise ValueError("positive jobs and explicit target names required")
     targets=list(dict.fromkeys(targets))
     want=define_values(defines)
+    enabled_export = {"ON", "TRUE", "YES", "1"}
+    if tus and want.get("CMAKE_EXPORT_COMPILE_COMMANDS", "ON").upper() not in enabled_export:
+        raise ValueError("--tu requires CMAKE_EXPORT_COMPILE_COMMANDS=ON")
     build.mkdir(parents=True,exist_ok=True)
     selected_cmake=shutil.which("cmake")
     if selected_cmake is None:raise ValueError("cmake unavailable")
@@ -223,6 +262,9 @@ def run(source,build,defines,targets,jobs,force=False,launch=subprocess.run):
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:raise ValueError("build directory is busy; another guarded build is running") from None
         snap=cache_snapshot(build,source)
+        if tus and ((snap and snap["values"].get("CMAKE_GENERATOR") != "Ninja")
+                    or (snap is None and not shutil.which("ninja"))):
+            raise ValueError("--tu needs a single-config Ninja build; use --target for this generator")
         stamp=read_stamp(build)
         new_query=ensure_file_api_query(build)
         inputs=configure_inputs(build,source) if snap and not new_query else None
@@ -250,10 +292,14 @@ def run(source,build,defines,targets,jobs,force=False,launch=subprocess.run):
                       and stamp.get("source_cmake_sha256")==source_cmake
                       and stamp.get("defines")==defines and stamp.get("config_env")==config
                       and matching_defines(snap["values"],want))
-        configure=int(force or not matching)
+        export_ready = (snap is not None and
+                        snap["values"].get("CMAKE_EXPORT_COMPILE_COMMANDS", "").upper() in enabled_export and
+                        (build / "compile_commands.json").is_file())
+        configure=int(force or not matching or (bool(tus) and not export_ready))
         if configure:
             gen=["-G","Ninja"] if snap is None and shutil.which("ninja") else []
-            invoke([selected_cmake,"-S",str(source),"-B",str(build),*gen,*("-D"+d for d in defines)])
+            export_flag = ["-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"] if tus and "CMAKE_EXPORT_COMPILE_COMMANDS" not in want else []
+            invoke([selected_cmake,"-S",str(source),"-B",str(build),*gen,*("-D"+d for d in defines),*export_flag])
             snap=cache_snapshot(build,source)
             if snap is None or not matching_defines(snap["values"],want):
                 raise ValueError("configured cache does not match requested definitions")
@@ -261,6 +307,10 @@ def run(source,build,defines,targets,jobs,force=False,launch=subprocess.run):
             if inputs is None:
                 raise ValueError("CMake did not provide complete configure input evidence")
             known_targets=generated_targets(build)
+        owners = {}
+        if tus:
+            owners = compile_object_targets(source, build, tus)
+            targets = sorted({obj for group in owners.values() for obj in group})
         before=snap["toolchain"]
         gen_before=generator_stamps(snap["values"],selected_cmake)
         invoke([selected_cmake,"--build",str(build),"-j",str(jobs),"--target",*targets])
@@ -274,19 +324,25 @@ def run(source,build,defines,targets,jobs,force=False,launch=subprocess.run):
             raise ValueError("configuration or toolchain changed during build; artifact unusable")
         write_stamp(build,dict(version=1,cache_sha256=after["cache_sha256"],defines=defines,
                                source_cmake_sha256=source_cmake,toolchain=after["toolchain"],
-                               configure_inputs=final_inputs,built_targets=sorted(known_targets|set(targets)),
+                               configure_inputs=final_inputs,built_targets=sorted(known_targets if tus else known_targets|set(targets)),
                                initial_env=initial,config_env=config,generator_tools=gen_before))
-        return dict(configure_runs=configure,build_runs=1,targets=targets)
+        return dict(configure_runs=configure,build_runs=1,targets=targets,
+                    **({"object_owners": owners, "scope": "direct_objects_only_not_linked_or_run"} if tus else {}))
 
 
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source",type=Path,required=True);p.add_argument("--build-dir",type=Path,required=True)
-    p.add_argument("--define",action="append",default=[]);p.add_argument("--target",action="append",required=True)
+    p.add_argument("--define",action="append",default=[])
+    group = p.add_mutually_exclusive_group(required=True)
+    group.add_argument("--target", action="append", default=[])
+    group.add_argument("--tu", action="append", default=[], metavar="SOURCE_FILE",
+                       help="Ninja only: build direct objects for this file relative to --source; "
+                            "repeatable. Does not link, run tests, or qualify hardware.")
     p.add_argument("--jobs",type=int,default=os.cpu_count() or 4);p.add_argument("--reconfigure",action="store_true")
     a=p.parse_args(argv)
     try:
-        result=run(a.source,a.build_dir,a.define,a.target,a.jobs,a.reconfigure)
+        result=run(a.source,a.build_dir,a.define,a.target,a.jobs,a.reconfigure,tus=a.tu)
         print("[STRATA TARGET BUILD] "+json.dumps(result))
         return 0
     except (OSError,ValueError) as exc:

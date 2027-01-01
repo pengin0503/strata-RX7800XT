@@ -1,5 +1,8 @@
 # RX 7800 XT (`gfx1101`) World-Best Optimization Blueprint (Consolidated Master — Single-Place-Per-Fact)
 
+<!-- docs-status: historical -->
+> **履歴 / Historical reference.** Qwen4 専用・Windows 11・PR #24 時点の設計。現在のゲート・凍結パス・作業順を定義しない。 現行の作業選択は [NEXT_ACTION](NEXT_ACTION.md)、運用条件は [AGENTS](../AGENTS.md)。通常の再開時はこの資料を読む必要はありません。
+
 > **Master Implementation & Architecture Blueprint** (`pengin0503/Strata`, branch `docs/reorganize-rx7800xt-blueprint` / PR #24 → `rx7800xt-opt`, upstream baseline **`Niko1221/Strata@v0.2.29` / `3f72fa28`** [App `0.2.29` / Control `0.1.77` / AMD engine `0.1.76` held / NVIDIA engine `0.1.77`], **Qwen4-35B-A3B exclusive focus**)
 > **Target Environment:** Windows 11 25H2 (WDDM 3.2) · ROCm 10.2.0 (LLVM 24, HIP 7.17.0, hipBLASLt 1.5.0, Adrenalin 26.11.2) · AMD Radeon RX 7800 XT 16 GB (`gfx1101`, 60 CUs / 30 WGPs, Wave32, 64 MiB MALL, 624 GB/s peak / ~510 GB/s sustained, 37.3 TFLOPS FP16/FP32 VALU, **74.6 TFLOPS FP16 WMMA**, 212W PPT) · AMD Ryzen 7 9700X (8C/16T Zen 5 AVX-512) · 32 GB DDR5-5600 · HWiNFO64 telemetry (`31 JPY/kWh`, `155 JPY/USD`) · iPad (A16) on LAN · Local folder `K:\Strata`.
 > **User Profile:** Balanced **40% JA / 40% Code / 20% Long-Context** · **short 10–20 min resumable PC sessions** (zero overnight runs) · **non-programmer Zero-AGY daily operation** inside custom Strata Desktop App (`app/desktop` + `app/host`) · local modding projects (Minecraft NeoForge `Death-Census` / `Item Milestone Log`, RimWorld `Rimworld-Statistics`, `Strata`).

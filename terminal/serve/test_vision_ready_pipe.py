@@ -95,6 +95,33 @@ class ReadyPipe(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(v._readline(5.0, "x"), "OK 7 1 1 1\n")
 
+    def test_split_utf8_stray_and_ready_preserve_the_following_reply(self):
+        v = self.reader(r"""
+            os.write(1, b"stray \xc3")
+            time.sleep(0.05)
+            os.write(1, b"\xa9\r\nREA")
+            time.sleep(0.05)
+            os.write(1, b"DY 2560\r\nOK 123\r\n")
+            sys.stdin.readline()
+        """)
+        error, said, _ = self.start(v)
+        self.assertIsNone(error)
+        self.assertIn("stray é", said)
+        self.assertEqual(v._readline(1.0, "encode"), "OK 123\n")
+
+    def test_bare_cr_and_split_crlf_match_text_mode_line_boundaries(self):
+        v = self.reader(r"""
+            os.write(1, b"first\r")
+            time.sleep(0.05)
+            os.write(1, b"\nsecond\rREADY 2560\rOK 2\n")
+            sys.stdin.readline()
+        """)
+        error, said, _ = self.start(v)
+        self.assertIsNone(error)
+        self.assertIn("first", said)
+        self.assertIn("second", said)
+        self.assertEqual(v._readline(1.0, "encode"), "OK 2\n")
+
     def test_many_stray_lines_are_bounded_in_the_log_and_the_message(self):
         v = self.reader("""
             for i in range(200):
@@ -157,6 +184,8 @@ class ReadyPipe(unittest.TestCase):
             error, _, took = self.start(v)
         self.assertIsNotNone(error)
         self.assertIn("exit code 3", str(error))
+        self.assertTrue(self.procs[-1].stdin.closed)
+        self.assertTrue(self.procs[-1].stdout.closed)
         self.assertLess(took, 4.5, "the pipe's end (5 s) is not waited for: the process's end is what counts")
 
     def test_a_silent_reader_that_dies_is_the_same_as_before(self):

@@ -1,5 +1,8 @@
 # Session 11 統合サマリ & 実機検証ランブック — Wave `s11p42`〜`s11p59`（RX 7800 XT / `gfx1101`）
 
+<!-- docs-status: historical -->
+> **履歴 / Historical reference.** 12月22日時点の単体RX/64 GiB 検証記録。現在の2GPU/32 GB条件に一般化しない。 現行の作業選択は [NEXT_ACTION](NEXT_ACTION.md)、運用条件は [AGENTS](../AGENTS.md)。通常の再開時はこの資料を読む必要はありません。
+
 - **最終更新**: `2026-12-22`
 - **対象リポジトリ / ブランチ**: `pengin0503/strata-RX7800XT` (`rx7800xt-opt`、ベース HEAD `c7374cd`)
 - **ターゲット環境**: 単体 AMD Radeon RX 7800 XT（`gfx1101`, Wave32, 60 CU / 30 WGP, 16 GiB GDDR6 VRAM, 64 MiB MALL, 64 KB LDS）+ Ryzen 7 9700X + **64 GiB DDR5** + **Ubuntu 24.04.5 LTS + ROCm 10.2**（厳格 0-SSD / swap 0）

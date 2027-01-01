@@ -1,5 +1,8 @@
 # Archive: Legacy AGY Briefs & Superseded Execution Runbooks
 
+<!-- docs-status: historical -->
+> **履歴 / Historical reference.** 過去の統合記録と所在索引。旧ルール・旧優先順位は現在の指示ではない。 現行の作業選択は [NEXT_ACTION](NEXT_ACTION.md)、運用条件は [AGENTS](../AGENTS.md)。通常の再開時はこの資料を読む必要はありません。
+
 > Consolidated in Track 9 of `s11p30` (2026-12-21) from **22 unreferenced `docs/AGY_*.md` files** (total **2,381 lines** removed).
 >
 > **Kept untouched (referenced externally):**
@@ -11,30 +14,32 @@
 
 ## 1. Index of Consolidated Files (22 Files)
 
+The individual links point to the verified [pre-consolidation commit](https://github.com/pengin0503/strata-RX7800XT/tree/8464dac3651035861aef1fd450d51e8ed6bf2404/docs), preserving the exact original file and relative link context.
+
 | File | Lines | Date | Scope / Outcome |
 | --- | ---: | --- | --- |
-| `AGY_BRIEF_CTX_BEYOND128K.md` | 113 | 2026-12-03 | Inkling context extension beyond 128K (192K/256K probe, RAM-resident KV authorised) |
-| `AGY_BRIEF_DSPARK_KV.md` | 94 | — | Inkling 2 Mini KV residency & prefix-cache diagnosis |
-| `AGY_BRIEF_MAYAINK.md` | 77 | — | MayaInk-AMD port candidates (`M-A`, `M-B`, `M-D-chunk` 4096 prefill A/B, `M-C` excluded) |
-| `AGY_BRIEF_PC_PHASE0_WAVE1.md` | 96 | 2026-12-04 | Qwen4-35B-A3B Phase 0 measurement pack + Wave 1 (`T9` hot-expert, `T10` PLE overlap, `5-4` streaming split) |
-| `AGY_BRIEF_PC_WAVE2.md` | 118 | 2026-12-04 | Wave 2: Step 0 `T9` debug, `W2-1` GDN chunked prefill, `W2-2` `wmma_gemm` v2, `W2-3` QSA Phase 1/2 |
-| `AGY_BRIEF_PC_WAVE3.md` | 126 | 2026-12-04 | Wave 3: MTP wiring (`mtp_rt.py`, `hc_head`, GDN partial rollback), expert cache, QSA Phase 2 |
-| `AGY_BRIEF_PC_WAVE4.md` | 103 | 2026-12-04 | Wave 4: `qwen4exp` MTP drafter path + logits parity + `generate.cpp` wiring + QSA Phase 2 |
-| `AGY_BRIEF_PC_WAVE5.md` | 109 | 2026-12-04 | Wave 5: MTP tuning, bulk switch sweep, hardcoded fallback fixes; adopted `STRATA_VERIFY_QDEDUP=1` |
-| `AGY_BRIEF_PC_WAVE6.md` | 71 | 2026-12-04 | Wave 6: `SPEC_PROB` + coupled-draft, `hip_unsloth_wmma` 128×128 GEMM, `STRATA_L2_PF` HIP port |
-| `AGY_BRIEF_PC_WAVE7.md` | 70 | 2026-12-04 | Wave 7: Desktop app Qwen4 registration, final timeboxed GDN items, long-ctx scope measurement |
-| `AGY_BRIEF_PC_WAVE8.md` | 64 | 2026-12-04 | Wave 8: 128K prefill breakdown (QSA Phase 2 go/no-go) + 256K finalization measurement |
-| `AGY_BRIEF_PC_WAVE9.md` | 89 | 2026-12-04 | Wave 9: MoE prefill dequant fusion audit & sweep, landed `w9_final` full suite baseline |
-| `AGY_BRIEF_PC_WAVE10.md` | 128 | 2026-12-05 | Wave 10: RAM reduction / zero-SSD, existing switch A/B, WMMA shadow fix, `--kv k8v4` gate, Step X upstream compare |
-| `AGY_BRIEF_PC_WAVE10_ADDENDUM.md` | 68 | 2026-12-05 | Wave 10 addendum: `--resident-experts` zero-code A/B + Step X upstream `q4-lite` same-machine comparison |
-| `AGY_BRIEF_PC_WAVE10_V7_ADDENDUM.md` | 44 | 2026-12-05 | Wave 10+ v7.0 addendum: Wave 4–7 audit corrections & PR `feat/qwen4-v7-master-wave10-plus` checklist |
-| `AGY_BRIEF_QWEN4_PORT.md` | 116 | 2026-12-04 | Initial Qwen4-35B-A3B port to Strata (`rx7800xt-opt`) referencing PR #7774 directly |
-| `AGY_BRIEF_ROTG4_MICROBENCH.md` | 153 | — | Standalone kill-gated HIP microbench for RotG4 KV reader on `gfx1101` (VRAM vs speed) |
-| `AGY_BRIEF_TWOTIER_KV.md` | 437 | 2026-12-04 | Two-tier KV cache (`kvq`) port: Stage 0 offline KLD, Stage 1 RAM exact tier, Stage 2 fused attn, Stage 3 async LRU |
-| `AGY_BRIEF_TWOTIER_KV_FOLLOWUP.md` | 25 | 2026-12-04 | Follow-up: `kvq` coexistence with `STRATA_INK_RDNA3=1` + adoption measurement wiring |
-| `AGY_DAY0_MULTIMODEL_RUNBOOK_V8.md` | 75 | — | Wave 8 Day-0 multi-model runbook (Qwen4-27B / Flash / 4B & 9B / Gemma 4 & 5) & quality gates |
-| `AGY_EXECUTION_RUNBOOK_V7_LOCAL_PC.md` | 128 | 2026-12-05 | Legacy Windows 11 v7.0 execution runbook for Qwen4-35B-A3B (`w9_final` → Wave 10–15 → Phase Y/Z) |
-| `AGY_EXECUTION_RUNBOOK_WAVE13_BALANCED_AND_GEMMA4.md` | 77 | 2026-12-05 | Wave 13: `Balanced.strata` zero-SSD packing, Strata `0.1.74.1` AMD hardening, Desktop `v0.2.27`, Gemma 4 `26B-A4B-it` |
+| [`AGY_BRIEF_CTX_BEYOND128K.md`](https://github.com/pengin0503/strata-RX7800XT/blob/8464dac3651035861aef1fd450d51e8ed6bf2404/docs/AGY_BRIEF_CTX_BEYOND128K.md) | 113 | 2026-12-03 | Inkling context extension beyond 128K (192K/256K probe, RAM-resident KV authorised) |
+| [`AGY_BRIEF_DSPARK_KV.md`](https://github.com/pengin0503/strata-RX7800XT/blob/8464dac3651035861aef1fd450d51e8ed6bf2404/docs/AGY_BRIEF_DSPARK_KV.md) | 94 | — | Inkling 2 Mini KV residency & prefix-cache diagnosis |
+| [`AGY_BRIEF_MAYAINK.md`](https://github.com/pengin0503/strata-RX7800XT/blob/8464dac3651035861aef1fd450d51e8ed6bf2404/docs/AGY_BRIEF_MAYAINK.md) | 77 | — | MayaInk-AMD port candidates (`M-A`, `M-B`, `M-D-chunk` 4096 prefill A/B, `M-C` excluded) |
+| [`AGY_BRIEF_PC_PHASE0_WAVE1.md`](https://github.com/pengin0503/strata-RX7800XT/blob/8464dac3651035861aef1fd450d51e8ed6bf2404/docs/AGY_BRIEF_PC_PHASE0_WAVE1.md) | 96 | 2026-12-04 | Qwen4-35B-A3B Phase 0 measurement pack + Wave 1 (`T9` hot-expert, `T10` PLE overlap, `5-4` streaming split) |
+| [`AGY_BRIEF_PC_WAVE2.md`](https://github.com/pengin0503/strata-RX7800XT/blob/8464dac3651035861aef1fd450d51e8ed6bf2404/docs/AGY_BRIEF_PC_WAVE2.md) | 118 | 2026-12-04 | Wave 2: Step 0 `T9` debug, `W2-1` GDN chunked prefill, `W2-2` `wmma_gemm` v2, `W2-3` QSA Phase 1/2 |
+| [`AGY_BRIEF_PC_WAVE3.md`](https://github.com/pengin0503/strata-RX7800XT/blob/8464dac3651035861aef1fd450d51e8ed6bf2404/docs/AGY_BRIEF_PC_WAVE3.md) | 126 | 2026-12-04 | Wave 3: MTP wiring (`mtp_rt.py`, `hc_head`, GDN partial rollback), expert cache, QSA Phase 2 |
+| [`AGY_BRIEF_PC_WAVE4.md`](https://github.com/pengin0503/strata-RX7800XT/blob/8464dac3651035861aef1fd450d51e8ed6bf2404/docs/AGY_BRIEF_PC_WAVE4.md) | 103 | 2026-12-04 | Wave 4: `qwen4exp` MTP drafter path + logits parity + `generate.cpp` wiring + QSA Phase 2 |
+| [`AGY_BRIEF_PC_WAVE5.md`](https://github.com/pengin0503/strata-RX7800XT/blob/8464dac3651035861aef1fd450d51e8ed6bf2404/docs/AGY_BRIEF_PC_WAVE5.md) | 109 | 2026-12-04 | Wave 5: MTP tuning, bulk switch sweep, hardcoded fallback fixes; adopted `STRATA_VERIFY_QDEDUP=1` |
+| [`AGY_BRIEF_PC_WAVE6.md`](https://github.com/pengin0503/strata-RX7800XT/blob/8464dac3651035861aef1fd450d51e8ed6bf2404/docs/AGY_BRIEF_PC_WAVE6.md) | 71 | 2026-12-04 | Wave 6: `SPEC_PROB` + coupled-draft, `hip_unsloth_wmma` 128×128 GEMM, `STRATA_L2_PF` HIP port |
+| [`AGY_BRIEF_PC_WAVE7.md`](https://github.com/pengin0503/strata-RX7800XT/blob/8464dac3651035861aef1fd450d51e8ed6bf2404/docs/AGY_BRIEF_PC_WAVE7.md) | 70 | 2026-12-04 | Wave 7: Desktop app Qwen4 registration, final timeboxed GDN items, long-ctx scope measurement |
+| [`AGY_BRIEF_PC_WAVE8.md`](https://github.com/pengin0503/strata-RX7800XT/blob/8464dac3651035861aef1fd450d51e8ed6bf2404/docs/AGY_BRIEF_PC_WAVE8.md) | 64 | 2026-12-04 | Wave 8: 128K prefill breakdown (QSA Phase 2 go/no-go) + 256K finalization measurement |
+| [`AGY_BRIEF_PC_WAVE9.md`](https://github.com/pengin0503/strata-RX7800XT/blob/8464dac3651035861aef1fd450d51e8ed6bf2404/docs/AGY_BRIEF_PC_WAVE9.md) | 89 | 2026-12-04 | Wave 9: MoE prefill dequant fusion audit & sweep, landed `w9_final` full suite baseline |
+| [`AGY_BRIEF_PC_WAVE10.md`](https://github.com/pengin0503/strata-RX7800XT/blob/8464dac3651035861aef1fd450d51e8ed6bf2404/docs/AGY_BRIEF_PC_WAVE10.md) | 128 | 2026-12-05 | Wave 10: RAM reduction / zero-SSD, existing switch A/B, WMMA shadow fix, `--kv k8v4` gate, Step X upstream compare |
+| [`AGY_BRIEF_PC_WAVE10_ADDENDUM.md`](https://github.com/pengin0503/strata-RX7800XT/blob/8464dac3651035861aef1fd450d51e8ed6bf2404/docs/AGY_BRIEF_PC_WAVE10_ADDENDUM.md) | 68 | 2026-12-05 | Wave 10 addendum: `--resident-experts` zero-code A/B + Step X upstream `q4-lite` same-machine comparison |
+| [`AGY_BRIEF_PC_WAVE10_V7_ADDENDUM.md`](https://github.com/pengin0503/strata-RX7800XT/blob/8464dac3651035861aef1fd450d51e8ed6bf2404/docs/AGY_BRIEF_PC_WAVE10_V7_ADDENDUM.md) | 44 | 2026-12-05 | Wave 10+ v7.0 addendum: Wave 4–7 audit corrections & PR `feat/qwen4-v7-master-wave10-plus` checklist |
+| [`AGY_BRIEF_QWEN4_PORT.md`](https://github.com/pengin0503/strata-RX7800XT/blob/8464dac3651035861aef1fd450d51e8ed6bf2404/docs/AGY_BRIEF_QWEN4_PORT.md) | 116 | 2026-12-04 | Initial Qwen4-35B-A3B port to Strata (`rx7800xt-opt`) referencing PR #7774 directly |
+| [`AGY_BRIEF_ROTG4_MICROBENCH.md`](https://github.com/pengin0503/strata-RX7800XT/blob/8464dac3651035861aef1fd450d51e8ed6bf2404/docs/AGY_BRIEF_ROTG4_MICROBENCH.md) | 153 | — | Standalone kill-gated HIP microbench for RotG4 KV reader on `gfx1101` (VRAM vs speed) |
+| [`AGY_BRIEF_TWOTIER_KV.md`](https://github.com/pengin0503/strata-RX7800XT/blob/8464dac3651035861aef1fd450d51e8ed6bf2404/docs/AGY_BRIEF_TWOTIER_KV.md) | 437 | 2026-12-04 | Two-tier KV cache (`kvq`) port: Stage 0 offline KLD, Stage 1 RAM exact tier, Stage 2 fused attn, Stage 3 async LRU |
+| [`AGY_BRIEF_TWOTIER_KV_FOLLOWUP.md`](https://github.com/pengin0503/strata-RX7800XT/blob/8464dac3651035861aef1fd450d51e8ed6bf2404/docs/AGY_BRIEF_TWOTIER_KV_FOLLOWUP.md) | 25 | 2026-12-04 | Follow-up: `kvq` coexistence with `STRATA_INK_RDNA3=1` + adoption measurement wiring |
+| [`AGY_DAY0_MULTIMODEL_RUNBOOK_V8.md`](https://github.com/pengin0503/strata-RX7800XT/blob/8464dac3651035861aef1fd450d51e8ed6bf2404/docs/AGY_DAY0_MULTIMODEL_RUNBOOK_V8.md) | 75 | — | Wave 8 Day-0 multi-model runbook (Qwen4-27B / Flash / 4B & 9B / Gemma 4 & 5) & quality gates |
+| [`AGY_EXECUTION_RUNBOOK_V7_LOCAL_PC.md`](https://github.com/pengin0503/strata-RX7800XT/blob/8464dac3651035861aef1fd450d51e8ed6bf2404/docs/AGY_EXECUTION_RUNBOOK_V7_LOCAL_PC.md) | 128 | 2026-12-05 | Legacy Windows 11 v7.0 execution runbook for Qwen4-35B-A3B (`w9_final` → Wave 10–15 → Phase Y/Z) |
+| [`AGY_EXECUTION_RUNBOOK_WAVE13_BALANCED_AND_GEMMA4.md`](https://github.com/pengin0503/strata-RX7800XT/blob/8464dac3651035861aef1fd450d51e8ed6bf2404/docs/AGY_EXECUTION_RUNBOOK_WAVE13_BALANCED_AND_GEMMA4.md) | 77 | 2026-12-05 | Wave 13: `Balanced.strata` zero-SSD packing, Strata `0.1.74.1` AMD hardening, Desktop `v0.2.27`, Gemma 4 `26B-A4B-it` |
 
 ---
 

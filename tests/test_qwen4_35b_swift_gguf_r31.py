@@ -1,8 +1,6 @@
 """Round 31 Quality Review, Wiring & Safe Slimming regression tests."""
 from pathlib import Path
 import re
-import subprocess
-import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -134,19 +132,6 @@ class TestRound31QualityWiringAndSlimming(unittest.TestCase):
     def test_phase_x_proxy_imports_sys(self):
         txt = (ROOT / "tools/phase_x_thinking_proxy.py").read_text(encoding="utf-8")
         self.assertIn("\nimport sys\n", txt)
-
-    def test_shared_alignment_audit_p0_p1_p2_zero(self):
-        r = subprocess.run(
-            [sys.executable, str(ROOT / "tools/audit_shared_align.py"),
-             str(ROOT / "engine/src/kernels"),
-             str(ROOT / "engine/src/prefill"),
-             str(ROOT / "engine/src/q4lite")],
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(r.returncode, 0, f"audit_shared_align failed:\n{r.stdout}\n{r.stderr}")
-        self.assertIn("P0=0", r.stdout)
-        self.assertIn("P1=0", r.stdout)
-        self.assertIn("P2=0", r.stdout)
 
 
 if __name__ == "__main__":

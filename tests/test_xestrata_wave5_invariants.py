@@ -20,11 +20,6 @@ from serve import disk_watch  # noqa: E402
 
 MANIFEST_PATH = REPO_ROOT / "docs" / "XESTRATA_XE0223_WAVE5_PORT_MANIFEST.md"
 
-PROTECTED_ZERO_TOUCH_DIRS = (
-    "engine/src/split",
-    "engine/src/inkling2",
-)
-
 # Actual committed Wave 5 non-test target files in PR #27.
 WAVE5_CANDIDATE_FILES = (
     "docs/XESTRATA_XE0223_WAVE5_PORT_MANIFEST.md",
@@ -368,27 +363,8 @@ class TestXeStrataWave5Invariants(unittest.TestCase):
             self.assertIn(excluded_token, text, f"Wave 5 manifest missing exclusion token: {excluded_token}")
 
     # ---------------------------------------------------------------------------
-    # 3. Repository invariants: zero-touch dirs & zero forbidden flag defaults
+    # 3. Wave-specific forbidden flag defaults (shared path checks live in test_xestrata_port_invariants.py)
     # ---------------------------------------------------------------------------
-
-    def test_overlay_paths_are_clean(self) -> None:
-        dirty = _git_status_porcelain(*PROTECTED_ZERO_TOUCH_DIRS)
-        self.assertEqual(
-            dirty,
-            [],
-            f"Protected directories {PROTECTED_ZERO_TOUCH_DIRS} must have zero untracked/modified files; "
-            f"found: {dirty}",
-        )
-        # Both split and inkling2 are protected from XeStrata overlay/patch
-        # edits, not deliberate native in-tree Strata commits.
-
-    def test_github_workflows_have_zero_uncommitted_changes(self) -> None:
-        dirty_workflows = _git_status_porcelain(".github/workflows")
-        self.assertEqual(
-            dirty_workflows,
-            [],
-            f".github/workflows must have zero uncommitted untracked/modified files; found: {dirty_workflows}",
-        )
 
     def test_no_wave5_non_test_file_enables_forbidden_flags_by_default(self) -> None:
         candidate_paths: set[Path] = set()

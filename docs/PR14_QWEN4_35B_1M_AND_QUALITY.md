@@ -1,5 +1,8 @@
 # PR #14: Qwen4-35B-A3B 1M Context, 0-SSD PLE-CP2, SAM Cascade & Training-Free Quality Boost
 
+<!-- docs-status: historical -->
+> **履歴 / Historical reference.** PR #14 の当時の測定・検討範囲。 現行の作業選択は [NEXT_ACTION](NEXT_ACTION.md)、運用条件は [AGENTS](../AGENTS.md)。通常の再開時はこの資料を読む必要はありません。
+
 Target hardware: Single stock-clocked **AMD Radeon RX 7800 XT (`gfx1101`, 16 GB VRAM, Safe HIP Cap `14848 MiB` = `14.50 GiB`)** + **Ryzen 7 9700X (Zen 5 AVX-512, iGPU display)** + **32 GB DDR5-5600** on Windows 11 (ROCm / TheRock 10.2).
 
 All new engine switches are **opt-in (default OFF)**, `ink_*` is untouched, and `GPU_MAX_HW_QUEUES` is explicitly unset.

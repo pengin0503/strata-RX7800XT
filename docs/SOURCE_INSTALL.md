@@ -1,5 +1,7 @@
 # Install and build from a source checkout
 
+> **Upstream reference.** This page describes upstream Strata packages or source workflows; it is not a release, supported-device list, or install instruction for `pengin0503/strata-RX7800XT`. For this Linux RX 7800 XT + RTX 3060 source fork use [the fork guide](../README.md) and [the documentation index](README.md).
+
 Use this guide to work on Strata's code or maintain a source-based installation. It is for developers.
 To just use Strata (version 0.2.24), install the [desktop app or the Terminal](INSTALL.md). Installed apps do not use `START-HERE.bat`.
 

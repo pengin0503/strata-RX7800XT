@@ -39,7 +39,6 @@ LINES = [
     ("docs/INSTALL.md", r"\(version " + V + r"\)", ["product_version"]),
     ("docs/AI_SETUP.md", r"install Strata \(version " + V + r"\)", ["product_version"]),
     ("docs/SOURCE_INSTALL.md", r"use Strata \(version " + V + r"\)", ["product_version"]),
-    ("AGENTS.md", r"^Version " + V + r", engine " + V + r"\.", ["product_version", "engine_version"]),
     ("docs/AI_REFERENCE.md", r"against the " + V + r" release tree \(app and Terminal " + V + r"; Control " + V + r", engines " + V + r"\)",
      ["product_version", "product_version", "control_version", "engine_version"]),
     ("tools/packaging/UPDATES.md", r"one per OS \(" + V + r"\)", ["product_version"]),
@@ -146,6 +145,8 @@ def rewrite(text, regex, keys, manifest):
 def write(manifest):
     changed = []
     for rel_path in doc_pages.current_pages():
+        if rel_path == "AGENTS.md":  # development policy has no release-version dependency
+            continue
         text = read(rel_path)
         held = held_installers(manifest)
         new = INSTALLER_RE.sub(lambda m: m.group(0) if m.group(0) in held else m.group(0).replace(m.group(1), manifest["product_version"], 1), text)
@@ -230,6 +231,8 @@ def check(manifest, families=()):
         if name not in assets:
             problems.append("docs/data/release.json: the asset list has no %s" % name)
     for rel_path in doc_pages.current_pages():
+        if rel_path == "AGENTS.md":  # development policy has no release-version dependency
+            continue
         text = read(rel_path)
         for m in INSTALLER_RE.finditer(text):
             line = text.count("\n", 0, m.start()) + 1
@@ -245,8 +248,6 @@ def check(manifest, families=()):
         text = read(page)
         matches = list(re.finditer(regex, text, re.M))
         if not matches:
-            if page == "AGENTS.md" and "No GitHub Releases or tags" in text:
-                continue
             problems.append("%s: the version-line rule /%s/ matches nothing (line reworded? update LINES in tools/release_manifest.py)" % (page, regex[:50]))
         for m in matches:
             line = text.count("\n", 0, m.start()) + 1

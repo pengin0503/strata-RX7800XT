@@ -1,5 +1,8 @@
 # Strata developer integration handoff
 
+<!-- docs-status: historical -->
+> **履歴 / Historical reference.** Pre-0.2.0 terminal milestone record; not current development instructions. 現行の作業選択は [NEXT_ACTION](NEXT_ACTION.md)、運用条件は [AGENTS](../AGENTS.md)。通常の再開時はこの資料を読む必要はありません。
+
 > **Historical record (11 October 2026).** This page was written while the Terminal was being built, before Strata 0.2.0. It is kept for the record and is not kept up to date: it describes six views, source-run commands and checks that had not yet been run on target hardware. For what the Terminal does now, see [TERMINAL.md](TERMINAL.md), [TERMINAL_LAUNCH.md](TERMINAL_LAUNCH.md) and [TERMINAL_QUICKSTART.md](TERMINAL_QUICKSTART.md).
 
 11 October 2026 - execution brief for joining the current Strata engine, Desktop UI, serving CLI, monitor TUI and coding harness.

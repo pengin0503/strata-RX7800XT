@@ -1033,8 +1033,29 @@ def _patch_removals(text: str):
             old = None
 
 
+def patch_evidence_changes(repo_root: Path, patch: Path) -> list[str]:
+    """Read a Git-produced reverse summary: a forward removal has a source
+    under the protected pathspecs and becomes a create/rename in reverse.
+    Ordinary edits/additions (including engine headers) remain legal.
+    git apply --check separately verifies applicability and unsafe paths.
+    """
+    includes = ["--include=" + (p + "**" if p.endswith("/") else p) for p in PROTECTED_EVIDENCE]
+    rc, out, err, _, code = _run_subprocess(
+        ["git", "-c", "core.quotePath=true", "apply", "--reverse", "--summary",
+         *includes, "--", str(patch.resolve())], cwd=repo_root, timeout_sec=30,
+        extra_env={"LC_ALL": "C"})
+    if code or rc or "\n...[truncated]...\n" in out:
+        raise ValueError(f"cannot inspect patch: {err.strip() or code or 'incomplete Git summary'}")
+    violations = []
+    for line in out.splitlines():
+        m = re.match(r"^ mode change ([0-7]+) => ([0-7]+) ", line)
+        if line.startswith((" create mode ", " rename ")) or (m and m[1][:3] != m[2][:3]):
+            violations.append(line.strip())
+    return violations
+
+
 def run_untouched_dirs_gate(
-    repo_root: Path, *, strict: bool = False, timeout_sec: int = 30
+    repo_root: Path, *, strict: bool = False, timeout_sec: int = 30, base_sha: str | None = None
 ) -> GateResult:
     """Preserve historical evidence in both staged and unstaged states and isolate patch paths."""
     gate_id = "untouched_dirs"  # stable JSON/report API ID
@@ -1044,7 +1065,7 @@ def run_untouched_dirs_gate(
     git_checked = False
     patches_scanned = 0
     if (repo_root / ".git").exists():
-        base = os.environ.get("STRATA_CI_BASE_SHA", "")
+        base = os.environ.get("STRATA_CI_BASE_SHA", "") if base_sha is None else base_sha
         if base and not re.fullmatch(r"[0-9a-fA-F]{40}", base):
             errors.append("Invalid STRATA_CI_BASE_SHA: expected the full Git commit SHA")
         else:
@@ -1939,6 +1960,27 @@ def _plan_python_unittest_batches(
     return plan
 
 
+def _focused_file_results(gate_id, name, selected, jobs, run_one):
+    """Never mask an empty/all-skipped impacted file with another file's pass."""
+    paths = sorted(selected)
+    if not paths:
+        return _skipped_gate(gate_id, name, "No file selected", metrics={"test_files": 0})
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=min(len(paths), max(1, jobs or 1))) as pool:
+        results = list(pool.map(run_one, paths))
+    rows = [{"file": path.name, "status": res.status, "error_code": res.error_code,
+             "tests_ran": res.metrics.get("tests_ran", 0), "skipped": res.metrics.get("skipped", 0)}
+            for path, res in zip(paths, results)]
+    errors = [f"{path.name}: {res.message}" for path, res in zip(paths, results) if res.status != "PASS"]
+    metrics = {"test_files": len(paths), "files": rows, "tests_ran": sum(row["tests_ran"] for row in rows),
+               "skipped": sum(row["skipped"] for row in rows)}
+    if gate_id == "node_esm_tests":
+        metrics["passed"] = sum(res.metrics.get("passed", 0) for res in results)
+    return _finalize_gate(gate_id, name, int(bool(errors)), round((time.perf_counter() - t0) * 1000, 2),
+                          [], f"Executed {metrics['tests_ran']} test(s) in {len(paths)} focused file(s)",
+                          metrics, errors, fail_error_code="FOCUSED_FILE_FAILED")
+
+
 def run_python_unittests_gate(
     repo_root: Path,
     *,
@@ -1946,12 +1988,17 @@ def run_python_unittests_gate(
     strict: bool = False,
     jobs: int | None = None,
     timeout_sec: int = DEFAULT_TEST_TIMEOUT_SEC,
+    selected: Sequence[Path] | None = None,
 ) -> GateResult:
     gate_id, name = "python_unittests", "Python Unittest Suite"
     if quick:
         return _skipped_gate(gate_id, name, "Skipped (--quick)", metrics={"skipped_reason": "quick"})
     tests_dir = repo_root / "tests"
-    test_files = sorted(tests_dir.glob("test_*.py")) if tests_dir.is_dir() else []
+    if selected is not None:
+        return _focused_file_results(gate_id, name, selected, jobs, lambda p: _run_tool_unittest_file_gate(
+            repo_root, gate_id=gate_id, name=name, rel_test_path=p.relative_to(repo_root).as_posix(),
+            strict=True, timeout_sec=timeout_sec))
+    test_files = sorted(tests_dir.glob("test_*.py"))
     if not test_files:
         return _missing_test_suite_result(
             gate_id, name, f"No Python test_*.py files found under {tests_dir}", strict, {"test_files": 0}
@@ -2135,12 +2182,16 @@ def run_node_esm_tests_gate(
     strict: bool = False,
     jobs: int | None = None,
     timeout_sec: int = DEFAULT_TEST_TIMEOUT_SEC,
+    selected: Sequence[Path] | None = None,
 ) -> GateResult:
     gate_id, name = "node_esm_tests", "Node ESM Test Suite"
     if quick:
         return _skipped_gate(gate_id, name, "Skipped (--quick)", metrics={"skipped_reason": "quick"})
     tests_dir = repo_root / "tests"
-    mjs_files = (
+    if selected is not None and len(selected) != 1:
+        return _focused_file_results(gate_id, name, selected, jobs, lambda p: run_node_esm_tests_gate(
+            repo_root, strict=True, jobs=1, timeout_sec=timeout_sec, selected=[p]))
+    mjs_files = list(selected) if selected is not None else (
         sorted(
             tests_dir.glob("*.test.mjs"),
             key=lambda p: (-(p.stat().st_size if p.is_file() else 0), p.name),
@@ -2276,7 +2327,7 @@ def run_desktop_launcher_tests_gate(
     )
 
 
-def _detect_changed_paths(repo_root: Path, *, timeout_sec: int = 30) -> set[str] | None:
+def _detect_changed_paths(repo_root: Path, *, timeout_sec: int = 30, base_sha: str | None = None) -> set[str] | None:
     """Return normalized POSIX paths changed in git working tree/index, or None if unavailable."""
     if not (repo_root / ".git").exists():
         return None
@@ -2302,7 +2353,89 @@ def _detect_changed_paths(repo_root: Path, *, timeout_sec: int = 30) -> set[str]
             if not source:
                 return None
             changed.add(source)
+    if base_sha:
+        # Compare the committed trees separately: an unstaged revert must
+        # not hide a committed change. No rename heuristics: both paths matter.
+        if not re.fullmatch(r"[0-9a-fA-F]{40}", base_sha):
+            return None
+        rc, out, _, _, err = _run_subprocess(
+            ["git", "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z",
+             base_sha, "HEAD", "--"], cwd=repo_root, timeout_sec=timeout_sec)
+        if err or rc or "\ufffd" in out or "\n...[truncated]...\n" in out or (out and not out.endswith("\0")):
+            return None
+        changed.update(out.split("\0")[:-1])
     return changed
+
+
+def _doc_input(path: str) -> bool:
+    return path.endswith(".md") and ("/" not in path or path.startswith(("docs/", ".agents/")))
+
+
+def _test_kind(path: str) -> str | None:
+    if re.fullmatch(r"tests/test_[A-Za-z0-9_]+\.py", path):
+        return "python_unittests"
+    if re.fullmatch(r"tests/[A-Za-z0-9_-][A-Za-z0-9_.-]*\.test\.mjs", path):
+        return "node_esm_tests"
+    return None
+
+
+def _focused_tests(root: Path, changes: set[str]) -> dict[str, list[Path]] | None:
+    """Local feedback only: changed test files plus transitive named test consumers.
+
+    A source, fixture, removed/moved source name, or unreadable dependency
+    prevents narrowing. This is not a proof of full-suite coverage.
+    """
+    seeds = {path for path in changes if not _doc_input(path)}
+    if not seeds or not all(_test_kind(p) and (root / p).is_file() and not (root / p).is_symlink()
+                            for p in seeds):
+        return None
+    # Deal with *all* test files, including untracked tests. Non-discovered
+    # helpers can re-export symbols: broaden if one contains a seed/reference.
+    testdir = root / "tests"
+    name_to_files: dict[str, set[str]] = {}
+    consumers: dict[str, set[str]] = {}
+    try:
+        for p in sorted(testdir.rglob("*")):
+            if not p.is_file() or p.suffix not in {".py", ".mjs", ".js", ".cjs", ".ts"}:
+                continue
+            rel = p.relative_to(root).as_posix()
+            name_to_files.setdefault(p.stem, set()).add(rel)
+            # Match full module/test stems (including dotted and dashed Node names).
+            # Splitting on individual punctuation would miss filenames with dots.
+            text = p.read_text(encoding="utf-8")
+            names = set(re.findall(r"\btest_[A-Za-z0-9_]+", text))
+            names.update(re.findall(r"[\w.-]+\.test(?=\.mjs\b|[^\w.]|$)", text))
+            for name in names:
+                consumers.setdefault(name.lstrip("."), set()).add(rel)
+    except (OSError, UnicodeError):
+        return None
+    selected = set(seeds)
+    queue = list(seeds)
+    while queue:
+        path = queue.pop()
+        stem = Path(path).stem
+        if len(name_to_files.get(stem, ())) != 1:
+            return None
+        for consumer in consumers.get(stem, set()) - selected:
+            if not _test_kind(consumer):
+                return None
+            selected.add(consumer)
+            queue.append(consumer)
+    return {kind: [root / p for p in sorted(selected) if _test_kind(p) == kind]
+            for kind in ("python_unittests", "node_esm_tests")}
+
+
+def _known_input(path: str) -> bool:
+    if _doc_input(path) or _test_kind(path):
+        return True
+    if (path.startswith(("engine/include/", ".github/", "cmake/"))
+            or PurePosixPath(path).name == "CMakeLists.txt" or path.endswith(".cmake")):
+        return False
+    # Catch-all suite globs (e.g. tools/ or engine/) are not a declaration
+    # of all their consumers. Unmapped/shared changes must widen the profile.
+    return any((path.startswith(p) if p.endswith("/") else path == p)
+               for g, patterns in GATE_WATCHED_PATHS.items()
+               if g not in {"python_unittests", "node_esm_tests"} for p in patterns)
 
 
 def _gate_matches_changed_paths(gate_id: str, changed_paths: set[str]) -> bool:
@@ -2355,6 +2488,7 @@ def run_all_gates(
     strict: bool = False,
     jobs: int | None = None,
     changed_only: bool = False,
+    base_sha: str | None = None,
     gate_timeout_sec: int = DEFAULT_GATE_TIMEOUT_SEC,
     test_timeout_sec: int = DEFAULT_TEST_TIMEOUT_SEC,
 ) -> dict[str, Any]:
@@ -2368,19 +2502,27 @@ def run_all_gates(
     # compile-heavy Python suite. They share the same outer gate budget.
     python_jobs=max(1,min(8,effective_jobs//2))
     node_jobs=max(1,min(8,effective_jobs//4))
+    effective_base = base_sha if base_sha is not None else os.environ.get("STRATA_CI_BASE_SHA")
     changed_paths = (
-        _detect_changed_paths(resolved_root, timeout_sec=min(30, gate_timeout_sec))
+        _detect_changed_paths(resolved_root, timeout_sec=min(30, gate_timeout_sec), base_sha=effective_base)
         if changed_only
         else None
     )
 
+    unmapped = sorted(p for p in changed_paths or ()
+                      if not _known_input(p) or (_test_kind(p) and
+                         (not (resolved_root / p).is_file() or (resolved_root / p).is_symlink())))
+    focus = (_focused_tests(resolved_root, changed_paths) if changed_paths and not kfd_fast
+             and not unmapped else None)
+    quick_skip_suites = quick and focus is None
+    docs_changed = changed_paths is not None and any(_doc_input(p) for p in changed_paths)
     gate_specs: list[tuple[str, str, Any]] = [
         ("hip_prototypes", "HIP Prototype Unified Gate", lambda: run_hip_prototypes_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("rdna3_roofline", "RDNA 3 Roofline Static Audit", lambda: run_rdna3_roofline_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("vram_ram_packer_512k", "512K 0-SSD VRAM/RAM Packer Invariant Check", lambda: run_vram_ram_packer_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("frontier_200b_gate", "Sub-200B Frontier Pareto Quality Gate", lambda: run_frontier_200b_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("spec_curvek_sam", "Speculative CurveK/SAM Invariant Check", lambda: run_spec_curvek_sam_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
-        ("untouched_dirs", "Evidence Retention and Patch Isolation", lambda: run_untouched_dirs_gate(resolved_root, strict=strict)),
+        ("untouched_dirs", "Evidence Retention and Patch Isolation", lambda: run_untouched_dirs_gate(resolved_root, strict=strict, base_sha=effective_base)),
         ("glimmer_static_boundaries", "Glimmer Static & Boundary Verification", lambda: run_glimmer_static_boundaries_gate(resolved_root, strict=strict)),
         ("universal_packer_tests", "Universal RX 7800 XT Packer Unittests", lambda: run_universal_packer_tests_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("day0_eval_harness_tests", "Day-0 Universal Eval Harness Unittests", lambda: run_day0_eval_harness_tests_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
@@ -2394,9 +2536,23 @@ def run_all_gates(
         ("nextgen_static_parity", "Next-Gen HIP & MuseReasoningGuard Static Parity", lambda: run_nextgen_static_parity_gate(resolved_root, strict=strict)),
         ("kfd_unified_bench_self_test", "KFD Unified Bench Self-Test", lambda: run_kfd_unified_bench_self_test_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
         ("gen_hsaco_metadata_self_test", "HSACO Metadata Strict-gfx1101 Self-Test", lambda: run_gen_hsaco_metadata_self_test_gate(resolved_root, strict=strict, timeout_sec=gate_timeout_sec)),
-        ("python_unittests", "Python Unittest Suite", lambda: run_python_unittests_gate(resolved_root, quick=quick, strict=strict, jobs=python_jobs, timeout_sec=test_timeout_sec)),
-        ("node_esm_tests", "Node ESM Test Suite", lambda: run_node_esm_tests_gate(resolved_root, quick=quick, strict=strict, jobs=node_jobs, timeout_sec=test_timeout_sec)),
+        ("python_unittests", "Python Unittest Suite", lambda: run_python_unittests_gate(resolved_root, quick=quick_skip_suites, strict=strict, jobs=python_jobs, timeout_sec=test_timeout_sec, selected=None if focus is None else focus["python_unittests"])),
+        ("node_esm_tests", "Node ESM Test Suite", lambda: run_node_esm_tests_gate(resolved_root, quick=quick_skip_suites, strict=strict, jobs=node_jobs, timeout_sec=test_timeout_sec, selected=None if focus is None else focus["node_esm_tests"])),
     ]
+    if docs_changed:
+        def documentation_gate():
+            commands = [[sys.executable, "tools/check_links.py", "--anchors"],
+                        [sys.executable, "tools/check_context_ssot.py"]]
+            elapsed = 0.0
+            for cmd in commands:
+                rc, out, err, ms, code = _run_subprocess(cmd, cwd=resolved_root, timeout_sec=gate_timeout_sec)
+                elapsed += ms
+                if code or rc:
+                    return _exec_fail("current_docs", "Current docs and context", code or "NONZERO_EXIT",
+                                      rc, elapsed, cmd, _summarize_failure_tail(err, out), {})
+            return _finalize_gate("current_docs", "Current docs and context", 0, elapsed, commands[-1],
+                                  "Current links/anchors and context SSOT verified", {"commands": commands}, [])
+        gate_specs.append(("current_docs", "Current docs and context", documentation_gate))
     if kfd_fast:
         gate_specs.append((
             "desktop_launcher_tests",
@@ -2414,7 +2570,11 @@ def run_all_gates(
                 "Skipped (--kfd-fast)",
                 metrics={"skipped_reason": "kfd_fast"},
             )
-        elif changed_paths is not None and not _gate_matches_changed_paths(gate_id, changed_paths):
+        elif (changed_paths is not None and not unmapped and (
+                (focus is not None and gate_id in focus and not focus[gate_id])
+                or (gate_id == "glimmer_static_boundaries" and changed_paths
+                    and all(_doc_input(p) or _test_kind(p) for p in changed_paths))
+                or not _gate_matches_changed_paths(gate_id, changed_paths))):
             results_by_idx[idx] = _skipped_gate(
                 gate_id,
                 gate_name,
@@ -2427,7 +2587,7 @@ def run_all_gates(
         else:
             runnable.append((idx, fn))
 
-    kinds={gate_specs[idx][0] for idx,_ in runnable} if not quick else set()
+    kinds={gate_specs[idx][0] for idx,_ in runnable} if not quick_skip_suites else set()
     if "python_unittests" in kinds and "node_esm_tests" not in kinds:python_jobs=min(8,effective_jobs)
     if "node_esm_tests" in kinds and "python_unittests" not in kinds:node_jobs=min(8,effective_jobs)
     if effective_jobs <= 1 or len(runnable) <= 1:
@@ -2438,8 +2598,8 @@ def run_all_gates(
             runnable,
             key=lambda item: (_GATE_RUN_PRIORITY.get(gate_specs[item[0]][0], 10), item[0]),
         )
-        weighted=[(idx,fn,python_jobs if gate_specs[idx][0]=="python_unittests" and not quick
-                         else node_jobs if gate_specs[idx][0]=="node_esm_tests" and not quick
+        weighted=[(idx,fn,python_jobs if gate_specs[idx][0]=="python_unittests" and not quick_skip_suites
+                         else node_jobs if gate_specs[idx][0]=="node_esm_tests" and not quick_skip_suites
                          else 1) for idx,fn in ordered_runnable]
         for idx,res in _run_weighted(weighted,effective_jobs).items():
             results_by_idx[idx] = res
@@ -2463,6 +2623,12 @@ def run_all_gates(
             "strict": strict,
             "jobs": effective_jobs,
             "changed_only": changed_only,
+            **({"base_sha": effective_base, "changed_count": None if changed_paths is None else len(changed_paths),
+                "selection": "full_requested_profile" if unmapped or changed_paths is None else "changed_paths",
+                "unmapped_paths": unmapped,
+                "focused_tests": None if focus is None else {k: [p.relative_to(resolved_root).as_posix() for p in v]
+                                                            for k, v in focus.items()},
+                "board_execution": "not_run"} if changed_only else {}),
         },
         "elapsed_ms": total_elapsed_ms,
         "summary": {
@@ -2492,6 +2658,15 @@ def format_human_report(report: Mapping[str, Any]) -> str:
             f"(total={s['total']}, missing_gates={s['missing_gates']})"
         ),
     ]
+    if mode.get("changed_only"):
+        lines.append(f"Local host feedback only; board not run. Scope: {mode['selection']}, "
+                     f"changed paths: {mode['changed_count']}, base: {mode['base_sha'] or 'worktree/index only'}.")
+        if mode["unmapped_paths"]:
+            lines.append("  Unmapped or removed inputs (widened to requested profile): " +
+                         ", ".join(repr(p) for p in mode["unmapped_paths"]))
+        if mode["focused_tests"] is not None:
+            lines.append("  Selected test files: " + ", ".join(repr(p) for paths in mode["focused_tests"].values()
+                                                               for p in paths))
     for g in report.get("gates", []):
         tag = g["status"]
         lines.append(f"  [{tag:7s}] {g['id']:24s} ({g.get('elapsed_ms', 0.0):7.1f} ms) - {g['message']}")
@@ -2533,7 +2708,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--repo-root", type=Path, default=default_root, help=f"Path to repository root (default: {default_root})")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON summary")
     parser.add_argument("--json-out", type=Path, default=None, help="Write the structured JSON CI report to PATH")
-    parser.add_argument("--quick", action="store_true", help="Skip full Python unittest and Node ESM test suites")
+    parser.add_argument("--quick", action="store_true", help="Skip full Python/Node suites; with --changed-only still exercise individually selected tests")
     parser.add_argument(
         "--kfd-fast",
         action="store_true",
@@ -2554,8 +2729,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--changed-only",
         action="store_true",
-        help="Inspect the Git index and worktree and skip unrelated gates whose watched paths did not change (untouched_dirs always runs)",
+        help="Local host feedback for working changes. Use --base-rev for committed changes. Unknown paths widen the requested profile; board tests never run here.",
     )
+    parser.add_argument("--base-rev", help="With --changed-only, also compare this local revision to HEAD "
+                        "(in addition to staged/unstaged/untracked changes); no fetch.")
+    parser.add_argument("--check-patch", type=Path, metavar="FILE",
+                        help="Check Git patch evidence retention only (no CI or working tree changes).")
     return parser
 
 
@@ -2592,13 +2771,36 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Error: {err_report['error']}", file=sys.stderr)
         return 1
 
+    if args.check_patch is not None:
+        try:
+            violations = patch_evidence_changes(repo_root, args.check_patch)
+        except (OSError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        if violations:
+            print("Patch removes/replaces protected evidence: " + "; ".join(violations), file=sys.stderr)
+            return 1
+        print("Patch evidence retention: OK (applicability not checked).")
+        return 0
+
+    base_sha = None
+    if args.base_rev is not None:
+        if not args.changed_only:
+            parser.error("--base-rev requires --changed-only")
+        rc, raw, _, _, error = _run_subprocess(
+            ["git", "rev-parse", "--verify", "--end-of-options", args.base_rev + "^{commit}"],
+            cwd=repo_root, timeout_sec=30)
+        if error or rc or not re.fullmatch(r"[0-9a-fA-F]{40}", raw.strip()):
+            parser.error("--base-rev must resolve to an available local commit")
+        base_sha = raw.strip()
+
     report = run_all_gates(
         repo_root,
         quick=args.quick,
         kfd_fast=args.kfd_fast,
         strict=args.strict,
         jobs=args.jobs,
-        changed_only=args.changed_only,
+        changed_only=args.changed_only, base_sha=base_sha,
     )
     if args.json_out is not None:
         _write_json_out(args.json_out, report)

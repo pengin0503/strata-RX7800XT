@@ -64,7 +64,7 @@ class TestLinuxMigrationScripts(unittest.TestCase):
             self.assertIn("[DRY-RUN]", res.stdout)
             self.assertIn("Bare-metal Linux environment detected", res.stdout)
             self.assertIn("mounted read-only via kernel ntfs3 (ro)", res.stdout)
-            self.assertIn("git clone https://github.com/pengin0503/Strata.git", res.stdout)
+            self.assertIn("git clone https://github.com/pengin0503/strata-RX7800XT.git", res.stdout)
             self.assertFalse((repo_dir / "models").exists(), "Dry-run must not create directories or symlinks")
 
     def test_wsl2_warning_and_ntfs_rw_warning_and_unmounted_guidance(self) -> None:

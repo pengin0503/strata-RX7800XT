@@ -16,8 +16,8 @@ not the older packed-expert/Q4_0 command below.
 Use the **Swift-Qwen4-35B-A3B-Uncensored-Heretic-GSQ-RCO-IQ3_XXS** split trunk GGUF,
 not a mix-s model, not an unsplit 41-layer source and not a raw PLE shard as the target.
 Pass the matching standalone `terminal/tools/iq_pack.py --experts-bin --compat-bf16` output, including
-the original `conversions.json`, `native_experts.txt` and `experts.bin.src.json`. The native
-path must contain “Swift”. A generic trunk basename inside a Swift folder works.
+the original `conversions.json`, `native_experts.txt` and `experts.bin.src.json`. For this older non-in-place benchmark runner, the native
+path must contain “Swift”. A generic trunk basename inside a Swift folder works. This is a fixture identity check, not a model-admission rule for Strata.
 The PLE is the existing separate `Qwen4-35B-A3B-PLE-Q8_0.gguf`. The MTP is the
 Q4_0/Q4_0 **directory**. Use the actual 95,324-ID JA+Code draft subset for the main test;
 check `draft_tokens` in the plan. If testing a different subset, label it separately.
@@ -177,7 +177,7 @@ controlled environment settings. Use the same binary containing the relevant por
 | Dec 16 dense T=1 | `dense-t1-pair` | No drafter/suffix in either arm; GDN QKV+Z fused dispatch vs existing independent rows. Keeping verifier allocation at five rows does not make the workload speculative. |
 | Dec 16 packed MTP | `mtp-q4-ordered` | T=3, suffix off, Q4 packed *head* on both; fused projection/reduction vs ordered two-stage projection/reduction. The engine must report the intended 95,324-row path and real MTP proposals. |
 | Dec 16 GDN prefill | `gdn-bundle-inline-gate`, `gdn-inline-gate-history` | Exact Linux gfx1101 H16. First fixes the convolution history bundle and moves gate+beta into packed Gram; second fixes inline Gram and moves standalone history into convolution. Both hold norm-once, Gram, factors and decay constant. Use ≥8,192 IDs and matched expert slots. |
-| Dec 16 H11P grouping | `h11p-short-prefix`, `h11p-wide-prefix`, `h11p-scale-prefix` | Short-B on both sides with narrow, wide, or wide + scale reuse respectively. In each run vary only pair-prefix 0→1. Use ≥8,192 IDs, fixed expert slots, native IQ3, FP32 down, CTA-local grouping. See [dispatch details](research/SWIFT_PREFILL_DISPATCH_AUDIT_R27_2026_12_16.md#short-b-pair-prefix-follow-up). |
+| Dec 16 H11P grouping | `h11p-short-prefix`, `h11p-wide-prefix`, `h11p-scale-prefix` | Short-B on both sides with narrow, wide, or wide + scale reuse respectively. In each run vary only pair-prefix 0→1. Use ≥8,192 IDs, fixed expert slots, native IQ3, FP32 down, CTA-local grouping. See [dispatch details](https://github.com/pengin0503/strata-RX7800XT/blob/5dcba68eb680f4c0a27a3f10cfaa0c7749f7d046/docs/research/SWIFT_PREFILL_DISPATCH_AUDIT_R27_2026_12_16.md#short-b-pair-prefix-follow-up). |
 | Dec 16 H11P prefill | `h11p-iq3-wide` | Same B-short / GPU-only fused prefill, baseline vs wider IQ3_XXS/IQ3_S loads. Use at least 4,096 actual prefilled IDs, preferably 8K. Only a standalone A/B arm. |
 | T1-1 | `commit-split`, `gdn-rolling`, `gdn-history` | Split 0→1 on per-layer commits; rolling 0→1 on grouped commits; fused history 0→1 with rolling on both |
 | T1-2 | `guard` | fused nonfinite/argmax 0→1 with row argmax and guard enabled |

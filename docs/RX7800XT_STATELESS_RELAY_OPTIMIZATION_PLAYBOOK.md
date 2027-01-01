@@ -1,5 +1,8 @@
 # RX 7800 XT (gfx1101) ステートレス・リレー最適化プレイブック
 
+<!-- docs-status: historical -->
+> **履歴 / Historical reference.** 当時の提案として保存。記載の変更禁止パスは現在無効、エンジン凍結パスは設けない。 現行の作業選択は [NEXT_ACTION](NEXT_ACTION.md)、運用条件は [AGENTS](../AGENTS.md)。通常の再開時はこの資料を読む必要はありません。
+
 ## 目的
 
 Paradigm の Swarm Scaling Laws（ステートレスなコードのみのリレーで単一エージェントの局所解固着を打破する手法）と、超高速な検証フィードバックループの考え方を、`strata-RX7800XT`（`rx7800xt-opt`）の C++ / KFD Native / デスクトップ結合開発に適用するための運用手順書です。

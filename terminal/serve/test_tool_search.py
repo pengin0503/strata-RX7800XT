@@ -18,6 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from serve import frontend
 from serve.frontend import ChatTemplate, OutputParser, anthropic_to_messages, anthropic_tools  # noqa: E402
 from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
 
@@ -56,13 +57,13 @@ class Conversion(unittest.TestCase):
 
     def test_references_reuse_serialization_only_within_the_request(self):
         req = {"tools": [SEARCH, LOADED], "messages": REFERENCE * 8}
-        with patch("serve.frontend.json.dumps", wraps=json.dumps) as dumps:
+        with patch.object(frontend._JSON_UTF8_ENCODER, "encode", wraps=frontend._JSON_UTF8_ENCODER.encode) as encode:
             first = [m["content"] for m in anthropic_to_messages(req)[0] if m["role"] == "tool"]
             self.assertEqual(first, [first[0]] * 8)
-            self.assertEqual(dumps.call_count, 1)
+            self.assertEqual(encode.call_count, 1)
             req["tools"][1] = {**LOADED, "description": "new schema"}
             self.assertIn("new schema", anthropic_to_messages(req)[0][-1]["content"])
-            self.assertEqual(dumps.call_count, 2)
+            self.assertEqual(encode.call_count, 2)
         self.assertIn("Search the index.", first[0])
         self.assertEqual(REFERENCE[-1]["content"][0]["content"][0]["type"], "tool_reference")
 

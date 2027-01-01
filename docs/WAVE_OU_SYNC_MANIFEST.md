@@ -1,5 +1,8 @@
 # Wave O–Y Sync Manifest
 
+<!-- docs-status: historical -->
+> **履歴 / Historical reference.** PR #20 と Wave O–Y の当時の同期記録。 現行の作業選択は [NEXT_ACTION](NEXT_ACTION.md)、運用条件は [AGENTS](../AGENTS.md)。通常の再開時はこの資料を読む必要はありません。
+
 - **Updated**: 2026-12-07 (Wave O–U baseline snapshot `2026-12-07 01:01:39 UTC` + Wave V–Y & `patches/wave_ow/*.patch` PR #20 sync update)
 - **Local Branch / Base HEAD**: `feat/rx7800xt-breakthrough-phase-abc` @ `f1b8a2a` (`origin/rx7800xt-opt`)
 - **PR #20**: `pengin0503/Strata#20` (open) — head `feat/rx7800xt-breakthrough-phase-abc`

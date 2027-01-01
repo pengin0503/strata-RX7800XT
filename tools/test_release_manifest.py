@@ -54,10 +54,12 @@ class ReleaseManifest(unittest.TestCase):
 
     def test_version_lines_are_rewritten_and_a_second_pass_changes_nothing(self):
         m = rm.load()
-        page, regex, keys = [r for r in rm.LINES if r[0] == "AGENTS.md"][0]
-        text = "Version 0.2.5, engine 0.1.50. The public model families"
+        page, regex, keys = [r for r in rm.LINES if r[0] == "tools/packaging/README.md"][0]
+        text = "Bundle (app and Terminal 0.2.5, Control 0.1.49, engines 0.1.50)"
         once = rm.rewrite(text, regex, keys, m)
-        self.assertEqual(once, "Version %s, engine %s. The public model families" % (m["product_version"], m["engine_version"]))
+        self.assertEqual(once, "Bundle (app and Terminal %s, Control %s, engines %s)" % (m["product_version"], m["control_version"], m["engine_version"]))
+        # Development policy is not a release page and should never be rewritten.
+        self.assertNotIn("AGENTS.md", [r[0] for r in rm.LINES])
         self.assertEqual(rm.rewrite(once, regex, keys, m), once)
 
     def test_a_drifting_manifest_is_reported(self):

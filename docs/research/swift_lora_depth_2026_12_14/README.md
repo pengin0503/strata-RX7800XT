@@ -4,15 +4,15 @@
 
 ## なぜ本体やターゲットのLoRAでなく、ドラフトだけか
 
-[Swift Super-LoRA](../SWIFT_SUPER_LORA_LIGHTWEIGHT.md) は7種の能力アダプタを統合する別目的。ターゲットが変われば、別の解答や短い思考との速度比較になり得る。ここではターゲットの重み、語彙、生成規則は触らず、**同じ確定列に到達する検証回数を減らせるか**を問う。未採択のドラフトは出力しない。ただし窓境界がずれることで数値経路が変わり得るため、提案側だけの変更でも最終列の一致は実測条件とする。
+[Swift Super-LoRA](https://github.com/pengin0503/strata-RX7800XT/blob/8fcf12718b97e35ba72358f6219bdd9d78ce6cb8/docs/research/SWIFT_SUPER_LORA_LIGHTWEIGHT.md) は7種の能力アダプタを統合する別目的。ターゲットが変われば、別の解答や短い思考との速度比較になり得る。ここではターゲットの重み、語彙、生成規則は触らず、**同じ確定列に到達する検証回数を減らせるか**を問う。未採択のドラフトは出力しない。ただし窓境界がずれることで数値経路が変わり得るため、提案側だけの変更でも最終列の一致は実測条件とする。
 
 - [通常のLoRA](https://arxiv.org/abs/2106.09685)、[標準基底を固定するSBoRA](https://arxiv.org/abs/2407.05413)、[尺度を学習するPEQA](https://arxiv.org/abs/2305.14152)、[QA-LoRA](https://arxiv.org/abs/2309.14717) がある。低ランク・行制限・尺度更新・量子化後の統合そのものに新規性を主張しない。
 - [OSD](https://proceedings.mlr.press/v235/liu24y.html) のようなオンライン学習ではない。[Acceptance-Aware](https://arxiv.org/abs/2609.24150) はgreedyの窓内採択長を、[EDR](https://arxiv.org/abs/2610.10411) は窓をまたぐ期待ラウンドを直接扱う。ここでの再生はそれらの新しい学習法ではなく、固定入力の整数判定・反証。単一の正の温度で確率を調整するだけなら、有限な実数の順位は変わらない。[確率校正](https://arxiv.org/abs/2611.33111) はサンプリングや窓の信頼度判定と分ける。
-- 既存の[第1集D13/D14](../SWIFT_ASTRA_OPTIMIZATION_DESIGN_2026_12_14.md)の到達重み・深さ別bias、[第4集D01](../SWIFT_ASTRA_EXTERNAL_METHODS_WAVE4_2026_12_14.md)のhead全置換とも別。今回の組み合わせは、**更新しない行の最大値を少数の証拠で復元し、正解より上の全行を数えて修正の上限を出し、許された行だけをQ4_0の符号付きFP16尺度へ直接落とす**こと。語彙外の正解を学習で無理に救おうとしない。
+- 既存の[第1集D13/D14](https://github.com/pengin0503/strata-RX7800XT/blob/828ae1294fa806558c47ee17c6ffc040c1a19ac7/docs/research/SWIFT_ASTRA_OPTIMIZATION_DESIGN_2026_12_14.md)の到達重み・深さ別bias、[第4集D01](https://github.com/pengin0503/strata-RX7800XT/blob/91752e665b424aa60a2de54eb24e391f07e4d120/docs/research/SWIFT_ASTRA_EXTERNAL_METHODS_WAVE4_2026_12_14.md)のhead全置換とも別。今回の組み合わせは、**更新しない行の最大値を少数の証拠で復元し、正解より上の全行を数えて修正の上限を出し、許された行だけをQ4_0の符号付きFP16尺度へ直接落とす**こと。語彙外の正解を学習で無理に救おうとしない。
 
 ## 1. いまの実行経路で動かせる範囲
 
-[既存のT4-8](../SWIFT_MTP_DISTILL.md)はQ4_0の全行×各64ブロックの尺度を調整する。MTP packのQ4_0/Q4_0表記が意味するのはexpertであり、headは別。主対照は元のQ6_K部分語彙、次に `--mtp-q4 head` の未補正とT4-8。対象は**同じ順序**の95,324語、幅2,048、64×32列、全語彙248,320。実際のJA+Code部分語彙ファイルや実機captureはこの試験にはない。[作成ツール](../../../tools/build_draft_vocab_ja_code.py)の既定49,152を代用しない。
+[既存のT4-8](https://github.com/pengin0503/strata-RX7800XT/blob/3d0e69eed676fdbc2fc9f89915d37ce96cf4b9a7/docs/research/SWIFT_MTP_DISTILL.md)はQ4_0の全行×各64ブロックの尺度を調整する。MTP packのQ4_0/Q4_0表記が意味するのはexpertであり、headは別。主対照は元のQ6_K部分語彙、次に `--mtp-q4 head` の未補正とT4-8。対象は**同じ順序**の95,324語、幅2,048、64×32列、全語彙248,320。実際のJA+Code部分語彙ファイルや実機captureはこの試験にはない。[作成ツール](../../../tools/build_draft_vocab_ja_code.py)の既定49,152を代用しない。
 
 1. [Q4 headの生成](https://github.com/pengin0503/strata-RX7800XT/blob/ff07098048e0f4b7184322f382860bcb04ef6644/engine/src/core/mtp_load_bind.inl#L43-L137) は部分語彙行を読んでQ4_0化し、必要ならファイルを検査してからWave32へ並べ替える。[C++読込部](https://github.com/pengin0503/strata-RX7800XT/blob/ff07098048e0f4b7184322f382860bcb04ef6644/engine/include/strata/core/mtp_distill.hpp#L49-L80)はコード変更、非有限尺度、基底・語彙順・CRCの不一致を拒む。CRCはモデル由来の認証ではない。[bind条件](https://github.com/pengin0503/strata-RX7800XT/blob/ff07098048e0f4b7184322f382860bcb04ef6644/engine/src/core/mtp_load_bind.inl#L826-L832)は単一デバイスの部分語彙。captureと上書き用ファイルは併用しない。
 2. 行集合 S を最大 r=8 行選ぶ。ブロック b の4bit整数を c、符号付きベース尺度を s とすると、変更後は `s' = FP16(s × (1 + clip(f, −0.5, +0.5)))`。ゼロ尺度は動かない。Bのj列を語彙行 S[j] の標準基底、Aのj行を `(s'−s) × (c−8)` の2,048成分とすれば、**復号重量の差**は BA で階数≦8。尺度行列が低ランクなだけではない。一方、一般のLoRAを任意に取り込めるわけではない。推論側の最終尺度は高々512個が変わる。試行中の全行fitは別料金で、少数の学習変数しか使わないとはいえない。

@@ -39,7 +39,7 @@ Created `C:\Users\pengin0053\AppData\Local\Strata\install\strata-qwen4-35b-a3b-u
 - **`tokenizer`**: `K:\Qwen4-35B-A3B\strata-iq3s\pack-trunk40\tokenizer`.
 
 ### Launch Script & Env Inheritance Verification
-- Added [`tools/launch-strata-desktop-qwen4.bat`](../../tools/launch-strata-desktop-qwen4.bat) to set all 11 `w7_base` `STRATA_*` env vars and ROCm `PATH`, then launch `%LOCALAPPDATA%\Programs\Strata\strata-desktop.exe`.
+- Added [`tools/launch-strata-desktop-qwen4.bat`](https://github.com/pengin0503/strata-RX7800XT/blob/1d8beae1bd2daaf66a11afeb4ff98e8cb497f9e8/tools/launch-strata-desktop-qwen4.bat) to set all 11 `w7_base` `STRATA_*` env vars and ROCm `PATH`, then launch `%LOCALAPPDATA%\Programs\Strata\strata-desktop.exe`.
 - **Validation**:
   - `app/host/server/run-config-check.mjs` (`checkRunConfig`): **`ok: true, issues: []`** (0 errors, 0 warnings).
   - `app/host/server/native-user-args.mjs` (`capture`): confirmed 24 tokens preserved in `user_args` (`--ple-gguf`, `--mtp`, `--spec`, `--expert-profile` all present).

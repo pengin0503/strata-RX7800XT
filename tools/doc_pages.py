@@ -6,6 +6,8 @@ agree about what "current" means.  Standard library only.
 import os
 import subprocess
 
+HISTORICAL_MARKER = b"<!-- docs-status: historical -->"
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Folders that are never scanned: dependencies, build output, version control, other people's code.
@@ -26,8 +28,19 @@ def rel(path):
     return os.path.relpath(path, ROOT).replace(os.sep, "/")
 
 
-def is_archived(relpath):
-    return any(relpath.startswith(p) for p in ARCHIVE_PREFIXES)
+def is_archived(relpath, root=None):
+    if any(relpath.startswith(p) for p in ARCHIVE_PREFIXES):
+        return True
+    # Some historical instructions must stay at their original paths so incoming
+    # links/anchors survive. An explicit top-of-page marker, not a date/name
+    # heuristic, preserves their release and link-check semantics.
+    if relpath.startswith("docs/") and relpath.endswith(".md"):
+        try:
+            with open(os.path.join(root or ROOT, relpath), "rb") as f:
+                return HISTORICAL_MARKER in f.read(4096).splitlines()[:8]
+        except OSError:
+            pass
+    return False
 
 
 def _skipped(relpath):
@@ -53,14 +66,14 @@ def markdown_files(root=None):
     root = root or ROOT
     listed = _git_markdown(root)
     if listed is not None:
-        return sorted((r, is_archived(r)) for r in listed if not _skipped(r))
+        return sorted((r, is_archived(r, root)) for r in set(listed) if not _skipped(r))
     out = []
     for base, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not (d.startswith("wt-") and base == root)]
         for name in files:
             if name.endswith(".md"):
                 r = os.path.relpath(os.path.join(base, name), root).replace(os.sep, "/")
-                out.append((r, is_archived(r)))
+                out.append((r, is_archived(r, root)))
     return sorted(out)
 
 

@@ -1,15 +1,15 @@
 # New GGUF models on RX 7800 XT + RTX 3060 (Desktop)
 
 Native Strata routes remain the first choice when the complete GGUF matches a
-qualified native model profile. For a new architecture or quantization not yet
+compatible native tensor-role/layout/operator contract and available backend capabilities. Model names or catalog entries alone do not decide eligibility. For a new architecture or quantization not yet
 supported natively, Desktop can use an already installed, trusted `llama-server`
 as a temporary execution path without importing, repacking or copying weights.
 
 1. Install a `llama-server` build that supports the selected model and target
    GPU(s). Point `STRATA_LLAMA_SERVER_BIN` to its absolute executable path if
    it is not already on PATH. Check the actual binary:
-   `llama-server --list-devices`. A two-GPU launch needs both RX 7800 XT and
-   RTX 3060 via CUDA in the same executable. See upstream
+   `llama-server --list-devices`. A two-GPU launch needs the RX 7800 XT and
+   the CUDA RTX 3060 visible through compatible backend libraries in the same server process. AMD does not use CUDA. See upstream
    [build instructions](https://github.com/ggml-org/llama.cpp/blob/master/docs/build.md)
    and [multi-GPU runtime options](https://github.com/ggml-org/llama.cpp/blob/master/docs/multi-gpu.md).
    Support depends on the backend libraries built and installed together; a

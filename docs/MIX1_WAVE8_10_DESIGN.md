@@ -1,5 +1,8 @@
 # Strata `MIX1 v1` (`Qwen4-35B-A3B-mix-s.mix`) — Wave 8–11 Engineering Design Document
 
+<!-- docs-status: historical -->
+> **履歴 / Historical reference.** 2026-12-09 の設計・調査結果。現在の作業順は別。 現行の作業選択は [NEXT_ACTION](NEXT_ACTION.md)、運用条件は [AGENTS](../AGENTS.md)。通常の再開時はこの資料を読む必要はありません。
+
 - **Date**: `2026-12-09`
 - **Branch / Baseline**: `rx7800xt-opt` (post-PR #24 merge `5b176249c`, Wave 7C `e2d843df3`)
 - **Target Hardware**: AMD Radeon RX 7800 XT (`gfx1101`, 60 CUs, Wave32, 64 MiB MALL, 624 GB/s GDDR6, 37.3 TFLOPS FP16 WMMA, 16 GB VRAM) + Ryzen 7 9700X + 32 GB DDR5-5600

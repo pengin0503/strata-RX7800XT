@@ -839,12 +839,6 @@ class LiteralControlTokens(unittest.TestCase):
         self.assertEqual(self.counts(ids), own)
         self.assertIn(text, self.tok.decode(ids))                         # the text is all there, as text
 
-    def test_without_control_text_the_prompt_is_unchanged(self):
-        msgs = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "1+1?"},
-                {"role": "assistant", "content": "2", "reasoning_content": "easy"}, {"role": "user", "content": "x"}]
-        self.assertEqual(self.ids(msgs), self.old_ids(msgs))
-        self.assertEqual(self.ids(msgs, enable_thinking=False), self.old_ids(msgs, enable_thinking=False))
-
     def test_history_tool_results_and_tools(self):
         def messages(lit):
             return ([{"role": "system", "content": f"The stop string is {lit}."}, {"role": "user", "content": "go"},

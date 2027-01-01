@@ -71,19 +71,45 @@ def slug(heading):
 
 
 _anchor_cache = {}
+_line_cache = {}
+LINE_FRAGMENT = re.compile(r"^L([1-9]\d*)(?:-L([1-9]\d*))?$")
+
+
+def _file_stamp(path):
+    try:
+        st = os.stat(path)
+        return st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+    except OSError:
+        return None
 
 
 def anchors(path):
-    if path in _anchor_cache:
-        return _anchor_cache[path]
+    stamp = _file_stamp(path)
+    cached = _anchor_cache.get(path)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             text = fh.read()
     except OSError:
         text = ""
     out = anchors_text(text)
-    _anchor_cache[path] = out
+    _anchor_cache[path] = stamp, out
     return out
+
+
+def line_count(path):
+    stamp = _file_stamp(path)
+    cached = _line_cache.get(path)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    try:
+        with open(path, "rb") as fh:
+            count = sum(1 for _ in fh)
+    except OSError:
+        count = 0
+    _line_cache[path] = stamp, count
+    return count
 
 
 def anchors_text(text):
@@ -120,11 +146,22 @@ def check_page(page, want_anchors=False):
         dest = resolve(page, t) if not t.startswith("#") else os.path.join(ROOT, page)
         if dest is None:
             continue
-        if not os.path.exists(dest):
+        # A filesystem path outside the checked-out repository is not a GitHub
+        # document link, even if some machine happens to contain that file.
+        if os.path.commonpath([os.path.abspath(ROOT), os.path.abspath(dest)]) != os.path.abspath(ROOT):
+            problems.append((page, n, t, "outside repository"))
+        elif not os.path.exists(dest):
             problems.append((page, n, t, "missing file"))
-        elif want_anchors and frag and dest.endswith(".md") and os.path.isfile(dest):
-            if frag.lower() not in {a.lower() for a in anchors(dest)} and not re.match(r"^L\d+", frag):
-                problems.append((page, n, t, "no such heading or anchor"))
+        elif want_anchors and frag:
+            line = LINE_FRAGMENT.fullmatch(frag)
+            if line:
+                if not os.path.isfile(dest) or not (1 <= int(line[1]) <= int(line[2] or line[1]) <= line_count(dest)):
+                    problems.append((page, n, t, "no such line range"))
+            elif re.match(r"^L\d", frag):
+                problems.append((page, n, t, "no such line range"))
+            elif dest.endswith(".md") and os.path.isfile(dest):
+                if frag.lower() not in {a.lower() for a in anchors(dest)}:
+                    problems.append((page, n, t, "no such heading or anchor"))
     return problems
 
 

@@ -1,5 +1,8 @@
 # PR #19 — 32-Lane Full-Engine Overhaul (Wave 1 + Wave 2 + Wave 3)
 
+<!-- docs-status: historical -->
+> **履歴 / Historical reference.** PR #19 のWindows 11前提の変更記録。 現行の作業選択は [NEXT_ACTION](NEXT_ACTION.md)、運用条件は [AGENTS](../AGENTS.md)。通常の再開時はこの資料を読む必要はありません。
+
 Target Host: Stock-clocked **AMD Radeon RX 7800 XT (`gfx1101`, 16 GB VRAM / Safe HIP Cap `14848 MiB`, 64 MiB MALL)** + **Ryzen 7 9700X (8C/16T Zen 5 AVX-512)** + **32 GB DDR5-5600** on Windows 11 + ROCm 10.2.
 
 ## Non-Negotiable Hardware & Quality Invariants

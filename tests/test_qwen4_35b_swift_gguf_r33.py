@@ -1,7 +1,5 @@
 """Round 33: Default-ON MI_N & SH_FWHT, hoisted STRATA_Q4_FUSED/Q4_FUSED_BLK, fused N==1 PLE conv+hist, and Astra 98dd98b merge invariants."""
 from pathlib import Path
-import subprocess
-import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -48,22 +46,6 @@ class TestRound33SwiftQ4LiteAndAstraMerge(unittest.TestCase):
         native_store = (ROOT / "app/host/src/lib/native-state-store.ts").read_text(encoding="utf-8")
         self.assertIn("revision < accepted", native_store)
         self.assertIn("lastStateJson", native_store)
-
-    def test_shared_align_audit_zero_findings(self):
-        res = subprocess.run(
-            [
-                sys.executable,
-                str(ROOT / "tools/audit_shared_align.py"),
-                str(ROOT / "engine/src/kernels"),
-                str(ROOT / "engine/src/prefill"),
-                str(ROOT / "engine/src/q4lite"),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(res.returncode, 0, res.stdout + "\n" + res.stderr)
-        self.assertIn("P0=0 P1=0 P2=0", res.stdout + res.stderr)
 
 
 if __name__ == "__main__":

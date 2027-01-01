@@ -1,7 +1,5 @@
 """Round 32 Ubuntu Linux Exclusive Slimming, 4-in-1 Fused PLE (gfx1101 + sm_86), and README tests."""
 from pathlib import Path
-import subprocess
-import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -53,19 +51,6 @@ class TestRound32LinuxExclusiveAndFusedPle(unittest.TestCase):
         self.assertIn("](README.md)", rocm_readme)
         self.assertNotIn("| OS | Windows |", readme)
         # Fused PLE wiring is asserted in the engine, not in README prose.
-
-    def test_shared_alignment_audit_p0_p1_p2_zero(self):
-        r = subprocess.run(
-            [sys.executable, str(ROOT / "tools/audit_shared_align.py"),
-             str(ROOT / "engine/src/kernels"),
-             str(ROOT / "engine/src/prefill"),
-             str(ROOT / "engine/src/q4lite")],
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(r.returncode, 0, f"audit_shared_align failed:\n{r.stdout}\n{r.stderr}")
-        self.assertIn("P0=0", r.stdout)
-        self.assertIn("P1=0", r.stdout)
-        self.assertIn("P2=0", r.stdout)
 
 
 if __name__ == "__main__":

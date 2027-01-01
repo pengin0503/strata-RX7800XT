@@ -1,6 +1,6 @@
 # Strata on two or more GPUs (layer split)
 
-> **`rx7800xt-opt` Fork Note (Active AMD + NVIDIA Heterogeneous 2-GPU):** Upstream homogeneous layer-split rules below apply to stock `strata launch`. On this branch, **AMD RX 7800 XT (`gfx1101`, 16 GB) + NVIDIA RTX 3060 (`sm_86`, 12 GB, OCuLink Gen3 x4)** heterogeneous 2-GPU execution IS actively supported and verified via KFD Native `--gpu2` ([`KFD_2GPU_RELAY.md`](KFD_2GPU_RELAY.md), [`RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261229`](RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261229)) and Swift Stage 1/2 CUDA `dlopen` ([`SWIFT_MIXED_NATIVE_CONFIG.md`](SWIFT_MIXED_NATIVE_CONFIG.md)).
+> **Fork route:** These upstream homogeneous layer-split rules are not the mixed AMD/NVIDIA native relay. For this branch see [KFD 2-GPU](KFD_2GPU_RELAY.md), [Swift HIP + CUDA](SWIFT_MIXED_NATIVE_CONFIG.md), and [measured conditions](RX7800XT_MEASURED_LEDGER.md#hetero-2gpu-20261229).
 
 This page is for people with two or more graphics cards of the same make in one PC. A layer split puts one model on
 several cards. NVIDIA is described here; AMD limits and measurements are in [AMD_HIP.md](AMD_HIP.md).

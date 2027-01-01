@@ -9,7 +9,7 @@
 - A trusted, installed local engine is an interim route when the native graph is incompatible. Keep recognized, runnable, correct and measured-fast separate. Use explicit RX/RTX placement; no silent CPU, swap or SSD substitution.
 - Historical [performance/quality stretch targets][spec]: **260 tok/s ordinary decode, 1,000 committed tok/s speculative decode, 12,000 tok/s fresh 8K prefill, native 1,048,576-token context**. Do not promise these for new artifacts. Test short/long quality, reasoning, code, Japanese and stability.
 - Prioritize first valid inference and benchmark. Reuse incremental Linux builds and checked fixtures; compare identical artifacts and mark unavailable metrics unknown. Prefer KFD on AMD, CUDA on NVIDIA and preserve proven paths.
-- **Remote validation (owner, 2026-12-31):** cloud full builds optional; prefer affected kernel/TU compilation and focused regression tests. Owner builds/measures on board; state unverified build/runtime.
+- **Remote validation (owner, 2026-12-31):** cloud full builds optional. Use `python3 tools/ci_hardware_free_all.py --quick --changed-only` (+ `--base-rev REV` for committed changes), and `tools/cmake_target_loop.py --tu`. State unverified board results.
 - Iterate autonomously on reversible in-scope changes, including replacing superseded paths; escalate irreversible data loss or hardware damage risks.
 
 ## Model openness and meaningful validation (owner, 2026-12-31)

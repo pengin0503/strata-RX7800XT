@@ -1,5 +1,8 @@
 # Wave Y RDNA3 (`gfx1101`) Audit: `STRATA_ROUTE_WIN=1` & `STRATA_QSA_ROWS=1` (Qwen4-35B-A3B, `NE=256 / K=8`)
 
+<!-- docs-status: historical -->
+> **履歴 / Historical reference.** Wave Y の特定形状・旧コミットの監査。 現行の作業選択は [NEXT_ACTION](NEXT_ACTION.md)、運用条件は [AGENTS](../AGENTS.md)。通常の再開時はこの資料を読む必要はありません。
+
 Date: 2026-12-07  
 Target: ROCm/HIP Wave32 (`gfx1101`, RX 7800 XT)  
 Model Geometry: Qwen4-35B-A3B (`q4_lite.hpp`: `n_embd=2048`, `n_expert=256`, `n_expert_used=8`, `idx_key_dim=128`, `idx_q_heads=4`, `idx_block=4`)

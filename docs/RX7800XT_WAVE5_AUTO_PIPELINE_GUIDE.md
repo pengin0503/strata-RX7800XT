@@ -1,5 +1,8 @@
 # RX 7800 XT Wave 5 Auto-Pipeline & `~/Strata` Bring-Up Guide
 
+<!-- docs-status: historical -->
+> **履歴 / Historical reference.** 旧 Day-1 Priority 1–5 の再現用。全パイプラインを通常の作業再開時に要求しない。 現行の作業選択は [NEXT_ACTION](NEXT_ACTION.md)、運用条件は [AGENTS](../AGENTS.md)。通常の再開時はこの資料を読む必要はありません。
+
 **Last Updated**: `2026-12-09`  
 **Default Ubuntu Repo Path**: `~/Strata` (branch `rx7800xt-opt`)
 **Target Topology**: **ASUS TUF GAMING B650-PLUS WIFI** rear DisplayPort 1.4 (Ryzen 7 9700X iGPU, permanent non-gaming desktop) + **headless RX 7800 XT (`15872 MiB` / `15.50 GiB`)**

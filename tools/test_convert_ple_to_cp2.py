@@ -162,6 +162,7 @@ class Cp2Tests(unittest.TestCase):
             run("ok")
             run("mmap")
             run("budget")
+            run("headroom")
             for target in (src, dst):
                 original = target.read_bytes()
                 target.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))

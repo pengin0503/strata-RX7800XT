@@ -45,6 +45,9 @@ int main(int argc, char** argv) {
     unsetenv("STRATA_PLE_CHECK");
     setenv("STRATA_PLE_CP2_PATH", argv[2], 1);
     setenv("STRATA_STRICT_ZERO_SSD", "1", 1);
+    // This tiny functional fixture is not a board capacity qualification.
+    // Keep an actual reserve and also exercise deterministic denial below.
+    setenv("STRATA_PLE_RAM_NOPIN_HEADROOM_MIB", mode == "headroom" ? "9223372036854775807" : "1", 1);
     PleIoOptions io;
     io.mode = mode == "mmap" ? PleIo::Mmap : PleIo::Direct;
     if (mode == "budget") io.cp2_available_bytes = rb * n;
@@ -126,7 +129,6 @@ int main(int argc, char** argv) {
     // Real 136-byte Swift Direct row path: keep the fixture in RAM to run
     // without O_DIRECT. Repeated head IDs, distinct 16-ID token keys.
     setenv("STRATA_PLE_RAM_NOPIN", "1", 1);
-    setenv("STRATA_PLE_RAM_NOPIN_HEADROOM_MIB", "0", 1);
     for (int t = 0; t < 4; ++t)
         for (int h = 0; h < PLE_N_HEADS; ++h)
             rows[t * PLE_N_HEADS + h] = h < 8 ? h : h + (t % 4) * 8;

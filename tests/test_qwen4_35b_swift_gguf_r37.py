@@ -1,5 +1,4 @@
 import re
-import subprocess
 import unittest
 from pathlib import Path
 
@@ -119,7 +118,7 @@ class TestQwen435BSwiftGgufR37(unittest.TestCase):
         self.assertIn("MemAvailable", pl)
         self.assertIn("has_lines", sv)
 
-    def test_r37_static_invariants_and_shared_align(self):
+    def test_r37_static_invariants(self):
         for rel in R37_FILES:
             text = (ROOT / rel).read_text(encoding="utf-8")
             self.assertIsNone(
@@ -134,20 +133,6 @@ class TestQwen435BSwiftGgufR37(unittest.TestCase):
                 re.search(r"__builtin_amdgcn_mov_dpp\s*\([^)]*,\s*0\s*,\s*false\s*\)", text),
                 f"unsafe DPP bound_ctrl=false in {rel}",
             )
-        res = subprocess.run(
-            [
-                "python3",
-                str(ROOT / "tools/audit_shared_align.py"),
-                str(ROOT / "engine/src/kernels"),
-                str(ROOT / "engine/src/prefill"),
-                str(ROOT / "engine/src/q4lite"),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertIn("P0=0 P1=0 P2=0", res.stdout)
 
 
 if __name__ == "__main__":

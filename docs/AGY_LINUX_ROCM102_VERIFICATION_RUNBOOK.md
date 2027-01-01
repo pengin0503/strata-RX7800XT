@@ -1,5 +1,8 @@
 # Antigravity (`agy`) Linux Bare-Metal + ROCm 10.2.0 検証ハンドオフ Runbook (RX 7800 XT)
 
+<!-- docs-status: historical -->
+> **履歴 / Historical reference.** 旧PRの単体GSQ-RCO・デュアルブート検証手順。現在の事前確認は README の Linux doctor、実機コマンドは各モデル手順。古いBIOS/権限変更を一律に実行しない。 現行の作業選択は [NEXT_ACTION](NEXT_ACTION.md)、運用条件は [AGENTS](../AGENTS.md)。通常の再開時はこの資料を読む必要はありません。
+
 > **用途**: Windows 11 とのデュアルブートで **Ubuntu 24.04.5 LTS (GA 6.8 kernel) + ROCm 10.2.0 (`amdgpu` + `amdrocm-core-dev10.2-gfx1101`)** を構築した直後に、本ファイルをそのまま **Google Antigravity (`agy`)** へ渡してビルド・ベンチマーク・KLD/0-SSD 合否判定までを一気通貫で実行するための手順書です。
 
 ## 0. ターゲット環境

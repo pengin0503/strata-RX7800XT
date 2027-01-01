@@ -1,5 +1,8 @@
 # Win11-to-Linux Tool Reuse Matrix (`tools/`)
 
+<!-- docs-status: historical -->
+> **履歴 / Historical reference.** 2026-12-09 時点の移行調査。現在のツール一覧と必須コマンドではない。 現行の作業選択は [NEXT_ACTION](NEXT_ACTION.md)、運用条件は [AGENTS](../AGENTS.md)。通常の再開時はこの資料を読む必要はありません。
+
 **Last Updated**: `2026-12-09`  
 **Audit Scope**: All Python (`tools/*.py`), PowerShell (`tools/*.ps1`), and Bash (`tools/*.sh`) automation in `pengin0503/Strata`  
 **Key Finding**: **98 of 106** existing Python tools (`tools/*.py`) are already pure stdlib / cross-platform and run natively on Ubuntu 24.04.5 LTS + ROCm 10.2 without modification. All critical Windows `.ps1` benchmark, audit, and tuning harnesses now have native Linux `.sh` counterparts (Waves 1–4).

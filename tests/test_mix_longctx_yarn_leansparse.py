@@ -101,6 +101,24 @@ class TestBilingualNeedle512kSuite(unittest.TestCase):
         self.assertEqual(payload["verification"]["passed"], 3)
         self.assertEqual(payload["verification"]["total"], 3)
 
+    def test_64k_preparation_does_not_count_oracle_as_board_pass(self):
+        res=subprocess.run([sys.executable,str(NEEDLE_SCRIPT),"--ctx","65536"],capture_output=True,text=True)
+        self.assertEqual(res.returncode,0,res.stderr)
+        data=json.loads(res.stdout)
+        self.assertEqual(data["ctx_tokens_target"],65536)
+        self.assertEqual(data["verification"]["status"],"UNMEASURED")
+        self.assertFalse(data["model_execution_verified"])
+        self.assertFalse(data["release_gate_eligible"])
+
+    def test_verifier_rejects_echoed_needle_prompt(self):
+        with tempfile.TemporaryDirectory() as t:
+            answer=Path(t)/"response"
+            answer.write_text(needle_suite.build_bilingual_needle_prompt(ctx_tokens=65536).prompt)
+            res=subprocess.run([sys.executable,str(NEEDLE_SCRIPT),"--ctx","65536","--verify-file",str(answer)],
+                               capture_output=True,text=True)
+            self.assertNotEqual(res.returncode,0)
+            self.assertIn("prompt echo",res.stderr)
+
     def test_deterministic_256k_and_512k_prompts_with_qwen4_tokens(self) -> None:
         for ctx in (262144, 524288):
             bundle_a = needle_suite.build_bilingual_needle_prompt(ctx_tokens=ctx, seed=42)

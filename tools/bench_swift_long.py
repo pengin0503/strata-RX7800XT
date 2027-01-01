@@ -239,10 +239,14 @@ def prepare(a, cache, prompt_cache=None, header_cache=None):
     if modes:
         paths["prefill_8192"] = a.prefill_8k
     require(not a.long_at_cap or modes, "--long-at-cap requires matched --plain-vs-spec runs")
-    require(a.long_max_new is None or a.long_at_cap, "--long-max-new requires --long-at-cap")
+    explicit_long=getattr(a,"long_prompt_tokens",None)
+    require(not (explicit_long is not None and a.long_at_cap), "choose explicit input length or --long-at-cap")
+    require(a.long_max_new is None or a.long_at_cap or explicit_long is not None,
+            "--long-max-new requires --long-at-cap or --long-prompt-tokens")
     long_new = a.long_max_new or 8192
-    long_prompt = a.max_context - long_new if a.long_at_cap else LONG
+    long_prompt = a.max_context - long_new if a.long_at_cap else explicit_long if explicit_long is not None else LONG
     require(long_prompt >= LONG, "need at least 32768 input IDs in addition to the output budget")
+    require(long_prompt + long_new <= a.max_context,"full input and output must fit the context; no truncation")
     if fixed and a.arm not in bench.Q6_WIDE_ARMS:
         reserve = 3 if a.arm in bench.T4_PROB_ARMS else 2
         require(long_prompt + long_new + reserve <= a.max_context,
@@ -316,7 +320,7 @@ def prepare(a, cache, prompt_cache=None, header_cache=None):
                          **({"late_bins_measured": False} if fixed else {
                              "trace_controls": "per-side native aggregate work matched; exact round order is not measured in the clean run"
                          }),
-                         **({"long_stdout": "tmpfs; prompt IDs verified before elision"} if a.long_at_cap or fixed else {}),
+                         **({"long_stdout": "tmpfs; prompt IDs verified before elision"} if a.long_at_cap or fixed or explicit_long is not None else {}),
                          "cpu_page_cache": "uncontrolled after input hashing and quality launches",
                          "storage_cold_measured": False, "warm_process_measured": False},
         "quality_scope": "8 generated positions only; full greedy IDs checked separately, no corpus KLD or Needle",
@@ -450,7 +454,7 @@ def run(a):
         with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="swift-long-") as tmp:
             report, ids = bench.run(case, hash_cache=cache, prompt_cache=prompt_cache, header_cache=header_cache,
                                     dump_dir=Path(tmp), check_run=check_run,
-                                    pinned_inputs=stamps, compact_stdout=(a.long_at_cap or fixed) and long,
+                                    pinned_inputs=stamps, compact_stdout=(a.long_at_cap or fixed or getattr(a,"long_prompt_tokens",None) is not None) and long,
                                     prompt_identity_cache=identity_cache)
         unchanged()
         require(report["status"] == "measured; not a promotion gate"
@@ -480,7 +484,7 @@ def run(a):
                 "output_sha256_le_i32": id_digest(ids),
                 **({"trace_controls": trace_controls(runs)} if case.long_trace_control else {}),
                 **({"prompt_tokens": planned["prompt_tokens"], "committed_output_tokens": len(ids),
-                    "input_plus_output": planned["prompt_tokens"] + len(ids)} if a.long_at_cap else {}),
+                    "input_plus_output": planned["prompt_tokens"] + len(ids)} if a.long_at_cap or (long and getattr(a,"long_prompt_tokens",None) is not None) else {}),
                 "untraced": {m: paired(runs, lambda r: r[m]) for m in fields},
             }
             if fixed:
@@ -523,6 +527,8 @@ def argument_parser(description=__doc__):
     parser.add_argument("--prefill-8k", type=Path, help="8192 IDs of fresh input for --plain-vs-spec")
     parser.add_argument("--long-at-cap", action="store_true",
                         help="test native context exactly filled by --long plus the longest continuation")
+    parser.add_argument("--long-prompt-tokens", type=int,
+                        help="require exactly this many actual input IDs for all long cases; never truncate to 32K")
     parser.add_argument("--long-max-new", type=int, choices=(8192, 32768, 131072),
                         help="longest continuation at cap (default 8192); keep a 2048-token control")
     parser.add_argument("--expert-cache-slots", type=int, help="matched per-layer allocation (total slots) for --plain-vs-spec or fixed-placement arms")

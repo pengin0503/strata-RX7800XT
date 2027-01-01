@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Track 4 Bilingual 256K / 512K Needle-in-a-Haystack 3/3 Verification Suite.
+"""Bilingual 64K / 256K / 512K Needle-in-a-Haystack 3/3 Verification Suite.
 
 Generates deterministic Japanese/English haystack prompts formatted with Qwen4
 special tokens (<|im_start|>, <|im_end|>, <think>), embeds 3 distinct needles
@@ -20,7 +20,7 @@ import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-SUPPORTED_CTX_LENGTHS: Tuple[int, ...] = (262144, 524288)
+SUPPORTED_CTX_LENGTHS: Tuple[int, ...] = (65536, 262144, 524288)
 SMOKE_CTX_LENGTH: int = 4096
 
 QWEN4_IM_START = "<|im_start|>"
@@ -159,7 +159,7 @@ def build_bilingual_needle_prompt(
     seed: int = 42,
     smoke: bool = False,
 ) -> NeedlePromptBundle:
-    """Build a deterministic 256K/512K (or smoke) Qwen4 bilingual needle prompt."""
+    """Build a deterministic 64K/256K/512K (or smoke) Qwen4 bilingual needle prompt."""
     effective_ctx = SMOKE_CTX_LENGTH if smoke else ctx_tokens
     if not smoke and effective_ctx not in SUPPORTED_CTX_LENGTHS:
         raise ValueError(
@@ -302,14 +302,14 @@ def build_oracle_response(needles: BilingualNeedles) -> str:
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Track 4 256K/512K Bilingual Needle-in-a-Haystack 3/3 Suite"
+        description="64K/256K/512K Bilingual Needle-in-a-Haystack 3/3 Suite"
     )
     parser.add_argument(
         "--ctx",
         type=int,
         choices=list(SUPPORTED_CTX_LENGTHS),
         default=524288,
-        help="Target context length in tokens (262144 or 524288).",
+        help="Estimated target prompt tokens (65536, 262144 or 524288); verify actual tokenizer count.",
     )
     parser.add_argument(
         "--seed",
@@ -375,13 +375,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.verify_file is not None:
             response_text = args.verify_file.read_text(encoding="utf-8", errors="replace")
-        else:
+        elif args.smoke:
             response_text = build_oracle_response(bundle.needles)
+        else:
+            response_text = None
     except OSError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
-    verification = verify_response(response_text, bundle.needles)
+    # A prepared prompt or synthetic verifier self-test is not an inference
+    # observation. Never accidentally promote an oracle response.
+    if response_text is not None and args.verify_file is not None and (
+            bundle.prompt in response_text or QWEN4_IM_START+"system" in response_text or
+            "【重要記録A】本計画の極秘観測施設名は" in response_text):
+        print("Error: verification requires generated response text only, not prompt echo",file=sys.stderr)
+        return 2
+    verification = verify_response(response_text, bundle.needles) if response_text is not None else None
     summary = {
         "ctx_tokens_target": bundle.ctx_tokens_target,
         "estimated_tokens": bundle.estimated_tokens,
@@ -391,15 +400,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "prompt_sha256": bundle.prompt_sha256,
         "needle_depths": bundle.needle_depths,
         "needles": bundle.needles.as_dict(),
+        "model_execution_verified": False,  # text alone cannot establish the executed GPU, tokens or full prompt
+        "release_gate_eligible": False,
         "verification": {
-            "status": verification.status,
-            "passed": verification.passed_count,
-            "total": verification.total_count,
-            "matched": verification.matched,
+            "source": "provided_response_text" if args.verify_file is not None else "oracle_self_test" if args.smoke else "not_run",
+            "status": verification.status if verification is not None else "UNMEASURED",
+            "passed": verification.passed_count if verification is not None else None,
+            "total": verification.total_count if verification is not None else 3,
+            "matched": verification.matched if verification is not None else None,
         },
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
-    return 0 if verification.is_pass else 1
+    return 0 if verification is None or verification.is_pass else 1
 
 
 if __name__ == "__main__":

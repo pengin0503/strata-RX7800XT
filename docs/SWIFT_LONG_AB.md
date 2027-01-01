@@ -140,6 +140,86 @@ held-out intelligence, Needle, or evidence for intentional weight changes.
 Evaluate those separately against fixed references under the architecture
 protocol. No 1M run, 24h stability or first-objective achievement is claimed.
 
+#### Reduce full-context development time without reducing qualification
+
+Development replay is diagnostic, not an adoption gate. The Wave 4F 247,999-ID
+prompt took 60.97 s to prefill and 2.02 s to generate 256 IDs. Repeated target
+prefill to investigate a single CUDA draft or QSA kernel is therefore expensive.
+Run candidate kernel variants on the same exact recorded shapes; do not use
+their timings or even exact output parity as a model-quality or E2E verdict.
+
+**RTX 3060 DFlash2.** Build the existing `bench_cuda_dflash2_sm86` target and
+its sm_86 library. The drafter's retained window is 2048 rows, not the target
+model's entire context. Its absolute RoPE position still matters. Use the
+actual context extent and retained row count from a physical receipt, e.g.
+`--long-position 247999 --context-rows 2046` (or the observed 64K position).
+An optional untimed full-context capture with `STRATA_DF2_TAP_DUMP` records
+FP32 prompt taps with absolute positions on the instrumented route. Pass a
+fresh capture file with `--tap-dump`; the reader requires a contiguous complete
+tail ending exactly at the requested position, rejects malformed input, and
+loads only the ring rows. If that route did not emit the capture, do not claim
+real inputs; use the explicitly labeled synthetic variant for development.
+
+```sh
+# Example only: replace paths and position/count with the observed capture.
+./build-kfd-native/bench_cuda_dflash2_sm86 \
+  --lib ./build-kfd-native/libstrata_cuda_dflash2_sm86.so \
+  --df2p /path/draft.df2p --vocab /path/vocab.bin \
+  --long-position 247999 --context-rows 2046 --iterations 20 \
+  --tap-dump /dev/shm/swift-capture.df2taps
+```
+
+The head, anchor, and future continuation taps remain synthetic, even with a
+captured prompt. This tests draft/context kernel dispatch and timing at the
+actual absolute position; it cannot establish acceptance, full target KV
+correctness, Needle retrieval or model quality. Omit `--tap-dump` for the
+synthetic-only screen. The original short microbenchmark remains available.
+
+**RX 7800 XT QSA.** Build the existing `hip_pa_bench` target. On an untimed
+256K/64K native run, set `STRATA_QSA_DUMP` to a fresh temporary capture,
+`STRATA_QSA_DUMP_STEPS=1`, and optionally `STRATA_QSA_DUMP_LAYER`
+to the selected QSA index. Do not write a capture in the timed run.
+Select the actual layer and end position, using `--list` (host-only).
+For the measured Q4_0 configuration, use `--kv q4_0` rather than the old
+int8-only fixture. The selected cell IDs and per-query steps are from the
+capture; Q, K, V and the physical page table are synthetic, deterministic.
+Invalid/incomplete/ambiguous records, mismatching operator geometry and
+nonfinite output fail the screen.
+
+```sh
+./build-gfx1101-linux/hip_pa_bench /dev/shm/swift-qsa.capture --list
+# Replace 3 and 247998 with the exact layer/end-position printed above.
+PA_BENCH_OUT=/dev/shm/qsa-a.f32 ./build-gfx1101-linux/hip_pa_bench \
+  /dev/shm/swift-qsa.capture 5 --layer 3 --end-position 247998 --kv q4_0
+# Run the candidate build using the same capture, geometry and settings.
+PA_BENCH_REF=/dev/shm/qsa-a.f32 ./candidate-build/hip_pa_bench \
+  /dev/shm/swift-qsa.capture 5 --layer 3 --end-position 247998 --kv q4_0 --require-exact
+```
+
+The reference output and its `.scope` sidecar must travel together for
+`--require-exact`; a mismatched fixture or missing sidecar is rejected.
+Only use `--require-exact` for an intended bit-exact change; otherwise inspect
+the numeric difference according to the original contract. No capture or
+reference is reused for end-to-end qualification. Do not run competing CPU,
+GPU or storage workloads during measurement. A rejected screen is diagnostic
+until its reason is understood; never discard a viable method merely because
+a synthetic workload was not representative.
+
+**Final adoption.** Each candidate to be adopted still requires a fresh
+matched actual-length E2E comparison (including the affected 64K and/or 256K
+workloads, committed throughput, Needle 3/3, KLD, memory/zero-swap and
+stability). If a change touches Prefill, measure the affected Prefill from
+scratch. Do not reuse cache, logits, timing, acceptance or quality from
+another binary or workload. Do not replace 256K actual input with a 32K
+allocation test. For long A/B, specify `--long-prompt-tokens 247999
+--max-context 262144` with the actual token file; the suite rejects a shorter
+file and retains all original repetitions/quality pairs. The
+[bilingual Needle generator](../tools/bilingual_needle_512k_suite.py) now
+accepts estimated 64K as well as 256K/512K prompts. Its generated-only
+output is UNMEASURED; even a provided answer's 3/3 text score is not a
+physical inference receipt. Verify actual tokenizer count and the generated
+response from the full prompt, not a prompt echo.
+
 #### Exercise the context ceiling, not merely the arena cap
 
 Without `--long-at-cap`, changing `--max-context` allocates a larger

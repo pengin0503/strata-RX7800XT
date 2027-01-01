@@ -15,6 +15,7 @@ AGENTS.md is authoritative. This protocol applies to any coding agent.
 
 - Classify each change by the evidence it actually needs. Host differential tests, formal proofs, compiler/HSACO audits and model-free fixtures can invalidate a candidate before loading a large model. They cannot establish target GPU throughput.
 - Prepare immutable artifacts and prompts ahead of the board slot (not concurrently with timed runs). [Quick search](KFD_2GPU_RELAY.md#配置候補が多数ある場合の短時間探索) can pre-hash inputs, share fresh baselines, and optionally defer consistently dominated candidates after complete matched rounds. Defer means **not fully tested**, not a regression verdict.
+- For 64K/256K, use actual long-position component replay only for development diagnostics, then run fresh, matched actual-length E2E for each adoption; never promote by shorter inputs, synthetic screening, stale state or reuse of prior timing/quality. See [long-context replay](SWIFT_LONG_AB.md#reduce-full-context-development-time-without-reducing-qualification).
 - Record only necessary board work in NEXT_ACTION's BOARD row; keep developing independent host-tested work. Ordered screens and per-arm progress receipts reduce repeated work. Do not mix times from different binary/weight/prompt/physical placement or interrupted runs. Run final matched long/short, KLD, Needle, stability and spill gates on the actual board before enabling an acceleration by default.
 
 ## Quality improvement experiments

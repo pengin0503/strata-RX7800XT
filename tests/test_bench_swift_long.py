@@ -790,6 +790,18 @@ print(f'native decode wall: committed={n} rounds={rounds} wall_us={int(ms*1000)+
                     self.assertTrue((out / "ja" / "2-B.log").exists())
                 self.assertFalse((out / "suite.json").exists())
 
+    def test_explicit_256k_full_input_never_substitutes_32k(self):
+        long=self.paths["long"]
+        opts=self.args+["--max-context","262144","--long-prompt-tokens","247999","--dry-run"]
+        with patch.object(suite.bench.subprocess,"run",side_effect=AssertionError("GPU launch")):
+            with self.assertRaisesRegex(ValueError,"exactly 247999"):
+                suite.run(suite.argument_parser().parse_args(opts))
+            long.write_text("2 "*247994+"248045 74455 198 248068 198")
+            result=suite.run(suite.argument_parser().parse_args(opts))
+        self.assertEqual([r["prompt_tokens"] for r in result["plan"] if r["name"].startswith("long_")],[247999]*4)
+        self.assertEqual(result["repeats"],3)
+        self.assertFalse(result["adoption"])
+
     def test_preview_preserves_full_prompts_budgets_and_untraced_controls(self):
         with patch.object(suite.bench.subprocess, "run", side_effect=AssertionError("engine launched")):
             self.assertEqual(suite.main(self.args + ["--dry-run"]), 0, self.stderr.getvalue())

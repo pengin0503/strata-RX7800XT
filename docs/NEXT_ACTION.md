@@ -6,10 +6,10 @@
 
 | 状態 | ID | 作業 | 完了条件 | 根拠・入口 |
 | --- | --- | --- | --- | --- |
-| NOW | MEMORY | R22/R23のFFN・Q/K/V/O・LMの実行計画と、KV・pinned relay・一時領域の所有者と寿命を結び、実VRAM/RAMピークとprefill/decode別の費用を算出する。 | 実容量と方向別 Gen3×4 転送を計上し、重複計上・不要な重み複製・暗黙のSSD退避なし。既存の合法な配置を保持。 | [R23実装と残件](research/RX7800XT_RTX3060_ENGINE_ARCH_R23_2027_01_01.md) |
+| NOW | REVIEW | G1（Glimmer 固有 SWA Bool 配列読込）は修正・実機確認済み。次に MEMORY の G2〜G4、比較の B1・B2 を進める。 | G1 は IQ3_S・Q4_K_M で読込・生成・Verify16 16/16。G2〜G4 と B1・B2 は各反例・修正後照合を残す。共通 GGUF に新たな制限を加えない。 | [DeepSeek向け設計と検証手順](research/ENGINE_WORKER_DESIGN_2027_01_01.md) |
+| NEXT | MEMORY | R22/R23のFFN・Q/K/V/O・LMの実行計画と、KV・pinned relay・一時領域の所有者と寿命を結び、実VRAM/RAMピークとprefill/decode別の費用を算出する。 | 実容量と方向別 Gen3×4 転送を計上し、重複計上・不要な重み複製・暗黙のSSD退避なし。既存の合法な配置を保持。 | [R23実装と残件](research/RX7800XT_RTX3060_ENGINE_ARCH_R23_2027_01_01.md) |
 | NEXT | ROUND-YIELD | 投機デコードの提案・検証・確定を1K出力区間ごとに分解し、同条件の対照で取りこぼした候補を特定。受理傾向に適応する分岐幅または検証幅を既定OFFで1手法配線する。 | 短文と長い思考を同じ終了条件で比較。確定tok/s、ms/round、品質と追加検証費用が揃わなければ採用しない。 | [計測器](../tools/kfd_unified_bench.py) |
 | NEXT | DAY0 | 未知のGGUFをテンソルの役割・物理形式と実行能力で既存高速演算に結び、足りない演算だけ追加する。 | 認識、実行可能、初回正答、実測高速を分ける。既存形式と新規形式の小型fixtureで経路と結果を検証。 | [既存の共通化設計](superpowers/specs/2026-12-31-generic-local-intake.md) |
-| NEXT | REVIEW | 各変更を敵対的にレビュー。出力不一致、寿命・容量の二重計上、古い経路への暗黙フォールバック、計測分母のすり替えを反例で試す。 | 境界条件で失敗する対照と修正後の一致を示し、既定OFF/ON両経路と実機未確認部分を記録する。 | [実験手順](ARCHITECTURE_EXPERIMENT_PROTOCOL.md) |
 | BOARD | BOARD-AB | W7/W5の実機一致、統合配置OFF/ON、4E/4F相当の長文生成を別々のA/Bで確認する。R22/R23のFFN・Attention・LM・DFlash実行レシートも照合。 | 同じ出力終端・物理GPU・モデルで精度、メモリ、転送、確定tok/sを記録。品質ゲート通過前に既定ONにしない。 | [短い実機検証ループ](../tools/rx7800xt_fast_board_loop.py) |
 
 ## Current Records

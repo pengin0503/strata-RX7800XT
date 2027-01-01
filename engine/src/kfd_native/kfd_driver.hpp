@@ -365,6 +365,14 @@ struct KfdQueue {
     }
 };
 
+// KFD encodes mmap type/gpu metadata in the high bits of doorbell_offset;
+// only the low in-window byte offset must be 8-byte aligned and hold one u64.
+[[nodiscard]] constexpr bool valid_kfd_doorbell_offset(uint64_t doorbell_offset) noexcept {
+    constexpr uint64_t kWin = abi::kDoorbellWindowBytes;
+    const uint64_t in_off = doorbell_offset & (kWin - 1ull);
+    return (in_off & 7ull) == 0ull && in_off <= kWin - sizeof(uint64_t);
+}
+
 // Stop the queue before freeing *any* resource it may reference. A
 // failed destroy is not proof of retirement; leave the entire queue live.
 template<class Stop,class UnmapDoorbell,class FreeBuffer>
@@ -799,7 +807,7 @@ private:
         constexpr uint64_t kWin = abi::kDoorbellWindowBytes; // 0x2000 (8 KiB)
         const uint64_t base_off = doorbell_offset & ~(kWin - 1ull);
         const uint64_t in_off   = doorbell_offset & (kWin - 1ull);
-        if((in_off&7u)||in_off>kWin-sizeof(uint64_t)||base_off>uint64_t(std::numeric_limits<off_t>::max()))
+        if(!valid_kfd_doorbell_offset(doorbell_offset))
             return make_error(KfdErrc::MmapFailed,EINVAL,"Invalid KFD doorbell offset");
         void* p = ::mmap(nullptr, kWin, PROT_READ | PROT_WRITE, MAP_SHARED,
                          kfd_fd_.get(), static_cast<off_t>(base_off));

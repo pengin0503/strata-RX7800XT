@@ -30,6 +30,13 @@ int main() {
         const auto n=events.size();
         check(retire_kfd_buffer(buf,unmap,restore,free,ledger)&&events.size()==n,"idempotent empty release");
     }
+    // KFD doorbell offsets carry high mmap metadata bits; valid 8-byte
+    // aligned in-window offsets must pass while misaligned/tail slots fail.
+    check(valid_kfd_doorbell_offset(0x0000000000000808ull),"plain doorbell offset valid");
+    check(valid_kfd_doorbell_offset(0xf48ac00000000808ull),"high-metadata doorbell offset valid");
+    check(valid_kfd_doorbell_offset(0xf48ac00000001ff8ull),"last in-window doorbell valid");
+    check(!valid_kfd_doorbell_offset(0xf48ac00000000004ull),"misaligned doorbell rejected");
+    check(!valid_kfd_doorbell_offset(0xf48ac00000001ffcull),"out-of-window doorbell rejected");
     // A failed queue destruction must never unmap its doorbell or release
     // ring/CWSR/eop/ptr allocations that the queue might still access.
     KfdQueue q{};q.active=true;q.queue_id=7;q.doorbell_mmap=mapped.data();

@@ -163,7 +163,9 @@ template<class Kernel>
 [[nodiscard]] constexpr bool native_repacker_compatible(const Kernel* k,uint32_t args_bytes) noexcept {
     return k&&k->entry_va&&!(k->entry_va&255u)&&k->wave32&&
         !k->private_segment_fixed_size&&k->kernarg_size>=args_bytes&&
-        uint64_t(k->kernarg_size)<=uint64_t(args_bytes)+256u;
+        // COv5 implicit arguments begin at the next 8-byte boundary,
+        // not necessarily immediately after the last explicit i32.
+        uint64_t(k->kernarg_size)<=((uint64_t(args_bytes)+7u)&~uint64_t(7u))+256u;
 }
 // Native embedding kernels consume raw GGUF rows, not the Tile16 projection
 // layout. Three exact kernarg ABIs serve five physical representations.

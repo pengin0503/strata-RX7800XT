@@ -23,6 +23,7 @@
 #include <atomic>
 #include <array>
 #include <ctime>
+#include <type_traits>
 #include <functional>
 #include <string_view>
 #include <cmath>
@@ -114,6 +115,7 @@ public:
         if (s.size() > max_len) throw std::runtime_error("GGUF: string exceeds maximum length");
         return std::string(s);
     }
+    const uint8_t* take(size_t n) { need(n); const auto* p=base_+pos_; pos_+=n; return p; }
     void skip(size_t n) { need(n); pos_ += n; }
     void check_bool_bytes(size_t n) {
         need(n);
@@ -124,6 +126,7 @@ public:
         pos_ += n;
     }
     size_t pos() const { return pos_; }
+    size_t remaining() const { return size_ - pos_; }
 
 private:
     const uint8_t* base_;
@@ -141,11 +144,12 @@ inline bool meta_is_int_type(MetaType t) {
 
 struct MetaValue {
     MetaType type = MetaType::U32;
+    MetaType elem = MetaType::U32; // arrays; paired discriminants avoid per-node padding
     uint64_t u = 0;                // integer payloads
     double f = 0;                  // float payloads
     std::string s;                 // string payloads
-    MetaType elem = MetaType::U32; // arrays
     uint64_t count = 0;
+    size_t array_data_offset = 0; // relative to this header's file, never a cached mmap pointer
     std::vector<MetaValue> items;
     bool is_num() const { return type != MetaType::STRING && type != MetaType::ARRAY; }
     double num() const {
@@ -162,11 +166,26 @@ inline uint64_t gguf_sample_count(MetaType elem,uint64_t count) {
     return (elem != MetaType::STRING && elem != MetaType::ARRAY && count <= 1024)
         ? count : std::min<uint64_t>(count,64);
 }
-inline void gguf_charge_node(int depth,size_t* node_budget) {
-    if (depth > 2) throw std::runtime_error("GGUF: array nesting too deep");
-    if (node_budget) {
-        if (*node_budget == 0) throw std::runtime_error("GGUF: metadata node budget exceeded");
-        --*node_budget;
+inline void gguf_charge_nodes(int depth,size_t* budget,size_t n=1) {
+    if (!n) return; // an empty array has no child nodes
+    if (depth>2) throw std::runtime_error("GGUF: array nesting too deep");
+    if (budget) {
+        if (n>*budget) throw std::runtime_error("GGUF: metadata node budget exceeded");
+        *budget-=n;
+    }
+}
+template<class Visitor>
+bool gguf_visit_integer_type(MetaType t,Visitor&& run) {
+    switch (t) {
+    case MetaType::U8: return run(uint8_t{});
+    case MetaType::I8: return run(int8_t{});
+    case MetaType::U16: return run(uint16_t{});
+    case MetaType::I16: return run(int16_t{});
+    case MetaType::U32: return run(uint32_t{});
+    case MetaType::I32: return run(int32_t{});
+    case MetaType::U64: return run(uint64_t{});
+    case MetaType::I64: return run(int64_t{});
+    default: return false;
     }
 }
 inline size_t gguf_meta_scalar_bytes(MetaType t) {
@@ -177,6 +196,15 @@ inline size_t gguf_meta_scalar_bytes(MetaType t) {
     case MetaType::U64: case MetaType::I64: case MetaType::F64: return 8;
     default: return 0;
     }
+}
+// Check a counted sequence against the actual remaining file before reserving
+// or converting to size_t. Strings and arrays have at least their fixed prefix.
+inline void gguf_check_array_extent(const Cursor& c, MetaType elem, uint64_t count) {
+    const auto width = elem == MetaType::STRING ? sizeof(uint64_t) :
+                       elem == MetaType::ARRAY ? sizeof(uint64_t)+sizeof(uint32_t) :
+                       gguf_meta_scalar_bytes(elem);
+    if (!width || count > c.remaining()/width)
+        throw std::runtime_error("GGUF: unexpected end of file in metadata array");
 }
 inline void gguf_skip_sampled_value(Cursor& c,MetaType t,int depth,size_t* node_budget);
 inline void gguf_skip_array_tail(Cursor& c,MetaType elem,size_t tail,int child_depth,size_t* node_budget) {
@@ -195,7 +223,7 @@ inline void gguf_skip_array_tail(Cursor& c,MetaType elem,size_t tail,int child_d
     }
 }
 inline void gguf_skip_sampled_value(Cursor& c,MetaType t,int depth,size_t* node_budget) {
-    gguf_charge_node(depth,node_budget);
+    gguf_charge_nodes(depth,node_budget);
     if (t == MetaType::BOOL) { c.check_bool_bytes(1); return; }
     if (const size_t bytes=gguf_meta_scalar_bytes(t)) { c.skip(bytes); return; }
     if (t == MetaType::STRING) {
@@ -206,14 +234,21 @@ inline void gguf_skip_sampled_value(Cursor& c,MetaType t,int depth,size_t* node_
     const auto elem=(MetaType)c.read<uint32_t>();
     if (uint32_t(elem)>uint32_t(MetaType::F64)) throw std::runtime_error("GGUF: unknown metadata array element type");
     const uint64_t count=c.read<uint64_t>();
-    if (count > (1u<<24)) throw std::runtime_error("GGUF: implausible array length");
+    gguf_check_array_extent(c,elem,count);
     const size_t keep=static_cast<size_t>(gguf_sample_count(elem,count));
+    if (gguf_meta_scalar_bytes(elem)) {
+        // The discarded numeric child has no descendants; validate its entire
+        // physical extent once, while preserving the original sample budget.
+        gguf_charge_nodes(depth+1,node_budget,keep);
+        gguf_skip_array_tail(c,elem,static_cast<size_t>(count),depth+1,node_budget);
+        return;
+    }
     for (size_t i=0;i<keep;++i) gguf_skip_sampled_value(c,elem,depth+1,node_budget);
     gguf_skip_array_tail(c,elem,static_cast<size_t>(count)-keep,depth+1,node_budget);
 }
 
 inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0, size_t* node_budget = nullptr) {
-    gguf_charge_node(depth,node_budget);
+    gguf_charge_nodes(depth,node_budget);
     MetaValue v;
     v.type = t;
     switch (t) {
@@ -262,12 +297,37 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0, size_t* node_b
         if (uint32_t(v.elem) > uint32_t(MetaType::F64))
             throw std::runtime_error("GGUF: unknown metadata array element type");
         v.count = c.read<uint64_t>();
-        if (v.count > (1u << 24)) throw std::runtime_error("GGUF: implausible array length");
+        gguf_check_array_extent(c,v.elem,v.count);
+        v.array_data_offset = c.pos();
         // Keep full per-layer numeric arrays. Validate but don't allocate or decode the discarded
         // tail of a vocabulary, merge table, token-type array, etc.
         const uint64_t keep = gguf_sample_count(v.elem,v.count);
-        v.items.reserve((size_t)keep);
-        for (uint64_t i = 0; i < keep; ++i) v.items.push_back(read_value(c, v.elem, depth + 1, node_budget));
+        if (const size_t width=gguf_meta_scalar_bytes(v.elem)) {
+            gguf_charge_nodes(depth+1,node_budget,static_cast<size_t>(keep));
+            const uint8_t* data=c.take(width*static_cast<size_t>(keep)); // physical extent checked above
+            v.items.resize(static_cast<size_t>(keep));
+            const auto materialize=[&](auto zero) {
+                using T=decltype(zero);
+                const uint8_t* ptr=data;
+                for (auto& item:v.items) {
+                    T x;
+                    std::memcpy(&x,ptr,sizeof(T)); ptr+=sizeof(T);
+                    item.type=v.elem;
+                    if constexpr(std::is_floating_point_v<T>) item.f=static_cast<double>(x);
+                    else item.u=static_cast<uint64_t>(x);
+                    if constexpr(std::is_same_v<T,uint8_t>)
+                        if (v.elem==MetaType::BOOL && x>1) throw std::runtime_error("GGUF: invalid boolean value");
+                }
+                return true;
+            };
+            if (v.elem==MetaType::BOOL) materialize(uint8_t{});
+            else if (v.elem==MetaType::F32) materialize(float{});
+            else if (v.elem==MetaType::F64) materialize(double{});
+            else gguf_visit_integer_type(v.elem,materialize);
+        } else {
+            v.items.reserve(static_cast<size_t>(keep));
+            for (uint64_t i=0;i<keep;++i) v.items.push_back(read_value(c,v.elem,depth+1,node_budget));
+        }
         gguf_skip_array_tail(c,v.elem,static_cast<size_t>(v.count-keep),depth+1,node_budget);
         break;
     }
@@ -349,6 +409,33 @@ public:
         auto it = header_->meta.find(key);
         return it == header_->meta.end() ? nullptr : &it->second;
     }
+    // Visit every integer of a numeric metadata array, not just the retained
+    // diagnostic sample. Stop immediately if the consumer rejects a value.
+    // A cached header never retains a pointer into a prior mapping.
+    template<class Visit>
+    bool visit_integer_array(std::string_view key, Visit&& visit, uint64_t limit=UINT64_MAX) const {
+        const MetaValue* a = get(key);
+        if (!a || a->type!=MetaType::ARRAY || !meta_is_int_type(a->elem)) return false;
+        const uint64_t count=std::min(limit,a->count);
+        if (count<=a->items.size()) {
+            for (size_t i=0;i<count;++i) if (!visit(i,a->items[i].u)) return false;
+            return true;
+        }
+        if (a->array_data_offset>header_->data_start ||
+            a->count>(header_->data_start-a->array_data_offset)/gguf_meta_scalar_bytes(a->elem)) return false;
+        ensure_mapped();
+        const auto walk=[&](auto zero) {
+            using T=decltype(zero);
+            const uint8_t* p=base_+a->array_data_offset;
+            for (size_t i=0;i<count;++i,p+=sizeof(T)) {
+                T v;
+                std::memcpy(&v,p,sizeof(T)); // metadata need not be naturally aligned
+                if (!visit(i,static_cast<uint64_t>(v))) return false;
+            }
+            return true;
+        };
+        return gguf_visit_integer_type(a->elem,walk);
+    }
     bool payload_range_in_bounds(uint64_t offset,uint64_t bytes) const noexcept {
         if (!bytes || header_->data_start>size_) return false;
         const uint64_t payload=size_-header_->data_start;
@@ -367,14 +454,16 @@ public:
     const uint8_t* diagnostic_tensor_prefix(const TensorInfo& t,uint64_t bytes) const {
         if (!payload_range_in_bounds(t.offset,bytes))
             throw std::runtime_error("GGUF: tensor byte range out of bounds for " + t.name);
-#ifndef _WIN32
-        // Map the already-stamped descriptor, never a second path lookup. Keep concurrent readers safe.
-        if (deferred_) std::call_once(map_once_, [this] { map_payload(); });
-#endif
+        ensure_mapped();
         return base_ + header_->data_start + t.offset;
     }
 
 private:
+    void ensure_mapped() const {
+#ifndef _WIN32
+        if (deferred_) std::call_once(map_once_, [this] { map_payload(); });
+#endif
+    }
     friend class GgufModel;
     friend class GgufSplitValidation;
     // Only owned header values are shared. Payloads always come from the current mapping; no
@@ -834,26 +923,29 @@ inline std::string read_qwen35moe_layer_int(const GgufFile& g, const char* key, 
     }
     if (v->type != MetaType::ARRAY) return std::string(key) + " is not a number or per-layer array";
     if (!meta_is_int_type(v->elem)) return std::string(key) + " array elements must be integers";
-    if (block_count <= 0 || v->count != (uint64_t) block_count || v->items.size() != v->count) {
+    if (block_count <= 0 || v->count != (uint64_t) block_count) {
         return std::string(key) + " array length is " + std::to_string(v->count) + ", expected " +
                std::to_string(block_count) + " (qwen35moe.block_count)";
     }
     const int64_t n_trunk = block_count - n_mtp_layers;
     int64_t common = 0;
-    for (int64_t l = 0; l < block_count; ++l) {
-        const int64_t val = (int64_t) v->items[(size_t) l].u;
+    std::string error;
+    const bool ok = g.visit_integer_array(key, [&](size_t index, uint64_t raw) {
+        const int64_t l = static_cast<int64_t>(index);
+        const int64_t val = static_cast<int64_t>(raw);
         if (val < 0)
-            return std::string(key) + "[" + std::to_string(l) + "] = " + std::to_string(val) + " must be non-negative";
-        const bool trunk_attn = l < n_trunk && full_attn_interval >= 2 && (l % full_attn_interval == full_attn_interval - 1);
-        if (trunk_attn && val <= 0)
-            return std::string(key) + "[" + std::to_string(l) + "] is 0 on a full-attention layer";
-        if (val > 0) {
+            error = std::string(key) + "[" + std::to_string(l) + "] = " + std::to_string(val) + " must be non-negative";
+        else if (val == 0 && l < n_trunk && full_attn_interval >= 2 && l % full_attn_interval == full_attn_interval - 1)
+            error = std::string(key) + "[" + std::to_string(l) + "] is 0 on a full-attention layer";
+        else if (val > 0) {
             if (common == 0) common = val;
             else if (val != common)
-                return std::string(key) + "[" + std::to_string(l) + "] = " + std::to_string(val) +
-                       " disagrees with full-attention value " + std::to_string(common);
+                error = std::string(key) + "[" + std::to_string(l) + "] = " + std::to_string(val) +
+                        " disagrees with full-attention value " + std::to_string(common);
         }
-    }
+        return error.empty();
+    });
+    if (!ok) return !error.empty() ? error : std::string(key) + " has an invalid array extent";
     if (common <= 0) return std::string(key) + " has no positive full-attention entry";
     out = common;
     return {};
@@ -1072,8 +1164,7 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         // One entry per trunk layer; a file with an in-file MTP tail may list the tail too (Qwen4-35B-A3B lists 41
         // for 40 trunk layers).  Only the trunk entries are checked - the tail is not a trunk layer.
         const uint64_t listed = (uint64_t) g.n_layers + (uint64_t) g.n_mtp_layers;
-        if (v->type != MetaType::ARRAY || (v->count != (uint64_t) g.n_layers && v->count != listed) ||
-            v->items.size() != v->count)
+        if (v->type != MetaType::ARRAY || (v->count != (uint64_t) g.n_layers && v->count != listed))
             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
                    " layers (or the " + std::to_string(listed) + " blocks with an in-file MTP tail)";
         if (!meta_is_int_type(v->elem)) return p + "attention.compress_ratios must contain integers";
@@ -1081,7 +1172,24 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         // Qwen3.8-Flash-Next-Uncensored GGUFs carry 48 zeros; 0.1.43 never read the key): it is treated as absent
         // and the compiled pooling block is used.  A list with any non-zero entry is checked in full below.
         bool given = false;
-        for (int64_t l = 0; l < g.n_layers && !given; ++l) given = v->items[(size_t) l].u != 0;
+        int64_t block = 0, bad_layer = -1, bad_ratio = 0, previous_block = 0;
+        const bool scanned=f.visit_integer_array(p+"attention.compress_ratios",[&](size_t index,uint64_t raw) {
+            const int64_t l=static_cast<int64_t>(index),r=static_cast<int64_t>(raw);
+            given = given || r!=0;
+            if (bad_layer<0 && ((r!=0)!=core::is_qsa_layer(g,l) || r<0 || (block && r && r!=block))) {
+                bad_layer=l; bad_ratio=r; previous_block=block;
+            }
+            if (r) block=r;
+            // An all-zero placeholder is legal. A nonzero element after
+            // an early mismatch makes that exact first mismatch definitive.
+            return bad_layer<0 || !given;
+        },static_cast<uint64_t>(g.n_layers));
+        if (given && bad_layer>=0)
+            return p + "attention.compress_ratios[" + std::to_string(bad_layer) + "] = " + std::to_string(bad_ratio) +
+                   ", but full_attention_interval = " + std::to_string(g.qsa_interval) + " makes layer " +
+                   std::to_string(bad_layer) + (core::is_qsa_layer(g,bad_layer) ? " full attention" : " linear attention") +
+                   (previous_block && bad_ratio ? " (and the other full-attention layers pool " + std::to_string(previous_block) + ")" : "");
+        if (!scanned) return p + "attention.compress_ratios has an invalid array extent";
         if (!given) {
             static std::atomic<bool> said{false};   // the guard runs several times in one process: one line
             if (!said.exchange(true, std::memory_order_relaxed)) {
@@ -1090,16 +1198,6 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
                              p.c_str(), (long long) g.idx_block);
             }
             return {};
-        }
-        int64_t block = 0;
-        for (int64_t l = 0; l < g.n_layers; ++l) {
-            const int64_t r = (int64_t) v->items[(size_t) l].u;
-            if ((r != 0) != core::is_qsa_layer(g, l) || r < 0 || (block && r && r != block))
-                return p + "attention.compress_ratios[" + std::to_string(l) + "] = " + std::to_string(r) +
-                       ", but full_attention_interval = " + std::to_string(g.qsa_interval) + " makes layer " +
-                       std::to_string(l) + (core::is_qsa_layer(g, l) ? " full attention" : " linear attention") +
-                       (block && r ? " (and the other full-attention layers pool " + std::to_string(block) + ")" : "");
-            if (r) block = r;
         }
         if (block) g.idx_block = block;
     }

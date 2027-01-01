@@ -289,6 +289,7 @@ NemoChonkBackendStats CpuNemoChonkBackend::stats() const {
   }
   for(const auto& g:append_saved_gdp_)
     st.append_checkpoint_bytes+=uint64_t(g.conv_state.capacity()+g.recurrent_state.capacity())*sizeof(float);
+  st.append_checkpoint_bytes+=append_saved_mask_.capacity();
   st.append_checkpoint_bytes+=uint64_t(append_saved_lengths_.capacity())*sizeof(uint32_t);
   st.packed_parallel_dispatches=packed_parallel_dispatches_;
   st.packed_parallel_fallbacks=packed_parallel_fallbacks_;
@@ -327,6 +328,7 @@ bool CpuNemoChonkBackend::init(const NemoChonkModelDims& dims,
   // Model reconfiguration may have different shapes. Release the previous
   // checkpoint/worker capacities instead of retaining an unrelated model.
   decltype(append_saved_gdp_){}.swap(append_saved_gdp_);
+  decltype(append_saved_mask_){}.swap(append_saved_mask_);
   decltype(append_saved_lengths_){}.swap(append_saved_lengths_);
   packed_expert_pool_.reset();
   decltype(packed_worker_scratch_){}.swap(packed_worker_scratch_);
@@ -394,6 +396,7 @@ bool CpuNemoChonkBackend::init(const NemoChonkModelDims& dims,
   scratch_wide_coeffs_.clear();
   scratch_gdp_k_hat_.resize(size_t(dims_.gdp_qk_dim)*dims_.gdp_householder_order);
   scratch_gdp_beta_.resize(dims_.gdp_householder_order);
+  scratch_gdp_live_.reserve(dims_.gdp_householder_order);
   scratch_gdp_o_vec_.resize(dims_.gdp_v_dim);
   scratch_dsa_idx_k_deq_.resize(dims_.dsa_indexer_head_dim);
   scratch_dsa_k_deq_.resize(dims_.dsa_head_dim);
@@ -613,6 +616,7 @@ bool CpuNemoChonkBackend::gdp_linear_step(uint32_t gdp_layer_idx,
      !decay.valid()||!z.valid()||!out.valid()||
      !prepare_projection_scratch(scratch_wire_row_,{conv,q,kproj,vproj,beta_proj,decay,z,out}))return false;
 
+  if(!preserve_gdp_layer(gdp_layer_idx))return false;
   // Stage 1: Depthwise causal conv4 recurrence (matches nemochonk_gdp_householder3_gfx1101.hip)
   for (uint32_t c = 0U; c < dim; ++c) {
     float* cs = layer_state.conv_state.data() + static_cast<size_t>(c) * conv_k;
@@ -680,6 +684,7 @@ void CpuNemoChonkBackend::gdp_recurrence(
     // recurrent row resident across decay, the ordered reflections and readout.
     // Rows are independent; every row retains its original FP operation order.
     auto& betas=scratch_gdp_beta_;
+    auto& live=scratch_gdp_live_;live.clear();
     for(uint32_t r=0;r<h_order;++r) {
       const float raw_beta = sanitize_f32(beta_values[static_cast<size_t>(h) * h_order + r]);
       betas[r]=0.0f;
@@ -691,6 +696,7 @@ void CpuNemoChonkBackend::gdp_recurrence(
         norm_sq+=static_cast<double>(val)*static_cast<double>(val);
       }
       if(!(norm_sq>static_cast<double>(kKeyNormEps)) || !std::isfinite(norm_sq))continue;
+      live.push_back(r);
       betas[r]=std::clamp(raw_beta,0.0f,2.0f);
       const float inv_norm=1.0f/static_cast<float>(std::sqrt(norm_sq));
       for(uint32_t k=0;k<qk_dim;++k) k_hat[size_t(r)*qk_dim+k]=kr[k]*inv_norm;
@@ -700,9 +706,8 @@ void CpuNemoChonkBackend::gdp_recurrence(
     for(uint32_t v=0;v<v_dim;++v) {
       float* row=S+size_t(v)*qk_dim;
       for(uint32_t k=0;k<qk_dim;++k) row[k]=sanitize_f32(row[k])*alpha;
-      for(uint32_t r=0;r<h_order;++r) {
+      for(uint32_t r:live) {
         const float beta=betas[r];
-        if(beta<=0.0f)continue;
         const float* key=k_hat.data()+size_t(r)*qk_dim;
         // Normalized keys and decayed/updated state are finite by construction.
         const float pred=dot_finite_f32(key,row,qk_dim);
@@ -760,6 +765,7 @@ bool CpuNemoChonkBackend::gdp_linear_batch(uint32_t layer,std::span<const float>
     }
   }catch(const std::bad_alloc&){return false;}
    catch(const std::length_error&){return false;}
+  if(!preserve_gdp_layer(layer))return false;
   auto& state=gdp_states_[layer];
   // A conv weight row and its recurrent history remain resident across
   // the causal token tile. Each channel retains its original operation order.
@@ -771,14 +777,23 @@ bool CpuNemoChonkBackend::gdp_linear_batch(uint32_t layer,std::span<const float>
       cw=scratch_wire_row_.data();
     }else cw=conv.fp32+size_t(c)*conv_k;
     const double bias=weights.conv_bias?double(sanitize_f32(weights.conv_bias[c])):0.0;
+    // Read each convolution window in original lag order. The history is
+    // immutable during the tile: write only its final suffix, not conv_k
+    // shifts and stores for every input token.
     for(size_t t=0;t<count;++t) {
-      for(uint32_t j=0;j+1<conv_k;++j)cs[j]=sanitize_f32(cs[j+1]);
-      cs[conv_k-1]=sanitize_f32(inputs[t*dim+c]);
       double acc=bias;
-      for(uint32_t j=0;j<conv_k;++j)acc+=double(sanitize_f32(cw[j]))*double(cs[j]);
+      const uint32_t old=t<conv_k-1U?conv_k-1U-static_cast<uint32_t>(t):0U;
+      for(uint32_t j=0;j<old;++j)
+        acc+=double(sanitize_f32(cw[j]))*double(sanitize_f32(cs[conv_k-old+j]));
+      const size_t first=t-(conv_k-old-1U);
+      for(uint32_t j=old;j<conv_k;++j)
+        acc+=double(sanitize_f32(cw[j]))*double(sanitize_f32(inputs[(first+(j-old))*dim+c]));
       const float pre=std::isfinite(acc)?static_cast<float>(acc):0.0f;
       scratch_gdp_batch_[0][t*dim+c]=weights.conv_apply_silu?safe_silu_f32(pre):pre;
     }
+    const size_t tail=std::min<size_t>(count,conv_k), old=conv_k-tail;
+    for(size_t j=0;j<old;++j)cs[j]=sanitize_f32(cs[j+tail]);
+    for(size_t j=0;j<tail;++j)cs[old+j]=sanitize_f32(inputs[(count-tail+j)*dim+c]);
   }
   const CpuProjection projs[]={q,kproj,vproj,beta_proj,decay,z};
   for(size_t i=0;i<6;++i)
@@ -819,7 +834,7 @@ bool CpuNemoChonkBackend::dsa_sparse_mqa_step(uint32_t dsa_layer_idx,
       if(w!=0.0f)active_index_heads.push_back(ih);
     }
   }
-  const bool score_indexer=sparse_select&&!active_index_heads.empty();
+  bool score_indexer=sparse_select&&!active_index_heads.empty();
 
   using PD=cpu::PackedGgufDsaWeights;
   const auto* pw=weights.packed_wire;
@@ -883,7 +898,7 @@ bool CpuNemoChonkBackend::dsa_attention(DsaLayerKvCache& cache,uint32_t pos,
                                      std::span<float> q_values,std::span<float> k_values,
                                      std::span<const float> v_values,std::span<const float> iq_values,
                                      std::span<const float> ik_values,std::span<float> heads,
-                                     bool score_indexer) {
+                                     bool& score_indexer,size_t compact_iq_stride) {
   const uint32_t new_len=pos+1,n_heads=dims_.dsa_num_heads,head_dim=dims_.dsa_head_dim,
                  idx_dim=dims_.dsa_indexer_head_dim;
   const auto& active_index_heads=scratch_dsa_active_index_heads_;
@@ -926,6 +941,20 @@ bool CpuNemoChonkBackend::dsa_attention(DsaLayerKvCache& cache,uint32_t pos,
   auto& selected=scratch_dsa_selected_;
   // A dense/tied prefix has implicit positions 0..ns-1; materialize
   // them only for an explicit diagnostic, not for each head/token.
+  const auto iq_head=[&](size_t i) {
+    return iq_values.data()+(compact_iq_stride ? i*compact_iq_stride :
+                             size_t(active_index_heads[i])*idx_dim);
+  };
+  // A zero projected query proves all sanitized index scores tie. Physical
+  // keys/values still get appended and diagnostics retain the exact IDs.
+  if(score_indexer) {
+    bool nonzero=false;
+    for(size_t i=0;i<active_index_heads.size()&&!nonzero;++i) {
+      const auto* q=iq_head(i);
+      nonzero=std::any_of(q,q+idx_dim,[](float x){return x!=0.0f;});
+    }
+    score_indexer=nonzero;
+  }
   if (score_indexer) {
   scratch_dsa_frontier_.reset(dims_.dsa_top_k);
   auto& idx_k_deq = scratch_dsa_idx_k_deq_;
@@ -948,8 +977,9 @@ bool CpuNemoChonkBackend::dsa_attention(DsaLayerKvCache& cache,uint32_t pos,
     }
 
     float total_score = 0.0f;
-    for(uint32_t ih:active_index_heads) {
-      const float* iq = iq_values.data() + static_cast<size_t>(ih) * idx_dim;
+    for(size_t i=0;i<active_index_heads.size();++i) {
+      const uint32_t ih=active_index_heads[i];
+      const float* iq=iq_head(i);
       float d_dot = dot_finite_f32(iq, idx_k_ptr, idx_dim);
       if (weights.indexer_use_relu) d_dot = std::fmax(0.0f, d_dot);
       const float w_ih = scratch_dsa_index_weights_[ih];
@@ -1085,14 +1115,14 @@ bool CpuNemoChonkBackend::dsa_sparse_mqa_batch(uint32_t layer,uint32_t pos,
   const size_t skip_q=dims_.dsa_top_k==1?count:(pos==0?1U:0U);
   if(((skip_q<count||q.present())&&!q.valid())||!k.valid()||!v.valid()||!o.valid()||!ik.valid()||(indexed&&!iq.valid())||
      !prepare_projection_scratch(scratch_wire_row_,{q,k,v,o,ik,indexed?iq:CpuProjection{}}))return false;
-  const uint32_t widths[]={q.rows,k.rows,v.rows,ik.rows,iq.rows,o.cols};
+  const uint32_t iq_width=static_cast<uint32_t>(active.size())*idx_dim;
+  const uint32_t widths[]={q.rows,k.rows,v.rows,ik.rows,iq_width,o.cols};
   try {
     for(size_t i=0;i<6;++i) {
       const size_t n=i==4?indexed:(i==0?count-skip_q:count);
-      if(n>SIZE_MAX/widths[i])return false;
+      if(n && (!widths[i] || n>SIZE_MAX/widths[i]))return false;
       scratch_dsa_batch_[i].resize(n*widths[i]);
     }
-    if(indexed&&active.size()!=idx_heads)scratch_dsa_head_batch_.resize(indexed*idx_dim);
     if(weights.apply_rope) {
       if(head_dim%2U)return false;
       prepare_rope_tile(pos,static_cast<uint32_t>(count),head_dim,dims_.rope_theta);
@@ -1111,23 +1141,24 @@ bool CpuNemoChonkBackend::dsa_sparse_mqa_batch(uint32_t layer,uint32_t pos,
       if(!iq.project_batch(sparse_inputs,scratch_dsa_batch_[4],scratch_wire_row_))return false;
     } else {
       // Project only active head groups for the sparse suffix of the tile.
-      for(uint32_t h:active) {
+      for(size_t i=0;i<active.size();++i) {
+        const uint32_t h=active[i];
         const auto sub=iq.packed?iq.packed->subrows(h*idx_dim,idx_dim):cpu::PackedGgufCpuMatrixView{};
         const CpuProjection head{iq.fp32?iq.fp32+size_t(h)*idx_dim*dim:nullptr,
                                iq.packed?&sub:nullptr,idx_dim,dim};
-        if(!head.project_batch(sparse_inputs,scratch_dsa_head_batch_,scratch_wire_row_))return false;
-        for(size_t t=0;t<indexed;++t)
-          std::copy_n(scratch_dsa_head_batch_.data()+t*idx_dim,idx_dim,
-                      scratch_dsa_batch_[4].data()+t*iq.rows+size_t(h)*idx_dim);
+        auto dst=std::span<float>(scratch_dsa_batch_[4]).subspan(i*indexed*idx_dim,indexed*idx_dim);
+        if(!head.project_batch(sparse_inputs,dst,scratch_wire_row_))return false;
       }
     }
   }
   for(size_t t=0;t<count;++t) {
     auto row=[&](size_t i,size_t index){return std::span<float>(scratch_dsa_batch_[i]).subspan(index*widths[i],widths[i]);};
-    const bool score=indexed&&t>=dense_count;
-    const auto iq_row=score?row(4,t-dense_count):std::span<float>{};
+    bool score=indexed&&t>=dense_count;
+    const size_t stride=score && active.size()!=idx_heads?indexed*idx_dim:0;
+    const auto iq_row=!score?std::span<float>{}:stride?
+        std::span<float>(scratch_dsa_batch_[4]).subspan((t-dense_count)*idx_dim):row(4,t-dense_count);
     if(!dsa_attention(cache,pos+static_cast<uint32_t>(t),weights,t<skip_q?std::span<float>{}:row(0,t-skip_q),row(1,t),row(2,t),
-                      iq_row,row(3,t),row(5,t),score))return false;
+                      iq_row,row(3,t),row(5,t),score,stride))return false;
     ++state_epoch_;
   }
   return o.project_batch(scratch_dsa_batch_[5],outputs,scratch_wire_row_);
@@ -1875,14 +1906,21 @@ bool CpuNemoChonkBackend::restore_state(const NemoChonkStateSnapshot& snap) {
   return true;
 }
 
+bool CpuNemoChonkBackend::preserve_gdp_layer(uint32_t l) {
+  if(!append_checkpoint_active_||append_saved_mask_[l])return true;
+  try {
+    append_saved_gdp_[l]=gdp_states_[l];
+  }catch(const std::bad_alloc&){return false;}
+   catch(const std::length_error&){return false;}
+  append_saved_mask_[l]=1;
+  return true;
+}
+
 bool CpuNemoChonkBackend::begin_append_checkpoint() {
   if(!initialized_||append_checkpoint_active_)return false;
   try {
     append_saved_gdp_.resize(gdp_states_.size());
-    for(size_t l=0;l<gdp_states_.size();++l) {
-      append_saved_gdp_[l].conv_state=gdp_states_[l].conv_state;
-      append_saved_gdp_[l].recurrent_state=gdp_states_[l].recurrent_state;
-    }
+    append_saved_mask_.assign(gdp_states_.size(),0);
     append_saved_lengths_.resize(dsa_kv_.size());
     for(size_t l=0;l<dsa_kv_.size();++l)append_saved_lengths_[l]=dsa_kv_[l].seq_len;
   }catch(const std::bad_alloc&){return false;}
@@ -1897,7 +1935,8 @@ bool CpuNemoChonkBackend::rollback_append_checkpoint() {
   if(!initialized_||!append_checkpoint_active_)return false;
   // No old row can have been overwritten while the mark was active.
   // Preserve all accepted KV bytes, trim only unpublished suffix lengths.
-  gdp_states_.swap(append_saved_gdp_);
+  for(size_t l=0;l<gdp_states_.size();++l)
+    if(append_saved_mask_[l]) std::swap(gdp_states_[l],append_saved_gdp_[l]);
   for(size_t l=0;l<dsa_kv_.size();++l)dsa_kv_[l].seq_len=append_saved_lengths_[l];
   seq_len_=append_saved_seq_len_;
   state_epoch_=append_saved_epoch_;
@@ -1914,6 +1953,7 @@ bool CpuNemoChonkBackend::commit_append_checkpoint() {
 bool CpuNemoChonkBackend::release_append_checkpoint_storage() noexcept {
   if(append_checkpoint_active_)return false;
   decltype(append_saved_gdp_){}.swap(append_saved_gdp_);
+  decltype(append_saved_mask_){}.swap(append_saved_mask_);
   decltype(append_saved_lengths_){}.swap(append_saved_lengths_);
   return true;
 }

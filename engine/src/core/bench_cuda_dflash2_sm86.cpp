@@ -124,6 +124,7 @@ int main(int argc, char** argv) {
     auto fn_open     = reinterpret_cast<decltype(&strata_df2_cuda_open)>(dlsym(dl, "strata_df2_cuda_open"));
     auto fn_bind     = reinterpret_cast<decltype(&strata_df2_cuda_bind_head)>(dlsym(dl, "strata_df2_cuda_bind_head"));
     auto fn_ctx      = reinterpret_cast<decltype(&strata_df2_cuda_context)>(dlsym(dl, "strata_df2_cuda_context"));
+    auto fn_execution=reinterpret_cast<decltype(&strata_df2_cuda_get_execution)>(dlsym(dl,"strata_df2_cuda_get_execution"));
     auto fn_launch   = reinterpret_cast<decltype(&strata_df2_cuda_draft_launch)>(dlsym(dl, "strata_df2_cuda_draft_launch"));
     auto fn_finish   = reinterpret_cast<decltype(&strata_df2_cuda_draft_finish)>(dlsym(dl, "strata_df2_cuda_draft_finish"));
     auto fn_stats    = reinterpret_cast<decltype(&strata_df2_cuda_get_stats)>(dlsym(dl, "strata_df2_cuda_get_stats"));
@@ -269,6 +270,21 @@ int main(int argc, char** argv) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
         std::printf("DRAFT n_new=%d (ndraft=%d, fork=%d): %.3f ms/round (draft[0]=%d p=%.3f)\n",
                     n_new, max_drafts, enable_fork, ms / iters, drafts[0], probs[0]);
+        // Keep parity checks and text formatting outside the timing window.
+        if(const char* exact=std::getenv("STRATA_DF2_BENCH_EXACT_ROWS");exact && std::strcmp(exact,"1")==0){
+            StrataDf2CudaExecution r{};
+            if(!fn_execution||!fn_execution(h,&r)||r.n_new!=n_new||r.n_drafts!=max_drafts){
+                std::fprintf(stderr,"[FAIL] missing/mismatched post-fence draft receipt\n");fn_close(h);return 1;
+            }
+            std::printf("DF2_REPLAY device=%d layers=%d head=%d screen=%d bf16kv=%d fork=%d new=%d drafts=%d captures=%llu H2D=%llu D2H=%llu arena=%d demand=%d prefix=%d\n",
+                r.device_id,r.layers,r.head_type,r.screened,r.bf16_ring,r.forked,r.n_new,r.n_drafts,
+                (unsigned long long)r.graph_captures,(unsigned long long)r.h2d_bytes,(unsigned long long)r.d2h_bytes,
+                r.block_arena,r.demand_graph,r.mask_prefix);
+            std::printf("DF2_EXACT pos=%lld n_new=%d",(long long)(pos-n_new),n_new);
+            for(int i=0;i<7;++i){uint32_t bits;std::memcpy(&bits,&probs[i],sizeof(bits));std::printf(" %d:%08x",drafts[i],unsigned(bits));}
+            std::putchar('\n');
+        }
+
     }
 
     StrataDf2CudaStats st{};

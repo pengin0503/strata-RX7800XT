@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strata/core/dense_stage_price.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <set>
@@ -59,8 +60,8 @@ public:
     static bool served_names(const std::vector<std::string>& shards, bool include_ple_key,
                              std::set<std::string>& out, std::string& err);
     /// Layer split: load only blocks [lb, le) (every other `blk.N.` projection belongs to another GPU's stage; the
-    /// PLE tensors are loaded everywhere).  Process-wide, read by the next `load`; (-1, -1) = all layers.
-    static void set_layer_range(int lb, int le);
+    /// PLE tensors are loaded everywhere).  Scoped to the calling loader thread; (-1, -1) = all layers.
+    static void set_layer_range(int64_t lb, int64_t le);
     /// Layer split: the device bytes `load` would allocate for the matrices of layers [lb, le) - the same walk and
     /// filters, with the default contiguous NativeDense arena priced at its single granule-rounded slab and every
     /// remaining per-matrix allocation rounded up to the granule cudaMalloc backs it with (with STRATA_HC_Q8 the Q8_0
@@ -68,6 +69,10 @@ public:
     /// only, so it allocates nothing and needs no device (#1238).  `table` must hold every tensor the shards carry.
     static bool weight_bytes_for(const std::vector<std::string>& shards, WeightTable& table, bool include_ple_key,
                                  int64_t lb, int64_t le, uint64_t& out, std::string& err);
+    /// Reusable metadata-only quote for one device's current arena/packing policy.
+    /// A failed preparation never vetoes a candidate: weight_bytes_for still checks just its stage.
+    static bool prepare_stage_price(const std::vector<std::string>& shards, WeightTable& table,
+                                    bool include_ple_key, DenseStagePrice& out, std::string& err);
     /// #326: a native pack whose `blk.1.ple_key.weight` row is unquantized (iq_pack --compat-bf16 of a GGUF key
     /// the native kernel also reads, e.g. OrcaRouter's IQ3_XXS) serves the PLE from that row, so it is taken out
     /// of `skip` and `load` does not upload the GGUF key over it.  A quantized row leaves `skip` unchanged.
@@ -97,11 +102,14 @@ public:
     size_t tensor_count() const { return tensor_count_; }
 
 private:
+    static bool scan_stage_price(const std::vector<std::string>&, WeightTable&, bool, int64_t, int64_t,
+                                 uint64_t&, DenseStagePrice*, std::string&);
     void release_native();  // rollback only this load, not an earlier exact-HC admission
     bool load_exact_hc_q8(const std::vector<std::string>& shards, WeightTable& table, std::string& reason,
                           bool compact, bool down);
     std::vector<void*> weights_;
     std::vector<const void*> packed_keys_;   // GGUF-layout pointers registered with STRATA_Q8_PACKED=1
+    int native_device_ = -1;
     void* scratch_ = nullptr;
     void* hc_materialize_ = nullptr;
     int hc_materialize_device_ = -1;
@@ -112,6 +120,6 @@ private:
     int exact_hc_down_device_ = -1;
     uint64_t bytes_ = 0;
     uint64_t allocated_ = 0;
-    std::vector<uint64_t> layer_bytes_;   ///< uploaded bytes per layer
+    std::map<int64_t,uint64_t> layer_bytes_;   ///< uploaded bytes per layer
 };
 } // namespace strata::core

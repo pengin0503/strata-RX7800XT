@@ -116,6 +116,8 @@ if(STRATA_BUILD_HARDWARE_FREE_TESTS)
     df2_topk_lane_test
     df2_causal_prefix_test
     df2_host_log_test
+    test_cuda_semantic_plan
+    test_df2_pack_resources
     q6_head_dpp_layout_test
     hc_down_pair_plan_test
     hc_exact_q8_plan_test

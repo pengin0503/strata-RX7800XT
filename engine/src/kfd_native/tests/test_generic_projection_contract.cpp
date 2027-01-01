@@ -14,6 +14,7 @@
 #include "kfd_prefill_receipt.hpp"
 #include "kfd_native_layer_preflight.hpp"
 #include "kfd_model_contract.hpp"
+#include "kfd_attention_plan.hpp"
 #include <array>
 #include <map>
 #include <set>
@@ -546,7 +547,7 @@ static void test_live_verify_resources() {
    assert(p.split_k==(need&&!tree32&&pair));
    assert(p.pre_bytes==(need?1048576u:0u));
    assert(p.post_bytes==(need?262144u:cold?9728u:0u));
-   assert(p.repack_bytes==262144u);
+   assert(p.repack_bytes==(need?262144u:4096u));
    auto skip=plan_live_verify_resources(true,spec,bench,staged,cold,tree32,pair,false);
    assert(skip.repack_bytes==(need?262144u:0u));
    assert(scalar_only_scratch(true,false,p)==!need);
@@ -556,6 +557,12 @@ static void test_live_verify_resources() {
  struct Descriptor{uint64_t entry_va;bool wave32;uint32_t private_segment_fixed_size,kernarg_size;};
  Descriptor d{0x1000,true,0,24};
  assert(native_repacker_compatible(&d,24));
+ // Last explicit i32 may end at byte 52; full implicit records start at
+ // offset 56, while descriptors for explicit-only operators may end at 52.
+ d.kernarg_size=312;assert(native_repacker_compatible(&d,52));
+ d.kernarg_size=313;assert(!native_repacker_compatible(&d,52));
+ d.kernarg_size=52;assert(native_repacker_compatible(&d,52));
+ d.kernarg_size=51;assert(!native_repacker_compatible(&d,52));
  d.kernarg_size=16;assert(!native_repacker_compatible(&d,24));
  d.kernarg_size=280;assert(native_repacker_compatible(&d,24));
  d.private_segment_fixed_size=1;assert(!native_repacker_compatible(&d,24));
@@ -717,7 +724,110 @@ static void test_df2_shortlist_and_history_bulk() {
  assert(bulk.find({}).recency_dist==scalar.find({}).recency_dist);
 }
 
+static void projected_rows_match_wire_oracle() {
+ using namespace strata::kfd::attention_plan;
+ using strata::glimmer::quant::dequantize_row_q4_0;
+ using strata::glimmer::quant::dequantize_row_q8_0;
+ // Mixed wire roles, deliberately asymmetric H/Q/KV. With Q4_0, low
+ // nibbles occupy the first 16 columns and high nibbles the next 16.
+ const KernelBank<int> bank{.q8=8,.q4_0=2};
+ constexpr int h=256,q=512,kv=32;
+ for(const auto [wire,n,k,tag]:std::array<std::array<int,4>,5>{{
+         {2,q,h,1},{8,kv,h,2},{2,kv,h,3},{8,q,h,4},{8,h,q,5}}}){
+     const size_t block=wire==2?18u:34u;
+     const size_t stride=size_t(k/32)*block;
+     std::vector<uint8_t> raw(size_t(n)*stride);
+     std::vector<float> decoded(k);
+     auto code=[&](int row,int col){return (row*5+col*7+(row*col)%17+tag*11)%(wire==2?16:251)-(wire==2?8:125);};
+     for(int row=0;row<n;++row)for(int b=0;b<k/32;++b){
+         auto* dst=raw.data()+size_t(row)*stride+size_t(b)*block;
+         dst[0]=0;dst[1]=0x3c; // exact binary16 unity
+         for(int i=0;i<32;++i){
+             const auto x=code(row,b*32+i);
+             if(wire==8)dst[2+i]=static_cast<uint8_t>(x);
+             else dst[2+i%16]|=uint8_t((x+8)<<(i>=16?4:0));
+         }
+     }
+     const auto w=matrix(uint32_t(wire),n,k,raw.size(),reinterpret_cast<uintptr_t>(raw.data()));
+     assert(w);
+     const auto route=bind_row_projection(w->wire,WeightLayout::Tile16,w->n,w->k,1,{true,true},bank);
+     assert(route&&route->kernel==wire);
+     // The fixture checks physical input geometry + actual emitted ABI, not
+     // the device Tile16 repack or WMMA arithmetic.
+     assert(emit_row_arguments(*route,w->va,0x1000,0,0,0x2000,[&](const auto& args){
+         using A=std::remove_cvref_t<decltype(args)>;
+         if constexpr(std::is_same_v<A,GemmWmmaQ4kArgs>){
+             assert(args.N==n&&args.K==k&&args.M==1&&args.d_w==w->va);
+             for(int row=0;row<args.N;++row){
+                 const auto* src=reinterpret_cast<const uint8_t*>(args.d_w)+size_t(row)*stride;
+                 assert((wire==2?dequantize_row_q4_0:dequantize_row_q8_0)(src,decoded.data(),k));
+                 int actual=0,expected=0;
+                 for(int j=0;j<args.K;++j){const int x=(j*3+tag)%13-6;
+                     actual+=int(decoded[j])*x;expected+=code(row,j)*x;}
+                 assert(actual==expected);
+             }
+             return true;
+         }else return false;
+     }));
+ }
+}
+static void physical_attention_and_vocab() {
+ using namespace strata::kfd::attention_plan;
+ // Native GEMV axes are N x K; GGUF wire dimensions are the reverse.
+ const auto m=matrix(12,128,256,128*144,0x1000);
+ assert(m && m->va==0x1000 && m->n==128 && m->k==256);
+ assert(!matrix(12,128,256,128*144-1,0x1000));
+ assert(!matrix(12,128,256,128*144,UINT64_MAX-128));
+ assert(!matrix(12,128,256,128*144,0));
+ auto u=matrix(18,128,256,128*98,0x8000);
+ assert(u && !can_pair(*m,*u,18,true) && !can_pair(*u,*u,18,false));
+ assert(can_pair(*u,*u,18,true));
+ auto differently_shaped=*u; differently_shaped.k*=2;
+ assert(!can_pair(*u,differently_shaped,18,true));
+ auto cut=lm_slice(14,256,176,128,176*210);
+ assert(cut && cut->amd_bytes==128*210 && cut->cuda_offset==cut->amd_bytes &&
+        cut->cuda_rows==48 && cut->row_bytes==210 && cut->amd_rows==128);
+ assert(!lm_slice(14,256,176,127,176*210));
+ assert(!lm_slice(14,256,176,192,176*210));
+ assert(!lm_slice(14,256,176,176,176*210+1));
+ assert(!lm_slice(13,256,176,176,176*210));
+ assert(lm_slice(14,256,176,176,176*210)->cuda_rows==0);
+ auto wide=lm_slice(14,256,202048,202048,202048ull*210);
+ assert(wide && wide->partial_plane_bytes(false,false,32)==32ull*3157*4);
+ assert(wide->partial_plane_bytes(true,false,16)==16ull*6314*4);
+ assert(wide->partial_plane_bytes(true,true,0)==6314ull*4);
+ assert(wide->partial_plane_bytes(true,true,16)==16ull*3157*4);
+ assert(!drop_entry_plane(false,true,false));
+ assert(!drop_entry_plane(true,false,false));
+ assert(!drop_entry_plane(true,true,true));
+ assert(drop_entry_plane(true,true,false));
+ // Read the actual raw Q6_K slice data on each side of the proposed cut.
+ // Contract row order and independent CPU decoding (no GPU parity claim).
+ std::vector<uint8_t> raw(176u*210);std::array<float,256> decoded{};
+ for(size_t row=0;row<176;++row){
+     auto* block=raw.data()+row*210;
+     for(int i=0;i<208;++i)block[i]=static_cast<uint8_t>((i*71u+row*131u+7u)%251);
+     block[208]=0;block[209]=0x38;
+ }
+ auto value=[&](const uint8_t* base,size_t row){
+     assert(strata::glimmer::quant::dequantize_row_q6_k(base+row*cut->row_bytes,decoded.data(),decoded.size()));
+     double score=0; for(size_t i=0;i<decoded.size();++i)score+=decoded[i]*double(int(i%7)-3);
+     return score;
+ };
+ std::vector<double> full(176),joined;
+ for(size_t i=0;i<full.size();++i)full[i]=value(raw.data(),i);
+ for(int i=0;i<cut->amd_rows;++i)joined.push_back(value(raw.data(),i));
+ for(int i=0;i<cut->cuda_rows;++i)joined.push_back(value(raw.data()+cut->cuda_offset,i));
+ assert(full==joined && !std::all_of(full.begin()+1,full.end(),[&](double x){return x==full[0];}));
+ uint64_t cursor=11;
+ assert(reserve_aligned(cursor,257)==256 && cursor==513);
+ assert(reserve_aligned(cursor,1)==768 && cursor==769);
+ cursor=UINT64_MAX-5;assert(!reserve_aligned(cursor,16) && cursor==UINT64_MAX-5);
+ cursor=256;assert(!reserve_aligned(cursor,UINT64_MAX) && cursor==256);
+}
 int main() {
+ physical_attention_and_vocab();
+ projected_rows_match_wire_oracle();
  test_df2_shortlist_and_history_bulk();
  test_terminal_lm_plan();
  test_df2_dynamic_topk_geometry();

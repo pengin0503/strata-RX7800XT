@@ -15,7 +15,9 @@
 #include <cstdio>
 #include <limits>
 #include <vector>
-#if defined(__AVX512F__)
+#include <type_traits>
+#include <stdexcept>
+#if defined(__AVX512F__) || defined(__AVX2__)
 #include <immintrin.h>
 #endif
 
@@ -133,157 +135,168 @@ inline uint32_t* find_head_trigram(uint32_t* tab, const int32_t* h, size_t mask,
     });
 }
 
-template <typename TokAt>
-int match_plain(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t cur,
-                int min_match, int max_match, int max_k, int32_t* out, int& last_match,
-                bool repeat_committed = false, bool* repeated = nullptr, const int32_t* history = nullptr) noexcept {
-    last_match = 0;
-    if (pos == nullptr || out == nullptr || max_k <= 0 || max_match <= 0 || min_match > max_match) return 0;
-    const int ways = std::clamp(n_pos, 0, kCandidateCap);
-    const int eff_min = std::max(min_match, 1);
-    size_t best_end = 0;
-    int best_len = 0;
-    const int32_t cur_tok = history ? history[cur] : tok_at(cur);
-    for (int w = 0; w < ways; ++w) {
-        const size_t p = pos[w];
-        if (p >= cur) continue;                             // the current suffix itself
-        // End positions descend; older candidates cannot beat best_len or reach min_match.
-        const int need = std::max(best_len + 1, eff_min);
-        if (p + 1 < static_cast<size_t>(need)) break;
-        const size_t check_off = static_cast<size_t>(need - 1);
-        if (history) {
-            if (history[p] != cur_tok) continue;
-            if (history[p - check_off] != history[cur - check_off]) continue;
-            // Full-cap fast path (commonly 32 or 64 tokens when copying code/prose).
-            // Compare complete, committed spans only; pending draft IDs are not contiguous.
-            if (max_match >= 16 && p + 1 >= static_cast<size_t>(max_match) &&
-                std::memcmp(history + p - static_cast<size_t>(max_match - 1),
-                            history + cur - static_cast<size_t>(max_match - 1),
-                            static_cast<size_t>(max_match) * sizeof(int32_t)) == 0) {
-                best_len = max_match;
-                best_end = p;
-                break;
-            }
-            const int limit = static_cast<int>(std::min<size_t>(static_cast<size_t>(max_match), p + 1));
-            const int32_t* const hp = history + p;
-            const int32_t* const hc = history + cur;
-            int len = 1;
+// Integer-only comparison primitives. A mismatch mask gives the exact
+// first differing lane; no scalar reread of the failed SIMD group.
+int reverse_match(const int32_t* a,const int32_t* b,int limit) noexcept {
+    if(limit>=16&&std::memcmp(a-(limit-1),b-(limit-1),size_t(limit)*sizeof(*a))==0)return limit;
+    int n=0;
 #if defined(__AVX512F__)
-            while (len + 16 <= limit) {
-                const __m512i vp512 = _mm512_loadu_si512(reinterpret_cast<const void*>(hp - len - 15));
-                const __m512i vc512 = _mm512_loadu_si512(reinterpret_cast<const void*>(hc - len - 15));
-                const uint16_t diff = static_cast<uint16_t>(~_mm512_cmpeq_epi32_mask(vp512, vc512));
-                if (diff) {
-                    // We scan backwards: lane 15 is the next token. The mask
-                    // already locates the mismatch; avoid rereading the block.
-                    len += std::countl_zero(diff);
-                    break;
-                }
-                len += 16;
-            }
+    for(;limit-n>=16;n+=16) {
+        const auto va=_mm512_loadu_si512(a-n-15),vb=_mm512_loadu_si512(b-n-15);
+        const auto diff=static_cast<uint16_t>(~_mm512_cmpeq_epi32_mask(va,vb));
+        if(diff)return n+std::countl_zero(diff);
+    }
 #endif
-            while (len + 2 <= limit) {
-                uint64_t vp = 0, vc = 0;
-                std::memcpy(&vp, hp - len - 1, sizeof(uint64_t));
-                std::memcpy(&vc, hc - len - 1, sizeof(uint64_t));
-                if (vp != vc) break;
-                len += 2;
-            }
-            while (len < limit && hp[-len] == hc[-len]) ++len;
-            if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
-        } else {
-            if (tok_at(p) != cur_tok) continue;
-            if (tok_at(p - check_off) != tok_at(cur - check_off)) continue;
-            int len = 1;
-            while (len < max_match && static_cast<size_t>(len) <= p &&
-                   tok_at(p - static_cast<size_t>(len)) == tok_at(cur - static_cast<size_t>(len))) {
-                ++len;
-            }
-            if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
+#if defined(__AVX2__)
+    for(;limit-n>=8;n+=8) {
+        const auto va=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a-n-7));
+        const auto vb=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b-n-7));
+        const auto diff=static_cast<uint8_t>(~_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(va,vb))));
+        if(diff)return n+std::countl_zero(diff);
+    }
+#endif
+    for(;limit-n>=2;n+=2) {
+        uint64_t x,y;std::memcpy(&x,a-n-1,sizeof(x));std::memcpy(&y,b-n-1,sizeof(y));
+        if(x!=y)return n+(a[-n]==b[-n]);
+    }
+    return n+int(n<limit&&a[-n]==b[-n]);
+}
+int forward_match(const int32_t* a,const int32_t* b,int limit) noexcept {
+    int n=0;
+#if defined(__AVX512F__)
+    for(;limit-n>=16;n+=16) {
+        const auto va=_mm512_loadu_si512(a+n),vb=_mm512_loadu_si512(b+n);
+        const auto diff=static_cast<uint16_t>(~_mm512_cmpeq_epi32_mask(va,vb));
+        if(diff)return n+std::countr_zero(diff);
+    }
+#endif
+#if defined(__AVX2__)
+    for(;limit-n>=8;n+=8) {
+        const auto va=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a+n));
+        const auto vb=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b+n));
+        const auto diff=static_cast<uint8_t>(~_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(va,vb))));
+        if(diff)return n+std::countr_zero(diff);
+    }
+#endif
+    for(;limit-n>=2;n+=2) {
+        uint64_t x,y;std::memcpy(&x,a+n,sizeof(x));std::memcpy(&y,b+n,sizeof(y));
+        if(x!=y)return n+(a[n]==b[n]);
+    }
+    return n+int(n<limit&&a[n]==b[n]);
+}
+// A committed history and an immutable pending draft are two spans. Match
+// whole contiguous runs on either side of their seam. Pending proposals
+// never mutate the committed index, and no combined token vector is made.
+struct TokenView {
+    const int32_t* history;
+    size_t committed;
+    const int32_t* pending=nullptr;
+    size_t extra=0;
+    [[nodiscard]] const int32_t* ptr(size_t p) const noexcept {
+        return p<committed?history+p:pending+(p-committed);
+    }
+    [[nodiscard]] int32_t at(size_t p) const noexcept {return *ptr(p);}
+    [[nodiscard]] int back(size_t a,size_t b,int limit) const noexcept {
+        int n=0;
+        while(n<limit) {
+            const size_t x=a-size_t(n),y=b-size_t(n);
+            const size_t xrun=x<committed?x+1:x-committed+1;
+            const size_t yrun=y<committed?y+1:y-committed+1;
+            const int chunk=static_cast<int>(std::min({size_t(limit-n),xrun,yrun}));
+            const int got=reverse_match(ptr(x),ptr(y),chunk);
+            n+=got;if(got!=chunk)break;
         }
-        if (best_len == max_match) break;
+        return n;
     }
-    if (best_len < eff_min) return 0;
-    last_match = best_len;
-    int k = 0;
-    // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.
-    if (history) {
-        k = static_cast<int>(std::min(static_cast<size_t>(max_k), cur - best_end));
-        std::memmove(out, history + best_end + 1, static_cast<size_t>(k) * sizeof(int32_t));
-    } else {
-        for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = tok_at(q);
+    [[nodiscard]] int forward(size_t a,size_t b,int limit) const noexcept {
+        int n=0;
+        const size_t total=committed+extra;
+        while(n<limit) {
+            const size_t x=a+size_t(n),y=b+size_t(n);
+            const size_t xrun=(x<committed?committed:total)-x;
+            const size_t yrun=(y<committed?committed:total)-y;
+            const int chunk=static_cast<int>(std::min({size_t(limit-n),xrun,yrun}));
+            const int got=forward_match(ptr(x),ptr(y),chunk);
+            n+=got;if(got!=chunk)break;
+        }
+        return n;
     }
-    // Shelf-style cyclic continuation. Only repeat a fully observed period
-    // following a strong matching suffix, never pending neural tokens.
-    if (repeat_committed && k < max_k && best_len >= kPeriodicMinMatch && k >= 2 &&
-        cur - best_end <= static_cast<size_t>(best_len)) {
-        if (repeated) *repeated = true;
-        if (max_k - k < 32) {
-            const int period = k;
-            for (; k < max_k; ++k) out[k] = out[k - period];
-        } else {
-            while (k < max_k) {
-                const int count = (std::min)(k, max_k - k);
-                std::memcpy(out+k, out, static_cast<size_t>(count)*sizeof(*out));
-                k += count;
-            }
+    void copy(size_t first,int count,int32_t* out) const noexcept {
+        const size_t n=static_cast<size_t>(count);
+        const size_t from_history=first<committed?std::min(n,committed-first):0;
+        const size_t from_pending=n-from_history;
+        if(from_pending)std::memmove(out+from_history,pending+(first+from_history-committed),from_pending*sizeof(*out));
+        if(from_history)std::memmove(out,history+first,from_history*sizeof(*out));
+    }
+};
+
+int match_plain(const uint32_t* pos,int n_pos,const TokenView& tokens,size_t cur,
+    int min_match,int max_match,int max_k,int32_t* out,int& last_match,
+    bool repeat_committed=false,bool* repeated=nullptr) noexcept {
+    last_match=0;
+    if(!pos||!out||max_k<=0||max_match<=0||min_match>max_match)return 0;
+    const int ways=std::clamp(n_pos,0,kCandidateCap),eff_min=std::max(min_match,1);
+    size_t best_end=0;int best_len=0;
+    const int32_t cur_tok=tokens.at(cur);
+    for(int w=0;w<ways;++w) {
+        const size_t p=pos[w];
+        if(p>=cur)continue;
+        const int need=std::max(best_len+1,eff_min);
+        if(p+1<size_t(need))break;
+        const size_t off=size_t(need-1);
+        if(tokens.at(p)!=cur_tok||tokens.at(p-off)!=tokens.at(cur-off))continue;
+        const int limit=static_cast<int>(std::min(size_t(max_match),p+1));
+        const int len=tokens.back(p,cur,limit);
+        if(len>best_len){best_len=len;best_end=p;}
+        if(best_len==max_match)break;
+    }
+    if(best_len<eff_min)return 0;
+    last_match=best_len;
+    int k=static_cast<int>(std::min(size_t(max_k),cur-best_end));
+    tokens.copy(best_end+1,k,out);
+    // Repeat only a fully observed committed period.
+    if(repeat_committed&&k<max_k&&best_len>=kPeriodicMinMatch&&k>=2&&cur-best_end<=size_t(best_len)) {
+        if(repeated)*repeated=true;
+        if(max_k-k<32) {
+            const int period=k;
+            for(;k<max_k;++k)out[k]=out[k-period];
+        }else while(k<max_k) {
+            const int count=(std::min)(k,max_k-k);
+            std::memcpy(out+k,out,size_t(count)*sizeof(*out));k+=count;
         }
     }
     return k;
 }
 
-template <typename TokAt>
-int match_consensus(const uint32_t* pos, int n_pos, const TokAt& tok_at, size_t cur,
-                    int min_match, int max_match, int cons_single, int max_k, int32_t* out, int& last_match) noexcept {
-    last_match = 0;
-    if (pos == nullptr || out == nullptr || max_k <= 0 || max_match <= 0 || min_match > max_match) return 0;
-    const int eff_min = std::max(min_match, 0);
-    const int ways = std::clamp(n_pos, 0, kCandidateCap);
-    size_t ends[kCandidateCap];
-    int lens[kCandidateCap];
-    int m = 0;
-    const int32_t cur_tok = tok_at(cur);
-    const size_t min_off = eff_min > 1 ? static_cast<size_t>(eff_min - 1) : 0;
-    for (int w = 0; w < ways; ++w) {
-        const size_t p = pos[w];
-        if (p >= cur) continue;
-        if (p + 1 < static_cast<size_t>(eff_min)) break; // all remaining ends are older
-        if (eff_min > 0) {
-            if (tok_at(p) != cur_tok) continue;
-            if (min_off > 0 && tok_at(p - min_off) != tok_at(cur - min_off)) continue;
-        }
-        int len = eff_min > 0 ? 1 : 0;
-        while (len < max_match && static_cast<size_t>(len) <= p &&
-               tok_at(p - static_cast<size_t>(len)) == tok_at(cur - static_cast<size_t>(len))) {
-            ++len;
-        }
-        if (len >= eff_min) { ends[m] = p; lens[m] = len; ++m; }
+int match_consensus(const uint32_t* pos,int n_pos,const TokenView& tokens,size_t cur,
+    int min_match,int max_match,int cons_single,int max_k,int32_t* out,int& last_match) noexcept {
+    last_match=0;
+    if(!pos||!out||max_k<=0||max_match<=0||min_match>max_match)return 0;
+    const int eff_min=std::max(min_match,0),ways=std::clamp(n_pos,0,kCandidateCap);
+    size_t ends[kCandidateCap];int lens[kCandidateCap],m=0;
+    const int32_t cur_tok=tokens.at(cur);
+    const size_t off=eff_min>1?size_t(eff_min-1):0;
+    for(int w=0;w<ways;++w) {
+        const size_t p=pos[w];if(p>=cur)continue;
+        if(p+1<size_t(eff_min))break;
+        if(eff_min>0&&(tokens.at(p)!=cur_tok||(off>0&&tokens.at(p-off)!=tokens.at(cur-off))))continue;
+        const int lim=static_cast<int>(std::min(size_t(max_match),p+1));
+        const int len=tokens.back(p,cur,lim);
+        if(len>=eff_min){ends[m]=p;lens[m]=len;++m;}
     }
-    if (m == 0) return 0;
-    int k = 0;
-    if (m >= 2) {
-        for (; k < max_k; ++k) {
-            const size_t a = ends[0] + 1 + static_cast<size_t>(k);
-            const size_t b = ends[1] + 1 + static_cast<size_t>(k);
-            if (a > cur || b > cur) break;
-            const int32_t ta = tok_at(a);
-            if (ta != tok_at(b)) break;
-            bool ok = true;
-            for (int j = 2; j < m && ok; ++j) {
-                const size_t c2 = ends[j] + 1 + static_cast<size_t>(k);
-                ok = c2 <= cur && tok_at(c2) == ta;
-            }
-            if (!ok) break;
-            out[k] = ta;
-        }
-        if (k > 0) { last_match = std::min(lens[0], lens[1]); return k; }
+    if(!m)return 0;
+    if(m>=2) {
+        // Newest end bounds every other candidate's continuation. Reduce
+        // common length over full contiguous spans, publish exactly once.
+        int common=static_cast<int>(std::min(size_t(max_k),cur-ends[0]));
+        for(int j=1;j<m&&common;++j)common=tokens.forward(ends[0]+1,ends[j]+1,common);
+        if(common>0){tokens.copy(ends[0]+1,common,out);last_match=std::min(lens[0],lens[1]);return common;}
     }
-    int best = 0;
-    for (int j = 1; j < m; ++j) if (lens[j] > lens[best]) best = j;
-    if (lens[best] < cons_single) return 0;
-    for (size_t q = ends[best] + 1; q <= cur && k < max_k; ++q) out[k++] = tok_at(q);
-    last_match = lens[best];
-    return k;
+    int best=0;
+    for(int j=1;j<m;++j)if(lens[j]>lens[best])best=j;
+    if(lens[best]<cons_single)return 0;
+    const int k=static_cast<int>(std::min(size_t(max_k),cur-ends[best]));
+    tokens.copy(ends[best]+1,k,out);last_match=lens[best];return k;
 }
 
 // Stack-only numeric progression drafter over a contiguous token span (zero heap allocations for max_k <= 64).
@@ -293,11 +306,10 @@ int numeric_progression_draft_span(const int32_t* h, int n, int d0, int max_k, i
     const int W = std::min(n, kNumWindow);
     h += n - W;
     n = W;
-    std::vector<int32_t> pinned;
-    const auto before = std::less<const int32_t*>{};
-    if (before(out, h+n) && before(h, out+max_k)) {
-        pinned.assign(h, h+n);
-        h = pinned.data();
+    int32_t pinned[kNumWindow];
+    const auto before=std::less<const int32_t*>{};
+    if(before(out,h+n)&&before(h,out+max_k)) {
+        std::memcpy(pinned,h,size_t(n)*sizeof(*h));h=pinned;
     }
 
     // Only the last six samples per column and the last three periods
@@ -482,11 +494,16 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
         shelf2_.resize(kShelfBuckets);
         shelf4_.resize(kShelfBuckets);
     } else {
-        table_.resize(cap);
-        previous_.reserve(clamped_cap);
+        // Capacity hint is a ceiling for the same historical bounded
+        // policy, not an eager allocation for every serving slot. Keep
+        // the idle table tiny; growing before saturation is lossless.
+        table_limit_ = cap;
+        table_.resize(std::min<size_t>(cap,64));
+        cap=table_.size();
     }
     mask_ = cap - 1;
-    hist_.reserve(clamped_cap);
+    // Actual prompt ingestion reserves the live vectors. Auto-SAM and
+    // Shelf retain their original fixed bucket geometry.
 }
 
 void SuffixDrafter::set_shadow_sam(bool on) {
@@ -599,6 +616,7 @@ void SuffixDrafter::reset() {
     last_source_ = 0;
     shelf_repeat_noted_ = false;
     prompt_prefix_active_ = false;
+    prompt_prefix_source_ = 0;
     sam_synced_ = 0;
     if (sam_holder_.use_count() > 1) sam_holder_.reset();
     else if (sam_holder_) sam_holder_->sam.reset();
@@ -608,12 +626,65 @@ uint64_t SuffixDrafter::key_at(size_t end) const {
     return trigram_key(hist_[end - 2], hist_[end - 1], hist_[end]);
 }
 
-// Position-only buckets, after Radiance core/sched/ngram.cpp. Recompute
-// Strata's complete legacy hash from the indexed end even on collisions:
-// equal hashes still share one chain, then match_* checks actual IDs.
-uint32_t* SuffixDrafter::find_head(uint64_t key) {
-    return probe_position(table_.data(), mask_, key >> 1,
-                          [&](size_t end) { return key_at(end) == key; });
+// Grow before the live upper bound exceeds 1/4 capacity; allocate
+// an eighth-full next table for low probe cost and never
+// exceed the old nominal table limit. Rebinding chronological occurrences
+// preserves both the exact hash-collision chains and inverse insertion
+// order required by prompt-tail rollback.
+size_t SuffixDrafter::desired_table_size(size_t tokens) const noexcept {
+    if(!table_limit_)return 0;
+    size_t cap=std::min<size_t>(table_limit_,64);
+    // Avoid overflow of 2*tokens for unusually large histories.
+    while(cap<table_limit_&&tokens>cap/8)cap*=2;
+    return cap;
+}
+void SuffixDrafter::ensure_trigram_capacity(size_t tokens) {
+    if(!table_limit_||table_.size()==table_limit_||
+       tokens<=table_.size()/4)return;
+    const size_t cap=desired_table_size(tokens);
+    if(cap<=table_.size())return;
+    std::vector<uint32_t> fresh(cap);
+    const size_t mask=cap-1;
+    const auto* h=hist_.data();
+    for(size_t end=2;end<hist_.size()&&end<=UINT32_MAX;++end) {
+        const int32_t a=h[end-2],b=h[end-1],c=h[end];
+        auto* head=find_head_trigram(fresh.data(),h,mask,trigram_key(a,b,c),a,b,c);
+        // Old table could not saturate before growing, so predecessor
+        // positions are already exact; no second occurrence array.
+        if(head)*head=static_cast<uint32_t>(end);
+    }
+    table_.swap(fresh);
+    mask_=mask;
+}
+void SuffixDrafter::release_excess_index(size_t incoming) {
+    const size_t want=desired_table_size(incoming);
+    // Only reclaim a large, empty default table when the replacement
+    // is substantially smaller; normal reset/replay keeps warm memory.
+    if(!hist_.empty())return;
+    if(want&&table_.size()/4>want) {
+        std::vector<uint32_t> small(want);
+        table_.swap(small);mask_=want-1;
+    }
+    if(previous_.capacity()/4>incoming)std::vector<uint32_t>().swap(previous_);
+    if(hist_.capacity()/4>incoming)std::vector<int32_t>().swap(hist_);
+}
+void SuffixDrafter::replace_prompt_prefix(size_t common,size_t incoming) {
+    if(common>=hist_.size())return;
+    if(!table_.empty()&&!sam_holder_&&hist_.size()<=table_.size()&&
+       hist_.size()<=previous_.size()&&common>=hist_.size()-common) {
+        auto* tab=table_.data();const auto* h=hist_.data();
+        for(size_t end=hist_.size();end>std::max<size_t>(2,common);) {
+            --end;
+            const int32_t a=h[end-2],b=h[end-1],c=h[end];
+            if(auto* head=find_head_trigram(tab,h,mask_,trigram_key(a,b,c),a,b,c))
+                *head=previous_[end];
+        }
+        previous_.resize(common);hist_.resize(common);
+        shelf_repeat_noted_=false;
+    }else {
+        reset();
+        release_excess_index(incoming);
+    }
 }
 
 SuffixDrafter::CandidateView SuffixDrafter::recent(uint32_t end, int limit, uint32_t* pos) const {
@@ -652,102 +723,91 @@ SuffixDrafter::CandidateView SuffixDrafter::candidates(int32_t a, int32_t b, int
     return {pair.pos, pair.pos[1] ? 2 : pair.pos[0] ? 1 : 0};
 }
 
-size_t SuffixDrafter::ingest_prompt_prefix(const int64_t* ids, size_t prefix_len, size_t budget) {
+size_t SuffixDrafter::ingest_prompt_prefix(const int64_t* ids, size_t prefix_len, size_t budget,size_t planned_total) {
     if (ids == nullptr || prefix_len == 0 || budget == 0) return 0;
-    if (prompt_prefix_active_) {
-        // Fast path for monotonically growing chunks of the same in-flight prompt.
-        // Boundary checks catch an unexpected prompt switch after cancellation.
-        if (hist_.size() > prefix_len ||
-            (!hist_.empty() && (static_cast<int64_t>(hist_.front()) != ids[0] ||
-                                static_cast<int64_t>(hist_.back()) != ids[hist_.size() - 1]))) {
-            prompt_prefix_active_ = false;
-        }
+    if(prompt_prefix_active_) {
+        // Fast path applies only to the same immutable input allocation.
+        // A different prompt can share both endpoints while changing the
+        // entire interior. Revalidate such a replacement immediately.
+        if(prompt_prefix_source_!=reinterpret_cast<uintptr_t>(ids)||hist_.size()>prefix_len||
+           (!hist_.empty()&&(static_cast<int64_t>(hist_.front())!=ids[0]||
+            static_cast<int64_t>(hist_.back())!=ids[hist_.size()-1])))
+            prompt_prefix_active_=false;
     }
-    if (!prompt_prefix_active_) {
-        const size_t common = prefix_len < hist_.size() - hist_.size() / 2 ? 0 : static_cast<size_t>(
-            std::mismatch(hist_.begin(), hist_.end(), ids, ids + prefix_len).first - hist_.begin());
-        if (common < hist_.size()) {
-            if (!table_.empty() && !sam_holder_ && hist_.size() <= table_.size() &&
-                hist_.size() <= previous_.size() && common >= hist_.size() - common) {
-                uint32_t* const tab = table_.data();
-                const int32_t* const h = hist_.data();
-                const size_t mask = mask_;
-                for (size_t end = hist_.size(); end > std::max<size_t>(2, common);) {
-                    --end;
-                    const int32_t a = h[end - 2], b = h[end - 1], c = h[end];
-                    if (uint32_t* head = find_head_trigram(tab, h, mask, trigram_key(a, b, c), a, b, c)) {
-                        *head = previous_[end];
-                    }
-                }
-                previous_.resize(common);
-                hist_.resize(common);
-                shelf_repeat_noted_ = false;
-            } else {
-                reset();
-            }
-        }
-        last_match_ = last_source_ = 0;
-        prompt_prefix_active_ = true;
+    if(!prompt_prefix_active_) {
+        const size_t common=prefix_len<hist_.size()-hist_.size()/2?0:static_cast<size_t>(
+            std::mismatch(hist_.begin(),hist_.end(),ids,ids+prefix_len).first-hist_.begin());
+        replace_prompt_prefix(common,std::max(prefix_len,planned_total));
+        last_match_=last_source_=0;
+        prompt_prefix_active_=true;prompt_prefix_source_=reinterpret_cast<uintptr_t>(ids);
     }
     const size_t keep = hist_.size();
     if (keep >= prefix_len) return 0;
     const size_t take = std::min(prefix_len - keep, budget);
+    // The serving caller already knows the immutable full prompt extent.
+    // Reserve the physical table once before chunked prefill; the hint
+    // affects memory allocation only, never indexing or model input.
+    if(planned_total) {
+        const size_t planned=std::max(prefix_len,planned_total);
+        if(!table_.empty()) {
+            const size_t indexed=std::min<size_t>(planned,static_cast<size_t>(UINT32_MAX)+1);
+            if(indexed>previous_.capacity())previous_.reserve(indexed);
+            ensure_trigram_capacity(planned);
+        }
+        if(planned>hist_.capacity())hist_.reserve(planned);
+    }
     append_ids(ids + keep, take);
     return take;
 }
 
 void SuffixDrafter::set_prompt(const std::vector<int64_t>& ids) {
-    prompt_prefix_active_ = false;
-    const size_t common = ids.size() < hist_.size() - hist_.size() / 2 ? 0 : static_cast<size_t>(
-        std::mismatch(hist_.begin(), hist_.end(), ids.begin(), ids.end()).first - hist_.begin());
-    if (common < hist_.size()) {
-        // llama.cpp common/ngram-map.cpp retains the unchanged part of a
-        // shortened request. Here unwind the exact insertion order instead:
-        // clearing a new key cannot break an older probe chain (its bucket
-        // was empty at that time). Restore evicted occurrences directly.
-        // Rebuild on large edits, possibly saturated tables or indexed SAM.
-        if (!table_.empty() && !sam_holder_ && hist_.size() <= table_.size() &&
-            hist_.size() <= previous_.size() && common >= hist_.size() - common) {
-            uint32_t* const tab = table_.data();
-            const int32_t* const h = hist_.data();
-            const size_t mask = mask_;
-            for (size_t end = hist_.size(); end > std::max<size_t>(2, common);) {
-                --end;
-                const int32_t a = h[end - 2], b = h[end - 1], c = h[end];
-                if (uint32_t* head = find_head_trigram(tab, h, mask, trigram_key(a, b, c), a, b, c)) {
-                    *head = previous_[end];
-                }
-            }
-            previous_.resize(common);
-            hist_.resize(common);
-            shelf_repeat_noted_ = false;
-        } else {
-            reset();
-        }
-    }
+    prompt_prefix_active_=false;prompt_prefix_source_=0;
+    const size_t common=ids.size()<hist_.size()-hist_.size()/2?0:static_cast<size_t>(
+        std::mismatch(hist_.begin(),hist_.end(),ids.begin(),ids.end()).first-hist_.begin());
+    replace_prompt_prefix(common,ids.size());
     last_match_ = last_source_ = 0;
     const size_t keep = hist_.size();
     if (ids.size() > keep) append_ids(ids.data() + keep, ids.size() - keep);
 }
 
 void SuffixDrafter::append(const int32_t* tokens, size_t n) {
-    prompt_prefix_active_ = false;
+    prompt_prefix_active_=false;prompt_prefix_source_=0;
     append_ids(tokens, n);
 }
 
 template <class T>
 void SuffixDrafter::append_ids(const T* tokens, size_t n) {
     if (tokens == nullptr || n == 0) return;
-    const size_t first = hist_.size();
-    // Growing past the nominal capacity (or appending to a copy) must not
-    // leave unindexed history if a second allocation fails after insertion.
-    if (!table_.empty() && n <= hist_.max_size() - first && first + n > previous_.capacity()) {
-        previous_.reserve(std::max(first + n, previous_.capacity() * 2));
+    const size_t first=hist_.size();
+    if(n>hist_.max_size()-first)throw std::length_error("suffix history extent");
+    const size_t total=first+n;
+    // A caller may append a span exposed by history(). Track its offset
+    // before allocations rather than passing an invalidated self-range
+    // to vector::insert. Never allocate a separate history copy.
+    size_t alias_offset=0;
+    bool alias=false;
+    if constexpr(std::is_same_v<T,int32_t>) {
+        const auto before=std::less<const int32_t*>{};
+        if(first&&!before(tokens,hist_.data())&&before(tokens,hist_.data()+first)) {
+            alias_offset=static_cast<size_t>(tokens-hist_.data());
+            if(n>first-alias_offset)throw std::length_error("suffix aliased input extent");
+            alias=true;
+        }
     }
-    // A single insert grows geometrically across short accepted windows; reserving
-    // exactly size+n on each overflow copied the entire history for every batch.
-    if (n == 1) hist_.push_back(static_cast<int32_t>(*tokens));
-    else hist_.insert(hist_.end(), tokens, tokens + n);
+    if(!table_.empty()) {
+        const size_t prev_target=std::min<size_t>(total,static_cast<size_t>(UINT32_MAX)+1);
+        if(prev_target>previous_.capacity()) {
+            const size_t cap=previous_.capacity(),lim=previous_.max_size();
+            const size_t doubled=cap>lim/2?lim:cap*2;
+            previous_.reserve(std::max(prev_target,doubled));
+        }
+        ensure_trigram_capacity(total);
+    }
+    if(alias) {
+        hist_.resize(total);
+        std::memmove(hist_.data()+first,hist_.data()+alias_offset,n*sizeof(int32_t));
+    }else if(n==1)hist_.push_back(static_cast<int32_t>(*tokens));
+    else hist_.insert(hist_.end(),tokens,tokens+n);
     if (!table_.empty()) {
         uint32_t* const tab = table_.data();
         const int32_t* const h = hist_.data();
@@ -872,11 +932,10 @@ int SuffixDrafter::propose_lookup(int max_k, int32_t* out, bool& repeated) {
         c = candidates(hist_[cur - 3], hist_[cur - 2], hist_[cur - 1], hist_[cur], scratch);
     }
     if (!c.count) return 0;
-    auto tok_at = [this](size_t idx) noexcept { return hist_[idx]; };
+    const TokenView tokens{hist_.data(),n};
     return cons_single_ > 0
-               ? match_consensus(c.pos, c.count, tok_at, cur, min_match_, max_match_, cons_single_, max_k, out, last_match_)
-               : match_plain(c.pos, c.count, tok_at, cur, min_match_, max_match_, max_k, out, last_match_,
-                             periodic_, &repeated, hist_.data());
+               ? match_consensus(c.pos,c.count,tokens,cur,min_match_,max_match_,cons_single_,max_k,out,last_match_)
+               : match_plain(c.pos,c.count,tokens,cur,min_match_,max_match_,max_k,out,last_match_,periodic_,&repeated);
 }
 
 int SuffixDrafter::propose(int max_k, int32_t* out) {
@@ -895,6 +954,19 @@ int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, i
     last_source_ = 0;
     if (out == nullptr || max_k <= 0) { last_match_ = 0; return 0; }
     const int safe_extra = (extra != nullptr && n_extra > 0) ? n_extra : 0;
+    int32_t pending_stack[kStackToksCap];
+    std::vector<int32_t> pending_heap;
+    if(safe_extra) {
+        const auto before=std::less<const int32_t*>{};
+        if(before(out,extra+safe_extra)&&before(extra,out+max_k)) {
+            if(safe_extra<=kStackToksCap) {
+                std::memcpy(pending_stack,extra,size_t(safe_extra)*sizeof(int32_t));
+                extra=pending_stack;
+            }else {
+                pending_heap.assign(extra,extra+safe_extra);extra=pending_heap.data();
+            }
+        }
+    }
     const size_t n0 = hist_.size();
     const size_t total = n0 + static_cast<size_t>(safe_extra);
 
@@ -937,16 +1009,14 @@ int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, i
     } else {
         last_match_ = 0;
         if (total >= 4) {
-            auto tok_at = [this, n0, extra](size_t idx) noexcept -> int32_t {
-                return idx < n0 ? hist_[idx] : extra[idx - n0];
-            };
+            const TokenView tokens{hist_.data(),n0,extra,static_cast<size_t>(safe_extra)};
             const size_t cur = total - 1;
             uint32_t scratch[kCandidateCap];
-            const auto c = candidates(tok_at(cur - 3), tok_at(cur - 2), tok_at(cur - 1), tok_at(cur), scratch);
+            const auto c = candidates(tokens.at(cur-3),tokens.at(cur-2),tokens.at(cur-1),tokens.at(cur),scratch);
             if (c.count) {
                 nl = cons_single_ > 0
-                         ? match_consensus(c.pos, c.count, tok_at, cur, min_match_, max_match_, cons_single_, max_k, out, last_match_)
-                         : match_plain(c.pos, c.count, tok_at, cur, min_match_, max_match_, max_k, out, last_match_);
+                         ? match_consensus(c.pos, c.count, tokens, cur, min_match_, max_match_, cons_single_, max_k, out, last_match_)
+                         : match_plain(c.pos, c.count, tokens, cur, min_match_, max_match_, max_k, out, last_match_);
             }
         }
     }

@@ -34,6 +34,21 @@ int main() {
         check(w.valid()&&w.count_dw==14&&commands[1]==255&&commands[8]==255,
               "adjacent ordered copy chain cannot coalesce into overlapping COPY");
     }
+    {
+        OrderedRepackSlots q;unsigned submitted=0,waits=0;
+        const auto ok=[&]{++submitted;return true;};
+        check(q.submit(0,1,ok)&&q.submit(1,2,ok),"submit independent repack owners");
+        check(!q.submit(0,3,ok)&&submitted==2,"busy slot cannot overwrite");
+        check(!q.drain([&](uint32_t seq){++waits;return seq!=2;}),"failed drain retains both owners");
+        check(!q.submit(1,3,ok)&&!q.submit(0,3,ok),"no reuse on timeout");
+        check(q.drain([&](uint32_t seq){++waits;return seq==2;})&&waits==2,"ordered tail retires both");
+        check(!q.submit(0,0,ok)&&!q.submit(2,3,ok)&&!q.submit(0,3,[]{return false;}),"no false receipt");
+        for(uint32_t i=0;i<20000;++i){
+            check(q.acquire(i%2,[&](uint32_t seq){return i>=2&&seq==i+1;}),"retire only prior same-slot job");
+            check(q.submit(i%2,i+3,ok),"bounded slot reused over long uploads");
+        }
+        check(q.drain([](uint32_t seq){return seq==20002;}),"last descriptor retired");
+    }
     static_assert(valid_strided_host_span(2,3,9));
     static_assert(!valid_strided_host_span(2,3,uint64_t(PTRDIFF_MAX)));
     static_assert(valid_strided_host_span(1,3,uint64_t(PTRDIFF_MAX)));

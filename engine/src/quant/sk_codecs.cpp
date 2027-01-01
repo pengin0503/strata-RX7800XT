@@ -76,6 +76,10 @@ inline bool mul_overflow_size(size_t a, size_t b, size_t& out) noexcept {
     return false;
 }
 
+// Fixed-width wire groups have no partial final record; returning after
+// silently processing a prefix publishes wrong logits for malformed shapes.
+constexpr bool whole_groups(size_t n,size_t width) noexcept { return n!=0 && n%width==0; }
+
 inline float safe_inv_scale(float d) noexcept {
     const float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
     return std::isfinite(inv) ? inv : 0.0f;
@@ -618,7 +622,7 @@ const char* active_sk_isa() noexcept {
 }
 
 void quantize_q8_1_g64(const float* x, BlockQ8_1_G64* out, size_t n) noexcept {
-    if (x == nullptr || out == nullptr || n < static_cast<size_t>(SUB_G) ||
+    if (x == nullptr || out == nullptr || !whole_groups(n,SUB_G) ||
         n > (std::numeric_limits<size_t>::max() / sizeof(float))) [[unlikely]] return;
     const size_t nb = n / SUB_G;
     if (nb > (std::numeric_limits<size_t>::max() / sizeof(BlockQ8_1_G64))) [[unlikely]] return;
@@ -752,7 +756,7 @@ void quantize_q8_1_g64(const float* x, BlockQ8_1_G64* out, size_t n) noexcept {
 }
 
 void fwht64_f32(const float* in, float* out, size_t n) noexcept {
-    if (in == nullptr || out == nullptr || n < 64 ||
+    if (in == nullptr || out == nullptr || !whole_groups(n,64) ||
         n > (std::numeric_limits<size_t>::max() / sizeof(float))) [[unlikely]] return;
     const size_t nb = n / 64;
     constexpr float kInv8 = 0.125f;
@@ -805,7 +809,7 @@ void fwht64_f32(const float* in, float* out, size_t n) noexcept {
 
 void dequant_sk_row(const uint8_t* raw, SkCode code, float* out, size_t n) noexcept {
     const size_t sb_b = superblock_bytes(code);
-    if (raw == nullptr || out == nullptr || sb_b == 0 || n < static_cast<size_t>(QK_S) ||
+    if (raw == nullptr || out == nullptr || sb_b == 0 || !whole_groups(n,QK_S) ||
         n > (std::numeric_limits<size_t>::max() / sizeof(float))) [[unlikely]] return;
     const size_t n_sb = n / QK_S;
     size_t raw_bytes = 0;
@@ -876,10 +880,11 @@ void dequant_sk_row(const uint8_t* raw, SkCode code, float* out, size_t n) noexc
 
 float dot_sk_q8_1_row(const uint8_t* raw, SkCode code, const BlockQ8_1_G64* x, size_t n) noexcept {
     const size_t sb_b = superblock_bytes(code);
-    if (raw == nullptr || x == nullptr || sb_b == 0 || n < static_cast<size_t>(QK_S)) [[unlikely]] return 0.0f;
+    if (raw == nullptr || x == nullptr || sb_b == 0 || !whole_groups(n,QK_S)) [[unlikely]] return 0.0f;
     const size_t n_sb = n / QK_S;
     size_t raw_bytes = 0;
-    if (mul_overflow_size(n_sb, sb_b, raw_bytes)) [[unlikely]] return 0.0f;
+    if (mul_overflow_size(n_sb, sb_b, raw_bytes) ||
+        n/SUB_G>std::numeric_limits<size_t>::max()/sizeof(BlockQ8_1_G64)) [[unlikely]] return 0.0f;
     const size_t pf_end = (n_sb > 2) ? (n_sb - 2) : 0;
     float total = 0.0f;
     size_t sub_global = 0;
@@ -904,7 +909,7 @@ void gemm_sk_q8_1(
     size_t m) noexcept {
     const size_t sb_b = superblock_bytes(code);
     if (weights == nullptr || xs == nullptr || out == nullptr || sb_b == 0 ||
-        nrows == 0 || m == 0 || ncols < static_cast<size_t>(QK_S)) [[unlikely]] {
+        nrows == 0 || m == 0 || !whole_groups(ncols,QK_S)) [[unlikely]] {
         return;
     }
     const size_t n_sb = ncols / QK_S;
@@ -913,7 +918,9 @@ void gemm_sk_q8_1(
     if (mul_overflow_size(n_sb, sb_b, row_bytes) ||
         mul_overflow_size(nrows, row_bytes, total_w_bytes) ||
         mul_overflow_size(m, x_stride, total_x_blocks) ||
-        mul_overflow_size(m, nrows, total_out_elems)) [[unlikely]] {
+        mul_overflow_size(m, nrows, total_out_elems) ||
+        total_x_blocks>std::numeric_limits<size_t>::max()/sizeof(BlockQ8_1_G64) ||
+        total_out_elems>std::numeric_limits<size_t>::max()/sizeof(float)) [[unlikely]] {
         return;
     }
     const size_t pf_end = (n_sb > 2) ? (n_sb - 2) : 0;
@@ -980,6 +987,16 @@ struct E4M3Table {
 
 constexpr E4M3Table kE4M3Lut{};
 
+#if defined(STRATA_SK_AVX2) && !defined(STRATA_SK_AVX512_VNNI)
+// Reuse the exact 1-KiB codebook (including signed-zero sentinels).
+// An eight-byte load/gather replaces 8 scalar LUT loads and a scratch spill.
+inline __m256 mx8_lookup8(const uint8_t* p) noexcept {
+    const auto idx=_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p)));
+    return _mm256_i32gather_ps(kE4M3Lut.v,idx,4);
+}
+#endif
+
+
 inline float ue8m0_to_f32(uint8_t e) noexcept {
     if (e == 0) return 5.877471754111438e-39f;  // 2^-127
     if (e == 255) return 0.0f;
@@ -1031,7 +1048,7 @@ void dequant_sf4_row(
     float outer_scale,
     float* out,
     size_t ncols) noexcept {
-    if (packed_e2m1 == nullptr || scales_e4m3 == nullptr || out == nullptr || ncols < 16 ||
+    if (packed_e2m1 == nullptr || scales_e4m3 == nullptr || out == nullptr || !whole_groups(ncols,16) ||
         ncols > (std::numeric_limits<size_t>::max() / sizeof(float))) [[unlikely]] return;
     const size_t n_blk = ncols / 16;
 #if defined(STRATA_SK_AVX512_VNNI)
@@ -1096,7 +1113,7 @@ float dot_sf4_f32_row(
     float outer_scale,
     const float* x,
     size_t ncols) noexcept {
-    if (packed_e2m1 == nullptr || scales_e4m3 == nullptr || x == nullptr || ncols < 16 ||
+    if (packed_e2m1 == nullptr || scales_e4m3 == nullptr || x == nullptr || !whole_groups(ncols,16) ||
         ncols > (std::numeric_limits<size_t>::max() / sizeof(float))) [[unlikely]] return 0.0f;
     const size_t n_blk = ncols / 16;
 #if defined(STRATA_SK_AVX512_VNNI)
@@ -1187,7 +1204,7 @@ void dequant_mx8_row(
     const uint8_t* scales_ue8m0,
     float* out,
     size_t ncols) noexcept {
-    if (weights_e4m3 == nullptr || scales_ue8m0 == nullptr || out == nullptr || ncols < 32 ||
+    if (weights_e4m3 == nullptr || scales_ue8m0 == nullptr || out == nullptr || !whole_groups(ncols,32) ||
         ncols > (std::numeric_limits<size_t>::max() / sizeof(float))) [[unlikely]] return;
     const size_t n_blk = ncols / 32;
 #if defined(STRATA_SK_AVX512_VNNI)
@@ -1208,6 +1225,9 @@ void dequant_mx8_row(
         const __m512 vsc = _mm512_set1_ps(sc);
         _mm512_storeu_ps(dst,      _mm512_mul_ps(w0, vsc));
         _mm512_storeu_ps(dst + 16, _mm512_mul_ps(w1, vsc));
+#elif defined(STRATA_SK_AVX2)
+        const auto d=_mm256_set1_ps(sc);
+        for (int j=0;j<32;j+=8) _mm256_storeu_ps(dst+j,_mm256_mul_ps(mx8_lookup8(w+j),d));
 #else
         for (int j = 0; j < 32; ++j) dst[j] = kE4M3Lut.v[w[j]] * sc;
 #endif
@@ -1281,7 +1301,7 @@ float dot_mx8_f32_row(
     const uint8_t* scales_ue8m0,
     const float* x,
     size_t ncols) noexcept {
-    if (weights_e4m3 == nullptr || scales_ue8m0 == nullptr || x == nullptr || ncols < 32 ||
+    if (weights_e4m3 == nullptr || scales_ue8m0 == nullptr || x == nullptr || !whole_groups(ncols,32) ||
         ncols > (std::numeric_limits<size_t>::max() / sizeof(float))) [[unlikely]] return 0.0f;
     const size_t n_blk = ncols / 32;
 #if defined(STRATA_SK_AVX512_VNNI)
@@ -1312,17 +1332,10 @@ float dot_mx8_f32_row(
         const __m256 vsc = _mm256_set1_ps(ue8m0_to_f32(scales_ue8m0[b]));
         const uint8_t* w = weights_e4m3 + b * 32;
         const float* xb = x + b * 32;
-        alignas(32) float tmp[32];
-        for (int j = 0; j < 32; j += 4) {
-            tmp[j + 0] = kE4M3Lut.v[w[j + 0]];
-            tmp[j + 1] = kE4M3Lut.v[w[j + 1]];
-            tmp[j + 2] = kE4M3Lut.v[w[j + 2]];
-            tmp[j + 3] = kE4M3Lut.v[w[j + 3]];
-        }
-        vacc0 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_load_ps(tmp +  0), vsc), _mm256_loadu_ps(xb +  0), vacc0);
-        vacc1 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_load_ps(tmp +  8), vsc), _mm256_loadu_ps(xb +  8), vacc1);
-        vacc0 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_load_ps(tmp + 16), vsc), _mm256_loadu_ps(xb + 16), vacc0);
-        vacc1 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_load_ps(tmp + 24), vsc), _mm256_loadu_ps(xb + 24), vacc1);
+        vacc0 = _mm256_fmadd_ps(_mm256_mul_ps(mx8_lookup8(w +  0), vsc), _mm256_loadu_ps(xb +  0), vacc0);
+        vacc1 = _mm256_fmadd_ps(_mm256_mul_ps(mx8_lookup8(w +  8), vsc), _mm256_loadu_ps(xb +  8), vacc1);
+        vacc0 = _mm256_fmadd_ps(_mm256_mul_ps(mx8_lookup8(w + 16), vsc), _mm256_loadu_ps(xb + 16), vacc0);
+        vacc1 = _mm256_fmadd_ps(_mm256_mul_ps(mx8_lookup8(w + 24), vsc), _mm256_loadu_ps(xb + 24), vacc1);
     }
     return hsum_ps_avx2(_mm256_add_ps(vacc0, vacc1));
 #else
@@ -1352,31 +1365,26 @@ void dequant_paired2_sk_rows(
     size_t ncols) noexcept {
     const size_t sb_b = superblock_bytes(code);
     if (pair_raw == nullptr || out_row0 == nullptr || out_row1 == nullptr || sb_b == 0 ||
-        ncols < static_cast<size_t>(QK_S / 2) ||
+        !whole_groups(ncols,QK_S/2) ||
         ncols > (std::numeric_limits<size_t>::max() / (2u * sizeof(float)))) [[unlikely]] {
         return;
     }
     const size_t n_sb = ncols / (QK_S / 2);
     size_t pair_raw_bytes = 0;
     if (mul_overflow_size(n_sb, sb_b, pair_raw_bytes)) [[unlikely]] return;
-    alignas(64) float sb_buf[QK_S];
-    for (size_t s = 0; s < n_sb; ++s) {
-        (dequant_sk_row)(pair_raw + s * sb_b, code, sb_buf, QK_S);  // no ADL: this tier's copy
-        const size_t base = s * QK_S;
-        const size_t end = base + QK_S;
-        if (base < ncols) {
-            const size_t cnt0 = std::min(end, ncols) - base;
-            std::memcpy(out_row0 + base, sb_buf, cnt0 * sizeof(float));
-        }
-        if (end > ncols) {
-            const size_t start1 = (base > ncols) ? base : ncols;
-            const size_t off1 = start1 - ncols;
-            const size_t end1 = std::min(end - ncols, ncols);
-            if (end1 > off1) {
-                std::memcpy(out_row1 + off1, sb_buf + (start1 - base), (end1 - off1) * sizeof(float));
-            }
-        }
+    // Decode runs wholly owned by a row straight to the final buffer. Only
+    // the one superblock straddling both rows requires a temporary split.
+    const size_t whole=ncols/QK_S, rem=ncols%QK_S;
+    if (whole) (dequant_sk_row)(pair_raw,code,out_row0,whole*QK_S);
+    const auto* right=pair_raw+whole*sb_b;
+    if (rem) {
+        alignas(64) float boundary[QK_S];
+        (dequant_sk_row)(right,code,boundary,QK_S);
+        std::memcpy(out_row0+whole*QK_S,boundary,rem*sizeof(float));
+        std::memcpy(out_row1,boundary+rem,(QK_S-rem)*sizeof(float));
+        right+=sb_b;
     }
+    if (whole) (dequant_sk_row)(right,code,out_row1+(rem?QK_S-rem:0),whole*QK_S);
 }
 
 void gemv_paired2_sk_q8_1(
@@ -1388,7 +1396,7 @@ void gemv_paired2_sk_q8_1(
     size_t ncols) noexcept {
     const size_t sb_b = superblock_bytes(code);
     if (weights == nullptr || x == nullptr || out == nullptr || sb_b == 0 ||
-        nrows < 2 || ncols < static_cast<size_t>(QK_S / 2)) [[unlikely]] {
+        !whole_groups(nrows,2) || !whole_groups(ncols,QK_S/2)) [[unlikely]] {
         return;
     }
     const size_t n_pairs = nrows / 2;
@@ -1396,7 +1404,9 @@ void gemv_paired2_sk_q8_1(
     const size_t sub_per_row = ncols / SUB_G;
     size_t pair_bytes = 0, total_w_bytes = 0;
     if (mul_overflow_size(sb_per_pair, sb_b, pair_bytes) ||
-        mul_overflow_size(n_pairs, pair_bytes, total_w_bytes)) [[unlikely]] {
+        mul_overflow_size(n_pairs, pair_bytes, total_w_bytes) ||
+        sub_per_row>std::numeric_limits<size_t>::max()/sizeof(BlockQ8_1_G64) ||
+        nrows>std::numeric_limits<size_t>::max()/sizeof(float)) [[unlikely]] {
         return;
     }
     const size_t pf_end = (sb_per_pair > 2) ? (sb_per_pair - 2) : 0;
@@ -1433,7 +1443,7 @@ void gemm_paired2_sk_q8_1(
     size_t m) noexcept {
     const size_t sb_b = superblock_bytes(code);
     if (weights == nullptr || xs == nullptr || out == nullptr || sb_b == 0 ||
-        nrows < 2 || m == 0 || ncols < static_cast<size_t>(QK_S / 2)) [[unlikely]] {
+        !whole_groups(nrows,2) || m == 0 || !whole_groups(ncols,QK_S/2)) [[unlikely]] {
         return;
     }
     if (m == 1) {
@@ -1447,7 +1457,9 @@ void gemm_paired2_sk_q8_1(
     if (mul_overflow_size(sb_per_pair, sb_b, pair_bytes) ||
         mul_overflow_size(n_pairs, pair_bytes, total_w_bytes) ||
         mul_overflow_size(m, sub_per_row, total_x_blocks) ||
-        mul_overflow_size(m, nrows, total_out_elems)) [[unlikely]] {
+        mul_overflow_size(m, nrows, total_out_elems) ||
+        total_x_blocks>std::numeric_limits<size_t>::max()/sizeof(BlockQ8_1_G64) ||
+        total_out_elems>std::numeric_limits<size_t>::max()/sizeof(float)) [[unlikely]] {
         return;
     }
     const size_t pf_end = (sb_per_pair > 2) ? (sb_per_pair - 2) : 0;

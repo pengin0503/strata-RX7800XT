@@ -65,7 +65,7 @@ private:
 struct VerifySplitLogitsLayout {
     size_t left, right;
     bool valid(int T) const noexcept {
-        return T > 0 && left > 0 && right >= left &&
+        return T > 0 && left > 0 && right > 0 &&
             left <= (std::numeric_limits<size_t>::max)() - right &&
             left + right <= (std::numeric_limits<size_t>::max)() / size_t(T);
     }
@@ -75,9 +75,17 @@ struct VerifySplitLogitsLayout {
         if (!valid(T)) return false;
         const size_t width = left + right;
         // Go backwards so an expanded row cannot overwrite its successors.
-        // The halves are chosen floor/ceil; each individual move is disjoint.
-        for (int t = T - 1; t >= 1; --t)
-            if (!copy(false, size_t(t) * width, size_t(t) * left, left)) return false;
+        // Never pass CUDA an overlapping copy. The balanced path needs one
+        // copy per row; a wider primary on an asymmetric split uses backwards
+        // disjoint segments sized to the actual displacement (no third buffer).
+        for (int t = T - 1; t >= 1; --t) {
+            const size_t shift = size_t(t)*right;
+            for (size_t end = left; end;) {
+                const size_t count = std::min(shift,end);
+                end -= count;
+                if (!copy(false,size_t(t)*width+end,size_t(t)*left+end,count)) return false;
+            }
+        }
         for (int t = 0; t < T; ++t)
             if (!copy(true, size_t(t) * width + left, size_t(t) * right, right)) return false;
         return true;

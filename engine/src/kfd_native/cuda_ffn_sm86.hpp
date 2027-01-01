@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ffn_quant_contract.hpp"
+#include "cuda_lm_execution.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -156,6 +157,10 @@ public:
     // Transfers only M * H * 2 B H2D and M * 8 B D2H (128 B at M=16); uses CUDA Graph replay for M=1/16/32.
     bool run_lm_head_argmax(int32_t M, const uint16_t* host_x_f16,
                             LmHeadArgmaxPair* host_out, double* elapsed_ms = nullptr);
+
+    // Published only after D2H synchronization and validation of every row.
+    bool run_lm_head_argmax(int32_t rows,const uint16_t* x,LmHeadArgmaxPair* out,
+                            double* elapsed_ms,CudaLmReceipt* receipt);
 
     [[nodiscard]] bool    lm_head_ready() const noexcept;
     [[nodiscard]] int32_t lm_head_v_nv() const noexcept;

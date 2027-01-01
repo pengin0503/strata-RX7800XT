@@ -73,7 +73,7 @@ public:
     strata::kernels::BitplaneHeadHandle* bitplane() const { return bitplane_; }
     /// 2-bit Lloyd-Max vocabulary screen + exact Q6_K Top-256 rescore handle (STRATA_HEAD_SCREEN_2BIT=1).
     strata::kernels::HeadScreen2BitHandle* head_screen_2bit() const { return head_screen_2bit_; }
-    /// 50/50 P2P output head split across primary `device()` and `peer_device()` (STRATA_PEER_HEAD_SPLIT=1).
+    /// P2P output head split (balanced by default, STRATA_PEER_HEAD_CAPACITY=1 tries a feasible cut) across primary `device()` and `peer_device()` (STRATA_PEER_HEAD_SPLIT=1).
     bool is_split() const { return peer_weights_ != nullptr; }
     int peer_device() const { return peer_device_; }
     int split_rows0() const { return split_rows0_; }
@@ -96,6 +96,7 @@ private:
     int n_in_ = 0, n_out_ = 0;
     int type_ = -1;
     int device_ = -1;
+    bool packed_bound_ = false;  // actual storage registration, not the live policy environment
     bool pending_q6_inplace_ = false;
     bool pending_swift_q6_rows_ = false;
     int peer_device_ = -1;
@@ -147,6 +148,7 @@ private:
     void* host_ = nullptr;
     const void* dev_ = nullptr;
     uint64_t bytes_ = 0;
+    int owner_ = -1;
     size_t row_ = 0;
     int64_t n_embd_ = 0, n_vocab_ = 0;
     int type_ = -1;

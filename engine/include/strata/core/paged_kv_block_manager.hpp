@@ -11,7 +11,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <list>
 #include <optional>
 #include <unordered_map>
 #include <utility>
@@ -193,8 +192,8 @@ public:
             pool.capacity,
             pool.used,
             pool.capacity - pool.used,
-            static_cast<uint32_t>(pool.free_queue.size()),
-            static_cast<uint32_t>(pool.evictable_lru.size()),
+            pool.free_count,
+            pool.cached_count,
         };
     }
 
@@ -222,7 +221,16 @@ public:
     bool can_allocate_without_eviction(uint32_t num_blocks) const noexcept {
         if (!valid_) return false;
         const uint32_t avail = available_blocks_for_allocation();
-        return num_blocks <= avail && (avail - num_blocks) >= watermark_blocks_;
+        if (num_blocks > avail || avail-num_blocks < watermark_blocks_) return false;
+        // Allocation consumes the preferred tier's uncached LIFO and then its
+        // cache, before moving to the next tier. A free page on the later GPU
+        // cannot make a promised no-eviction allocation true on this route.
+        for (size_t i=0;i<(config_.allow_ram_spillover ? kPagedKvTierCount : 2);++i) {
+            if (num_blocks <= tiers_[i].free_count) return true;
+            num_blocks-=tiers_[i].free_count;
+            if (tiers_[i].cached_count) return false;
+        }
+        return num_blocks==0;
     }
 
     bool can_allocate_tokens_without_eviction(uint64_t num_tokens) const noexcept {
@@ -248,11 +256,16 @@ public:
 
         std::vector<uint32_t> allocated;
         allocated.reserve(blocks_needed);
+        // A hash-table allocation can throw even after moving its argument.
+        // Publish the empty logical directory before checking out physical pages.
+        auto [owner, inserted] = sequences_.try_emplace(seq_id);
+        if (!inserted) return PagedKvStatus::SequenceAlreadyExists;
         const uint32_t rem = static_cast<uint32_t>(initial_tokens % config_.block_tokens);
         for (uint32_t i = 0; i < blocks_needed; ++i) {
             const uint32_t bid = acquire_block_any_tier();
             if (bid == kPagedKvInvalidBlockId) {
                 rollback_acquired_blocks(allocated);
+                sequences_.erase(owner);
                 ++oom_rollbacks_;
                 return PagedKvStatus::OutOfMemory;
             }
@@ -261,12 +274,7 @@ public:
             allocated.push_back(bid);
         }
 
-        try {
-            sequences_.emplace(seq_id, SequenceState{initial_tokens, std::move(allocated)});
-        } catch (...) {
-            rollback_acquired_blocks(allocated);
-            throw;
-        }
+        owner->second = SequenceState{initial_tokens, std::move(allocated)};
         return PagedKvStatus::Ok;
     }
 
@@ -304,54 +312,41 @@ public:
             return PagedKvStatus::OutOfMemory;
         }
 
-        uint32_t cow_tail_bid = kPagedKvInvalidBlockId;
+        // Reserve geometrically, and BEFORE acquiring any page or changing a
+        // shared tail. Incremental decode must not recopy its whole block table
+        // for each new page. This is the only potentially throwing operation.
+        reserve_table(seq.block_table, total_blocks_needed);
+        const uint32_t old_tail = tail_is_partial ? seq.block_table.back() : kPagedKvInvalidBlockId;
+        uint32_t new_tail = old_tail;
         if (need_tail_cow) {
-            cow_tail_bid = acquire_block_any_tier();
-            if (cow_tail_bid == kPagedKvInvalidBlockId) {
+            new_tail = acquire_block_any_tier();
+            if (new_tail == kPagedKvInvalidBlockId) {
                 ++oom_rollbacks_;
                 return PagedKvStatus::OutOfMemory;
             }
         }
-
-        std::vector<uint32_t> newly_acquired;
-        newly_acquired.reserve(extra_blocks);
+        const uint32_t rem = static_cast<uint32_t>(new_total_tokens % config_.block_tokens);
         for (uint32_t i = 0; i < extra_blocks; ++i) {
             const uint32_t bid = acquire_block_any_tier();
             if (bid == kPagedKvInvalidBlockId) {
-                rollback_acquired_blocks(newly_acquired);
-                if (cow_tail_bid != kPagedKvInvalidBlockId) release_block_ref(cow_tail_bid);
+                while (seq.block_table.size() > cur_blocks) {
+                    release_block_ref(seq.block_table.back());
+                    seq.block_table.pop_back();
+                }
+                if (need_tail_cow) release_block_ref(new_tail);
                 ++oom_rollbacks_;
                 return PagedKvStatus::OutOfMemory;
             }
-            newly_acquired.push_back(bid);
+            blocks_[bid].meta.num_filled_tokens = (i + 1 == extra_blocks && rem) ? rem : config_.block_tokens;
+            seq.block_table.push_back(bid); // reserved: final table doubles as rollback log
         }
-
-        if (need_tail_cow) {
-            const uint32_t old_tail_bid = seq.block_table.back();
-            blocks_[cow_tail_bid].meta.num_filled_tokens = blocks_[old_tail_bid].meta.num_filled_tokens;
-            release_block_ref(old_tail_bid);
-            seq.block_table.back() = cow_tail_bid;
-            ++total_cow_copies_;
-        } else if (tail_is_partial) {
-            invalidate_block_hash(seq.block_table.back());
-        }
-
-        try {
-            seq.block_table.reserve(seq.block_table.size() + extra_blocks);
-        } catch (...) {
-            rollback_acquired_blocks(newly_acquired);
-            throw;
-        }
-        const uint32_t rem = static_cast<uint32_t>(new_total_tokens % config_.block_tokens);
         if (tail_is_partial) {
-            blocks_[seq.block_table.back()].meta.num_filled_tokens =
-                (extra_blocks > 0 || rem == 0) ? config_.block_tokens : rem;
-        }
-        for (uint32_t i = 0; i < extra_blocks; ++i) {
-            const uint32_t bid = newly_acquired[i];
-            const bool is_last = (i + 1 == extra_blocks);
-            blocks_[bid].meta.num_filled_tokens = (is_last && rem != 0) ? rem : config_.block_tokens;
-            seq.block_table.push_back(bid);
+            if (need_tail_cow) {
+                release_block_ref(old_tail);
+                seq.block_table[cur_blocks - 1] = new_tail;
+                ++total_cow_copies_;
+            }
+            blocks_[new_tail].meta.num_filled_tokens = (extra_blocks || !rem) ? config_.block_tokens : rem;
         }
 
         seq.num_tokens = new_total_tokens;
@@ -449,6 +444,11 @@ public:
         if (cur_slot.meta.num_filled_tokens < config_.block_tokens) return PagedKvStatus::InvalidArgument;
         if (!config_.enable_prefix_caching) return PagedKvStatus::Ok;
 
+        // Shared immutable bytes cannot be relabelled, including when the
+        // requested hash already exists elsewhere in the cache.
+        if (cur_slot.meta.has_content_hash && cur_slot.meta.content_hash != content_hash &&
+            cur_slot.meta.ref_count > 1) return PagedKvStatus::InvalidArgument;
+
         auto hash_it = hash_to_block_.find(content_hash);
         if (hash_it != hash_to_block_.end()) {
             const uint32_t canonical_bid = hash_it->second;
@@ -466,11 +466,8 @@ public:
             return PagedKvStatus::Ok;
         }
 
-        if (cur_slot.meta.has_content_hash && cur_slot.meta.content_hash != content_hash) {
-            if (cur_slot.meta.ref_count > 1) return PagedKvStatus::InvalidArgument;
-            invalidate_block_hash(cur_bid);
-        }
-        hash_to_block_.emplace(content_hash, cur_bid);
+        hash_to_block_.emplace(content_hash, cur_bid); // commit after the only fallible allocation
+        invalidate_block_hash(cur_bid);
         cur_slot.meta.content_hash = content_hash;
         cur_slot.meta.has_content_hash = true;
         ++put_fence_.generation;
@@ -503,7 +500,7 @@ public:
         const uint32_t bid = hash_it->second;
         BlockSlot& slot = blocks_[bid];
         if (slot.meta.ref_count == std::numeric_limits<uint32_t>::max()) return PagedKvStatus::Overflow;
-        seq.block_table.reserve(seq.block_table.size() + 1u);
+        reserve_table(seq.block_table,seq.block_table.size() + 1u);
         if (slot.meta.ref_count == 0) {
             resurrect_evictable_block(bid);
         } else {
@@ -603,77 +600,62 @@ public:
         const size_t sink_end = std::min<size_t>(sink_blocks, n);
         const size_t local_start = (n > local_window_blocks) ? (n - local_window_blocks) : 0;
 
-        // 1. Update pin flags (sink, local window, and needle blocks).
-        for (size_t i = 0; i < n; ++i) {
-            auto& m = blocks_[seq.block_table[i]].meta;
-            const bool is_sink = (i < sink_end);
-            const bool is_local = (i >= local_start);
-            const bool is_needle = std::isfinite(needle_score_threshold) &&
-                                   m.attention_score_ema >= needle_score_threshold;
-            const bool should_pin = (is_sink || is_local || is_needle);
-            // Preserve pins set by other sequences on shared CoW blocks (ref_count > 1).
-            m.pinned_hot = (m.ref_count > 1u) ? (m.pinned_hot || should_pin) : should_pin;
-        }
-
-        // 2. Count PrimaryGpu blocks and collect demotable/promotable candidates in a single pass.
-        std::vector<size_t> demotable;
-        std::vector<size_t> promotable;
-        demotable.reserve(n);
-        promotable.reserve(n);
-        uint32_t cur_gpu = 0;
-        const bool finite_needle = std::isfinite(needle_score_threshold);
-        for (size_t i = 0; i < n; ++i) {
-            const auto& m = blocks_[seq.block_table[i]].meta;
-            if (m.tier == PagedKvTier::PrimaryGpu) ++cur_gpu;
-            if (m.ref_count > 1u) continue;
-            if (m.tier == PagedKvTier::PrimaryGpu && !m.pinned_hot) {
-                demotable.push_back(i);
-            } else if (m.tier == PagedKvTier::PinnedRam &&
-                       (m.pinned_hot || (finite_needle && m.attention_score_ema >= needle_score_threshold))) {
-                promotable.push_back(i);
-            }
-        }
-        std::sort(demotable.begin(), demotable.end(), [&](size_t a, size_t b) noexcept {
-            const auto& ma = blocks_[seq.block_table[a]].meta;
-            const auto& mb = blocks_[seq.block_table[b]].meta;
-            if (ma.attention_score_ema != mb.attention_score_ema) {
-                return ma.attention_score_ema < mb.attention_score_ema;
-            }
-            return ma.last_access_step < mb.last_access_step;
-        });
-        std::sort(promotable.begin(), promotable.end(), [&](size_t a, size_t b) noexcept {
-            const auto& ma = blocks_[seq.block_table[a]].meta;
-            const auto& mb = blocks_[seq.block_table[b]].meta;
-            if (ma.pinned_hot != mb.pinned_hot) return ma.pinned_hot > mb.pinned_hot;
-            return ma.attention_score_ema > mb.attention_score_ema;
-        });
-
-        // 3. Demote cold blocks first if over budget or to make room for pinned promotions.
-        size_t d_idx = 0;
-        const uint64_t needed_for_promotions = static_cast<uint64_t>(promotable.size());
-        while (d_idx < demotable.size() &&
-               (static_cast<uint64_t>(cur_gpu) + needed_for_promotions > static_cast<uint64_t>(max_gpu_blocks) ||
-                cur_gpu > max_gpu_blocks)) {
-            const PagedKvStatus st = demote_block_to_ram(seq_id, demotable[d_idx]);
-            if (st == PagedKvStatus::Ok) {
-                ++out_demoted;
-                --cur_gpu;
-            } else if (st == PagedKvStatus::OutOfMemory) {
-                break;
-            }
-            ++d_idx;
-        }
-
-        // 4. Promote pinned/high-attention RAM blocks into PrimaryGpu up to max_gpu_blocks.
-        for (size_t idx : promotable) {
-            if (cur_gpu >= max_gpu_blocks) break;
-            const PagedKvStatus st = promote_block_to_gpu(seq_id, idx, PagedKvTier::PrimaryGpu);
-            if (st == PagedKvStatus::Ok) {
-                ++out_promoted;
+        // Publish hot/cold policy and count moves before constructing any
+        // ranking directory. Most decode steps already meet their budget.
+        const bool finite_needle=std::isfinite(needle_score_threshold);
+        size_t cur_gpu=0, cold=0, hot=0;
+        for (size_t i=0;i<n;++i) {
+            auto& m=blocks_[seq.block_table[i]].meta;
+            const bool pin=i<sink_end || i>=local_start ||
+                (finite_needle && m.attention_score_ema>=needle_score_threshold);
+            m.pinned_hot=pin || (m.ref_count>1u && m.pinned_hot);
+            if (m.tier==PagedKvTier::PrimaryGpu) {
                 ++cur_gpu;
-            } else if (st == PagedKvStatus::OutOfMemory) {
-                break;
-            }
+                cold+=m.ref_count==1u && !m.pinned_hot;
+            } else if (m.tier==PagedKvTier::PinnedRam && m.ref_count==1u && m.pinned_hot) ++hot;
+        }
+        const auto& gpu=tiers_[paged_kv_tier_index(PagedKvTier::PrimaryGpu)];
+        const auto& ram=tiers_[paged_kv_tier_index(PagedKvTier::PinnedRam)];
+        // cur_gpu + hot <= n: they count disjoint logical slots.
+        size_t demote=(cur_gpu+hot)>max_gpu_blocks ? cur_gpu+hot-max_gpu_blocks : 0;
+        demote=std::min({demote,cold,size_t(config_.allow_ram_spillover ? ram.capacity-ram.used : 0)});
+        const size_t after=cur_gpu-demote;
+        const size_t promote=after>=max_gpu_blocks ? 0 :
+            std::min({hot,size_t(max_gpu_blocks)-after,size_t(gpu.capacity-gpu.used)+demote});
+        if (!demote && !promote) return PagedKvStatus::Ok;
+
+        // Rank only the needed prefixes; ordinal is the deterministic tie
+        // break when several pages last saw identical attention.
+        std::vector<size_t> demotable,promotable;
+        if (demote) demotable.reserve(cold);
+        if (promote) promotable.reserve(hot);
+        for (size_t i=0;i<n;++i) {
+            const auto& m=blocks_[seq.block_table[i]].meta;
+            if (m.ref_count!=1u) continue;
+            if (demote && m.tier==PagedKvTier::PrimaryGpu && !m.pinned_hot) demotable.push_back(i);
+            if (promote && m.tier==PagedKvTier::PinnedRam && m.pinned_hot) promotable.push_back(i);
+        }
+        auto cold_first=[&](size_t a,size_t b) {
+            const auto& x=blocks_[seq.block_table[a]].meta;
+            const auto& y=blocks_[seq.block_table[b]].meta;
+            if (x.attention_score_ema!=y.attention_score_ema) return x.attention_score_ema<y.attention_score_ema;
+            if (x.last_access_step!=y.last_access_step) return x.last_access_step<y.last_access_step;
+            return a<b;
+        };
+        auto hot_first=[&](size_t a,size_t b) {
+            const float x=blocks_[seq.block_table[a]].meta.attention_score_ema;
+            const float y=blocks_[seq.block_table[b]].meta.attention_score_ema;
+            return x==y ? a<b : x>y;
+        };
+        std::partial_sort(demotable.begin(),demotable.begin()+demote,demotable.end(),cold_first);
+        std::partial_sort(promotable.begin(),promotable.begin()+promote,promotable.end(),hot_first);
+        for (size_t i=0;i<demote;++i) {
+            if (demote_block_to_ram(seq_id,demotable[i])!=PagedKvStatus::Ok) break;
+            ++out_demoted; --cur_gpu;
+        }
+        for (size_t i=0;i<promote && cur_gpu<max_gpu_blocks;++i) {
+            if (promote_block_to_gpu(seq_id,promotable[i])!=PagedKvStatus::Ok) break;
+            ++out_promoted; ++cur_gpu;
         }
         return PagedKvStatus::Ok;
     }
@@ -686,8 +668,8 @@ public:
         for (size_t t = 0; t < kPagedKvTierCount; ++t) {
             const auto& pool = tiers_[t];
             const uint64_t accounted = static_cast<uint64_t>(pool.used) +
-                                       static_cast<uint64_t>(pool.free_queue.size()) +
-                                       static_cast<uint64_t>(pool.evictable_lru.size());
+                                       static_cast<uint64_t>(pool.free_count) +
+                                       static_cast<uint64_t>(pool.cached_count);
             if (accounted != static_cast<uint64_t>(pool.capacity)) return false;
             sum_used += pool.used;
             sum_cap += pool.capacity;
@@ -699,15 +681,15 @@ public:
 private:
     struct BlockSlot {
         PagedKvBlockMeta meta{};
-        bool in_evictable_lru = false;
-        std::list<uint32_t>::iterator evictable_it{};
+        // Disjoint lifetimes: uncached LIFO uses next, evictable FIFO uses both.
+        uint32_t next=kPagedKvInvalidBlockId, prev=kPagedKvInvalidBlockId;
     };
 
     struct TierPool {
         uint32_t capacity = 0;
         uint32_t used = 0;
-        ext_sched::ApcThreeTierFreeQueue free_queue;
-        std::list<uint32_t> evictable_lru;
+        uint32_t free_head=kPagedKvInvalidBlockId, free_count=0;
+        uint32_t cached_head=kPagedKvInvalidBlockId, cached_tail=kPagedKvInvalidBlockId, cached_count=0;
     };
 
     struct SequenceState {
@@ -715,6 +697,24 @@ private:
         std::vector<uint32_t> block_table;
     };
 
+    static void reserve_table(std::vector<uint32_t>& table,size_t required) {
+        if (required<=table.capacity()) return;
+        const size_t cap=table.capacity();
+        const size_t extra=std::min(cap/2,table.max_size()-cap);
+        table.reserve(std::max(required,cap+extra));
+    }
+
+    // Indices, unlike list iterators, remain valid in independently copied
+    // managers. Release/resurrection never allocate, even under host OOM.
+    void unlink_cached(TierPool& pool,uint32_t id) noexcept {
+        auto& slot=blocks_[id];
+        if (slot.prev==kPagedKvInvalidBlockId) pool.cached_head=slot.next;
+        else blocks_[slot.prev].next=slot.next;
+        if (slot.next==kPagedKvInvalidBlockId) pool.cached_tail=slot.prev;
+        else blocks_[slot.next].prev=slot.prev;
+        slot.next=slot.prev=kPagedKvInvalidBlockId;
+        --pool.cached_count;
+    }
     PagedKvStatus migrate_block_to_tier(uint64_t seq_id,
                                         size_t logical_block_idx,
                                         PagedKvTier target_tier,
@@ -762,6 +762,9 @@ private:
                     throw;
                 }
             }
+            // Moving committed content keeps its publication generation.
+            new_slot.meta.put_fence = old_slot.meta.put_fence;
+            old_slot.meta.put_fence = {};
             old_slot.meta.has_content_hash = false;
             old_slot.meta.content_hash = 0;
             new_slot.meta.content_hash = saved_hash;
@@ -812,8 +815,9 @@ private:
                 const uint32_t gid = next_global_id + local_idx;
                 BlockSlot& slot = blocks_[gid];
                 slot.meta = PagedKvBlockMeta{gid, local_idx, tier, 0, 0, 0, false};
-                slot.in_evictable_lru = false;
-                pool.free_queue.push_uncached(gid);
+                slot.next = pool.free_head;
+                pool.free_head = gid;
+                ++pool.free_count;
             }
             next_global_id += caps[t];
         }
@@ -849,11 +853,14 @@ private:
     uint32_t acquire_block_from_tier(size_t tier_idx) noexcept {
         TierPool& pool = tiers_[tier_idx];
         uint32_t bid = kPagedKvInvalidBlockId;
-        if (pool.free_queue.pop_one(bid)) {
-        } else if (!pool.evictable_lru.empty()) {
-            bid = pool.evictable_lru.front();
-            pool.evictable_lru.pop_front();
-            blocks_[bid].in_evictable_lru = false;
+        if (pool.free_head != kPagedKvInvalidBlockId) {
+            bid = pool.free_head;
+            pool.free_head = blocks_[bid].next;
+            blocks_[bid].next = kPagedKvInvalidBlockId;
+            --pool.free_count;
+        } else if (pool.cached_head != kPagedKvInvalidBlockId) {
+            bid = pool.cached_head;
+            unlink_cached(pool,bid);
             invalidate_block_hash(bid);
             ++prefix_cache_evictions_;
         } else {
@@ -874,10 +881,7 @@ private:
     void resurrect_evictable_block(uint32_t bid) noexcept {
         BlockSlot& slot = blocks_[bid];
         TierPool& pool = tiers_[paged_kv_tier_index(slot.meta.tier)];
-        if (slot.in_evictable_lru) {
-            pool.evictable_lru.erase(slot.evictable_it);
-            slot.in_evictable_lru = false;
-        }
+        unlink_cached(pool,bid);
         slot.meta.ref_count = 1;
         ++pool.used;
         ++total_used_blocks_;
@@ -895,17 +899,18 @@ private:
         ++total_frees_;
 
         if (config_.enable_prefix_caching && slot.meta.has_content_hash) {
-            try {
-                pool.evictable_lru.push_back(bid);
-                slot.evictable_it = std::prev(pool.evictable_lru.end());
-                slot.in_evictable_lru = true;
-                return;
-            } catch (...) {
-                invalidate_block_hash(bid);
-            }
+            slot.prev=pool.cached_tail;
+            slot.next=kPagedKvInvalidBlockId;
+            if (pool.cached_tail==kPagedKvInvalidBlockId) pool.cached_head=bid;
+            else blocks_[pool.cached_tail].next=bid;
+            pool.cached_tail=bid;
+            ++pool.cached_count;
+            return;
         }
         slot.meta.num_filled_tokens = 0;
-        pool.free_queue.push_uncached(bid);
+        slot.next=pool.free_head;
+        pool.free_head=bid;
+        ++pool.free_count;
     }
 
     void rollback_acquired_blocks(const std::vector<uint32_t>& acquired) noexcept {

@@ -344,13 +344,20 @@ int main(int argc, char** argv) {
             std::vector<uint16_t> xf16(static_cast<size_t>(m) * H);
             for (auto& v : xf16) v = fp32_to_fp16(next_f());
             std::vector<LmHeadArgmaxPair> gpu_out(static_cast<size_t>(m));
-            if (!eng.run_lm_head_argmax(m, xf16.data(), gpu_out.data())) return 1;
+            CudaLmReceipt receipt{};
+            if (!eng.run_lm_head_argmax(m,xf16.data(),gpu_out.data(),nullptr,&receipt) ||
+                receipt.slice.first!=V_off || receipt.run.rows!=uint32_t(m) || receipt.device!=0 ||
+                receipt.run.h2d!=xf16.size()*2 || receipt.run.d2h!=gpu_out.size()*8) return 1;
             std::array<double, 15> t_ms{};
             for (int it = -3; it < 15; ++it) {
                 double ms = 0.0;
-                if (!eng.run_lm_head_argmax(m, xf16.data(), gpu_out.data(), &ms)) return 1;
+                if (!eng.run_lm_head_argmax(m,xf16.data(),gpu_out.data(),&ms,&receipt)) return 1;
                 if (it >= 0) t_ms[static_cast<size_t>(it)] = ms;
             }
+            std::cout<<"LM_REPLAY device="<<receipt.device<<" rows="<<receipt.run.rows
+                     <<" hidden="<<receipt.slice.hidden<<" start="<<receipt.slice.first
+                     <<" vocab="<<receipt.slice.vocab<<" scalar="<<receipt.run.scalar
+                     <<" route="<<int(receipt.route)<<" H2D="<<receipt.run.h2d<<" D2H="<<receipt.run.d2h<<"\n";
             std::sort(t_ms.begin(), t_ms.end());
             const double med = t_ms[7];
             const double gbs = (static_cast<double>(V_nv) * row_bytes / 1e9) / (med / 1e3);

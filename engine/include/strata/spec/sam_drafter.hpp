@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
 #include <functional>
 #include <limits>
 #include <utility>
@@ -323,15 +324,15 @@ public:
     void append(const int32_t* toks, size_t n) {
         if (!toks || n == 0) return;
         if (n == 1) { extend(*toks); return; } // vector geometric growth on the decode path
-        // The input may be a span of our public history. Pin it before any
-        // slide/reserve; comparing unrelated pointers via std::less is defined.
-        if (!tokens_.empty() && !std::less<const int32_t*>{}(toks, tokens_.data()) &&
-            std::less<const int32_t*>{}(toks, tokens_.data() + tokens_.size())) {
-            const std::vector<int32_t> pinned(toks, toks + n);
-            append(pinned.data(), pinned.size());
-            return;
-        }
-        const size_t room = max_tokens_ - tokens_.size();
+        // The input may be a span of our public history. Keep an offset
+        // across vector growth; a sliding rebuild pins only the portion
+        // surviving that rebuild, rather than duplicating a whole window.
+        const size_t first=tokens_.size();
+        const auto before=std::less<const int32_t*>{};
+        const bool alias=first&&!before(toks,tokens_.data())&&before(toks,tokens_.data()+first);
+        const size_t offset=alias?static_cast<size_t>(toks-tokens_.data()):0;
+        if(alias&&n>first-offset)throw std::length_error("SAM aliased input extent");
+        const size_t room=max_tokens_-first;
         if (n > room) {
             // Scalar extend discards (W-floor(W/2)) tokens at each wrap,
             // rebuilding the SAM from the retained suffix. Intermediate
@@ -340,22 +341,35 @@ public:
             const size_t half = max_tokens_ / 2;
             const size_t live = half + 1 + (n - room - 1) % (max_tokens_ - half);
             const size_t take = (std::min)(live, n), old = live - take;
+            std::vector<int32_t> retained;
+            const int32_t* tail=toks+(n-take);
+            if(alias) {
+                retained.assign(tail,tail+take);tail=retained.data();
+            }
             tokens_.reserve(live); // reserve before mutating the live window
-            if (old) std::memmove(tokens_.data(), tokens_.data() + tokens_.size() - old,
-                                  old * sizeof(int32_t));
+            // Rebuild will discard every old state. Allocate a new arena
+            // directly at the suffix automaton's two-state-per-token
+            // bound instead of growing while replaying the window.
+            if(states_.capacity()<live*2+1) {
+                std::vector<State> empty;
+                empty.reserve(live*2+1);states_.swap(empty);
+            }
+            if(old)std::memmove(tokens_.data(),tokens_.data()+tokens_.size()-old,old*sizeof(int32_t));
             tokens_.resize(old);
-            tokens_.insert(tokens_.end(), toks + (n - take), toks + n);
+            tokens_.insert(tokens_.end(),tail,tail+take);
             reset_index();
             for (size_t i=0; i<live; ++i) extend_index(tokens_[i], static_cast<int>(i));
             return;
         }
-        const size_t first = tokens_.size();
         // Reserve once for bulk ingestion but avoid exact growth on short
         // repeated batches (which copies all states for each accepted round).
         const size_t bound = (first + n) * 2 + 1;
         if (states_.capacity() < bound)
             states_.reserve((std::max)(bound, (std::min)(max_tokens_*2+1, states_.capacity()*2)));
-        tokens_.insert(tokens_.end(), toks, toks+n);
+        if(alias) {
+            tokens_.resize(first+n);
+            std::memmove(tokens_.data()+first,tokens_.data()+offset,n*sizeof(int32_t));
+        }else tokens_.insert(tokens_.end(),toks,toks+n);
         for (size_t i=first; i<tokens_.size(); ++i) extend_index(tokens_[i], static_cast<int>(i));
     }
 

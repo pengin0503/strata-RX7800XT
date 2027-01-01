@@ -123,19 +123,12 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     captured.live.ids = view.ids; captured.live.imgs = view.images;
     const auto p1 = maybe_now();
     const long cf0 = ptr ? conversation_trace::thread_minflt() : 0;
-    captured.cvec = view.cvec; captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints, storage);
+    captured.cvec = view.cvec; captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints, storage, moved ? moved->size() : 0);
     const long ck_faults = ptr ? conversation_trace::thread_minflt() - cf0 : 0;
     if (ptr)   // (E1: where each copied checkpoint's running state went: faults of the whole copy, address, heap or mapping)
         for (const auto& c : captured.checkpoints)
             std::fprintf(stderr, "strata parktrace: ckpt copy gdn %zu MB at %p (%s)\n", c.gdn.size() >> 20,
                          (const void*) c.gdn.data(), conversation_trace::where(c.gdn.data()));
-    if (moved != nullptr && !moved->empty()) {
-        captured.checkpoints.reserve(captured.checkpoints.size() + moved->size());
-        for (auto& c : *moved) {
-            // Moving the checkpoint also moves its completion receipt.
-            captured.checkpoints.push_back(std::move(c));
-        }
-    }
     const auto p2 = maybe_now();
     const int64_t unchanged = reuse.kv.empty() ? 0 : reuse.unchanged_tokens;
     captured.kv = std::move(reuse.kv);
@@ -167,18 +160,19 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     // Under streamed KV (kv_mode != 0), parts 0..3 live in st.host.* and are never staged in VRAM;
     // only part 4 (idx_pooled, or 0 for the draft layer) is device-resident, avoiding ~9x VRAM over-reservation.
     size_t kv_need = 0;
-    std::string ignore;
-    auto stage_bytes = [&](const QsaState& q, bool idx) -> size_t {
-        if (q.kv_mode == 0) return conversation_kv_bytes(q, g, upto, idx);
-        std::array<uint64_t, 5> parts{};
-        ignore.clear();
-        if (conversation_kv_part_sizes(q, g, upto, idx, parts, ignore)) return (size_t) parts[4];
-        return conversation_kv_bytes(q, g, upto, idx);
+    auto stage_bytes = [&](const QsaState& q, bool idx) {
+        std::array<uint64_t,5> parts{};
+        if (!conversation_kv_part_sizes(q,g,upto,idx,parts,error)) return false;
+        // A device stage holds wire payload, not host segment directories,
+        // allocator growth headroom, or the authoritative host planes.
+        for (size_t i=(q.kv_mode==0?0u:4u);i<parts.size();++i)
+            if (parts[i]>SIZE_MAX || !add(kv_need,size_t(parts[i])))
+                return fail(error,"staging K/V byte count overflow");
+        return true;
     };
     if (conversation_park_async_enabled()) {
-        for (size_t j = 0; j < layers; ++j)
-            if (!add(kv_need, stage_bytes(owned(ss, j), true))) return fail(error, "staging K/V byte count overflow");
-        if (draft && !add(kv_need, stage_bytes(*draft, false))) return fail(error, "staging K/V byte count overflow");
+        for (size_t j=0;j<layers;++j) if (!stage_bytes(owned(ss,j),true)) return false;
+        if (draft && !stage_bytes(*draft,false)) return false;
     }
     const bool staged = conversation_park_async_begin(kv_need);
     const auto p4 = maybe_now();
@@ -255,6 +249,12 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
             k.pending = tok;
         }
         tok_guard.armed = false;
+    }
+    // Last, nonthrowing commit. A late copy or staging/allocation failure
+    // cannot consume the caller's running checkpoints.
+    if (moved) {
+        for (auto& c : *moved) captured.checkpoints.push_back(std::move(c));
+        moved->clear();
     }
     image = std::move(captured);
     return true;
@@ -348,7 +348,7 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
         return fail(error, "snapshot from another session layer range");
     const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec};
     ConversationStateSizes z;
-    if (!view_validate(view, ss, g, z, error) || !checkpoint_payload(image.live, ss, z, error)) return false;
+    if (!view_validate(view, ss, g, z, error) || !checkpoint_payload(image.live, ss, z, error,true)) return false;
     const size_t layers = owned_qsa(ss);
     if (image.kv.size() != layers + (draft ? 1 : 0)) return fail(error, "invalid K/V layer count");
     const int64_t upto = (int64_t) image.live.ids.size();
@@ -474,7 +474,7 @@ ConversationSwap conversation_snapshot_swap(ConversationSwapPlan& plan, SavedCon
 
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& ss,
                                                    const ModelGeometry& g, const QsaState* draft, std::string& error) {
-    join_snapshot_transfers(image);   // (STRATA_PARK_VRAM_MIB: no wait when the K/V comes from its slot)
+    join_snapshot_transfers(image,true);   // (STRATA_PARK_VRAM_MIB: no wait when the K/V comes from its slot)
     if (!conversation_snapshot_validate(image, ss, g, draft, error)) return ConversationRestore::invalid;
     if (!sync(error)) return ConversationRestore::transfer_failed;
     const int64_t upto = (int64_t) image.live.ids.size();
@@ -537,6 +537,12 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
 }
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& ss,
                                                    const ModelGeometry& g, const QsaState& draft, std::string& error) {
+    // This convenience API means a whole session. Stage-by-stage callers
+    // deliberately use the nullable pointer overload on their owned carve.
+    if (!image.stage_images.empty()) {
+        fail(error,"a layer split's image restored as a single session");
+        return ConversationRestore::invalid;
+    }
     return conversation_snapshot_restore(image, ss, g, &draft, error);
 }
 ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation& image, int64_t upto,
@@ -547,18 +553,18 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
 ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation& image, int64_t upto,
                                                           SessionState& ss, const ModelGeometry& g,
                                                           const QsaState* draft, std::string& error) {
-    join_snapshot_transfers(image);   // (STRATA_PARK_VRAM_MIB: no wait when the K/V comes from its slot)
     // a layer split's image (stage images) is restored stage by stage, never in part
     if (!image.stage_images.empty()) {
         fail(error, "a layer split's image restored as a single session");
         return ConversationRestore::invalid;
     }
-    if (!conversation_snapshot_validate(image, ss, g, draft, error)) return ConversationRestore::invalid;
     const int64_t captured = (int64_t) image.live.ids.size();
     if (upto < 1 || upto > captured) {
         fail(error, "the borrowed prefix is not inside the parked conversation");
         return ConversationRestore::invalid;
     }
+    if (!conversation_snapshot_validate(image, ss, g, draft, error)) return ConversationRestore::invalid;
+    join_snapshot_transfers(image,false);
     if (!sync(error)) return ConversationRestore::transfer_failed;
     const size_t layers = owned_qsa(ss);
     PrivateStreamGuard guard;

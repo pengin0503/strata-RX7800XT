@@ -9,6 +9,7 @@
 #include "sk_tiers.hpp"
 #include "strata/quant/isa.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -117,6 +118,42 @@ void compare_tier(const char* name) {
             T::deq2(w.data(), code, a1.data(), b1.data(), nc);
             CHECK(same(a0.data(), a1.data(), nc * 4) && same(b0.data(), b1.data(), nc * 4), "%s dequant_paired2_sk_rows code %d", name, ci);
         }
+    }
+    // R23: never produce a plausible prefix of a malformed activation or
+    // matrix. Widths here are deliberately one value longer than a block.
+    {
+        const auto c=SkCode::S8_K;
+        auto weights=make_rows(c,16);
+        std::vector<float> x(2048,1.f),out(2048,-123.f);
+        std::vector<BlockQ8_1_G64> q(32);
+        T::quantize(x.data(),q.data(),2048);
+        auto clean=[&] { return std::all_of(out.begin(),out.end(),[](float v){return v==-123.f;}); };
+        T::deq(weights.data(),c,out.data(),257);
+        CHECK(clean(),"%s S_K must not decode a prefix of a partial row",name);
+        std::fill(out.begin(),out.end(),-123.f);
+        T::gemm(weights.data(),c,q.data(),out.data(),2,257,2);
+        CHECK(clean(),"%s malformed matrix leaves output untouched",name);
+        std::fill(out.begin(),out.end(),-123.f);
+        T::gemm2(weights.data(),c,q.data(),out.data(),3,128,2);
+        CHECK(clean(),"%s odd pair matrix does not publish a truncated row set",name);
+        std::fill(out.begin(),out.end(),-123.f);
+        T::deqmx8(weights.data(),weights.data(),out.data(),33);
+        CHECK(clean(),"%s MX8 rejects partial scale group",name);
+        std::fill(out.begin(),out.end(),-123.f);
+        T::deqsf4(weights.data(),weights.data(),1.f,out.data(),17);
+        CHECK(clean(),"%s SF4 rejects partial scale group",name);
+    }
+    // The two destination arrays are intentionally disjoint. Use a plain
+    // whole-row decode (not another tier of the same paired implementation)
+    // as the oracle for boundary-crossing and whole superblocks.
+    for (auto c:codes) for (size_t nc:{128u,256u,384u,1152u,4608u}) {
+        auto w=make_rows(c,2*nc/QK_S);
+        std::vector<float> ref(2*nc),a(nc+2,197.f),b(nc+2,-225.f);
+        base_t::deq(w.data(),c,ref.data(),2*nc);
+        T::deq2(w.data(),c,a.data()+1,b.data()+1,nc);
+        CHECK(same(ref.data(),a.data()+1,nc*4) && same(ref.data()+nc,b.data()+1,nc*4) &&
+              a.front()==197.f && a.back()==197.f && b.front()==-225.f && b.back()==-225.f,
+              "%s paired2 exact segment decode width=%zu code=%d",name,nc,int(c));
     }
     // Hadamard
     {

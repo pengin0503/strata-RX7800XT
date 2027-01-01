@@ -582,9 +582,9 @@ class CpuNemoChonkBackend final : public INemoChonkBackend {
   bool dsa_attention(DsaLayerKvCache&,uint32_t pos,const DsaStepWeights&,
                      std::span<float> q,std::span<float> k,std::span<const float> v,
                      std::span<const float> iq,std::span<const float> ik,std::span<float> heads,
-                     bool score_indexer);
+                     bool& score_indexer,size_t compact_iq_stride=0);
   std::array<std::vector<float>,6> scratch_dsa_batch_;
-  std::vector<float> scratch_dsa_head_batch_;
+
 
   bool initialized_ = false;
   NemoChonkModelDims dims_{};
@@ -598,7 +598,11 @@ class CpuNemoChonkBackend final : public INemoChonkBackend {
   QuantCodecRegistry quant_registry_{};
 
   std::vector<GdpLayerState> gdp_states_;
+  // Copy before first mutation of a marked layer, never on a read-only mark.
+  bool preserve_gdp_layer(uint32_t);
   std::vector<GdpLayerState> append_saved_gdp_;
+  std::vector<uint8_t> append_saved_mask_;
+  std::vector<uint32_t> scratch_gdp_live_;
   std::vector<uint32_t> append_saved_lengths_;
   uint32_t append_saved_seq_len_=0;
   uint64_t append_saved_epoch_=0;

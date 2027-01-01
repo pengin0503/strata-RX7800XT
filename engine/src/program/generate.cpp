@@ -6417,16 +6417,16 @@ int main(int argc, char** argv) {
     if (stage_trim) {
 #if defined(STRATA_MIXED_SPLIT)
         add_foreign(front_lb, split_at[0], skip, o.mmap_experts);
-        strata::core::NativeDense::set_layer_range((int) front_lb, (int) split_at[0]);
+        strata::core::NativeDense::set_layer_range(front_lb, split_at[0]);
         std::fprintf(stderr, "strata generate: layer split: CUDA0 loads the dense weights of layers %lld-%lld only\n",
                      (long long) front_lb, (long long) split_at[0] - 1);
     } else if (front_le > 0) {   // MIXED SPLIT: the front stage's process loads its own layers' dense weights only
         add_foreign(0, front_le, skip, o.mmap_experts);
-        strata::core::NativeDense::set_layer_range(0, (int) front_le);
+        strata::core::NativeDense::set_layer_range(0, front_le);
         std::fprintf(stderr, "strata generate: front stage: the dense weights of layers 0-%lld only\n", (long long) front_le - 1);
 #else
         add_foreign(0, split_at[0], skip, o.mmap_experts);
-        strata::core::NativeDense::set_layer_range(0, (int) split_at[0]);
+        strata::core::NativeDense::set_layer_range(0, split_at[0]);
         std::fprintf(stderr, "strata generate: layer split: CUDA0 loads the dense weights of layers 0-%lld only\n",
                      (long long) split_at[0] - 1);
 #endif
@@ -7313,7 +7313,7 @@ int main(int argc, char** argv) {
         uint64_t pool_s = pool_bytes;
         if (trim) {
             add_foreign(lb, le, skip_s, false);
-            strata::core::NativeDense::set_layer_range((int) lb, (int) le);
+            strata::core::NativeDense::set_layer_range(lb, le);
             if (!strata::core::WeightTable::pool_bytes(o.pack, pool_s, err, &skip_s)) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return false;
@@ -7568,11 +7568,15 @@ int main(int argc, char** argv) {
     // `cap` is net of them and this is 0 (nothing about those placements moves); CUDA0's are loaded too.
     strata::core::SplitPoolIndex split_pool;  // populated only by the auto-trim pass below
     bool carve_ok = true;
-    std::map<std::pair<int64_t, int64_t>, uint64_t> carve_memo, carve_dense_memo;   // the second: the projections' share of the first
-    auto carve_bytes = [&](int64_t lb, int64_t le) -> uint64_t {
+    struct StageQuote { uint64_t total{}, dense{}; };
+    std::map<std::tuple<int,int64_t,int64_t>,StageQuote> carve_memo;
+    // Index only devices actually needing new weights; a foreign unsupported matrix cannot
+    // make an otherwise valid range fail. The original range-only walk remains the fallback.
+    std::map<int,strata::core::DenseStagePrice> dense_prices;
+    auto carve_bytes = [&](int dev, int64_t lb, int64_t le) -> uint64_t {
         if (!late_weights) return 0;
-        const std::pair<int64_t, int64_t> key(lb, le);
-        if (const auto it = carve_memo.find(key); it != carve_memo.end()) return it->second;
+        const auto key = std::make_tuple(dev,lb,le);
+        if (const auto it = carve_memo.find(key); it != carve_memo.end()) return it->second.total;
         uint64_t total = 0;
         if (!split_pool.stage_bytes(lb, le, total)) {
             std::set<std::string> sk = skip_base;
@@ -7582,16 +7586,31 @@ int main(int argc, char** argv) {
                 return 0;
             }
         }
+        uint64_t dense = 0;
         if (!o.native_dense_gguf.empty()) {
-            uint64_t dense = 0;
-            if (!strata::core::NativeDense::weight_bytes_for(o.native_dense_gguf, wt, o.native_ple_key, lb, le, dense, err)) {
+            auto [it, inserted] = dense_prices.try_emplace(dev);
+            if (inserted) {
+                const strata::core::OnDevice on(dev);
+                std::string unavailable;
+                if (on.ok()) strata::core::NativeDense::prepare_stage_price(o.native_dense_gguf, wt, o.native_ple_key,
+                                                              it->second, unavailable);
+            }
+            if (!it->second.quote(lb, le, dense)) {
+                const strata::core::OnDevice on(dev);
+                if (!on.ok()) { err = "cannot select dense stage owner"; carve_ok = false; return 0; }
+                if (!strata::core::NativeDense::weight_bytes_for(o.native_dense_gguf, wt, o.native_ple_key, lb, le, dense, err)) {
+                    carve_ok = false;
+                    return 0;
+                }
+            }
+            if (dense > UINT64_MAX-total || total+dense > INT64_MAX) {
+                err = "stage weight estimate exceeds addressable capacity";
                 carve_ok = false;
                 return 0;
             }
             total += dense;
-            carve_dense_memo.emplace(key, dense);
         }
-        carve_memo.emplace(key, total);
+        carve_memo.emplace(key, StageQuote{total,dense});
         return total;
     };
     // DFlash2 will draft on the last stage (its cache step takes `df2_after` out of that stage's room, below): the search plans it
@@ -7684,7 +7703,7 @@ int main(int argc, char** argv) {
                 return strata::core::session_bytes(g, o.max_context, K, a, b, session_with_rope);
             });
             return cap[(size_t) i] - (int64_t) session -
-                   (i == 0 ? 0 : (int64_t) carve_bytes(lb, le));
+                   (i == 0 ? 0 : (int64_t) carve_bytes(stages[(size_t)i-1]->dev, lb, le));
         };
         // #12182: compare candidates with the physical stage that owns each
         // allocation. Isolated opt-in until the actual two-card board is timed.
@@ -7699,7 +7718,7 @@ int main(int argc, char** argv) {
         }
         std::vector<double> layer_ms((size_t) ns);
         for (int i = 0; i < ns; ++i) {
-            const int dev = i == 0 ? 0 : stages[(size_t) i - 1]->dev;
+            const int dev = i == 0 ? primary_device : stages[(size_t) i - 1]->dev;
             cap[(size_t) i] = stage_room(i == 0 ? -1 : dev, i > 0, (mtp_first || df2_first) ? i == 0 : i + 1 == ns, true);
             if (stage_pricing) {
                 const uint64_t extra = i==0 ? uint64_t(first_late) : i+1==ns ? last_head : 0;
@@ -7727,7 +7746,7 @@ int main(int argc, char** argv) {
         // search needs the reading either way).
         std::vector<double> link_gbps((size_t) ns, -1.0);
         for (int i = 0; i < ns; ++i) {
-            const int dev = i == 0 ? 0 : stages[(size_t) i - 1]->dev;
+            const int dev = i == 0 ? primary_device : stages[(size_t) i - 1]->dev;
             const strata::core::OnDevice on(dev);
             std::string bursts;
             link_gbps[(size_t) i] = native_pack ? probe_pcie_h2d_gbps(&bursts) : -1.0;
@@ -7746,7 +7765,7 @@ int main(int argc, char** argv) {
             if (split_uniform) link_scale[(size_t) i] = 1.0;
             else if (link_abs) link_scale[(size_t) i] = bw > 0.0 ? std::clamp(20.0 / bw, 1.0, 64.0) : 1.0;
             std::fprintf(stderr, "strata generate: layer split auto: CUDA%d link %.1f GB/s -> miss cost x%.2f\n",
-                         i == 0 ? 0 : stages[(size_t) i - 1]->dev, bw, link_scale[(size_t) i]);
+                         i == 0 ? primary_device : stages[(size_t) i - 1]->dev, bw, link_scale[(size_t) i]);
         }
         const double miss_ms = env_double("STRATA_SPLIT_MISS_MS", 190.0);
         // ---- THE COVERAGE CURVE: HOW MUCH ROUTED MASS A CACHE HOLDS, AND WHY IT IS NO LONGER A POWER LAW.
@@ -8379,7 +8398,7 @@ int main(int argc, char** argv) {
             dense.release();
             // the process-wide range that `load` also reads may be stale from an earlier stage's
             // set_layer_range (an explicit split loads its later stages eagerly): reset it to ours
-            strata::core::NativeDense::set_layer_range((int) lo, (int) hi);
+            strata::core::NativeDense::set_layer_range(lo, hi);
             table = strata::core::WeightTable{};
             cudaFree(base);
             base = nullptr;
@@ -8466,14 +8485,14 @@ int main(int argc, char** argv) {
                 // under-pricing (past a few MiB of rounding) is what put layers on a card that could not hold them (#1238); a little over-pricing is
                 // by design (a granule per matrix runs ~0.8% high).  Past 5% the pricing has drifted from the loading.
                 const uint64_t took = before > fb ? (uint64_t) (before - fb) : 0;
-                const uint64_t priced = carve_bytes(st.lb, st.le);
+                const uint64_t priced = carve_bytes(st.dev, st.lb, st.le);
                 if (priced + (8ull << 20) < took || (priced > took && priced - took > took / 20)) {   // 8 MiB: the card reports its free memory in 2 MiB steps
                     std::fprintf(stderr, "strata generate: layer split, CUDA%d: WARNING the split search priced this "
                                          "stage's weights at %llu MiB, it took %llu MiB\n", st.dev,
                                  (unsigned long long) (priced >> 20), (unsigned long long) (took >> 20));
                     // which part drifted: the projections (priced next to what `load` allocated) or the rest
-                    const auto dm = carve_dense_memo.find(std::make_pair(st.lb, st.le));
-                    const uint64_t dense_priced = dm != carve_dense_memo.end() ? dm->second : 0;
+                    const auto dm = carve_memo.find(std::make_tuple(st.dev, st.lb, st.le));
+                    const uint64_t dense_priced = dm != carve_memo.end() ? dm->second.dense : 0;
                     std::fprintf(stderr, "strata generate: layer split, CUDA%d: projections priced %llu MiB, loaded %llu MiB; "
                                          "the rest priced %llu MiB, took %llu MiB\n", st.dev,
                                  (unsigned long long) (dense_priced >> 20), (unsigned long long) (st.dense.allocated_bytes() >> 20),
@@ -16167,7 +16186,7 @@ int main(int argc, char** argv) {
             const int64_t retained_n = src.with_reuse ? conversations.retained_tokens() : 0;
             // a batch slot's image carries no retained K/V (it describes the main session's conversation), and the
             // main session's stays retained for its own park
-            auto reuse = src.with_reuse ? conversations.take_reuse_for(src.ids)   // never another conversation's K/V
+            auto reuse = src.with_reuse ? conversations.take_reuse_for(src.ids, src.imgs, src.cvec)   // never another conversation's K/V
                                         : strata::core::ConversationKvReuse{};
             if (retained_n > 0 && reuse.unchanged_tokens < retained_n)
                 std::fprintf(stderr, "strata serve: conversation cache: retained K/V reused for %lld of its %lld tokens "
@@ -16186,38 +16205,38 @@ int main(int argc, char** argv) {
                 const strata::core::OnDevice on(st->dev);
                 const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[k], src.cvec};
                 size_t b = 0;
-                if (!strata::core::conversation_snapshot_bytes(view_k, *src.stage_sessions[k], g, draft_of(k), b, err)) {
-                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (stage CUDA%d: %s)\n",
-                                 st->dev, err.c_str());
+                // The retained path already validates the full capture. Price a fresh image
+                // only on a miss, including a retained layout that no longer matches.
+                const bool reused = !stage_reuse[k].kv.empty() &&
+                    strata::core::conversation_snapshot_capture_bytes(stage_reuse[k], view_k, *src.stage_sessions[k],
+                                                                      g, draft_of(k), b, err);
+                if (reused) {
+                    const size_t held_k = stage_reuse[k].bytes();
+                    if (held_k > SIZE_MAX-stage_retained) return false;
+                    stage_retained += held_k;
+                } else {
+                    stage_reuse[k] = {};
                     err.clear();
-                    return true;
-                }
-                if (!stage_reuse[k].kv.empty()) {
-                    size_t r = 0;
-                    if (strata::core::conversation_snapshot_capture_bytes(stage_reuse[k], view_k, *src.stage_sessions[k], g,
-                                                                          draft_of(k), r, err)) {
-                        b = r;
-                        stage_retained += stage_reuse[k].bytes();
-                    } else {
-                        stage_reuse[k] = {};
+                    if (!strata::core::conversation_snapshot_bytes(view_k, *src.stage_sessions[k], g, draft_of(k), b, err)) {
+                        std::fprintf(stderr, "strata serve: conversation cache: skip parking (stage CUDA%d: %s)\n",
+                                     st->dev, err.c_str());
                         err.clear();
+                        return true;
                     }
                 }
                 if (b > SIZE_MAX - stage_estimate) return false;
                 stage_estimate += b;
             }
             size_t estimate = 0;
-            if (!strata::core::conversation_snapshot_bytes(view, src.session, g, draft0, estimate, err)) {
-                std::fprintf(stderr, "strata serve: conversation cache: skip parking (%s)\n", err.c_str());
-                err.clear(); // A recoverable miss must not poison the batched draft prefill's error channel.
-                return true;
-            }
-            const size_t fresh_estimate = estimate;
-            if (!reuse.kv.empty() && !strata::core::conversation_snapshot_capture_bytes(
+            if (reuse.kv.empty() || !strata::core::conversation_snapshot_capture_bytes(
                     reuse, view, src.session, g, draft0, estimate, err)) {
                 reuse = {};
-                estimate = fresh_estimate;
                 err.clear();
+                if (!strata::core::conversation_snapshot_bytes(view, src.session, g, draft0, estimate, err)) {
+                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (%s)\n", err.c_str());
+                    err.clear();
+                    return true;
+                }
             }
             if (stage_estimate > SIZE_MAX - estimate) return false;
             estimate += stage_estimate;
@@ -16235,7 +16254,9 @@ int main(int argc, char** argv) {
             const auto t0 = Clock::now();
             try {
                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
-                const size_t retained = reuse.bytes() + stage_retained;
+                const size_t retained0 = reuse.bytes();
+                if (stage_retained > SIZE_MAX-retained0) return false;
+                const size_t retained = retained0 + stage_retained;
                 const size_t additional = estimate > retained ? estimate - retained : 0;
                 // The physical-RAM gate: the incoming snapshot has to fit beside the floor.  make_room()
                 // above only balanced the cache's own budget, so a full cache leaves this one short even
@@ -22237,7 +22258,7 @@ int main(int argc, char** argv) {
             if (swap_block_bytes != 0 && incoming && !from_ssd && taken.live &&
                 taken.tokens == (int64_t) incoming->live.ids.size() &&
                 !borrow && !keep_branch && !reply_replaced && park_worth && live_ok && !live.empty() &&
-                conversations.wants((int64_t) live.size()) && !conversations.has_reuse_for(live) &&
+                conversations.wants((int64_t) live.size()) && !conversations.has_reuse_for(live, live_imgs, cvec_cached) &&
                 stages.empty() && o.batch == 0 && !kvg.on) {
                 swap_t0 = Clock::now();
                 struct SwapStage {
@@ -22525,7 +22546,7 @@ int main(int argc, char** argv) {
                 if (!swapped_parked && !snapshot_full_capture) {
                     std::vector<std::vector<strata::core::ConversationKv>> stage_kv;   // every stage's, for its next park
                     for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
-                    conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live);
+                    conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live, live_imgs, cvec_cached);
                 }
                 incoming.reset(); // Running-state/checkpoint copies are no longer needed.
                 lent_slot = -1;   // (the main session holds the parked conversation now)
@@ -24215,7 +24236,7 @@ int main(int argc, char** argv) {
                     strata::spec::SuffixDrafter::prefill_overlap_from_env()) {
                     const size_t chunk_rows = static_cast<size_t>(to - at);
                     sfx.ingest_prompt_prefix(ids.data(), static_cast<size_t>(to),
-                                             std::max<size_t>(4096u, 4u * chunk_rows));
+                                             std::max<size_t>(4096u, 4u * chunk_rows), ids.size());
                 }
                 at = to;
                 if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&

@@ -17,6 +17,7 @@
 
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
 #include <immintrin.h>
+#include <type_traits>
 #define STRATA_PREPARED_HALF_X86 1
 #endif
 
@@ -778,6 +779,18 @@ DequantFn prepared_grid_decoder(Type type) noexcept {
     }
 }
 
+// Integer wire auxiliaries (bias, offsets or explicitly numeric rows) are
+// exactly representable in F32. This does not enable any packed dot kernel.
+template<class T>
+void expand_integer_row(const void* src,float* dst,int64_t n) {
+    const auto* bytes=static_cast<const uint8_t*>(src);
+    for (int64_t i=0;i<n;++i) {
+        T v;
+        std::memcpy(&v,bytes+i*sizeof(T),sizeof(T));
+        dst[i]=static_cast<float>(v);
+    }
+}
+
 void copy_f32_row(const void* src, float* dst, int64_t n) {
     std::memcpy(dst, src, static_cast<size_t>(n) * sizeof(float));
 }
@@ -1069,10 +1082,20 @@ void decode_k6_avx2(const void* src,float* dst,int64_t n) {
         }
     }
 }
+#include "x86/prepared_wire_avx2.inl"
 DequantFn prepared_quant_avx2(Type type) noexcept {
     switch(type) {
     // Q8_0 / Q4_0's existing scalar loops are already efficiently
     // auto-vectorized, and explicit variants did not improve measured time.
+    case Type::IQ1_S: return decode_iq1_grid<false>;
+    case Type::IQ1_M: return decode_iq1_grid<true>;
+    case Type::TQ1_0: return decode_trit_planes;
+    case Type::Q5_0: return decode_legacy_q5<false>;
+    case Type::Q5_1: return decode_legacy_q5<true>;
+    case Type::Q4_K: return decode_k45<false>;
+    case Type::Q5_K: return decode_k45<true>;
+    case Type::Q1_0: return decode_sign_bitmap;
+    case Type::TQ2_0: return decode_ternary_plane;
     case Type::IQ4_NL: return dequant_prepared_iq4_nl_avx2;
     case Type::MXFP4: return dequant_prepared_mxfp4_avx2;
     case Type::NVFP4: return dequant_prepared_nvfp4_avx2;
@@ -1115,6 +1138,8 @@ PreparedF32RowDecoder prepare_f32_row_decoder(Type type, int64_t elements, HalfN
     if (!rb) return plan;
     auto fn = dequant_fn_for(type);
     if (type == Type::F32) fn = copy_f32_row;
+    else if (type == Type::I8) fn = expand_integer_row<int8_t>;
+    else if (type == Type::I16) fn = expand_integer_row<int16_t>;
     else if (type == Type::BF16) fn = expand_bf16_row;
     else if (type == Type::F16) fn = half_nan == HalfNanPolicy::PreservePayload
                                       ? expand_f16_row<true> : expand_f16_row<false>;

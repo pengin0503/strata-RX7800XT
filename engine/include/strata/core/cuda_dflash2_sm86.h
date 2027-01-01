@@ -60,6 +60,15 @@ typedef struct StrataDf2CudaStats {
     char device_name[128];
 } StrataDf2CudaStats;
 
+/* Optional receipt of the last collected draft, never capture/profile events.
+ * Wire counts include packet padding. Old callers keep their exact stats ABI. */
+typedef struct StrataDf2CudaExecution {
+    uint64_t serial, graph_captures, h2d_bytes, d2h_bytes;
+    int32_t device_id, n_new, n_drafts, layers, head_type, screened, bf16_ring;
+    int32_t forked, block_arena, demand_graph, mask_prefix;
+} StrataDf2CudaExecution;
+int strata_df2_cuda_get_execution(void* handle,StrataDf2CudaExecution* out);
+
 /* Load DF2P pack weights and allocate KV ring & workspace on RTX 3060. */
 void* strata_df2_cuda_open(
     const StrataDf2CudaConfig* cfg,

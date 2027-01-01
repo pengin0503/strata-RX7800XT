@@ -70,7 +70,7 @@ public:
     /// monotonically growing prefixes and finishing with `set_prompt(ids)` produces the
     /// exact same index state and proposals as a single bulk `set_prompt(ids)`.
     size_t ingest_prompt_prefix(const int64_t* ids, size_t prefix_len,
-                                size_t budget = static_cast<size_t>(-1));
+                                size_t budget = static_cast<size_t>(-1), size_t planned_total = 0);
     /// Add tokens to the history (the prompt, then every accepted token).
     void append(const int32_t* tokens, size_t n);
     void append(int32_t token) { append(&token, 1); }
@@ -116,7 +116,13 @@ private:
     static constexpr size_t kShelfBuckets = 1u << 14;
     struct CandidateView { const uint32_t* pos; int count; };
     CandidateView candidates(int32_t a, int32_t b, int32_t c, int32_t d, uint32_t* pos);
-    uint32_t* find_head(uint64_t key);
+    // Rebuild in insertion order on geometric growth, preserving rollback
+    // probe-chain order and every pre-existing predecessor.
+    size_t desired_table_size(size_t tokens) const noexcept;
+    void ensure_trigram_capacity(size_t tokens);
+    void replace_prompt_prefix(size_t common,size_t incoming);
+    void release_excess_index(size_t incoming);
+
     CandidateView recent(uint32_t end, int limit, uint32_t* pos) const;
     uint64_t key_at(size_t end) const;
     int propose_lookup(int max_k, int32_t* out, bool& repeated);
@@ -133,7 +139,9 @@ private:
     bool shelf_probe_ = false;
     bool shelf_repeat_noted_ = false;
     bool prompt_prefix_active_ = false;
+    uintptr_t prompt_prefix_source_ = 0;
     size_t mask_ = 0;
+    size_t table_limit_ = 0;
     int last_match_ = 0;
     int last_source_ = 0;
     bool shadow_sam_on_ = false;

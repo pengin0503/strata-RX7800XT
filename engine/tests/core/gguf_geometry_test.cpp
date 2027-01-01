@@ -159,6 +159,19 @@ int main(int argc, char** argv) {
     std::printf("gguf_geometry_test\n");
     TempDir d;
     {
+        auto count=fixture::u32("qwen4exp.block_count",2048);
+        auto m=with(full_keys(),count.key,&count);
+        for(int mode=0;mode<3;++mode) {
+            auto a=ratios(2048,4,4);
+            if(mode==1) a[2047]=8;
+            if(mode==2) std::fill(a.begin(),a.end(),0);
+            auto r=fixture::u32s("qwen4exp.attention.compress_ratios",a);
+            auto out=run(d.path,with(m,r.key,&r));
+            check(mode==1 ? has(out.read_err,"[2047] = 8") : out.read_err.empty(),
+                  "geometry reads the whole long ratio array (including all-zero placeholder)");
+        }
+    }
+    {
         using namespace fixture;
         // The reader retains only 64 strings, even for a larger vocabulary.
         std::vector<Kv> keys = {str("general.architecture", "plamo3"), u32("plamo3.block_count", 4),

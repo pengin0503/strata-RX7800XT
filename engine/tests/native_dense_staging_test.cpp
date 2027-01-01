@@ -9,6 +9,7 @@
 #include "strata/platform/memory.hpp"
 #include <cuda_runtime.h>
 #include <chrono>
+#include <thread>
 #include <cstdio>
 #include <cmath>
 
@@ -16,7 +17,7 @@ namespace fs = std::filesystem;
 using strata::core::NativeDense;
 using strata::core::WeightTable;
 static std::vector<int> hints;
-static int pack_mode = 0, registered = 0, support_queries = 0;
+static int pack_mode = 0, registered = 0, support_queries = 0, registry_owner = -1;
 static bool reject_second = false;
 static bool hc_kernel = false, fail_hc_kernel = false;
 
@@ -45,9 +46,10 @@ void native_q8_0_pack_host(const void* input, void* output, int x, int y) {
 void native_q8_0_packed_register(const void* key, const void* packed, int, int) {
     if ((key == packed) != (pack_mode == 2)) std::abort();
     if (reject_second && registered == 1) throw std::runtime_error("mock registry failure");
+    registry_owner = staging_mock::device;
     ++registered;
 }
-void native_q8_0_packed_unregister(const void*) { --registered; }
+void native_q8_0_packed_unregister(const void*) { if (staging_mock::device != registry_owner) std::abort(); --registered; }
 void fused_gr_quantize_q8_0(const uint16_t* src, uint8_t* dst, int64_t blocks, void* stream) {
     if (!hc_kernel) std::abort();
     // Model a submitted GPU operation that launched work before throwing.
@@ -62,7 +64,8 @@ void fused_gr_dequant_q8_0(const uint8_t*, uint16_t* dst, int64_t blocks, void*)
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "line %d: %s (%s)\n", __LINE__, #x, err.c_str()); return 1; } } while (0)
 
-int main() {
+int main(int argc, char** argv) {
+    (void)argc; (void)argv;
     std::string err;
 #if defined(_WIN32)
     _putenv_s("STRATA_NATIVE_DENSE_ARENA", "0");
@@ -510,8 +513,10 @@ int main() {
         CHECK(dense.load(shards, table, err, true));
         CHECK(packed_price == slab + 2 * 1088u && dense.allocated_bytes() == packed_price);
         CHECK(registered == 2 && exact(q, 1) && exact(key, 2) && exact(k, 3));
+        CHECK(cudaSetDevice(7) == cudaSuccess);
         dense.release();
-        CHECK(registered == 0);
+        CHECK(staging_mock::device == 7 && registered == 0);
+        CHECK(cudaSetDevice(0) == cudaSuccess);
         pack_mode = 0;
 #if defined(_WIN32)
         _putenv_s("STRATA_NATIVE_DENSE_ARENA", "0");
@@ -520,5 +525,82 @@ int main() {
 #endif
         std::puts("native dense arena: one contiguous slab, exact price, byte-exact matrices");
     }
+#ifdef __linux__
+    // Header-backed placement replay. Every possible Q/K/V/O stage of 72 layers must
+    // price exactly as the original independent directory walk, including its mirror.
+    {
+        using Clock = std::chrono::steady_clock;
+        constexpr int layers=72;
+        std::vector<fixture::Tensor> directory;
+        std::set<std::string> skip;
+        std::ofstream index(dir/"index.txt");
+        index << "# align 256 pool 2048 tensors " << layers*4+1 << "\n";
+        auto append = [&](int64_t l,const char* role) {
+            const auto name="blk."+std::to_string(l)+"."+role+".weight";
+            directory.push_back({name,{256,4},8,1}); skip.insert(name);
+            index << name << shape;
+        };
+        for(int l=0;l<layers;++l)
+            for(auto role:{"attn_q","attn_k","attn_v","attn_output"}) append(l,role);
+        constexpr int64_t sparse_layer = int64_t{1}<<40;
+        append(sparse_layer,"attn_q");
+        index.close();
+        fixture::write(path,arch,directory);
+        CHECK(table.load(dir.string(),nullptr,0,err,&skip));
+        pack_mode=1;
+        // Optional benchmark: let the GGUF reader cache a cold-created fixture's
+        // header under the same stable-file policy used for installed artifacts.
+        if (argc>1 && std::string_view(argv[1])=="--warm-pricing") std::this_thread::sleep_for(std::chrono::seconds(4));
+        strata::core::DenseStagePrice prices;
+        const auto start=Clock::now();
+        CHECK(NativeDense::prepare_stage_price(shards,table,false,prices,err));
+        std::vector<uint64_t> results;
+        for(int lo=0;lo<layers;++lo) for(int hi=lo+1;hi<=layers;++hi) {
+            uint64_t packed=0;
+            CHECK(prices.quote(lo,hi,packed));
+            CHECK(packed==uint64_t(hi-lo)*4*1088*2);
+            results.push_back(packed);
+        }
+        const auto prepared_us=std::chrono::duration<double,std::micro>(Clock::now()-start).count();
+        const auto baseline=Clock::now();
+        size_t cursor=0;
+        for(int lo=0;lo<layers;++lo) for(int hi=lo+1;hi<=layers;++hi) {
+            uint64_t direct=0;
+            CHECK(NativeDense::weight_bytes_for(shards,table,false,lo,hi,direct,err));
+            CHECK(direct==results[cursor++]);
+        }
+        const auto walks_us=std::chrono::duration<double,std::micro>(Clock::now()-baseline).count();
+        uint64_t last=0;
+        CHECK(prices.quote(sparse_layer,sparse_layer+1,last) && last==2176);
+        NativeDense::set_layer_range(sparse_layer,sparse_layer+1);
+        std::thread other_loader([]{ NativeDense::set_layer_range(0,1); });
+        other_loader.join();
+        CHECK(dense.load(shards,table,err,false));
+        NativeDense::set_layer_range(-1,-1);
+        CHECK(dense.tensor_count()==1 && dense.bytes_in(sparse_layer,sparse_layer+1)==last);
+        dense.release();
+        pack_mode=0;
+        // A same-size replacement is a different physical model, even with identical mtime.
+        const auto old_stamp=fs::last_write_time(path);
+        const auto replacement=(dir/"new.gguf").string();
+        fixture::write(replacement,arch,directory);
+        fs::last_write_time(replacement,old_stamp);
+        fs::rename(replacement,path);
+        CHECK(!prices.quote(0,1,last));
+        // A bad, unrelated layer must not block a smaller stage: the production
+        // auto-splitper keeps its independent range-only pricing fallback.
+        directory.push_back({"blk.999.attn_v.weight",{256,4},8,1});
+        fixture::write(path,arch,directory);
+        strata::core::DenseStagePrice failed;
+        CHECK(!NativeDense::prepare_stage_price(shards,table,false,failed,err) && !failed.quote(0,1,last));
+        CHECK(NativeDense::weight_bytes_for(shards,table,false,0,1,last,err) && last==4352);
+        CHECK(!NativeDense::weight_bytes_for(shards,table,false,999,1000,last,err));
+        strata::core::DenseStagePrice overflow;
+        CHECK(overflow.add(0,0,UINT64_MAX) && overflow.add(1,0,10) && !overflow.finish() &&
+              !overflow.finish() && !overflow.quote(0,1,last));
+        std::printf("dense pricing: %zu exact ranges; direct %.1f us, prepare+all quotes %.1f us\n",
+                    cursor, walks_us, prepared_us);
+    }
+#endif
     std::puts("native_dense_staging_test: PASS");
 }

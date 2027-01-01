@@ -168,6 +168,7 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
     }
     reject([](auto& s){s.kv.back().k.pop_back();}, "late draft corruption rejected before first layer write");
     reject([](auto& s){s.geometry[16] = 128;}, "different expert geometry rejected");
+    reject([](auto& s){s.stage_images.emplace_back();}, "whole-session restore rejects partial layered image");
     reject([](auto& s){s.live.stage_parts.emplace_back();}, "layer-split live state rejected before writes");
     reject([](auto& s){s.checkpoints[0].stage_parts.emplace_back();}, "layer-split checkpoint rejected before writes");
     reject([](auto& s){s.kv.pop_back();}, "missing KV layer rejected");
@@ -285,7 +286,7 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
         const auto gdn_expected=gdn,history_expected=history;
         ::setenv("STRATA_CKPT_DEAD_D2D","1",1);
         reset();dead_source_reads=0;
-        check(conversation_checkpoint_restore(image.live,ss,g,error)&&dead_source_reads==2,
+        check(conversation_checkpoint_restore(image.live,ss,g,error)&&dead_source_reads==ss.qsa_alloc,
               "opt-in restore copies each pooled row from its device dead row");
         check(first.data==first_expected&&last.data==last_expected&&gdn==gdn_expected&&history==history_expected,
               "dead-row D2D option preserves all restored running-state bytes");
@@ -433,6 +434,12 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
     SavedConversation unpublished;
     check(!conversation_snapshot_save(unpublished,view,ss,g,draft.st,error,std::move(reuse)), "incremental capture copy failure is reported");
     check(unpublished.kv.empty() && unpublished.live.ids.empty(), "failed incremental capture cannot publish a partial image");
+    std::vector<ConversationCheckpoint> moved{checkpoint(5)};
+    const auto* moved_ids=moved[0].ids.data();
+    reset();fail_copy=1;
+    check(!conversation_snapshot_save(unpublished,view,ss,g,&draft.st,error,{},nullptr,nullptr,&moved) &&
+          moved.size()==1 && moved[0].ids.data()==moved_ids && !moved[0].ids.empty(),
+          "failed late save retains caller-owned checkpoint directories and payloads");
 #endif
 }
 
@@ -583,8 +590,15 @@ void swap_transfer_failure() {
         const std::vector<int32_t> longer_ids{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17};
         const ConversationView longer_active{longer_ids,images,checkpoints,true};
         ConversationSwapPlan longer_plan;
-        check(conversation_snapshot_swap_prepare(longer_plan,longer_incoming,longer_active,ss,g,nullptr,scratch,error),
-              "prepare longer A for the final RAM recheck");
+        const bool prepared=conversation_snapshot_swap_prepare(longer_plan,longer_incoming,longer_active,ss,g,nullptr,scratch,error);
+        if (!prepared && error=="conversation swap: host mapping is not verified on this backend") {
+            check(copy_calls==0 && sync_calls==0 && longer_plan.layers.empty() && mapped==before_mapped &&
+                  longer_incoming.kv[0].k==before_b.kv[0].k && gdn==before_gdn && ple==before_ple,
+                  "unsupported swap route refuses without mutating either owner");
+            std::puts("swap transfer fixture: backend explicitly unavailable (fallback checked)");
+            return;
+        }
+        check(prepared,"prepare longer A for the final RAM recheck");
         constexpr uint64_t floor = 1024;
         const uint64_t initial_available = floor + longer_plan.additional_bytes + (1u << 20);
         check(conversation_memory_admit(initial_available,longer_plan.additional_bytes,floor),

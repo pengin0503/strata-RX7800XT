@@ -50,6 +50,16 @@ int main() {
             CHECK(batched.history() == single.history());
             CHECK(batched.match_len() == single.match_len());
         }
+        // Self-range append without sliding can grow both vectors but
+        // must preserve the exact token/index state.
+        SamDrafter own_small(0,1024),reference_small(0,1024);
+        const int32_t sample[]={1,2,3,4,1,2,3,5,6,7,1,2,3};
+        own_small.append(sample,std::size(sample));reference_small.append(sample,std::size(sample));
+        own_small.append(own_small.history().data()+2,std::size(sample)-2);
+        reference_small.append(sample+2,std::size(sample)-2);
+        CHECK(own_small.history()==reference_small.history());
+        CHECK(own_small.match_len()==reference_small.match_len());
+        CHECK(own_small.draft(19)==reference_small.draft(19));
         SamDrafter stream(0, 4096);
         size_t growths = 0, cap = 0;
         for (int i=0; i<1024; ++i) {

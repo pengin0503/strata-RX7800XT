@@ -11,7 +11,24 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <new>
+#include <cstdio>
+#include <numeric>
 #include <vector>
+
+// Fault injection and logical heap traffic for CPU metadata, not model inference.
+static long page_fail=-1;
+static bool page_count=false;
+static size_t page_calls=0, page_bytes=0;
+void* operator new(size_t n) {
+    if(page_count) { ++page_calls; page_bytes+=n; }
+    if(!page_fail) throw std::bad_alloc{};
+    if(page_fail>0) --page_fail;
+    if(void* p=std::malloc(n?n:1)) return p;
+    throw std::bad_alloc{};
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p,size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -503,9 +520,89 @@ void test_adversarial_regressions() {
     }
 }
 
+void test_physical_ownership_under_allocation_failure() {
+    PagedKvBlockConfig cfg{};cfg.block_tokens=4;cfg.primary_gpu_blocks=8;cfg.watermark_ratio=0;
+    for(int fail=0;fail<6;++fail) {
+        PagedKvBlockManager m(cfg);
+        page_fail=fail;
+        try { (void)m.allocate_sequence(9,12); } catch(std::bad_alloc&) {}
+        page_fail=-1;
+        assert(m.verify_zero_leak_accounting());
+        assert(m.used_blocks()==(m.has_sequence(9)?3u:0u));
+    }
+    for(int fail=0;fail<5;++fail) {
+        PagedKvBlockManager m(cfg);
+        assert(m.allocate_sequence(1,3)==PagedKvStatus::Ok);
+        assert(m.fork_sequence(1,2)==PagedKvStatus::Ok);
+        const auto old=*m.get_block_table(2);
+        page_fail=fail;
+        bool threw=false;
+        try { (void)m.append_slots(2,5); } catch(std::bad_alloc&) { threw=true; }
+        page_fail=-1;
+        assert(m.verify_zero_leak_accounting());
+        if(threw) assert(m.get_sequence_tokens(2)==3 && *m.get_block_table(2)==old &&
+                         m.used_blocks()==1 && m.get_block_meta(old[0])->ref_count==2);
+    }
+    PagedKvBlockManager m(cfg);
+    assert(m.allocate_sequence(1,4)==PagedKvStatus::Ok);
+    assert(m.register_full_block_hash(1,0,100)==PagedKvStatus::Ok);
+    page_fail=0;
+    try { (void)m.register_full_block_hash(1,0,101); } catch(std::bad_alloc&) {}
+    page_fail=-1;
+    assert(m.lookup_cached_block(100).has_value() && !m.lookup_cached_block(101));
+    page_fail=0; // reclaim cached and then uncached, with no available host allocations
+    assert(m.free_sequence(1)==PagedKvStatus::Ok);
+    page_fail=-1;
+}
+
+void test_256k_incremental_and_no_move_balance() {
+    constexpr size_t tokens=262144, blocks=tokens/16;
+    PagedKvBlockConfig cfg{};cfg.primary_gpu_blocks=blocks+1;cfg.watermark_ratio=0;
+    PagedKvBlockManager m(cfg);assert(m.allocate_sequence(1)==PagedKvStatus::Ok);
+    page_calls=page_bytes=0;page_count=true;
+    for(size_t i=0;i<tokens;++i) assert(m.append_slots(1,1)==PagedKvStatus::Ok);
+    page_count=false;
+    const auto table=*m.get_block_table(1);
+    assert(table.size()==blocks && m.get_sequence_tokens(1)==tokens);
+    for(size_t i=0;i<blocks;++i) assert(table[i]==i && m.get_block_meta(table[i])->num_filled_tokens==16);
+    assert(page_calls<64 && page_bytes<blocks*32);
+    std::printf("256K append: %zu heap allocations, %zu cumulative bytes\n",page_calls,page_bytes);
+    uint32_t promoted=0,demoted=0;
+    page_fail=0;
+    assert(m.rebalance_hot_cold_for_sequence(1,blocks,1,16,1.f,promoted,demoted)==PagedKvStatus::Ok);
+    page_fail=-1;
+    assert(!promoted && !demoted && *m.get_block_table(1)==table);
+}
+void test_epoch_ownership_and_cached_budget() {
+    PagedKvBlockConfig cfg{}; cfg.block_tokens=1; cfg.primary_gpu_blocks=2;
+    cfg.secondary_gpu_blocks=1; cfg.pinned_ram_blocks=2; cfg.watermark_ratio=0;
+    PagedKvBlockManager mgr(cfg);
+    assert(mgr.allocate_sequence(1,2)==PagedKvStatus::Ok);
+    assert(mgr.register_full_block_hash(1,0,11)==PagedKvStatus::Ok);
+    assert(mgr.register_full_block_hash(1,1,22)==PagedKvStatus::Ok);
+    assert(mgr.fork_sequence(1,2)==PagedKvStatus::Ok);
+    assert(mgr.register_full_block_hash(2,1,11)==PagedKvStatus::InvalidArgument);
+    assert(mgr.free_sequence(2)==PagedKvStatus::Ok);
+    const auto generation=mgr.get_block_meta(*mgr.lookup_cached_block(11))->put_fence.generation;
+    uint32_t moved=0;
+    assert(mgr.demote_block_to_ram(1,0,&moved)==PagedKvStatus::Ok);
+    assert(mgr.get_block_meta(moved)->put_fence.generation==generation);
+    assert(mgr.free_sequence(1)==PagedKvStatus::Ok);
+    assert(mgr.can_allocate_without_eviction(1) && !mgr.can_allocate_without_eviction(2));
+    auto copy=mgr;
+    assert(copy.allocate_sequence(7)==PagedKvStatus::Ok);
+    assert(copy.attach_cached_block(7,22)==PagedKvStatus::Ok);
+    assert(copy.verify_zero_leak_accounting() && mgr.verify_zero_leak_accounting());
+    assert(mgr.tier_stats(PagedKvTier::PrimaryGpu).evictable_cached_blocks==1);
+    assert(copy.tier_stats(PagedKvTier::PrimaryGpu).evictable_cached_blocks==0);
+}
+
 }  // namespace
 
 int main() {
+    RUN_TEST(test_physical_ownership_under_allocation_failure);
+    RUN_TEST(test_256k_incremental_and_no_move_balance);
+    RUN_TEST(test_epoch_ownership_and_cached_budget);
     RUN_TEST(test_dynamic_env_toggle);
     RUN_TEST(test_zero_fragmentation_round_trip);
     RUN_TEST(test_fork_and_cow_transitions);

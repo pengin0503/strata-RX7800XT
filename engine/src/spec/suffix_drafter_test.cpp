@@ -153,7 +153,74 @@ void numeric_dense_tail() {
     }
 }
 
+void live_index_growth_and_alias() {
+    constexpr size_t ctx=1048576;
+    SuffixDrafter lazy(3,64,ctx+4096);
+    check(lazy.index_bytes()<=4096,"idle 1M-capacity slot allocates only the small live index");
+    // Same logical history in one bulk allocation and across geometric
+    // growth, including hash collisions and snapshots after edits.
+    std::vector<int64_t> ids;
+    for(int j=0;j<1300;++j)ids.insert(ids.end(),{j%29,7,8,9,j%37+300});
+    SuffixDrafter bulk(3,64,ctx+4096);
+    bulk.set_prompt(ids);
+    for(size_t i=0;i<ids.size();++i) {
+        lazy.append(static_cast<int32_t>(ids[i]));
+        if(i%137==0) {
+            SuffixDrafter ref(3,64,ctx+4096);
+            ref.set_prompt(std::vector<int64_t>(ids.begin(),ids.begin()+i+1));
+            int32_t a[16]{},b[16]{};
+            const int n=lazy.propose(16,a);
+            check(n==ref.propose(16,b)&&lazy.last_match()==ref.last_match()&&std::equal(a,a+n,b),
+                  "live growth preserves exact historical chain ordering");
+        }
+    }
+    int32_t a[16]{},b[16]{};
+    int32_t pending[]{7,8,9};
+    const int ka=lazy.propose_after(pending,3,16,a),kb=bulk.propose_after(pending,3,16,b);
+    check(ka==kb&&lazy.last_match()==bulk.last_match()&&std::equal(a,a+ka,b),"bulk and incremental exact after growth");
+    auto short_prompt=ids;short_prompt.resize(59);
+    lazy.set_prompt(short_prompt);
+    check(lazy.index_bytes()<=4096,"unrelated short prompt releases former long index");
+    // A cancelled chunk can have equal endpoints but different interior.
+    // Switching the immutable source forces immediate full-prefix repair.
+    std::vector<int64_t> first(128,7),second(160,7);
+    first[9]=12345;second[9]=54321;
+    SuffixDrafter switched(3,64,ctx);
+    switched.ingest_prompt_prefix(first.data(),first.size(),first.size(),first.size());
+    switched.ingest_prompt_prefix(second.data(),second.size(),second.size(),second.size());
+    check(switched.history().size()==second.size()&&std::equal(switched.history().begin(),switched.history().end(),second.begin()),
+          "source switch repairs interior despite equal endpoints before final set_prompt");
+    // Self append can reallocate the token vector. An API exposing history
+    // must not invalidate its own input before consuming it.
+    for(int mode:{0,1,2}) {
+        SuffixDrafter self(3,64,16,mode==1?4:0,mode==2);
+        std::vector<int32_t> orig{1,2,3,9,1,2,3,7,8,9,1,2};
+        self.append(orig.data(),orig.size());
+        auto expected=orig;
+        expected.insert(expected.end(),orig.begin()+2,orig.end());
+        self.append(self.history().data()+2,orig.size()-2);
+        check(self.history()==expected,"self-referential append across vector growth");
+        SuffixDrafter ref(3,64,16,mode==1?4:0,mode==2);
+        ref.append(expected.data(),expected.size());
+        const int m=self.propose(16,a);
+        check(m==ref.propose(16,b)&&self.last_match()==ref.last_match()&&std::equal(a,a+m,b),"self append index parity");
+    }
+    // Pending scratch is also a destination in lookup-chain. Earlier
+    // continuations that cross the seam may still need the original input.
+    for(int mode:{0,1,2})for(bool sam:{false,true})for(int cons:{0,3}) {
+        SuffixDrafter d(3,64,64,mode==1?4:0,mode==2);
+        d.set_shadow_sam(sam);d.set_consensus(cons);
+        d.set_prompt({1,2,3,4,5,1,2,3,4,5,1,2});
+        int32_t extra[32]{3,4,5,1,2},ref[16]{};
+        const int m=d.propose_after(extra,5,16,ref);
+        const int match=d.last_match(),source=d.last_source();
+        const int n=d.propose_after(extra,5,16,extra);
+        check(m==n&&match==d.last_match()&&source==d.last_source()&&std::equal(ref,ref+m,extra),
+              "pending/output alias preserves proposal and source");
+    }
+}
 void unit_tests() {
+    live_index_growth_and_alias();
     numeric_dense_tail();
     {   // True hash collision, not just a shared home. The first and last
         // terms of trigram_key cancel for the second trigram below.
@@ -232,6 +299,10 @@ void unit_tests() {
         // committed row, or pending lookup may survive the preceding turn.
         for (int mode : {0, 1, 2}) {
             SuffixDrafter d(3, 64, 4096, mode == 1 ? 4 : 0, mode == 2);
+            // Establish the largest live allocation before exercising
+            // sparse resets, so this still detects allocation churn.
+            for(int j=0;j<257;++j)d.append(j%19);
+            d.reset();
             const size_t bytes = d.index_bytes();
             for (int n : {127, 128, 129, 255, 256, 257, 18, 9, 52, 0, 126}) {
                 d.reset();
@@ -623,7 +694,7 @@ void unit_tests() {
                     for (size_t i = 0; i < n; i += width) {
                         const size_t end = std::min(n, i + width);
                         const size_t budget = std::max<size_t>(64u, 4u * (end - i));
-                        inc.ingest_prompt_prefix(prompt.data(), end, budget);
+                        inc.ingest_prompt_prefix(prompt.data(), end, budget, width>=64?prompt.size():0);
                     }
                     inc.set_prompt(prompt);
                     inc.append(first_gen);

@@ -515,6 +515,51 @@ static void transfer_ownership_lifetime() {
 }
 
 int main() {
+    {
+        const std::vector<int32_t> ids(262144,42);
+        std::vector<ConversationImageKey> pictures{{0,71},{8192,81},{197211,91}};
+        auto alternate=pictures; alternate.back().hash+=1;
+        ConversationCache cache(1u<<24,2);
+        {
+            ConversationCache tiny(1,1);
+            std::vector<ConversationKv> k(1);
+            allocation_count=0;count_allocations=true;
+            tiny.retain(std::move(k),int64_t(ids.size()),{},ids,pictures);
+            count_allocations=false;
+            check(!tiny.retained_tokens() && !allocation_count,"refused retain does not copy 256K IDs or images");
+        }
+        auto seed=[&] {std::vector<ConversationKv> layer(1);
+            std::vector<std::vector<ConversationKv>> stages(2);
+            cache.retain(std::move(layer),int64_t(ids.size()),std::move(stages),ids,pictures,false);};
+        seed();
+        check(!cache.has_reuse_for(ids,pictures,true),"same placeholders under another steering state are not reusable");
+        check(cache.take_reuse_for(ids,pictures,true).kv.empty(),"steering mismatch drops all retained stage state");
+        seed(); auto partial=cache.take_reuse_for(ids,alternate,false);
+        check(partial.unchanged_tokens==197211 && partial.stages.size()==2 &&
+              partial.stages.back().unchanged_tokens==197211,"late changed photo clips all stage frontiers exactly");
+        check(partial.ids.capacity()==0 && partial.images.capacity()==0,"verified 256K identity does not survive into capture");
+        seed(); auto missing=pictures;missing.erase(missing.begin()+1);
+        check(cache.take_reuse_for(ids,missing,false).unchanged_tokens==8192,"missing photo clips at first missing image");
+        seed(); alternate[0].hash+=1;
+        check(!cache.has_reuse_for(ids,alternate,false) && cache.take_reuse_for(ids,alternate,false).kv.empty(),
+              "no positive reusable prefix before different image at token zero");
+        seed();std::swap(alternate[0],alternate[1]);
+        check(cache.take_reuse_for(ids,alternate,false).kv.empty(),"unordered embedding identities cannot certify retained bytes");
+        seed();cache.limit_reuse(7);
+        check(cache.take_reuse_for(ids,pictures,false).unchanged_tokens==7,"matching pictures do not extend dirty frontier");
+        SavedConversation old;old.live.ids={1,2,3};old.live.imgs={{1,90},{1,90}};
+        check(!cache.live_extended_by(old,std::vector<int32_t>{1,2,3,4},{{1,90},{1,91}}),
+              "supersession cannot hide distinct images behind duplicate keys");
+        std::vector<ConversationCheckpoint> checks(1);
+        auto& c=checks.front();c.ids=ids;c.imgs=pictures;c.stage_parts.resize(1);
+        auto& part=c.stage_parts.front();part.ids=c.ids;part.imgs=c.imgs;part.plan.chunk=127;
+        const auto* id_buffer=part.ids.data();const auto* image_buffer=part.imgs.data();
+        auto split=conversation_checkpoints_split(std::move(checks),1);
+        check(split.parts[0][0].ids.data()==id_buffer && split.parts[0][0].imgs.data()==image_buffer,
+              "exact per-stage identity ownership moves without duplicating 256K tokens");
+        check(split.parts[0][0].plan.chunk==127,"split preserves per-stage prompt plan");
+    }
+
     transfer_ownership_lifetime();
     {
         struct RefusingPool : SegmentPoolBudget {

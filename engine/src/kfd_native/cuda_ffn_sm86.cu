@@ -2950,9 +2950,10 @@ struct CudaFfnEngine::Impl {
     uint8_t*          h_lm_upload_tmp{nullptr};
     uint8_t*          d_lm_w{nullptr};
     uint64_t          lm_resident_bytes{0};
-    int32_t           lm_v_nv{0};
-    int32_t           lm_v_offset{0};
-    int32_t           lm_n_tiles{0};
+    CudaLmSlice       lm_slice{};
+    bool observed_lm_graph{false}, borrow_lm_stage{false};
+    int32_t observed_prev{}, observed_shape{}; // one extra graph per weight binding
+    cudaGraphExec_t lm_graph_observed{nullptr};
     float             lm_out_mult{1.0f};
     uint16_t*         h_lm_x_f16{nullptr};
     uint16_t*         d_lm_x_f16{nullptr};
@@ -3387,23 +3388,52 @@ struct CudaFfnEngine::Impl {
 
     // The graph captures exactly the direct execution recipe. Any enqueue
     // error invalidates capture and is never hidden by successful instantiate.
-    cudaError_t enqueue_lm(int32_t rows) {
-        const size_t x_b=static_cast<size_t>(rows)*H*sizeof(uint16_t);
+    cudaError_t enqueue_lm(const CudaLmRun& op) {
+        if(!op.valid())return cudaErrorInvalidValue;
+        const auto rows=op.rows;
+        const auto x_b=op.h2d;
         auto ce=cudaMemcpyAsync(d_lm_x_f16,h_lm_x_f16,x_b,cudaMemcpyHostToDevice,stream_comp);
         if(ce!=cudaSuccess)return ce;
-        if(rows==1) {
-            lm_head_m1_q6k_argmax_kernel<<<static_cast<uint32_t>(lm_n_tiles),128,0,stream_comp>>>(
-                d_lm_w,d_lm_x_f16,d_lm_part_val,d_lm_part_idx,lm_v_nv,H,lm_out_mult);
+        if(op.scalar) {
+            lm_head_m1_q6k_argmax_kernel<<<static_cast<uint32_t>(lm_slice.tiles),128,0,stream_comp>>>(
+                d_lm_w,d_lm_x_f16,d_lm_part_val,d_lm_part_idx,lm_slice.vocab,lm_slice.hidden,lm_out_mult);
         } else {
-            const dim3 grid(static_cast<uint32_t>(lm_n_tiles),static_cast<uint32_t>((rows+15)/16));
+            const dim3 grid(static_cast<uint32_t>(lm_slice.tiles),op.grid_y);
             lm_head_mma_q6k_argmax_kernel<<<grid,128,0,stream_comp>>>(
-                d_lm_w,d_lm_x_f16,d_lm_part_val,d_lm_part_idx,rows,lm_v_nv,H,lm_n_tiles,lm_out_mult);
+                d_lm_w,d_lm_x_f16,d_lm_part_val,d_lm_part_idx,rows,lm_slice.vocab,lm_slice.hidden,lm_slice.tiles,lm_out_mult);
         }
         if((ce=cudaGetLastError())!=cudaSuccess)return ce;
         lm_head_reduce_argmax_kernel<<<static_cast<uint32_t>(rows),256,0,stream_comp>>>(
-            d_lm_part_val,d_lm_part_idx,lm_n_tiles,lm_v_offset,d_lm_out);
+            d_lm_part_val,d_lm_part_idx,lm_slice.tiles,lm_slice.first,d_lm_out);
         if((ce=cudaGetLastError())!=cudaSuccess)return ce;
-        return cudaMemcpyAsync(h_lm_out,d_lm_out,static_cast<size_t>(rows)*sizeof(LmHeadArgmaxPair),cudaMemcpyDeviceToHost,stream_comp);
+        return cudaMemcpyAsync(h_lm_out,d_lm_out,op.d2h,cudaMemcpyDeviceToHost,stream_comp);
+    }
+
+    bool capture_lm(int32_t rows,cudaGraphExec_t& exec) {
+        cudaGraph_t graph=nullptr;
+        auto status=cudaStreamBeginCapture(stream_comp,cudaStreamCaptureModeThreadLocal);
+        if(status!=cudaSuccess){(void)cudaGetLastError();return false;}
+        status=enqueue_lm(lm_slice.run(rows));
+        const auto end=cudaStreamEndCapture(stream_comp,&graph);
+        if(status==cudaSuccess)status=end;
+        if(status==cudaSuccess && graph)
+            status=cudaGraphInstantiateWithFlags(&exec,graph,0);
+        else if(status==cudaSuccess)status=cudaErrorUnknown;
+        if(graph)(void)cudaGraphDestroy(graph);
+        if(status!=cudaSuccess) {
+            if(exec)(void)cudaGraphExecDestroy(exec);
+            exec=nullptr;
+            (void)cudaGetLastError();
+        }
+        return status==cudaSuccess;
+    }
+
+    void clear_lm_graphs() noexcept {
+        for(auto* p:{&lm_graph_m1,&lm_graph_m16,&lm_graph_m32,&lm_graph_observed}) {
+            if(*p)(void)cudaGraphExecDestroy(*p);
+            *p=nullptr;
+        }
+        observed_prev=0;observed_shape=0;
     }
 
     void clear_graphs() noexcept {
@@ -3451,9 +3481,7 @@ struct CudaFfnEngine::Impl {
         free_dev(d_g_f32); free_dev(d_u_f32);
         free_dev(d_repack_tmp);
         free_pin(h_upload_stg);
-        if (lm_graph_m1)  { (void)cudaGraphExecDestroy(lm_graph_m1);  lm_graph_m1  = nullptr; }
-        if (lm_graph_m16) { (void)cudaGraphExecDestroy(lm_graph_m16); lm_graph_m16 = nullptr; }
-        if (lm_graph_m32) { (void)cudaGraphExecDestroy(lm_graph_m32); lm_graph_m32 = nullptr; }
+        clear_lm_graphs();
         free_dev(d_lm_upload_tmp);
         free_pin(h_lm_upload_tmp);
         free_dev(d_lm_w);
@@ -3463,7 +3491,7 @@ struct CudaFfnEngine::Impl {
         free_dev(d_lm_out);
         free_pin(h_lm_x_f16);
         free_pin(h_lm_out);
-        lm_resident_bytes = 0; lm_v_nv = 0; lm_v_offset = 0; lm_n_tiles = 0;
+        lm_resident_bytes = 0; lm_slice={};
         d_repack_cap = 0;
         repack_ms = 0.0;
         if (ev_t0) { (void)cudaEventDestroy(ev_t0); ev_t0 = nullptr; }
@@ -3569,6 +3597,8 @@ bool CudaFfnEngine::init(int device_index,uint32_t num_layers,int32_t H,int32_t 
         ampere_opt_in(std::getenv("STRATA_CUDA_SM86_COMPACT_WIDE_SCRATCH")),
         preserve_legacy_tail);
     d.collect_receipts=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_RECEIPTS")) && register_ampere_receipts();
+    d.borrow_lm_stage=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_LM_BORROW_STAGE"));
+    d.observed_lm_graph=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_LM_OBSERVED_GRAPH"));
     d.lm_upload_pipe=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_LM_STAGE_PIPE"));
     d.layer_upload_pipe=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_LAYER_UPLOAD_PIPE"));
     d.early_input_relay=ampere_opt_in(std::getenv("STRATA_CUDA_SM86_RELAY_EARLY_INPUT"));
@@ -3886,8 +3916,8 @@ bool CudaFfnEngine::upload_lm_head_q6k(const uint8_t* raw_q6k, int32_t V_nv, int
                                        float out_mult, std::string* err) {
     auto& d = *impl_;
     if (!d.initialized || !d.execution_fault.ready()) { if (err) *err = "CudaFfnEngine not initialized or faulted"; return false; }
-    if (!raw_q6k || V_nv <= 0 || (V_nv & 31) != 0 || V_offset < 0 ||
-        V_offset>std::numeric_limits<int32_t>::max()-(V_nv-1) || d.H<=0 || (d.H & 255) != 0 || !std::isfinite(out_mult)) {
+    const auto slice=CudaLmSlice::make(d.H,V_nv,V_offset);
+    if (!raw_q6k || !slice.valid() || !std::isfinite(out_mult)) {
         if (err) *err = "Invalid Q6_K LM-Head slice geometry (V_nv must be multiple of 32)";
         return false;
     }
@@ -3900,21 +3930,17 @@ bool CudaFfnEngine::upload_lm_head_q6k(const uint8_t* raw_q6k, int32_t V_nv, int
         if(err)*err="LM-Head prior fence/accounting failed"; return false;
     }
     const int32_t nb=d.H/256;
-    const uint64_t row_bytes=uint64_t{static_cast<uint32_t>(nb)}*raw_block_bytes(kGgmlQ6K);
+    const uint64_t row_bytes=slice.row_bytes;
     const auto layout=hetero::CudaLmUploadLayout::make(static_cast<uint32_t>(V_nv),row_bytes,d.lm_upload_pipe);
-    const uint64_t total_bytes=uint64_t{static_cast<uint32_t>(V_nv)}*row_bytes;
-    const uint64_t resident=hetero::HeteroExecutionShape::sat_add(total_bytes,
-        hetero::cuda_lm_live_device_bytes(static_cast<uint32_t>(d.H),static_cast<uint32_t>(V_nv)));
+    const auto total_bytes=slice.weight_bytes,resident=slice.device_bytes;
     if(!layout.valid() || !weight_upload_span_valid(V_nv,row_bytes,0) ||
        resident==UINT64_MAX || resident>UINT64_MAX-(d.vram_used-d.lm_resident_bytes)) {
         if(err)*err="LM-Head upload/resident geometry exceeds capacity contract"; return false;
     }
-    const int32_t n_tiles=V_nv/32;
+    const int32_t n_tiles=slice.tiles;
 
     auto free_lm = [&]() {
-        if (d.lm_graph_m1)  { (void)cudaGraphExecDestroy(d.lm_graph_m1);  d.lm_graph_m1  = nullptr; }
-        if (d.lm_graph_m16) { (void)cudaGraphExecDestroy(d.lm_graph_m16); d.lm_graph_m16 = nullptr; }
-        if (d.lm_graph_m32) { (void)cudaGraphExecDestroy(d.lm_graph_m32); d.lm_graph_m32 = nullptr; }
+        d.clear_lm_graphs();
         if (d.d_lm_w)        { (void)cudaFree(d.d_lm_w);        d.d_lm_w        = nullptr; }
         if (d.d_lm_x_f16)    { (void)cudaFree(d.d_lm_x_f16);    d.d_lm_x_f16    = nullptr; }
         if (d.d_lm_part_val) { (void)cudaFree(d.d_lm_part_val); d.d_lm_part_val = nullptr; }
@@ -3923,7 +3949,7 @@ bool CudaFfnEngine::upload_lm_head_q6k(const uint8_t* raw_q6k, int32_t V_nv, int
         if (d.h_lm_x_f16)    { (void)cudaFreeHost(d.h_lm_x_f16); d.h_lm_x_f16   = nullptr; }
         if (d.h_lm_out)      { (void)cudaFreeHost(d.h_lm_out);   d.h_lm_out     = nullptr; }
         d.vram_used-=d.lm_resident_bytes;
-        d.lm_resident_bytes = 0; d.lm_v_nv = 0; d.lm_v_offset = 0; d.lm_n_tiles = 0;
+        d.lm_resident_bytes = 0; d.lm_slice={};
     };
     free_lm();
 
@@ -3940,20 +3966,24 @@ bool CudaFfnEngine::upload_lm_head_q6k(const uint8_t* raw_q6k, int32_t V_nv, int
     }
 
     const size_t chunk_bytes=layout.device_bytes();
-    auto& d_tmp=d.d_lm_upload_tmp;
-    auto& h_tmp=d.h_lm_upload_tmp;
+    const auto lease=CudaLmStageLease::make(layout,d.borrow_lm_stage,
+        d.h_upload_stg?2*Impl::kUploadSlotBytes:0,d.d_repack_tmp?d.d_repack_cap:0);
+    // d.*_lm_upload_tmp track only allocations owned by this upload.
+    // On an uncertain fence the shared FFN owners remain pinned until teardown.
     auto release_tmp=[&]() {
         bool ok=true;
-        if(d_tmp){if(cudaFree(d_tmp)==cudaSuccess)d_tmp=nullptr;else ok=false;}
-        if(h_tmp){if(cudaFreeHost(h_tmp)==cudaSuccess)h_tmp=nullptr;else ok=false;}
+        if(auto p=d.d_lm_upload_tmp){if(cudaFree(p)==cudaSuccess)d.d_lm_upload_tmp=nullptr;else ok=false;}
+        if(auto p=d.h_lm_upload_tmp){if(cudaFreeHost(p)==cudaSuccess)d.h_lm_upload_tmp=nullptr;else ok=false;}
         if(!ok)d.execution_fault.poison();
         return ok;
     };
-    if((ce=cudaMalloc(&d_tmp,chunk_bytes))!=cudaSuccess ||
-       (ce=cudaHostAlloc(&h_tmp,layout.host_bytes(),cudaHostAllocDefault))!=cudaSuccess) {
+    if((lease.extra_device && (ce=cudaMalloc(&d.d_lm_upload_tmp,lease.extra_device))!=cudaSuccess) ||
+       (lease.extra_pin && (ce=cudaHostAlloc(&d.h_lm_upload_tmp,lease.extra_pin,cudaHostAllocDefault))!=cudaSuccess)) {
         (void)release_tmp();
         free_lm(); if(err)*err=cuda_err_str(ce,"LM-Head repack scratch alloc");return false;
     }
+    auto* d_tmp=lease.device_borrowed?d.d_repack_tmp:d.d_lm_upload_tmp;
+    auto* h_tmp=lease.pin_borrowed?d.h_upload_stg:d.h_lm_upload_tmp;
     const auto t0=std::chrono::steady_clock::now();
     auto submit=[&](int slot,const uint8_t* src,size_t offset,size_t bytes) {
         ce=cudaMemcpyAsync(d_tmp,src,bytes,cudaMemcpyHostToDevice,d.stream_comp);
@@ -4003,33 +4033,16 @@ bool CudaFfnEngine::upload_lm_head_q6k(const uint8_t* raw_q6k, int32_t V_nv, int
     d.repack_ms  += std::chrono::duration<double, std::milli>(t1 - t0).count();
     d.lm_resident_bytes=resident;
     d.vram_used+=resident;
-    d.lm_v_nv     = V_nv;
-    d.lm_v_offset = V_offset;
-    d.lm_n_tiles  = n_tiles;
+    d.lm_slice=slice;
+    if(d.borrow_lm_stage)std::fprintf(stderr,"[CUDA LM STAGE] borrowed_pin=%d borrowed_device=%d extra_pin=%llu extra_device=%llu\n",
+        int(lease.pin_borrowed),int(lease.device_borrowed),static_cast<unsigned long long>(lease.extra_pin),
+        static_cast<unsigned long long>(lease.extra_device));
     d.lm_out_mult = out_mult;
 
     // Pre-capture CUDA graphs for M=1, M=16, M=32 so LM-Head launches in 1 driver call!
-    auto capture_lm = [&](int32_t rows,cudaGraphExec_t& exec)->bool {
-        cudaGraph_t graph=nullptr;
-        auto status=cudaStreamBeginCapture(d.stream_comp,cudaStreamCaptureModeThreadLocal);
-        if(status!=cudaSuccess){(void)cudaGetLastError();return false;}
-        status=d.enqueue_lm(rows);
-        const auto end=cudaStreamEndCapture(d.stream_comp,&graph);
-        if(status==cudaSuccess)status=end;
-        if(status==cudaSuccess && graph)
-            status=cudaGraphInstantiateWithFlags(&exec,graph,0);
-        else if(status==cudaSuccess)status=cudaErrorUnknown;
-        if(graph)(void)cudaGraphDestroy(graph);
-        if(status!=cudaSuccess) {
-            if(exec)(void)cudaGraphExecDestroy(exec);
-            exec=nullptr;
-            (void)cudaGetLastError();
-        }
-        return status==cudaSuccess;
-    };
-    (void)capture_lm(1,  d.lm_graph_m1);
-    (void)capture_lm(16, d.lm_graph_m16);
-    (void)capture_lm(32, d.lm_graph_m32);
+    (void)d.capture_lm(1,  d.lm_graph_m1);
+    (void)d.capture_lm(16, d.lm_graph_m16);
+    (void)d.capture_lm(32, d.lm_graph_m32);
     return true;
 }
 
@@ -4047,23 +4060,45 @@ bool CudaFfnEngine::bind_current_thread() noexcept {
 
 bool CudaFfnEngine::run_lm_head_argmax(int32_t M, const uint16_t* host_x_f16,
                                        LmHeadArgmaxPair* host_out, double* elapsed_ms) {
+    return run_lm_head_argmax(M,host_x_f16,host_out,elapsed_ms,nullptr);
+}
+
+bool CudaFfnEngine::run_lm_head_argmax(int32_t M,const uint16_t* host_x_f16,
+                                       LmHeadArgmaxPair* host_out,double* elapsed_ms,CudaLmReceipt* receipt) {
+    if(receipt)*receipt={};
     auto& d = *impl_;
     if(elapsed_ms)*elapsed_ms=0;
-    if (!d.initialized || !d.d_lm_w || d.lm_n_tiles<=0 || !d.lm_resident_bytes || !host_x_f16 || !host_out || M < 1 || M > Impl::kLmMaxRows) return false;
+    const auto op=d.lm_slice.run(M);
+    if (!d.initialized || !op.valid() || !d.d_lm_w || !d.lm_resident_bytes || !host_x_f16 || !host_out) return false;
     if(!bind_current_thread())return false;
     ExecutionAttempt attempt(d.execution_fault);
     const auto t0 = elapsed_ms ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    const size_t x_b = static_cast<size_t>(M) * d.H * sizeof(uint16_t);
-    std::memcpy(d.h_lm_x_f16, host_x_f16, x_b);
-
-    cudaGraphExec_t graph = (M == 1) ? d.lm_graph_m1 : ((M == 16) ? d.lm_graph_m16 : ((M == 32) ? d.lm_graph_m32 : nullptr));
-    auto ce=graph?cudaGraphLaunch(graph,d.stream_comp):d.enqueue_lm(M);
+    const bool fixed=M==1||M==16||M==32;
+    cudaGraphExec_t graph=M==1?d.lm_graph_m1:M==16?d.lm_graph_m16:M==32?d.lm_graph_m32:nullptr;
+    auto route=graph?CudaLmRoute::fixed_graph:fixed?CudaLmRoute::direct_capture_unavailable:
+                                                  CudaLmRoute::direct_unrecorded;
+    // Never evict fixed graphs. Do not fill VRAM with one-off shapes;
+    // bind one extra replay only after consecutive demand (bounded lifetime).
+    if(!fixed&&d.observed_lm_graph) {
+        if(!d.observed_shape&&d.observed_prev==M){
+            d.observed_shape=M;
+            (void)d.capture_lm(M,d.lm_graph_observed);
+        }
+        if(d.observed_shape==M) {
+            graph=d.lm_graph_observed;
+            route=graph?CudaLmRoute::observed_graph:CudaLmRoute::direct_capture_unavailable;
+        }
+    }
+    d.observed_prev=M;
+    std::memcpy(d.h_lm_x_f16,host_x_f16,op.h2d);
+    auto ce=graph?cudaGraphLaunch(graph,d.stream_comp):d.enqueue_lm(op);
     const auto drained=cudaStreamSynchronize(d.stream_comp);
     if(ce==cudaSuccess)ce=drained;
     if(ce!=cudaSuccess)return false;
     for(int32_t m=0;m<M;++m)if(!hetero::valid_hetero_lm_pair(
-        d.h_lm_out[m].val,d.h_lm_out[m].idx,d.lm_v_offset,d.lm_v_nv))return false;
-    std::memcpy(host_out,d.h_lm_out,static_cast<size_t>(M)*sizeof(LmHeadArgmaxPair));
+        d.h_lm_out[m].val,d.h_lm_out[m].idx,d.lm_slice.first,d.lm_slice.vocab))return false;
+    std::memcpy(host_out,d.h_lm_out,op.d2h);
+    if(receipt)*receipt={d.lm_slice,op,d.device_index,route,d.lm_out_mult};
     if (elapsed_ms) {
         *elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
@@ -4071,9 +4106,9 @@ bool CudaFfnEngine::run_lm_head_argmax(int32_t M, const uint16_t* host_x_f16,
     return true;
 }
 
-bool    CudaFfnEngine::lm_head_ready() const noexcept    { return impl_ && impl_->execution_fault.ready() && impl_->d_lm_w != nullptr && impl_->lm_n_tiles>0 && impl_->lm_resident_bytes; }
-int32_t CudaFfnEngine::lm_head_v_nv() const noexcept     { return impl_ ? impl_->lm_v_nv : 0; }
-int32_t CudaFfnEngine::lm_head_v_offset() const noexcept { return impl_ ? impl_->lm_v_offset : 0; }
+bool    CudaFfnEngine::lm_head_ready() const noexcept    { return impl_ && impl_->execution_fault.ready() && impl_->d_lm_w != nullptr && impl_->lm_slice.valid() && impl_->lm_resident_bytes; }
+int32_t CudaFfnEngine::lm_head_v_nv() const noexcept     { return impl_ ? impl_->lm_slice.vocab : 0; }
+int32_t CudaFfnEngine::lm_head_v_offset() const noexcept { return impl_ ? impl_->lm_slice.first : 0; }
 
 bool CudaFfnEngine::finalize_uploads(std::string* err, int32_t replay_rows) {
     auto& d = *impl_;

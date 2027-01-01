@@ -1,4 +1,5 @@
 #include "strata/core/verify_logit_replay.hpp"
+#include "strata/core/head_row_transfer.hpp"
 #include "../../src/core/verify_logprob_rows.hpp"
 
 #include <array>
@@ -134,11 +135,63 @@ void readback_errors() {
           !replay.ensure_chunks(8, 0, 1, 0, true, never).ok &&
           calls == 0, "invalid bounds never enqueue");
     constexpr auto max = std::numeric_limits<size_t>::max();
-    check(!VerifySplitLogitsLayout{9, 8}.valid(2) &&
+    check(!VerifySplitLogitsLayout{9, 0}.valid(2) &&
           !VerifySplitLogitsLayout{max, max}.valid(1) &&
           !VerifySplitLogitsLayout{max / 2, max / 2}.valid(2),
-          "reject overlapping or overflowing split plans");
+          "reject empty or overflowing split plans");
 
+}
+
+void asymmetric_transport() {
+    using strata::core::HeadRowInterval;
+    using strata::core::head_capacity_cut;
+    for (int n=2;n<=44;++n) for (int left=1;left<n;++left) {
+        const int right=n-left;
+        check(head_capacity_cut(n,67,12,31,37,31+67*left,37+79*right)==left,
+              "capacity cut fits unequal owners, scratch and peer logit rows");
+        check(!head_capacity_cut(n,67,12,31,37,30+67*left,37+79*right),
+              "one byte short does not overpromise combined capacity");
+        VerifySplitLogitsLayout layout{size_t(left),size_t(right)};
+        for (const int T:{1,3,8}) {
+            std::vector<int> big(T*n,-1), peer(T*right,-1);
+            for (int i=0;i<T;++i) for (int v=0;v<n;++v)
+                (v<left ? big[i*left+v] : peer[i*right+v-left])=i*n+v;
+            check(layout.merge(T,[&](bool remote,size_t dst,size_t src,size_t count){
+                if (!remote && src+count>dst) return false;
+                std::copy_n((remote?peer:big).data()+src,count,big.data()+dst);return true;
+            }),"owner expansion never overlaps");
+            for(size_t i=0;i<big.size();++i) check(big[i]==int(i),"all owner sizes are exact");
+        }
+        for(int first=0;first<n;++first) {
+            std::vector<int32_t> ids(n-first);
+            for (size_t i=0;i<ids.size();++i) ids[i]=first+int(i);
+            HeadRowInterval p;
+            check(HeadRowInterval::plan(ids.data(),ids.size(),left,n,p),"valid row interval");
+            size_t covered=0, calls=0;
+            check(p.submit(left,[&](bool remote,size_t src,size_t dst,size_t count){
+                ++calls;covered+=count;
+                return dst+count<=ids.size() && count>0 && ids[dst]==int(src+(remote?left:0));
+            }) && covered==ids.size() && calls<=2,"exact physical ranges with no ids or host staging");
+        }
+    }
+    // All assignments through 10 rows, including A-B-A and duplicate token IDs.
+    for(size_t n=1;n<=10;++n) for(size_t mask=0;mask<(size_t(1)<<n);++mask) {
+        HeadOwnerRuns r; std::vector<size_t> where[2];
+        for(size_t i=0;i<n;++i) {
+            const int side=(mask>>i)&1u;
+            r.add(side!=0,i);
+            where[side].push_back(i);
+        }
+        for(int side=0;side<2;++side) {
+            const auto& w=where[side];
+            const bool linear = w.empty() || w.back()-w.front()+1==w.size();
+            check(r.contiguous(side!=0)==linear && r.counts[side]==w.size() &&
+                  (w.empty() || r.first[side]==w.front()), "exact contiguous and scattered destination ownership");
+        }
+    }
+    const int32_t ids[]{2,3,3};
+    HeadRowInterval p;
+    check(!HeadRowInterval::plan(ids,3,3,8,p),"duplicate IDs retain ordinary gather");
 }
 
 void split_layout() {
@@ -177,6 +230,7 @@ void split_layout() {
 int main() {
     lazy_chunks();
     split_layout();
+    asymmetric_transport();
     readback_errors();
     diagnostics_unchanged();
     std::puts("verify logit replay ranges, bit patterns and fault injection passed");

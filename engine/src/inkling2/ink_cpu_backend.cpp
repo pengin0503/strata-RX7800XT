@@ -114,7 +114,7 @@ void apply_half_rope_vec(float* x,int n_heads,int head_dim,const float* phases) 
 // insertion. Shift their original bits rather than materializing and
 // re-rounding three FP32 vectors on every token, visit and sublayer.
 void shortconv_bf16(const float* cur,const float* weight,const float* dynamic,
-                    size_t C,size_t n_heads,uint16_t* hist,float* out) noexcept {
+                    size_t C,size_t n_heads,uint16_t* hist,float* out,bool add=false) noexcept {
     const float scale=dynamic ? (1.0f/3.0f) : (1.0f/std::sqrt(5.0f));
     const size_t head_dim=dynamic && n_heads ? C/n_heads : C;
     for(size_t c=0;c<C;++c) {
@@ -125,7 +125,8 @@ void shortconv_bf16(const float* cur,const float* weight,const float* dynamic,
             const float* dt=dynamic+4*(c/head_dim);
             acc+=x*dt[0]+h2*dt[1]+h1*dt[2]+h0*dt[3];
         }
-        out[c]=(x+acc)*scale;
+        const float y=(x+acc)*scale;
+        if(add) out[c]+=y; else out[c]=y;
         hist[c]=hist[C+c]; hist[C+c]=hist[2*C+c]; hist[2*C+c]=f32_to_bf16(x);
     }
 }
@@ -234,7 +235,20 @@ public:
             const auto& ti = kv.second;
             if (kv.first == embed_k || kv.first == unemb_k) {
                 // Keep embed/unembed in their packed Section 1 format to save RAM, decode rows on the fly!
-                packed_trunk_[kv.first] = {ti, std::vector<uint8_t>(sec1.begin() + ti.off, sec1.begin() + ti.off + ti.bytes)};
+                if(ti.off>sec1.size() || ti.bytes>sec1.size()-ti.off ||
+                   ti.rows()<=0 || ti.cols()!=c_.hidden ||
+                   (kv.first==unemb_k && ti.rows()<c_.vocab_unpadded)) {
+                    err="invalid resident embedding matrix extent";return false;
+                }
+                auto& pk=packed_trunk_[kv.first];
+                pk={};pk.info=ti;
+                if(ti.fmt==F_F32){
+                    if(uint64_t(ti.rows())>ti.bytes/sizeof(float)/uint64_t(ti.cols())){
+                        err="incomplete resident FP32 embedding matrix";return false;
+                    }
+                    pk.f32.resize(size_t(ti.rows())*size_t(ti.cols()));
+                    std::memcpy(pk.f32.data(),sec1.data()+ti.off,pk.f32.size()*sizeof(float));
+                }else pk.bytes.assign(sec1.begin()+ti.off,sec1.begin()+ti.off+ti.bytes);
             } else {
                 trunk_f32_[kv.first] = decode_section1_tensor(sec1.data(), ti);
             }
@@ -257,16 +271,16 @@ public:
         // Pre-normalize static ShortConv weights to [C, 4] (lag 3..0)
         for (int il = 0; il < c_.n_phys; ++il) {
             const std::string p = "model.llm.layers." + std::to_string(il);
-            static_sconv_[p + ".attn_sconv"] = trunk_f32_.at(p + ".attn_sconv.weight");
-            static_sconv_[p + ".mlp_sconv"]  = trunk_f32_.at(p + ".mlp_sconv.weight");
+            static_sconv_[p + ".attn_sconv"] = std::move(trunk_f32_.at(p + ".attn_sconv.weight"));
+            static_sconv_[p + ".mlp_sconv"]  = std::move(trunk_f32_.at(p + ".mlp_sconv.weight"));
             if (c_.is_swa[il]) {
-                static_sconv_[p + ".k_sconv"] = trunk_f32_.at(p + ".attn.k_sconv.weight");
-                static_sconv_[p + ".v_sconv"] = trunk_f32_.at(p + ".attn.v_sconv.weight");
+                static_sconv_[p + ".k_sconv"] = std::move(trunk_f32_.at(p + ".attn.k_sconv.weight"));
+                static_sconv_[p + ".v_sconv"] = std::move(trunk_f32_.at(p + ".attn.v_sconv.weight"));
             } else {
                 // Global static_w is [4, kv_dim] lag 0..3 -> transpose & flip to [kv_dim, 4] lag 3..0
                 const int kv_dim = c_.n_kv * c_.head_dim;
-                const auto& kw = trunk_f32_.at(p + ".attn.k_sconv.static_w");
-                const auto& vw = trunk_f32_.at(p + ".attn.v_sconv.static_w");
+                auto kw = std::move(trunk_f32_.at(p + ".attn.k_sconv.static_w"));
+                auto vw = std::move(trunk_f32_.at(p + ".attn.v_sconv.static_w"));
                 std::vector<float> kt(kv_dim * 4), vt(kv_dim * 4);
                 for (int c = 0; c < kv_dim; ++c) {
                     for (int lag = 0; lag < 4; ++lag) {
@@ -324,8 +338,16 @@ public:
         // instead of preloading all experts into RAM; when ram_experts_gb > 0 and < total model, split cleanly.
         size_t total_exp_bytes = 0, max_exp_bytes = 0;
         for (const auto& e : dir) {
+            if(e.body_bytes>SIZE_MAX-total_exp_bytes){err="expert byte extent overflow";return false;}
             total_exp_bytes += e.body_bytes;
             max_exp_bytes = std::max<size_t>(max_exp_bytes, e.body_bytes);
+        }
+        // A RAM ceiling, including cgroup pressure, is not consent to
+        // execute native experts via NVMe. Zero is the documented SSD mode.
+        const bool allow_cold=opts.ssd_experts || opts.ram_experts_gb==0.0;
+        if(model.is_native_strata() && !allow_cold && total_exp_bytes>ram_cap_bytes) {
+            err="native CPU expert weights exceed resident RAM budget; SSD streaming was not requested";
+            return false;
         }
         const bool need_cold_ssd = opts.ssd_experts || (ram_cap_bytes < total_exp_bytes);
         size_t preload_cap = ram_cap_bytes;
@@ -353,8 +375,15 @@ public:
             loaded_bytes += dir[idx].body_bytes;
             ++n_loaded;
         }
+        if(model.is_native_strata() && !allow_cold && n_loaded<dir.size()) {
+            for(size_t idx=0;idx<dir.size();++idx) {
+                if(!expert_bodies_[idx].empty()||!dir[idx].body_bytes)continue;
+                if(!model.read_expert_body(idx,expert_bodies_[idx],err))return false;
+                ++n_loaded;
+            }
+        }
         resident_experts_ = n_loaded;
-        if (model.is_native_strata() && n_loaded < dir.size() && max_exp_bytes > 0) {
+        if (allow_cold && model.is_native_strata() && n_loaded < dir.size() && max_exp_bytes > 0) {
             std::vector<InkColdExpertDesc> cdescs(dir.size());
             const uint64_t sec4_off = model.rd.header().sections[4].file_offset;
             for (size_t i = 0; i < dir.size(); ++i) {
@@ -462,6 +491,7 @@ public:
     void snapshot_slot(int slot) override {
         if (slot < 0 || slot >= static_cast<int>(slots_.size()) || !slots_[slot].allocated) return;
         auto& sl = slots_[slot];
+        if(sl.recording_snaps && sl.snap_seq_len==sl.kv.seq_len)return;
         if (sl.sconv_snaps.empty()) sl.sconv_snaps.emplace_back();
         sl.sconv_snaps[0] = sl.sconv;
         sl.swa_undo.clear();
@@ -597,6 +627,7 @@ public:
             }
         };
 
+        const int last_pos=*std::max_element(batch.pos.begin(),batch.pos.begin()+B);
         // 2. Run all 48 virtual visits (L0..5 x1, L6..17 x3 passes, L18..23 x1)
         int visit = 0;
         auto run_visit = [&](int ip, int /*pass_idx*/, const std::vector<float>* msgs) -> bool {
@@ -713,9 +744,11 @@ public:
             }
 
             std::vector<float> attn_out(B * q_dim, 0.0f);
-            std::vector<float> k_conv(kv_dim), v_conv(kv_dim);
             std::vector<float> k_mem(kv_dim), v_mem(kv_dim);
-            std::vector<float> rel_tab(c_.n_head * (c_.rel_extent + 1));
+            // Only visible distances need a bias. Old rows beyond rel_extent
+            // use literal +0; no sentinel column or full-extent workspace.
+            const int rel_width=std::min({c_.rel_extent, last_pos+1, is_swa?c_.swa_win:last_pos+1});
+            std::vector<float> rel_tab(size_t(c_.n_head)*rel_width);
             std::vector<float> h_max(c_.n_head), h_sum(c_.n_head);
             const int n_rep = c_.n_head / c_.n_kv;
             const float attn_scale = 1.0f / std::sqrt(static_cast<float>(c_.head_dim));
@@ -725,12 +758,14 @@ public:
                 auto& sl = slots_[batch.slot_ids[b]];
                 const int pos_b = batch.pos[b];
 
+                float* k_conv=k_raw.data()+size_t(b)*kv_dim;
+                float* v_conv=v_raw.data()+size_t(b)*kv_dim;
                 // ShortConv on K & V
                 uint16_t* kh_ptr = sl.sconv.k_hist.data() + static_cast<size_t>(visit) * 3 * kv_dim;
                 uint16_t* vh_ptr = sl.sconv.v_hist.data() + static_cast<size_t>(visit) * 3 * kv_dim;
                 shortconv_bf16(k_raw.data() + static_cast<size_t>(b) * kv_dim, k_sw,
                                     is_swa ? nullptr : (k_dyn.data() + static_cast<size_t>(b) * c_.n_kv * 4),
-                                    kv_dim, c_.n_kv, kh_ptr, k_conv.data());
+                                    kv_dim, c_.n_kv, kh_ptr, k_conv);
                 if (sl.recording_snaps) {
                     const int st = pos_b - sl.snap_seq_len + 1;
                     if (st >= 1 && st < static_cast<int>(sl.sconv_snaps.size())) {
@@ -741,7 +776,7 @@ public:
 
                 shortconv_bf16(v_raw.data() + static_cast<size_t>(b) * kv_dim, v_sw,
                                     is_swa ? nullptr : (v_dyn.data() + static_cast<size_t>(b) * c_.n_kv * 4),
-                                    kv_dim, c_.n_kv, vh_ptr, v_conv.data());
+                                    kv_dim, c_.n_kv, vh_ptr, v_conv);
                 if (sl.recording_snaps) {
                     const int st = pos_b - sl.snap_seq_len + 1;
                     if (st >= 1 && st < static_cast<int>(sl.sconv_snaps.size())) {
@@ -764,8 +799,8 @@ public:
                     }
                 }
                 for (int kh = 0; kh < c_.n_kv; ++kh) {
-                    l2_clip_f32(k_conv.data() + kh * c_.head_dim, nullptr, k_conv.data() + kh * c_.head_dim, c_.head_dim, c_.qk_l2_clip);
-                    rms_norm_f32(v_conv.data() + kh * c_.head_dim, nullptr, v_conv.data() + kh * c_.head_dim, c_.head_dim, c_.rms_eps);
+                    l2_clip_f32(k_conv + kh * c_.head_dim, nullptr, k_conv + kh * c_.head_dim, c_.head_dim, c_.qk_l2_clip);
+                    rms_norm_f32(v_conv + kh * c_.head_dim, nullptr, v_conv + kh * c_.head_dim, c_.head_dim, c_.rms_eps);
                 }
 
                 // Store into paged SWA / Global KV
@@ -775,9 +810,9 @@ public:
                         if(sl.swa_undo.size()<=i) sl.swa_undo.resize(i+1);
                         sl.swa_undo[i].copy(sl.kv,pos_b,kv_slot,true);
                     }
-                    sl.kv.store_swa(kv_slot, pos_b, k_conv.data(), v_conv.data());
+                    sl.kv.store_swa(kv_slot, pos_b, k_conv, v_conv);
                 }
-                else        sl.kv.store_global(kv_slot, pos_b, k_conv.data(), v_conv.data());
+                else        sl.kv.store_global(kv_slot, pos_b, k_conv, v_conv);
 
                 if (capture_batch && !is_swa) {
                     // Raw engine rows, exactly as stored above (FP8/FP16/K8V8/
@@ -812,13 +847,12 @@ public:
                 const int max_d = std::min(pos_b-k_start, c_.rel_extent - 1);
                 for (int h = 0; h < c_.n_head; ++h) {
                     const float* rh = rb + h * c_.d_rel;
-                    float* th = rel_tab.data() + h * (c_.rel_extent + 1);
-                    for (int d = 0; d <= max_d; ++d) {
-                        float s = 0.0f;
-                        for (int rc = 0; rc < c_.d_rel; ++rc) s += rh[rc] * rel_proj[rc * c_.rel_extent + d];
-                        th[d] = s;
+                    float* th = rel_tab.data() + size_t(h)*rel_width;
+                    std::fill_n(th,max_d+1,0.0f);
+                    for(int rc=0;rc<c_.d_rel;++rc) {
+                        const float* pr=rel_proj+size_t(rc)*c_.rel_extent;
+                        for(int d=0;d<=max_d;++d) th[d]+=rh[rc]*pr[d];
                     }
-                    th[c_.rel_extent] = 0.0f;
                 }
 
                 // GQA attention with online softmax + per-query sink!
@@ -828,9 +862,7 @@ public:
                     h_sum[h] = 1.0f;
                 }
                 float* ao = attn_out.data() + static_cast<size_t>(b) * q_dim;
-                for (int kp = k_start; kp <= pos_b; ++kp) {
-                    if (is_swa) sl.kv.load_swa(kv_slot, kp, k_mem.data(), v_mem.data());
-                    else        sl.kv.load_global(kv_slot, kp, k_mem.data(), v_mem.data());
+                sl.kv.visit_rows(is_swa,kv_slot,k_start,pos_b+1,k_mem.data(),v_mem.data(),[&](int kp){
                     const int dist = std::min(pos_b - kp, c_.rel_extent);
                     for (int h = 0; h < c_.n_head; ++h) {
                         const int kvh = h / n_rep;
@@ -838,7 +870,7 @@ public:
                         const float* kh = k_mem.data() + kvh * c_.head_dim;
                         const float* vh = v_mem.data() + kvh * c_.head_dim;
                         const float sc = dot_f32_fast(qh, kh, c_.head_dim) * attn_scale +
-                                         rel_tab[h * (c_.rel_extent + 1) + dist];
+                                         (dist<c_.rel_extent ? rel_tab[size_t(h)*rel_width+dist] : 0.0f);
                         float* oh = ao + h * c_.head_dim;
                         if (sc > h_max[h]) {
                             const float exp_old = std::exp2((h_max[h] - sc) * kLog2E);
@@ -851,7 +883,7 @@ public:
                             for (int j = 0; j < c_.head_dim; ++j) oh[j] += w * vh[j];
                         }
                     }
-                }
+                });
                 for (int h = 0; h < c_.n_head; ++h) {
                     const float inv = 1.0f / h_sum[h];
                     float* oh = ao + h * c_.head_dim;
@@ -867,12 +899,12 @@ public:
             std::vector<float> o_proj(B * D);
             matmul_f32(attn_out.data(), trunk_f32_.at(p + ".attn.wo_ud.weight").data(), o_proj.data(), B, D, q_dim);
             const float* attn_sw = static_sconv_.at(p + ".attn_sconv").data();
-            std::vector<float> a_sconv(B * D);
+            const bool boundary=ip % c_.block_size == 0;
             for (int b = 0; b < B; ++b) {
                 auto& sl = slots_[batch.slot_ids[b]];
                 uint16_t* ah_ptr = sl.sconv.attn_hist.data() + static_cast<size_t>(visit) * 3 * D;
                 shortconv_bf16(o_proj.data() + static_cast<size_t>(b) * D, attn_sw, nullptr, D, 0, ah_ptr,
-                                    a_sconv.data() + static_cast<size_t>(b) * D);
+                                    (boundary ? o_proj : cur).data() + static_cast<size_t>(b) * D, !boundary);
                 if (sl.recording_snaps) {
                     const int st = batch.pos[b] - sl.snap_seq_len + 1;
                     if (st >= 1 && st < static_cast<int>(sl.sconv_snaps.size())) {
@@ -883,12 +915,10 @@ public:
             }
 
             // Attention-Residual block boundary rule
-            if (ip % c_.block_size == 0) {
+            if (boundary) {
                 freeze(cur);
                 blocks.push_back(std::move(cur));
-                cur = std::move(a_sconv);
-            } else {
-                for (size_t i = 0; i < cur.size(); ++i) cur[i] += a_sconv[i];
+                cur = std::move(o_proj);
             }
 
             // MoE sublayer: AttnRes mix + optional FFN loop controller + mlp_norm
@@ -931,11 +961,10 @@ public:
             // Group (token_idx, weight) by expert_id so every expert body is read ONCE across all B=1..64 slots!
             std::vector<std::vector<std::pair<int, float>>> exp_tokens(c_.n_experts);
             std::vector<std::pair<float, int>> sc(c_.n_experts);
-            std::vector<float> probs(c_.n_experts);
             for (int b = 0; b < B; ++b) {
-                const float* rl = r_logits.data() + static_cast<size_t>(b) * c_.n_experts;
+                float* probs = r_logits.data() + static_cast<size_t>(b) * c_.n_experts;
                 for (int e = 0; e < c_.n_experts; ++e) {
-                    float pr = 1.0f / (1.0f + std::exp2(-rl[e] * kLog2E));
+                    float pr = 1.0f / (1.0f + std::exp2(-probs[e] * kLog2E));
                     probs[e] = pr;
                     sc[e] = {pr + r_bias[e], e};
                 }
@@ -1145,12 +1174,11 @@ public:
 
             // Post-MLP ShortConv + residual add
             const float* mlp_sw = static_sconv_.at(p + ".mlp_sconv").data();
-            std::vector<float> m_sconv(B * D);
             for (int b = 0; b < B; ++b) {
                 auto& sl = slots_[batch.slot_ids[b]];
                 uint16_t* mh_ptr = sl.sconv.mlp_hist.data() + static_cast<size_t>(visit) * 3 * D;
                 shortconv_bf16(moe_out.data() + static_cast<size_t>(b) * D, mlp_sw, nullptr, D, 0, mh_ptr,
-                                    m_sconv.data() + static_cast<size_t>(b) * D);
+                                    cur.data() + static_cast<size_t>(b) * D, true);
                 if (sl.recording_snaps) {
                     const int st = batch.pos[b] - sl.snap_seq_len + 1;
                     if (st >= 1 && st < static_cast<int>(sl.sconv_snaps.size())) {
@@ -1159,7 +1187,6 @@ public:
                     }
                 }
             }
-            for (size_t i = 0; i < cur.size(); ++i) cur[i] += m_sconv[i];
             ++visit;
             return true;
         };
@@ -1234,7 +1261,7 @@ public:
         for (int b = 0; b < B; ++b) {
             auto& sl = slots_[batch.slot_ids[b]];
             sl.kv.seq_len = std::max(sl.kv.seq_len, batch.pos[b] + 1);
-            if (has_dspark_ && batch.capture_taps) {
+            if (has_dspark_ && batch.capture_taps && sl.dspark_len==batch.pos[b]) {
                 update_dspark_ctx_for_token(sl, batch.pos[b], taps, b);
             }
         }
@@ -1255,15 +1282,15 @@ public:
                 #pragma omp parallel
 #endif
                 {
-                    std::vector<float> wrow(static_cast<size_t>(D));
+                    std::vector<float> wrow(unemb_pk.f32.empty()?size_t(D):0);
 #ifdef _OPENMP
                     #pragma omp for schedule(static)
 #endif
                     for (int v = 0; v < V; ++v) {
-                        decode_packed_row(unemb_pk, v, wrow.data());
+                        const float* weight=read_vocab_row(unemb_pk,v,wrow.data());
                         for (int wi = 0; wi < n_want; ++wi) {
                             const float* hb = h_norm.data() + size_t(final_tap ? want_idx[wi] : wi) * D;
-                            const float z = dot_f32_fast(hb, wrow.data(), D);
+                            const float z = dot_f32_fast(hb, weight, D);
                             logits_out[static_cast<size_t>(wi) * V + v] = cap * std::tanh(z * inv_cap);
                         }
                     }
@@ -1287,6 +1314,7 @@ public:
 
         const int B = dspark_cfg_.block_size;  // 8
         const int n_draft = std::min(max_draft, B - 1);
+        if(n_draft<=0)return 0;
         const int D = dspark_cfg_.hidden;
         const int H = dspark_cfg_.n_head;
         const int KV = dspark_cfg_.n_kv;
@@ -1310,31 +1338,54 @@ public:
         // 3 non-causal block-attention layers (attending to ctx < anchor_pos + its own B draft tokens)
         for (int il = 0; il < dspark_cfg_.n_layers; ++il) {
             const std::string p = "layers." + std::to_string(il);
-            std::vector<float> h(B * D);
+            // Every draft row remains visible as K/V. Only the final
+            // layer can prune queries and their downstream residual/MLP.
+            const bool last=il+1==dspark_cfg_.n_layers;
+            const int first=last ? 1 : 0, nq=last ? n_draft : B;
+            // Before the first attention all masked rows are identical.
+            // Project/normalize the anchor and one mask, then expand Q/K
+            // before their position-dependent rotation. V needs no expansion.
+            const bool repeated=il==0;
+            const int nk_src=repeated?std::min(B,2):B;
+            const int nq_src=repeated?std::min(nq,2-first):nq;
+            std::vector<float> h(size_t(B) * D);
             const float* in_ln = dspark_f32_.at(p + ".input_layernorm.weight").data();
-            for (int i = 0; i < B; ++i) rms_norm_f32(cur.data() + i * D, in_ln, h.data() + i * D, D, dspark_cfg_.rms_eps);
+            for (int i = 0; i < nk_src; ++i) rms_norm_f32(cur.data()+size_t(i)*D, in_ln, h.data()+size_t(i)*D, D, dspark_cfg_.rms_eps);
 
-            std::vector<float> q(B * q_dim), kd(B * kv_dim), vd(B * kv_dim);
-            matmul_f32(h.data(), dspark_f32_.at(p + ".self_attn.q_proj.weight").data(), q.data(), B, q_dim, D);
-            matmul_f32(h.data(), dspark_f32_.at(p + ".self_attn.k_proj.weight").data(), kd.data(), B, kv_dim, D);
-            matmul_f32(h.data(), dspark_f32_.at(p + ".self_attn.v_proj.weight").data(), vd.data(), B, kv_dim, D);
+            std::vector<float> q(size_t(nq)*q_dim), kd(size_t(B)*kv_dim), vd(size_t(nk_src)*kv_dim);
+            matmul_f32(h.data()+size_t(first)*D, dspark_f32_.at(p + ".self_attn.q_proj.weight").data(), q.data(), nq_src, q_dim, D);
+            matmul_f32(h.data(), dspark_f32_.at(p + ".self_attn.k_proj.weight").data(), kd.data(), nk_src, kv_dim, D);
+            matmul_f32(h.data(), dspark_f32_.at(p + ".self_attn.v_proj.weight").data(), vd.data(), nk_src, kv_dim, D);
 
             const float* qnw = dspark_f32_.at(p + ".self_attn.q_norm.weight").data();
             const float* knw = dspark_f32_.at(p + ".self_attn.k_norm.weight").data();
-            for (int i = 0; i < B; ++i) {
-                for (int hh = 0; hh < H; ++hh) rms_norm_f32(q.data() + (i * H + hh) * hd, qnw, q.data() + (i * H + hh) * hd, hd, dspark_cfg_.rms_eps);
-                for (int kh = 0; kh < KV; ++kh) rms_norm_f32(kd.data() + (i * KV + kh) * hd, knw, kd.data() + (i * KV + kh) * hd, hd, dspark_cfg_.rms_eps);
-                apply_half_rope_vec(q.data() + i * q_dim, H, hd, phases.data()+size_t(i)*(hd/2)*2);
-                apply_half_rope_vec(kd.data() + i * kv_dim, KV, hd, phases.data()+size_t(i)*(hd/2)*2);
+            for(int i=0;i<nq_src;++i) for(int hh=0;hh<H;++hh) {
+                float* row=q.data()+(size_t(i)*H+hh)*hd;
+                rms_norm_f32(row,qnw,row,hd,dspark_cfg_.rms_eps);
+            }
+            for(int i=0;i<nk_src;++i) for(int kh=0;kh<KV;++kh) {
+                float* row=kd.data()+(size_t(i)*KV+kh)*hd;
+                rms_norm_f32(row,knw,row,hd,dspark_cfg_.rms_eps);
+            }
+            // Descend so the source mask is unrotated until all copies exist.
+            for(int i=nq-1;i>=0;--i) {
+                float* row=q.data()+size_t(i)*q_dim;
+                if(i>=nq_src)std::copy_n(q.data()+size_t(nq_src-1)*q_dim,q_dim,row);
+                apply_half_rope_vec(row,H,hd,phases.data()+size_t(i+first)*(hd/2)*2);
+            }
+            for(int i=B-1;i>=0;--i) {
+                float* row=kd.data()+size_t(i)*kv_dim;
+                if(i>=nk_src)std::copy_n(kd.data()+size_t(nk_src-1)*kv_dim,kv_dim,row);
+                apply_half_rope_vec(row,KV,hd,phases.data()+size_t(i)*(hd/2)*2);
             }
 
             const int c0 = dspark_cfg_.is_swa[il] ? std::max(0, anchor_pos - dspark_cfg_.swa_win + 1) : 0;
             const int c_len = anchor_pos - c0;
             const int tot_k = c_len + B;
-            std::vector<float> attn_out(B * q_dim, 0.0f);
+            std::vector<float> attn_out(size_t(nq) * q_dim, 0.0f);
 
-            for (int qi = 0; qi < B; ++qi) {
-                std::vector<float> sc(tot_k);
+            std::vector<float> sc(tot_k);
+            for (int qi = 0; qi < nq; ++qi) {
                 for (int hh = 0; hh < H; ++hh) {
                     const int kvh = hh / n_rep;
                     const float* qv = q.data() + (qi * H + hh) * hd;
@@ -1363,28 +1414,28 @@ public:
                     }
                     for (int di = 0; di < B; ++di) {
                         const float pr = sc[c_len + di] * inv;
-                        const float* vp = vd.data() + (di * KV + kvh) * hd;
+                        const float* vp = vd.data() + (size_t(std::min(di,nk_src-1)) * KV + kvh) * hd;
                         for (int j = 0; j < hd; ++j) ov[j] += pr * vp[j];
                     }
                 }
             }
 
-            std::vector<float> o_out(B * D);
-            matmul_f32(attn_out.data(), dspark_f32_.at(p + ".self_attn.o_proj.weight").data(), o_out.data(), B, D, q_dim);
-            for (int i = 0; i < B * D; ++i) cur[i] += o_out[i];
+            std::vector<float> o_out(size_t(nq) * D);
+            matmul_f32(attn_out.data(), dspark_f32_.at(p + ".self_attn.o_proj.weight").data(), o_out.data(), nq, D, q_dim);
+            for (int i = 0; i < nq * D; ++i) cur[size_t(first)*D+i] += o_out[i];
 
 
             const float* post_ln = dspark_f32_.at(p + ".post_attention_layernorm.weight").data();
-            for (int i = 0; i < B; ++i) rms_norm_f32(cur.data() + i * D, post_ln, h.data() + i * D, D, dspark_cfg_.rms_eps);
-            std::vector<float> mg(B * inter), mu(B * inter);
-            matmul_f32(h.data(), dspark_f32_.at(p + ".mlp.gate_proj.weight").data(), mg.data(), B, inter, D);
-            matmul_f32(h.data(), dspark_f32_.at(p + ".mlp.up_proj.weight").data(), mu.data(), B, inter, D);
-            for (int i = 0; i < B * inter; ++i) {
+            for (int i = 0; i < nq; ++i) rms_norm_f32(cur.data() + size_t(first+i) * D, post_ln, h.data() + i * D, D, dspark_cfg_.rms_eps);
+            std::vector<float> mg(size_t(nq) * inter), mu(size_t(nq) * inter);
+            matmul_f32(h.data(), dspark_f32_.at(p + ".mlp.gate_proj.weight").data(), mg.data(), nq, inter, D);
+            matmul_f32(h.data(), dspark_f32_.at(p + ".mlp.up_proj.weight").data(), mu.data(), nq, inter, D);
+            for (int i = 0; i < nq * inter; ++i) {
                 const float g = mg[i];
                 mg[i] = (g / (1.0f + std::exp(-g))) * mu[i];
             }
-            matmul_f32(mg.data(), dspark_f32_.at(p + ".mlp.down_proj.weight").data(), o_out.data(), B, D, inter);
-            for (int i = 0; i < B * D; ++i) cur[i] += o_out[i];
+            matmul_f32(mg.data(), dspark_f32_.at(p + ".mlp.down_proj.weight").data(), o_out.data(), nq, D, inter);
+            for (int i = 0; i < nq * D; ++i) cur[size_t(first)*D+i] += o_out[i];
         }
 
         // Final norm -> unembed base logits for slots 1..n_draft + 7-step Recurrent Markov head!
@@ -1393,7 +1444,9 @@ public:
 
         const uint16_t* fr_src = sl.dspark_frnn.data() + static_cast<size_t>(anchor_pos - 1) * D;
 
-        const float* mw1 = dspark_f32_.at("markov_head.markov_w1.weight").data();
+        const auto& mw=dspark_f32_.at("markov_head.markov_w1.weight");
+        const size_t markov_rows=mw.size()/size_t(rank);
+        const float* mw1=mw.data();
         const float* rpw = dspark_f32_.at("markov_head.rnn_proj.weight").data();
         const float* rpb = dspark_f32_.at("markov_head.rnn_proj.bias").data();
         const float* how = dspark_f32_.at("markov_head.hidden_out.weight").data();
@@ -1407,6 +1460,10 @@ public:
         for(int d=0;d<D;++d) joint[2*rank+D+d]=bf16_to_f32(fr_src[d]);
         int32_t prev_tok = anchor_tok;
         for (int step = 1; step <= n_draft; ++step) {
+            if(size_t(prev_tok)>=markov_rows) {
+                err="dspark: no Markov embedding for selected draft token";
+                return step-1;
+            }
             std::memcpy(joint.data(), state.data(), rank * sizeof(float));
             std::memcpy(joint.data() + rank, mw1 + static_cast<size_t>(prev_tok) * rank, rank * sizeof(float));
             std::memcpy(joint.data() + 2 * rank, cur.data() + step * D, D * sizeof(float));
@@ -1434,13 +1491,13 @@ public:
             {
                 int32_t loc_id = 0;
                 float loc_z = -1e30f;
-                std::vector<float> wrow(static_cast<size_t>(D));
+                std::vector<float> wrow(unemb_pk.f32.empty()?size_t(D):0);
 #ifdef _OPENMP
                 #pragma omp for schedule(static)
 #endif
                 for (int v = 0; v < V; ++v) {
-                    decode_packed_row(unemb_pk, v, wrow.data());
-                    float z = dot_f32_fast(combined.data(), wrow.data(), D);
+                    const float* weight=read_vocab_row(unemb_pk,v,wrow.data());
+                    float z = dot_f32_fast(combined.data(), weight, D);
                     if (z > loc_z || (z == loc_z && v < loc_id)) {
                         loc_z = z;
                         loc_id = v;
@@ -1538,6 +1595,7 @@ private:
     struct PackedTensor {
         TInfo info;
         std::vector<uint8_t> bytes;
+        std::vector<float> f32; // exclusive typed owner; safely borrow rows for ISA dots
     };
 
     const InkModelFile* model_ = nullptr;
@@ -1570,7 +1628,7 @@ private:
             const uint16_t* p=reinterpret_cast<const uint16_t*>(base)+size_t(row)*cols;
             for(size_t c=0;c<cols;++c) dst[c]=fp16_to_f32(p[c]);
         } else if (pk.info.fmt == F_F32) {
-            std::memcpy(dst, base + static_cast<size_t>(row) * cols * 4, cols * 4);
+            std::copy_n(pk.f32.data()+size_t(row)*cols,cols,dst);
         } else if (pk.info.fmt == F_Q8ROW) {
             const size_t rows = static_cast<size_t>(pk.info.rows());
             const float sc = reinterpret_cast<const float*>(base)[row];
@@ -1581,6 +1639,12 @@ private:
             const size_t row_b = (cols / QK_S) * sb_b;
             dequant_sk_row(base + static_cast<size_t>(row) * row_b, static_cast<SkCode>(pk.info.fmt), dst, cols);
         }
+    }
+
+    static const float* read_vocab_row(const PackedTensor& pk,int row,float* scratch) noexcept {
+        if(!pk.f32.empty())return pk.f32.data()+size_t(row)*size_t(pk.info.cols());
+        decode_packed_row(pk,row,scratch);
+        return scratch;
     }
 
     void update_dspark_ctx_for_token(CpuSlot& sl, int pos, const std::vector<float> (&taps)[4], int b) {

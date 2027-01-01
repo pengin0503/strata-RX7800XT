@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -387,12 +388,14 @@ inline void copy_checkpoint_into(ConversationCheckpoint& o, const ConversationCh
 
 /// `storage` (optional): dropped checkpoints whose vectors the copies go into, taken from its back while it lasts
 inline std::vector<ConversationCheckpoint> copy_checkpoints_beating(const std::vector<ConversationCheckpoint>& cs,
-                                                                    std::vector<ConversationCheckpoint>* storage = nullptr) {
+                                                                    std::vector<ConversationCheckpoint>* storage = nullptr,
+                                                                    size_t additional = 0) {
     // Both copy paths wait for the exact checkpoint (including nested
     // stages) before reading its GDN bytes. Do not pre-wait for the
     // newest pending image before copying earlier completed checkpoints.
     std::vector<ConversationCheckpoint> out;
-    out.reserve(cs.size());
+    if (additional > out.max_size() - cs.size()) throw std::length_error("checkpoint directory overflow");
+    out.reserve(cs.size()+additional);
     for (const auto& c : cs) {
         if (storage != nullptr && !storage->empty()) {
             out.push_back(std::move(storage->back()));

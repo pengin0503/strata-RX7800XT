@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -78,21 +79,19 @@ inline uint16_t f32_to_fp16(float f) noexcept {
 
 // IEEE-style FP8 E4M3FN (max finite 448.0, zero NaN emission on clamp)
 inline float fp8_e4m3_to_f32(uint8_t c) noexcept {
-    static const struct Lut {
-        float v[256];
-        Lut() {
-            for (int i = 0; i < 256; ++i) {
-                int exp = (i & 0x7F) >> 3;
-                int man = i & 0x07;
-                float val = 0.0f;
-                if ((i & 0x7F) == 0x7F) val = 0.0f;
-                else if (exp == 0) val = static_cast<float>(man) * (1.0f / 512.0f);
-                else val = (1.0f + static_cast<float>(man) * 0.125f) * std::ldexp(1.0f, exp - 7);
-                v[i] = (i & 0x80) ? -val : val;
-            }
+    // The complete wire table is constant data. Avoid the dynamic local
+    // static guard in every element of every historical FP8 K/V read.
+    static constexpr auto lut=[]{
+        std::array<float,256> v{};
+        for(int i=0;i<256;++i){
+            const int e=(i&127)>>3,m=i&7;
+            const float mag=(i&127)==127?0.0f:!e?float(m)/512.0f:
+                (1.0f+float(m)*0.125f)*(float(1u<<e)/128.0f);
+            v[i]=(i&128)?-mag:mag;
         }
-    } lut;
-    return lut.v[c];
+        return v;
+    }();
+    return lut[c];
 }
 
 inline uint8_t f32_to_fp8_e4m3(float x) noexcept {
@@ -221,7 +220,7 @@ struct SlotKvPages {
         swa_win = swa_w;
         n_swa_visits = n_swa;
         n_glob_visits = n_glob;
-        max_swa_pages = (swa_w + kKvPageTokens - 1) / kKvPageTokens;
+        max_swa_pages = swa_w/kKvPageTokens + int(swa_w%kKvPageTokens!=0);
         swa_k_pages.assign(static_cast<size_t>(n_swa) * max_swa_pages, {});
         swa_v_pages.assign(static_cast<size_t>(n_swa) * max_swa_pages, {});
         swa_k_scales.assign(static_cast<size_t>(n_swa) * max_swa_pages, {});
@@ -365,10 +364,11 @@ struct SlotKvPages {
         const int p_idx = swa_slot * max_swa_pages + (rpos / kKvPageTokens);
         const int off = rpos % kKvPageTokens;
         if (swa_k_pages[p_idx].empty()) {
-            swa_k_pages[p_idx].resize(static_cast<size_t>(kKvPageTokens) * k_row_bytes());
-            swa_v_pages[p_idx].resize(static_cast<size_t>(kKvPageTokens) * v_row_bytes());
-            if (k_scales_per_tok() > 0) swa_k_scales[p_idx].assign(static_cast<size_t>(kKvPageTokens) * k_scales_per_tok(), 1.0f);
-            if (v_scales_per_tok() > 0) swa_v_scales[p_idx].assign(static_cast<size_t>(kKvPageTokens) * v_scales_per_tok(), 1.0f);
+            const size_t live=static_cast<size_t>(std::min(kKvPageTokens,swa_win-(rpos-off)));
+            swa_k_pages[p_idx].resize(live * k_row_bytes());
+            swa_v_pages[p_idx].resize(live * v_row_bytes());
+            if (k_scales_per_tok() > 0) swa_k_scales[p_idx].assign(live * k_scales_per_tok(), 1.0f);
+            if (v_scales_per_tok() > 0) swa_v_scales[p_idx].assign(live * v_scales_per_tok(), 1.0f);
         }
         write_k_vec(swa_k_pages[p_idx].data(), swa_k_scales[p_idx].empty() ? nullptr : swa_k_scales[p_idx].data(), off, k);
         write_v_vec(swa_v_pages[p_idx].data(), swa_v_scales[p_idx].empty() ? nullptr : swa_v_scales[p_idx].data(), off, v);
@@ -401,6 +401,38 @@ struct SlotKvPages {
                     k_scales_per_tok() > 0 ? glob_k_scales[glob_slot][pg].data() : nullptr, off, k);
         write_v_vec(glob_v_pages[glob_slot][pg].data(),
                     v_scales_per_tok() > 0 ? glob_v_scales[glob_slot][pg].data() : nullptr, off, v);
+    }
+
+    // Traverse existing readable rows in chronological order, resolving page
+    // ownership once per run. A non-page-aligned SWA ring can split a run
+    // before the page ends. Callers must already own the live KV range.
+    template<class F>
+    void visit_rows(bool swa,int slot,int first,int end,float* k,float* v,F&& consume) const {
+        for(int pos=first;pos<end;) {
+            const int phys=swa?pos%swa_win:pos;
+            const int off=phys%kKvPageTokens;
+            int n=std::min(end-pos,kKvPageTokens-off);
+            const uint8_t *kp,*vp;
+            const float *ks=nullptr,*vs=nullptr;
+            if(swa) {
+                n=std::min(n,swa_win-phys);
+                const size_t pg=size_t(slot)*max_swa_pages+phys/kKvPageTokens;
+                kp=swa_k_pages[pg].data();vp=swa_v_pages[pg].data();
+                ks=swa_k_scales[pg].data();vs=swa_v_scales[pg].data();
+            }else{
+                const size_t pg=size_t(phys)/kKvPageTokens;
+                kp=glob_k_pages[slot][pg].data();vp=glob_v_pages[slot][pg].data();
+                if(dtype!=KvDtype::FP16) {
+                    ks=glob_k_scales[slot][pg].data();
+                    vs=glob_v_scales[slot][pg].data();
+                }
+            }
+            for(int i=0;i<n;++i) {
+                read_k_vec(kp,ks,off+i,k);read_v_vec(vp,vs,off+i,v);
+                consume(pos+i);
+            }
+            pos+=n;
+        }
     }
 
     void load_global(int glob_slot, int pos, float* k, float* v) const {

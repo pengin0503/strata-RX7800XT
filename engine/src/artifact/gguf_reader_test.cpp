@@ -69,6 +69,57 @@ std::filesystem::path write_gguf(const std::vector<std::string>& names, bool hea
 
 int main() {
     std::printf("gguf_reader_test\n");
+    // Numeric arrays with >1024 elements are sampled for diagnostics, but the
+    // execution geometry must inspect every actual layer, including the tail.
+    for (bool bad_tail : {false, true}) {
+        std::vector<uint8_t> data;
+        put<uint32_t>(data,0x46554747u); put<uint32_t>(data,3);
+        put<uint64_t>(data,0); put<uint64_t>(data,1);
+        put_str(data,"future.heads"); put<uint32_t>(data,9);
+        put<uint32_t>(data,5); put<uint64_t>(data,2048);
+        for (int k=0;k<2048;++k) put<int32_t>(data,k==2047 && bad_tail ? -8 : (k%4==3 ? 12 : 0));
+        const auto path=std::filesystem::temp_directory_path()/"strata_gguf_large_layer_array.gguf";
+        std::ofstream(path,std::ios::binary).write(reinterpret_cast<const char*>(data.data()),data.size());
+        {
+            strata::GgufFile g(path.string(),strata::GgufFile::Mapping::OnPayload);
+            int64_t common=0;
+            const auto error=strata::read_qwen35moe_layer_int(g,"future.heads",2048,0,4,common);
+            check(g.get("future.heads")->items.size()==64, "long numeric array retains only diagnostic samples");
+            check(bad_tail ? error.find("[2047] = -8")!=std::string::npos : error.empty() && common==12,
+                  "full-depth signed layer values validated beyond diagnostic sample");
+        }
+        std::filesystem::remove(path);
+    }
+    // Large flat numeric metadata should cost O(samples), not one MetaValue per element.
+    {
+        constexpr size_t n=(1u<<24)+7;
+        std::vector<uint8_t> b; put<uint32_t>(b,0); put<uint64_t>(b,n); b.resize(b.size()+n);
+        size_t budget=100;
+        bool good=false;
+        try {strata::Cursor c(b.data(),b.size()); auto v=strata::read_value(c,strata::MetaType::ARRAY,0,&budget);
+             good=v.count==n && v.items.size()==64 && c.pos()==b.size() && budget==35;}
+        catch(const std::runtime_error&) {}
+        check(good,"numeric array uses physical wire extent, not a 16M-entry limit");
+    }
+    // The discarded fixed-width child still validates BOOLs and charges the
+    // exact same sampled-node budget as materializing that child would.
+    for (bool bad_tail : {false,true}) {
+        std::vector<uint8_t> data;
+        put<uint32_t>(data,static_cast<uint32_t>(strata::MetaType::ARRAY)); put<uint64_t>(data,65);
+        for(size_t child=0;child<65;++child) {
+            put<uint32_t>(data,static_cast<uint32_t>(strata::MetaType::BOOL)); put<uint64_t>(data,1025);
+            for(size_t j=0;j<1025;++j) data.push_back(bad_tail && child==64 && j==1024 ? 7 : j%2);
+        }
+        size_t budget=1+65*(1+64);
+        bool ok=false;
+        try {
+            strata::Cursor c(data.data(),data.size());
+            auto v=strata::read_value(c,strata::MetaType::ARRAY,0,&budget);
+            ok=!bad_tail && !budget && c.pos()==data.size() && v.items.size()==64 &&
+               v.items.front().items.size()==64 && v.items.front().items.back().u==1;
+        } catch(const std::runtime_error& e) {ok=bad_tail && std::strstr(e.what(),"boolean");}
+        check(ok,"discarded whole physical numeric child preserves boolean and node validation");
+    }
     // An explicit zero is invalid. The default of 32 is for an absent key.
     for (uint32_t alignment : {0u, 3u, 24u, 32u, 16384u, 1u << 31}) {
         std::vector<uint8_t> data;

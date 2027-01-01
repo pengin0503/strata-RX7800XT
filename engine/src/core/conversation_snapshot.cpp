@@ -713,6 +713,16 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     host_spans.clear();
     if (fast_host && host_spans.capacity() < 16) host_spans.reserve(16);
     bool any_queued_d2h = false;
+    // Explicit failures already drain. Host span growth, buffer resize or
+    // parallel memcpy may also throw after an earlier DMA borrowed the
+    // image. Do not unwind the owner while those writes are pending.
+    struct DrainOnThrow {
+        bool& submitted;
+        int depth=std::uncaught_exceptions();
+        ~DrainOnThrow() {
+            if (submitted && std::uncaught_exceptions()>depth) drain_queued_on_error();
+        }
+    } on_throw{any_queued_d2h};
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
@@ -890,7 +900,7 @@ bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto,
     if (st.kv_mode == 2 && upto > 0) {
         auto shapes = strata::kernels::qsa_real_shapes();
         shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;
-        const int64_t end = (upto + shapes.page_size - 1) / shapes.page_size;
+        const int64_t end = (upto - 1) / shapes.page_size + 1;
         strata::kernels::kv_ring_restore(qsa_attn_pools(st), st.host, qsa_kv_format(st),
                                         std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, stream);
     }

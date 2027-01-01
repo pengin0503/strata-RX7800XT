@@ -49,7 +49,8 @@ inline bool df2_index_ws(char c) noexcept {return c==' '||c=='\t'||c=='\r'||c=='
 // forward-compatible, but record syntax and known fields are not guesses.
 inline bool parse_df2_cuda_pack_index(std::string_view input,Df2CudaPackIndex& out,std::string& err) {
     Df2CudaPackIndex dst;
-    std::unordered_set<std::string> keys,names;
+    // The caller owns input until return; views avoid a second heap string per tensor.
+    std::unordered_set<std::string_view> keys,names;
     bool ended=false;
     size_t line_no=0;
     auto fail=[&](const char* why){
@@ -84,7 +85,7 @@ inline bool parse_df2_cuda_pack_index(std::string_view input,Df2CudaPackIndex& o
         if(tag=="cfg"){
             if(count!=3||fields[1].size()>63||fields[2].size()>255)return fail("malformed cfg record");
             const auto key=fields[1],val=fields[2];
-            if(keys.size()>=4096||!keys.emplace(key).second)return fail("duplicate or excessive cfg");
+            if(!keys.emplace(key).second)return fail("duplicate cfg");
             int* bound=nullptr;
             if(key=="hidden")bound=&dst.N;
             else if(key=="layers")bound=&dst.L;
@@ -130,7 +131,7 @@ inline bool parse_df2_cuda_pack_index(std::string_view input,Df2CudaPackIndex& o
             }
         } else if(tag=="t"){
             if(count!=7||fields[1].size()>255||fields[2].size()>63)return fail("malformed tensor record");
-            if(names.size()>=65536||!names.emplace(fields[1]).second)return fail("duplicate or excessive tensor names");
+            if(!names.emplace(fields[1]).second)return fail("duplicate tensor name");
             Df2CudaTensorMeta t;
             t.name=fields[1];t.dtype=fields[2];
             if(!df2_index_number(fields[3],t.rows)||t.rows<=0||

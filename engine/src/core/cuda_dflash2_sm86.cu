@@ -12,6 +12,9 @@
 
 #include "strata/core/cuda_dflash2_sm86.h"
 #include "strata/core/cuda_dflash2_packet.hpp"
+#include "strata/kernels/df2_block_arena.hpp"
+#include "strata/kernels/df2_graph_slots.hpp"
+#include "strata/kernels/df2_mask_prefix.hpp"
 #include "strata/core/df2_lossless_taps.hpp"
 #include "strata/core/cuda_dflash2_index.hpp"
 #include "strata/kernels/dflash2.hpp"
@@ -43,7 +46,7 @@ namespace {
 constexpr int kRows = strata::kernels::kDf2Rows;   // 8
 constexpr int kDrafts = kRows - 1;                 // 7
 constexpr int kRing = strata::core::kDf2CudaRingSlots;
-constexpr int kMaxLayers = 8;
+
 constexpr int kCtxBatchRows = 64;
 
 inline void set_err(char* buf, size_t cap, const std::string& msg) {
@@ -90,6 +93,24 @@ __global__ void df2_cuda_fill_embed_kernel(
     for (int r = 1; r < (FirstTwoOnly ? 2 : kRows); ++r) {
         dst[r * vec_n + idx] = m;
     }
+}
+
+// First-layer two-tap convolution has three distinct pre-RoPE rows. Copy
+// opaque float4 values (including signed zero) before head normalization
+// uses each absolute position. The post-attention half of dyn remains live.
+__global__ void df2_expand_mask_prefix(float* q,float* k,float* v,float* dyn,
+                                       int nq,int nk,int nd){
+    constexpr int first=strata::kernels::Df2MaskPrefix::unique;
+    const int r=first+int(blockIdx.y);
+    int off=int(blockIdx.x)*int(blockDim.x)+int(threadIdx.x);
+    float* dst;int stride;
+    if(off<nq){dst=q;stride=nq;}
+    else if((off-=nq)<nk){dst=k;stride=nk;}
+    else if((off-=nk)<nk){dst=v;stride=nk;}
+    else if((off-=nk)<nd/2){dst=dyn;stride=nd;off+=nd/2;}
+    else return;
+    auto* vec=reinterpret_cast<float4*>(dst);
+    vec[size_t(r)*stride+off]=vec[size_t(first-1)*stride+off];
 }
 
 // Mode 0 retains GGML Q8_1. Internal candidates leave the dead high
@@ -867,6 +888,9 @@ struct MatDesc {
 };
 
 struct LayerPtrs {
+    cudaEvent_t ctx_ready{};
+    float *kring{}, *vring{};
+    uint16_t *kring16{}, *vring16{};
     MatDesc q_proj, k_proj, v_proj, o_proj;
     MatDesc gate_proj, up_proj, down_proj;
     MatDesc akp, mkp;
@@ -915,7 +939,7 @@ struct CudaDf2Engine {
     const float* final_norm = nullptr;
     const uint16_t* sel_pred_cb = nullptr;
     const uint16_t* sel_succ_cb = nullptr;
-    LayerPtrs layers[kMaxLayers];
+    std::vector<LayerPtrs> layers;
 
     // Streams & events
     cudaStream_t cs = nullptr;
@@ -925,7 +949,6 @@ struct CudaDf2Engine {
     cudaEvent_t ctx_consumed[2]{};
     cudaEvent_t ev_fork = nullptr;
     cudaEvent_t ev_join = nullptr;
-    cudaEvent_t ev_ctx[kMaxLayers] = {};
     cudaEvent_t ev_hs[2] = {};
 
     // Owning bases for optional exact coalesced DMA.
@@ -962,6 +985,8 @@ struct CudaDf2Engine {
     float* fcy = nullptr;
     float* kc = nullptr;
     float* vc = nullptr;
+    float* block_owner = nullptr;
+    bool block_arena=false,mask_prefix=false;
     float* h = nullptr;
     float* xn = nullptr;
     float* dyn = nullptr;
@@ -982,10 +1007,6 @@ struct CudaDf2Engine {
     uint32_t* topscratch = nullptr;
     int32_t* d_out_tok = nullptr;     // [16]
     float* d_out_prob = nullptr;      // [16]
-    float* kring[kMaxLayers] = {};
-    float* vring[kMaxLayers] = {};
-    uint16_t* kring16[kMaxLayers] = {};
-    uint16_t* vring16[kMaxLayers] = {};
     int64_t* tag = nullptr;
 
     // Batched context buffers (kCtxBatchRows = 64)
@@ -1029,6 +1050,11 @@ struct CudaDf2Engine {
 
     // Pre-captured CUDA Graphs for n_new = 1..kRows
     cudaGraphExec_t exec[kRows + 1] = {};
+    strata::kernels::Df2GraphSlots graph_slots{};
+    bool demand_graph=false;
+    uint64_t captures=0;
+    int pending_new=0;
+    StrataDf2CudaExecution last{};
 
     // Telemetry
     uint64_t draft_calls = 0;
@@ -1056,6 +1082,7 @@ struct CudaDf2Engine {
     }
 
     void destroy_graphs() {
+        graph_slots={};
         for (int i = 0; i <= kRows; ++i) {
             if (exec[i]) {
                 (void)cudaGraphExecDestroy(exec[i]);
@@ -1064,7 +1091,8 @@ struct CudaDf2Engine {
         }
     }
 
-    void launch_draft_head_and_topk(cudaStream_t s) const {
+    template<class Mark>
+    bool launch_draft_head_and_topk(cudaStream_t s,Mark& mark) const {
         if (use_hs2) {
             const int n_cand = hs2_blocks_p1 * kHs2CandsPerBlock;
             switch (ndraft) {
@@ -1080,10 +1108,12 @@ struct CudaDf2Engine {
             df2_cuda_hs2_rescore_q6k_sm86_kernel<<<dim3(kHs2Buckets, (unsigned)ndraft), 32, 0, s>>>(
                 head_q6_ql, head_q6_qh, head_q6_sc, head_q6_d, xq, d_hs2_top_ids, d_hs2_top_scores, N);
             df2_cuda_hs2_topk16_sm86_kernel<<<ndraft, 256, 0, s>>>(d_hs2_top_scores, d_hs2_top_ids, d_vocab, topval, toptok);
-            return;
+            return mark(5) && mark(6);
         }
         launch_draft_head(s);
+        if(!mark(5))return false;
         strata::kernels::df2_topk_sm86(logits, (int)n_dvocab, d_vocab, ndraft, topscratch, topval, toptok, s, topk_lane_winners, topk_sorted_merge,live_work);
+        return mark(6);
     }
 
     void launch_draft_head(cudaStream_t s) const {
@@ -1144,6 +1174,17 @@ struct CudaDf2Engine {
         });
     }
 
+    void stage_positions(int64_t pos,int rows,int anchor) {
+        for(int i=0;i<kRows;++i){
+            h_meta_pin[i]=int32_t(pos+std::min(i,rows-1));
+            h_meta_pin[kRows+i]=int32_t(pos+rows+i);
+        }
+        h_meta_pin[16]=anchor; h_meta_pin[17]=int32_t(pos+rows); h_meta_pin[18]=epoch;
+    }
+    void stage_features(const float* new_taps,int rows,const float* anchor) {
+        std::memcpy(h_taps_pin,new_taps,size_t(rows)*taps.size()*N*sizeof(float));
+        std::memcpy(h_emb_pin,anchor,size_t(N)*sizeof(float));
+    }
     bool copy_draft_inputs(int n_new) const {
         if (packed_relay) {
             const size_t bytes = relay_layout.live_bytes(n_new);
@@ -1177,9 +1218,9 @@ struct CudaDf2Engine {
                   const float* rope,int rows,cudaStream_t stream,int64_t* tag_out) {
         const auto* norm=layers[layer].k_norm;
         if (bf16_ring)
-            strata::kernels::df2_kv_ring_sm86_bf16(k_in,v_in,norm,pos,rope,kring16[layer],vring16[layer],kRing,rows,NKV,eps,stream,tag_out,d_meta+18);
+            strata::kernels::df2_kv_ring_sm86_bf16(k_in,v_in,norm,pos,rope,layers[layer].kring16,layers[layer].vring16,kRing,rows,NKV,eps,stream,tag_out,d_meta+18);
         else
-            strata::kernels::df2_kv_ring(k_in,v_in,norm,pos,rope,kring[layer],vring[layer],kRing,rows,NKV,eps,stream,tag_out,d_meta+18);
+            strata::kernels::df2_kv_ring(k_in,v_in,norm,pos,rope,layers[layer].kring,layers[layer].vring,kRing,rows,NKV,eps,stream,tag_out,d_meta+18);
     }
     bool block_forward(bool use_fork,std::string& err) {
         using namespace strata::kernels;
@@ -1197,12 +1238,19 @@ struct CudaDf2Engine {
         const int dyn_half = dyn_cols / 2;
         for (int l = 0; l < L; ++l) {
             const auto& lp = layers[l];
-            gemm1(lp.akp, dyn, kRows, cs, xqp, xdp);
-            df2_conv_quant(xn, dyn, dyn_cols, lp.base_a, kRows, N, group, xqp, xdp, cs);
-            gemm3(lp.q_proj, lp.k_proj, lp.v_proj, q, k, v, kRows, cs, xqp, xdp);
+            const bool front=mask_prefix && l==0;
+            const int unique=front?Df2MaskPrefix::unique:kRows;
+            gemm1(lp.akp, dyn, unique, cs, xqp, xdp);
+            df2_conv_quant(xn, dyn, dyn_cols, lp.base_a, unique, N, group, xqp, xdp, cs);
+            gemm3(lp.q_proj, lp.k_proj, lp.v_proj, q, k, v, unique, cs, xqp, xdp);
+            if(front){
+                const int nq=lp.q_proj.rows/4,nk=lp.k_proj.rows/4,nd=dyn_cols/4;
+                const unsigned gx=unsigned((nq+2*nk+nd/2+127)/128);
+                df2_expand_mask_prefix<<<dim3(gx,kRows-Df2MaskPrefix::unique),128,0,cs>>>(q,k,v,dyn,nq,nk,nd);
+            }
             df2_norm_rope_qk(q, k, lp.q_norm, lp.k_norm, rt_blk, qn, kblk, kRows, NH, NKV, eps, cs);
             if (use_fork) {
-                if (cudaStreamWaitEvent(cs, ev_ctx[l], 0) != cudaSuccess) {
+                if (cudaStreamWaitEvent(cs, layers[l].ctx_ready, 0) != cudaSuccess) {
                     err = "cuda_df2: wait ctx layer event failed";
                     return false;
                 }
@@ -1212,10 +1260,10 @@ struct CudaDf2Engine {
             // Keep every Q/K/V. Only the
             // terminal layer has no consumer of discarded query outputs.
             if (bf16_ring)
-                df2_attention_sm86_bf16(qn,kring16[l],vring16[l],kblk,v,d_meta+17,kRing,window,part,xqp,xdp,cs,
+                df2_attention_sm86_bf16(qn,layers[l].kring16,layers[l].vring16,kblk,v,d_meta+17,kRing,window,part,xqp,xdp,cs,
                           tag,d_meta+18,NH,NKV,enable_causal,live,skip_empty_attn,general_tc_attn,compact_workspace);
             else
-                df2_attention_sm86(qn, kring[l], vring[l], kblk, v, d_meta + 17, kRing, window, part, xqp, xdp, cs,
+                df2_attention_sm86(qn, layers[l].kring, layers[l].vring, kblk, v, d_meta + 17, kRing, window, part, xqp, xdp, cs,
                               tag, d_meta + 18, NH, NKV, enable_causal, live, skip_empty_attn, general_tc_attn, compact_workspace);
             const int project_rows=live_work && last?ndraft+1:kRows;
             gemm1(lp.o_proj, o, project_rows, cs, xqp, xdp);
@@ -1256,12 +1304,15 @@ struct CudaDf2Engine {
         return offset;
     }
 
-    bool record_draft_pipeline(int n_new, bool use_fork, std::string& err) {
+    // Measurement marks are no-ops at capture, real serial CUDA events
+    // in the stage profiler. Keep operation selection and wire bytes shared.
+    template<class Mark>
+    bool record_draft_pipeline(int n_new, bool use_fork, std::string& err,Mark mark) {
         using namespace strata::kernels;
         const size_t tap_n = taps.size() * (size_t)N;
 
         // 1. DMA metadata + taps + anchor embedding into device memory
-        if (!copy_draft_inputs(n_new)) {
+        if (!mark(0) || !copy_draft_inputs(n_new) || !mark(1)) {
             err = "cuda_df2: H2D staging DMA failed";
             return false;
         }
@@ -1292,7 +1343,7 @@ struct CudaDf2Engine {
                 return false;
             }
             if (use_fork) {
-                if (cudaEventRecord(ev_ctx[l], s_ctx) != cudaSuccess) {
+                if (cudaEventRecord(layers[l].ctx_ready, s_ctx) != cudaSuccess) {
                     err = "cuda_df2: ctx layer event failed";
                     return false;
                 }
@@ -1303,10 +1354,11 @@ struct CudaDf2Engine {
             return false;
         }
 
-        if (!block_forward(use_fork,err)) return false;
+        if (!mark(2) || !block_forward(use_fork,err) || !mark(3)) return false;
 
         // 5. Quantize draft rows 1..ndraft for head + selector
         const int selector_offset=prepare_draft_head_inputs();
+        if(!mark(4))return false;
         const auto* sel_q=xqp+selector_offset;
         const auto* sel_d=xdp+selector_offset/32;
 
@@ -1325,7 +1377,7 @@ struct CudaDf2Engine {
             }
         }
 
-        launch_draft_head_and_topk(cs);
+        if(!launch_draft_head_and_topk(cs,mark))return false;
 
         if (use_fork) {
             if (cudaStreamWaitEvent(cs, ev_hs[1], 0)!=cudaSuccess) {
@@ -1346,58 +1398,60 @@ struct CudaDf2Engine {
         }
 
         // 6. D2H small outputs (ndraft ints + ndraft floats)
-        if (!copy_draft_outputs()) {
+        if (!mark(7) || !copy_draft_outputs() || !mark(8)) {
             err = "cuda_df2: D2H output DMA failed";
             return false;
         }
         return true;
     }
 
-    bool capture_graphs(std::string& err) {
-        destroy_graphs();
-        // Put valid non-negative dummy metadata in pinned buffer for capture
-        for (int i = 0; i < 8; ++i) { h_meta_pin[i] = i; h_meta_pin[8 + i] = 8 + i; }
-        h_meta_pin[16] = 0;
-        h_meta_pin[17] = 8;
-        h_meta_pin[18] = epoch;
-        const bool use_fork = enable_fork && (cs2 != nullptr);
-
-        for (int n_new = 1; n_new <= kRows; ++n_new) {
-            if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-                err = "cuda_df2: cudaStreamBeginCapture failed";
-                destroy_graphs();
-                return false;
-            }
-            bool rec_ok = false;
-            try {
-                rec_ok = record_draft_pipeline(n_new, use_fork, err);
-            } catch (const std::exception& e) {
-                err = e.what();
-            } catch (...) {
-                err = "cuda_df2: exception during graph capture";
-            }
-            cudaGraph_t g = nullptr;
-            const cudaError_t ce = cudaStreamEndCapture(cs, &g);
-            if (!rec_ok || ce != cudaSuccess || !g) {
-                if (g) (void)cudaGraphDestroy(g);
-                if (rec_ok) err = std::string("cuda_df2: cudaStreamEndCapture failed: ") + cudaGetErrorString(ce);
-                destroy_graphs();
-                return false;
-            }
-            const cudaError_t ie = cudaGraphInstantiate(&exec[n_new], g, nullptr, nullptr, 0);
-            (void)cudaGraphDestroy(g);
-            if (ie != cudaSuccess) {
-                err = std::string("cuda_df2: cudaGraphInstantiate failed: ") + cudaGetErrorString(ie);
-                destroy_graphs();
-                return false;
-            }
-            const cudaError_t ue = cudaGraphUpload(exec[n_new], cs);
-            if (ue != cudaSuccess) {
-                err = std::string("cuda_df2: cudaGraphUpload failed: ") + cudaGetErrorString(ue);
-                destroy_graphs();
-                return false;
-            }
+    bool capture_one(int n_new,std::string& err) {
+        const bool use_fork=enable_fork && cs2;
+        if(exec[n_new]){(void)cudaGraphExecDestroy(exec[n_new]);exec[n_new]=nullptr;}
+        if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+            err = "cuda_df2: cudaStreamBeginCapture failed";
+            destroy_graphs();
+            return false;
         }
+        bool rec_ok = false;
+        try {
+            rec_ok = record_draft_pipeline(n_new,use_fork,err,[](int){return true;});
+        } catch (const std::exception& e) {
+            err = e.what();
+        } catch (...) {
+            err = "cuda_df2: exception during graph capture";
+        }
+        cudaGraph_t g = nullptr;
+        const cudaError_t ce = cudaStreamEndCapture(cs, &g);
+        if (!rec_ok || ce != cudaSuccess || !g) {
+            if (g) (void)cudaGraphDestroy(g);
+            if (rec_ok) err = std::string("cuda_df2: cudaStreamEndCapture failed: ") + cudaGetErrorString(ce);
+            destroy_graphs();
+            return false;
+        }
+        const cudaError_t ie = cudaGraphInstantiate(&exec[n_new], g, nullptr, nullptr, 0);
+        (void)cudaGraphDestroy(g);
+        if (ie != cudaSuccess) {
+            err = std::string("cuda_df2: cudaGraphInstantiate failed: ") + cudaGetErrorString(ie);
+            destroy_graphs();
+            return false;
+        }
+        const cudaError_t ue = cudaGraphUpload(exec[n_new], cs);
+        if (ue != cudaSuccess) {
+            err = std::string("cuda_df2: cudaGraphUpload failed: ") + cudaGetErrorString(ue);
+            destroy_graphs();
+            return false;
+        }
+        graph_slots.publish(n_new,ndraft);
+        ++captures;
+        return true;
+    }
+
+    bool capture_graphs(std::string& err) {
+        if(demand_graph)return true; // launch captures on demand before staging inputs
+        destroy_graphs();
+        stage_positions(0,kRows,0);
+        for(int n=1;n<=kRows;++n)if(!capture_one(n,err))return false;
         if (cudaStreamSynchronize(cs) != cudaSuccess) {
             err = "cuda_df2: post-capture sync failed";
             destroy_graphs();
@@ -1482,6 +1536,10 @@ void cleanup_engine(CudaDf2Engine* eng) {
     dev_free(eng->fcy);
     dev_free(eng->kc);
     dev_free(eng->vc);
+    if (eng->block_arena) {
+        eng->q=eng->qn=eng->k=eng->v=eng->kblk=eng->o=eng->gate=eng->up=eng->mlp=nullptr;
+        dev_free(eng->block_owner);
+    }
     dev_free(eng->h);
     dev_free(eng->xn);
     dev_free(eng->dyn);
@@ -1503,11 +1561,11 @@ void cleanup_engine(CudaDf2Engine* eng) {
     if (eng->packed_relay) dev_free(eng->d_relay_out);
     else { dev_free(eng->d_out_tok); dev_free(eng->d_out_prob); }
     dev_free(eng->tag);
-    for (int l = 0; l < kMaxLayers; ++l) {
-        dev_free(eng->kring[l]);
-        dev_free(eng->vring[l]);
-        dev_free(eng->kring16[l]);
-        dev_free(eng->vring16[l]);
+    for (size_t l=0;l<eng->layers.size();++l) {
+        dev_free(eng->layers[l].kring);
+        dev_free(eng->layers[l].vring);
+        dev_free(eng->layers[l].kring16);
+        dev_free(eng->layers[l].vring16);
     }
     for (int b = 0; b < 2; ++b) {
         dev_free(eng->d_ctx_taps[b]);
@@ -1544,8 +1602,8 @@ void cleanup_engine(CudaDf2Engine* eng) {
 
     if (eng->ev_fork) (void)cudaEventDestroy(eng->ev_fork);
     if (eng->ev_join) (void)cudaEventDestroy(eng->ev_join);
-    for (int l = 0; l < kMaxLayers; ++l) {
-        if (eng->ev_ctx[l]) (void)cudaEventDestroy(eng->ev_ctx[l]);
+    for (size_t l=0;l<eng->layers.size();++l) {
+        if (eng->layers[l].ctx_ready) (void)cudaEventDestroy(eng->layers[l].ctx_ready);
     }
     for (int i = 0; i < 2; ++i) {
         if (eng->ev_hs[i]) (void)cudaEventDestroy(eng->ev_hs[i]);
@@ -1666,6 +1724,9 @@ static void* df2_cuda_open_impl(
     eng->terminal_prefix = on_sm86("STRATA_CUDA_SM86_DF2_TERMINAL_PREFIX");
     eng->skip_rope_gap = on_sm86("STRATA_CUDA_SM86_DF2_LIVE_ROPE");
     eng->live_work=is_sm86 && on("STRATA_CUDA_SM86_DF2_LIVE_WORK");
+    eng->demand_graph=is_sm86 && on("STRATA_CUDA_SM86_DF2_DEMAND_GRAPH");
+    eng->mask_prefix=is_sm86 && on("STRATA_CUDA_SM86_DF2_MASK_PREFIX");
+    eng->block_arena=is_sm86 && on("STRATA_CUDA_SM86_DF2_BLOCK_ARENA");
     eng->compact_workspace=is_sm86 && on("STRATA_CUDA_SM86_DF2_COMPACT_WS");
     eng->context_pipe = on_sm86("STRATA_CUDA_SM86_DF2_CONTEXT_PIPE");
     eng->exact_bf16_taps=on_sm86("STRATA_CUDA_SM86_DF2_EXACT_BF16_TAPS");
@@ -1691,12 +1752,13 @@ static void* df2_cuda_open_impl(
         std::sort(eng->tensors.begin(),eng->tensors.end(),[](const auto& a,const auto& b){return a.off<b.off;});
     eng->tensor_index.reserve(eng->tensors.size());
     for(size_t i=0;i<eng->tensors.size();++i) eng->tensor_index.emplace(eng->tensors[i].name,i);
-    std::vector<uint8_t> used(eng->tensors.size(),0);
-    auto mark=[&](const TensorMeta* t){if(t)used[size_t(t-eng->tensors.data())]=1;};
+    enum TensorUse : uint8_t {Unused, Raw, Tiled};
+    std::vector<uint8_t> used(eng->tensors.size(),Unused);
+    auto mark=[&](const TensorMeta* t,TensorUse kind=Raw){if(t)used[size_t(t-eng->tensors.data())]=kind;};
     const auto geom=strata::core::Df2CudaPackGeometry::make(
         eng->N,eng->NH,eng->NKV,eng->HD,eng->I,eng->group,eng->taps.size(),eng->window,eng->vocab,eng->live_work);
     if (eng->tensors.empty() || !geom.valid() || eng->rank!=256 ||
-        eng->L<=0 || eng->L>kMaxLayers ||
+        eng->L<=0 ||
         !std::isfinite(eng->theta) || eng->theta<=0 || !std::isfinite(eng->eps) || eng->eps<=0 ||
         !strata::core::df2_cuda_anchor_valid(eng->mask_token,eng->vocab)) {
         set_err(err_buf, err_cap, "cuda_df2: unsupported DF2P geometry");
@@ -1709,7 +1771,7 @@ static void* df2_cuda_open_impl(
     std::string tensor_error;
     auto matrix=[&](const std::string& name,int rows,int cols) {
         const TensorMeta* t=eng->find_tensor(name);
-        mark(t);
+        mark(t,Tiled);
         if (!t || !strata::core::df2_cuda_pack_matrix(t->dtype,t->rows,t->cols,t->bytes,rows,cols)) {
             tensor_error="cuda_df2: invalid matrix contract "+name;
             return false;
@@ -1758,6 +1820,9 @@ static void* df2_cuda_open_impl(
         return nullptr;
     }
 
+    // Grow only after validating every per-layer physical tensor.
+    eng->layers.resize(size_t(eng->L));
+
     if (eng->bf16_ring) {
         const char* tc_env=std::getenv("STRATA_DF2_ATTN_TC");
         if (!strata::kernels::df2_bf16_ring_admitted(prop.major,prop.minor,eng->NH,eng->NKV,
@@ -1779,7 +1844,7 @@ static void* df2_cuda_open_impl(
         return nullptr;
     }
     for (int l = 0; l < eng->L; ++l) {
-        if ((eng->enable_fork || !eng->live_work) && cudaEventCreateWithFlags(&eng->ev_ctx[l], cudaEventDisableTiming) != cudaSuccess) {
+        if ((eng->enable_fork || !eng->live_work) && cudaEventCreateWithFlags(&eng->layers[l].ctx_ready, cudaEventDisableTiming) != cudaSuccess) {
             set_err(err_buf, err_cap, "cuda_df2: ctx event creation failed");
             return nullptr;
         }
@@ -1800,10 +1865,12 @@ static void* df2_cuda_open_impl(
     // The checked parser already validated duplicate names, alignment and
     // sorted extents against one another. Reuse that result for staging sizes.
     const bool bounded_pack_stage=prop.major==8 && prop.minor==6 && on("STRATA_CUDA_SM86_DF2_PACK_STAGE");
-    const auto is_tiled=[](const TensorMeta& t){return t.dtype=="q8_0" || (t.dtype=="q4_0" && t.name.find("_codebook")==std::string::npos);};
+    // Only GEMM consumers require a planar Tile8 transform. Codebooks and
+    // opaque unused extensions retain their physical bytes regardless of name.
+    const auto is_tiled=[&](const TensorMeta& t){return used[size_t(&t-eng->tensors.data())]==Tiled;};
     const auto active=[&](const TensorMeta& t){return !eng->compact_workspace || used[size_t(&t-eng->tensors.data())];};
     uint64_t resident=eng->compact_workspace?0:total_blob;
-    uint64_t max_tbytes=0,max_tiled=0;
+    uint64_t max_tbytes=0,max_tiled=0,min_tile_group=0;
     std::vector<uint64_t> offsets(eng->tensors.size());
     for(const auto& t:eng->tensors) if(active(t)) {
         auto& off=offsets[size_t(&t-eng->tensors.data())];
@@ -1816,9 +1883,14 @@ static void* df2_cuda_open_impl(
             resident=off+t.bytes;
         }
         max_tbytes=std::max(max_tbytes,t.bytes);
-        if(is_tiled(t))max_tiled=std::max(max_tiled,t.bytes);
+        if(is_tiled(t)){
+            max_tiled=std::max(max_tiled,t.bytes);
+            min_tile_group=std::max(min_tile_group,(t.bytes/uint64_t(t.rows))*8);
+        }
     }
-    constexpr size_t cap=4u<<20;
+    // A tuning budget cannot invalidate a physical group: fit at least
+    // one independently repackable Tile8 before taking bounded chunks.
+    const size_t cap=std::max<uint64_t>(4u<<20,min_tile_group);
     const size_t stage_bytes=bounded_pack_stage?std::min<uint64_t>(max_tbytes,cap):max_tbytes;
     const size_t device_bytes=bounded_pack_stage?std::min<uint64_t>(max_tiled,cap):max_tiled;
     for(const auto& t:eng->tensors) if(active(t) && is_tiled(t) &&
@@ -1958,7 +2030,10 @@ static void* df2_cuda_open_impl(
             dev_alloc(&eng->d_out_tok, 16, eng->vram_bytes) &&
             dev_alloc(&eng->d_out_prob, 16, eng->vram_bytes);
     }
+    using Arena=strata::kernels::Df2BlockArena;
+    const auto arena=Arena::make(kRows,N,geom.q_width,geom.kv_width,eng->I);
     bool ok_alloc = relay_device_ok &&
+        (!eng->block_arena || (arena.total && dev_alloc(&eng->block_owner,arena.total,eng->vram_bytes))) &&
         dev_alloc(&eng->d_mask_emb, N, eng->vram_bytes) &&
         dev_alloc(&eng->xq, (size_t)kDrafts * (N / 32) + 64, eng->vram_bytes) &&
         dev_alloc(&eng->xqp, xp_bytes, eng->vram_bytes) &&
@@ -1973,15 +2048,15 @@ static void* df2_cuda_open_impl(
         dev_alloc(&eng->h, (size_t)kRows * N, eng->vram_bytes) &&
         dev_alloc(&eng->xn, (size_t)kRows * N, eng->vram_bytes) &&
         dev_alloc(&eng->dyn, size_t(kRows)*geom.dyn_width, eng->vram_bytes) &&
-        dev_alloc(&eng->q, (size_t)kRows * (size_t)eng->NH * (size_t)eng->HD, eng->vram_bytes) &&
-        dev_alloc(&eng->qn, (size_t)kRows * (size_t)eng->NH * (size_t)eng->HD, eng->vram_bytes) &&
-        dev_alloc(&eng->k, (size_t)kRows * (size_t)eng->NKV * (size_t)eng->HD, eng->vram_bytes) &&
-        dev_alloc(&eng->v, (size_t)kRows * (size_t)eng->NKV * (size_t)eng->HD, eng->vram_bytes) &&
-        dev_alloc(&eng->kblk, (size_t)kRows * (size_t)eng->NKV * (size_t)eng->HD, eng->vram_bytes) &&
-        dev_alloc(&eng->o, (size_t)kRows * N, eng->vram_bytes) &&
-        dev_alloc(&eng->gate, (size_t)kRows * (size_t)eng->I, eng->vram_bytes) &&
-        dev_alloc(&eng->up, (size_t)kRows * (size_t)eng->I, eng->vram_bytes) &&
-        (eng->compact_workspace || dev_alloc(&eng->mlp, (size_t)kRows * N, eng->vram_bytes)) &&
+        (eng->block_arena || dev_alloc(&eng->q, (size_t)kRows * (size_t)eng->NH * (size_t)eng->HD, eng->vram_bytes)) &&
+        (eng->block_arena || dev_alloc(&eng->qn, (size_t)kRows * (size_t)eng->NH * (size_t)eng->HD, eng->vram_bytes)) &&
+        (eng->block_arena || dev_alloc(&eng->k, (size_t)kRows * (size_t)eng->NKV * (size_t)eng->HD, eng->vram_bytes)) &&
+        (eng->block_arena || dev_alloc(&eng->v, (size_t)kRows * (size_t)eng->NKV * (size_t)eng->HD, eng->vram_bytes)) &&
+        (eng->block_arena || dev_alloc(&eng->kblk, (size_t)kRows * (size_t)eng->NKV * (size_t)eng->HD, eng->vram_bytes)) &&
+        (eng->block_arena || dev_alloc(&eng->o, (size_t)kRows * N, eng->vram_bytes)) &&
+        (eng->block_arena || dev_alloc(&eng->gate, (size_t)kRows * (size_t)eng->I, eng->vram_bytes)) &&
+        (eng->block_arena || dev_alloc(&eng->up, (size_t)kRows * (size_t)eng->I, eng->vram_bytes)) &&
+        (eng->compact_workspace || eng->block_arena || dev_alloc(&eng->mlp, (size_t)kRows * N, eng->vram_bytes)) &&
         dev_alloc(&eng->part, strata::kernels::df2_part_elems(eng->NH,eng->window,eng->skip_empty_attn,eng->compact_workspace), eng->vram_bytes) &&
         (eng->compact_workspace || dev_alloc(&eng->fn, (size_t)kRows * N, eng->vram_bytes)) &&
         dev_alloc(&eng->topval, (size_t)kDrafts * 16, eng->vram_bytes) &&
@@ -1992,9 +2067,9 @@ static void* df2_cuda_open_impl(
     for (int l = 0; l < eng->L && ok_alloc; ++l) {
         const size_t ring_elems=(size_t)kRing*eng->NKV*eng->HD;
         if (eng->bf16_ring)
-            ok_alloc=dev_alloc(&eng->kring16[l],ring_elems,eng->vram_bytes) && dev_alloc(&eng->vring16[l],ring_elems,eng->vram_bytes);
+            ok_alloc=dev_alloc(&eng->layers[l].kring16,ring_elems,eng->vram_bytes) && dev_alloc(&eng->layers[l].vring16,ring_elems,eng->vram_bytes);
         else
-            ok_alloc=dev_alloc(&eng->kring[l],ring_elems,eng->vram_bytes) && dev_alloc(&eng->vring[l],ring_elems,eng->vram_bytes);
+            ok_alloc=dev_alloc(&eng->layers[l].kring,ring_elems,eng->vram_bytes) && dev_alloc(&eng->layers[l].vring,ring_elems,eng->vram_bytes);
     }
 
     // Batched prefill context workspaces (64 rows, double-buffered H2D)
@@ -2051,6 +2126,14 @@ static void* df2_cuda_open_impl(
         // last MLP consumes xn before final norm writes fn.
         eng->mlp=eng->o; eng->fn=eng->xn;
     }
+    if(eng->block_arena){
+        const auto ptr=[&](Arena::Slot k){return eng->block_owner+arena.views[k].offset;};
+        eng->q=ptr(Arena::Q); eng->k=ptr(Arena::K); eng->v=ptr(Arena::V);
+        eng->qn=ptr(Arena::QN); eng->kblk=ptr(Arena::KBLK); eng->o=ptr(Arena::O);
+        eng->gate=ptr(Arena::GATE); eng->up=ptr(Arena::UP); eng->mlp=ptr(Arena::MLP);
+    }
+    // Split relay DMA includes reserved metadata padding on the legacy path.
+    if(!eng->packed_relay)std::fill_n(eng->h_meta_pin,32,0);
     eng->rt_blk = eng->rt_ctx + kRows * 128;
     if (cudaMemsetAsync(eng->rt_ctx,0,size_t(2)*kRows*128*sizeof(float),eng->cs)!=cudaSuccess ||
         cudaMemsetAsync(eng->tag,0xff,size_t(kRing)*sizeof(int64_t),eng->cs)!=cudaSuccess ||
@@ -2063,8 +2146,8 @@ static void* df2_cuda_open_impl(
     }
     const size_t ring_bytes=strata::kernels::df2_ring_plane_bytes(kRing,eng->NKV,eng->HD,eng->bf16_ring);
     for (int l = 0; l < eng->L; ++l) {
-        void* kp=eng->bf16_ring?static_cast<void*>(eng->kring16[l]):eng->kring[l];
-        void* vp=eng->bf16_ring?static_cast<void*>(eng->vring16[l]):eng->vring[l];
+        void* kp=eng->bf16_ring?static_cast<void*>(eng->layers[l].kring16):eng->layers[l].kring;
+        void* vp=eng->bf16_ring?static_cast<void*>(eng->layers[l].vring16):eng->layers[l].vring;
         if (cudaMemsetAsync(kp,0,ring_bytes,eng->cs)!=cudaSuccess || cudaMemsetAsync(vp,0,ring_bytes,eng->cs)!=cudaSuccess) {
             set_err(err_buf,err_cap,"cuda_df2: ring initialization failed");
             return nullptr;
@@ -2167,6 +2250,7 @@ static int df2_cuda_bind_head_impl(
         return 0;
     }
     eng->bound=false;
+    eng->last={};
     eng->destroy_graphs();
     dev_free(eng->head_raw_or_packed);
     dev_free(eng->d_vocab);
@@ -2557,7 +2641,7 @@ int strata_df2_cuda_draft_launch(
     }
     auto* eng = static_cast<CudaDf2Engine*>(handle);
     std::lock_guard<std::mutex> lk(eng->mu);
-    if (eng->faulted || !eng->bound || !eng->exec[n_new] ||
+    if (eng->faulted || !eng->bound ||
         !strata::core::df2_cuda_anchor_valid(anchor,eng->vocab)) {
         set_err(err_buf, err_cap, "cuda_df2: faulted, not bound, graph missing or invalid anchor");
         return 0;
@@ -2572,18 +2656,22 @@ int strata_df2_cuda_draft_launch(
     }
     eng->launch_t0 = std::chrono::steady_clock::now();
 
-    const int64_t s = pos0 + n_new;
-    for (int i = 0; i < 8; ++i) {
-        eng->h_meta_pin[i] = (int32_t)(pos0 + std::min(i, (int)n_new - 1));
-        eng->h_meta_pin[8 + i] = (int32_t)(s + i);
+    if(!eng->graph_slots.ready(n_new,eng->ndraft)||!eng->exec[n_new]){
+        // The previous launch was collected. Only this slot can be retired;
+        // unchanged input/width pairs still point to the current binding.
+        try{
+            std::string capture_err;
+            eng->stage_positions(pos0,n_new,anchor);
+            if(!eng->demand_graph || !eng->capture_one(n_new,capture_err)){
+                eng->faulted=true;set_err(err_buf,err_cap,capture_err.empty()?"cuda_df2: missing draft graph":capture_err);
+                return 0;
+            }
+        }catch(...){
+            eng->faulted=true;set_err(err_buf,err_cap,"cuda_df2: draft graph capture exception");return 0;
+        }
     }
-    eng->h_meta_pin[16] = anchor;
-    eng->h_meta_pin[17] = (int32_t)s;
-    eng->h_meta_pin[18] = eng->epoch;
-
-    const size_t tap_n = eng->taps.size() * (size_t)eng->N;
-    std::memcpy(eng->h_taps_pin, taps_host, (size_t)n_new * tap_n * sizeof(float));
-    std::memcpy(eng->h_emb_pin, anchor_emb_f32, (size_t)eng->N * sizeof(float));
+    eng->stage_positions(pos0,n_new,anchor);
+    eng->stage_features(taps_host,n_new,anchor_emb_f32);
 
     const cudaError_t ge = cudaGraphLaunch(eng->exec[n_new], eng->cs);
     if (ge != cudaSuccess) {
@@ -2592,6 +2680,7 @@ int strata_df2_cuda_draft_launch(
         set_err(err_buf, err_cap, std::string("cuda_df2: cudaGraphLaunch failed: ") + cudaGetErrorString(ge));
         return 0;
     }
+    eng->pending_new=n_new;
     eng->launched = true;
     return 1;
 }
@@ -2631,6 +2720,14 @@ int strata_df2_cuda_draft_finish(
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - eng->launch_t0).count();
     eng->draft_calls += 1;
+    const size_t nr=size_t(eng->pending_new),live=eng->live_work?size_t(eng->ndraft):size_t(kDrafts);
+    const size_t h2d=eng->packed_relay?eng->relay_layout.live_bytes(nr):
+        32*sizeof(int32_t)+(1+nr*eng->taps.size())*size_t(eng->N)*sizeof(float);
+    const size_t d2h=(eng->packed_relay?kDrafts:live)*sizeof(int32_t)+live*sizeof(float);
+    eng->last={eng->draft_calls,eng->captures,h2d,d2h,eng->device_id,eng->pending_new,eng->ndraft,
+               eng->L,eng->head_type,int(eng->use_hs2),int(eng->bf16_ring),int(eng->enable_fork && eng->cs2),
+               int(eng->block_arena),int(eng->demand_graph),int(eng->mask_prefix)};
+
     eng->draft_total_ms += ms;
     return 1;
 }
@@ -2651,6 +2748,7 @@ int strata_df2_cuda_invalidate_ring(
     // Reset discards a completed-but-uncollected result from the old epoch.
     eng->launched=false;
     eng->epoch_uploaded=false;
+    eng->last={};
     eng->epoch=strata::core::df2_cuda_epoch_next(eng->epoch);
     if (eng->epoch == 1) {
         if (cudaMemsetAsync(eng->tag, 0xff, (size_t)kRing * sizeof(int64_t), eng->cs) != cudaSuccess ||
@@ -2661,6 +2759,16 @@ int strata_df2_cuda_invalidate_ring(
         }
     }
     return 1;
+}
+
+int strata_df2_cuda_get_execution(void* handle,StrataDf2CudaExecution* out) {
+    if(!out)return 0;
+    *out={};
+    if(!handle)return 0;
+    auto* eng=static_cast<CudaDf2Engine*>(handle);
+    std::lock_guard<std::mutex> lk(eng->mu);
+    if(eng->faulted||eng->launched||!eng->bound||!eng->last.serial)return 0;
+    *out=eng->last;return 1;
 }
 
 int strata_df2_cuda_get_stats(
@@ -2904,9 +3012,6 @@ int strata_df2_cuda_profile_breakdown(
     if (eng->faulted || eng->launched || !eng->bound ||
         !strata::core::df2_cuda_anchor_valid(anchor,eng->vocab) ||
         cudaSetDevice(eng->device_id)!=cudaSuccess) return 0;
-    using namespace strata::kernels;
-    const size_t tap_n = eng->taps.size() * (size_t)eng->N;
-
     struct Events {
         cudaEvent_t ev[9]{};
         ~Events(){for(auto e:ev) if(e) (void)cudaEventDestroy(e);}
@@ -2923,59 +3028,13 @@ int strata_df2_cuda_profile_breakdown(
     };
     double acc[8] = {};
     try {
+    eng->stage_features(taps_host,n_new,anchor_emb_f32);
     for (int it = 0; it < iters; ++it) {
         const int64_t p0 = pos0 + int64_t(it)*n_new;
-        const int64_t s = p0 + n_new;
-        for (int i = 0; i < 8; ++i) {
-            eng->h_meta_pin[i] = (int32_t)(p0 + std::min(i, (int)n_new - 1));
-            eng->h_meta_pin[8 + i] = (int32_t)(s + i);
-        }
-        eng->h_meta_pin[16] = anchor;
-        eng->h_meta_pin[17] = (int32_t)s;
-        eng->h_meta_pin[18] = eng->epoch;
-        std::memcpy(eng->h_taps_pin, taps_host, (size_t)n_new * tap_n * sizeof(float));
-        std::memcpy(eng->h_emb_pin, anchor_emb_f32, (size_t)eng->N * sizeof(float));
+        eng->stage_positions(p0,n_new,anchor);
 
-        if (!record(0)) return fail_profile();
-        if (!eng->copy_draft_inputs(n_new)) return fail_profile();
-        if (!record(1)) return fail_profile();
-
-        eng->draft_rope(n_new);
-        df2_quant_rows(eng->d_taps, (int)tap_n, n_new, eng->xqc, eng->xdc, eng->cs);
-        CudaDf2Engine::gemm1(eng->fc, eng->fcy, n_new, eng->cs, eng->xqc, eng->xdc);
-        df2_rms_quant(eng->fcy, eng->hidden_norm, nullptr, n_new, eng->N, eng->eps, eng->xqc, eng->xdc, eng->cs);
-        for (int l = 0; l < eng->L; ++l) {
-            const auto& lp = eng->layers[l];
-            CudaDf2Engine::gemm2(lp.k_proj, lp.v_proj, eng->kc, eng->vc, n_new, eng->cs, eng->xqc, eng->xdc);
-            eng->write_kv(l,eng->kc,eng->vc,eng->d_meta,eng->rt_ctx,n_new,eng->cs,l==0 || !eng->live_work?eng->tag:nullptr);
-        }
-        if (!record(2)) return fail_profile();
-
-        std::string block_err;
-        if (!eng->block_forward(false,block_err)) return fail_profile();
-        if (!record(3)) return fail_profile();
-
-        const int selector_offset=eng->prepare_draft_head_inputs();
-        if (!record(4)) return fail_profile();
-
-        if (eng->use_hs2) {
-            eng->launch_draft_head_and_topk(eng->cs);
-            if (!record(5)) return fail_profile();
-            if (!record(6)) return fail_profile();
-        } else {
-            eng->launch_draft_head(eng->cs);
-            if (!record(5)) return fail_profile();
-            df2_topk_sm86(eng->logits, (int)eng->n_dvocab, eng->d_vocab, eng->ndraft, eng->topscratch, eng->topval, eng->toptok, eng->cs, eng->topk_lane_winners, eng->topk_sorted_merge,eng->live_work);
-            if (!record(6)) return fail_profile();
-        }
-
-        CudaDf2Engine::gemm1(eng->sel_hidden_proj,eng->hsel,eng->ndraft,eng->cs,eng->xqp+selector_offset,eng->xdp+selector_offset/32);
-        df2_select_sm86(eng->hsel, eng->topval, eng->toptok, eng->sel_pred_cb, eng->sel_succ_cb, eng->rank, eng->ndraft,
-                   eng->d_meta + 16, eng->d_out_tok, eng->d_out_prob, eng->cs, eng->pred_q4, eng->succ_q4);
-        if (!record(7)) return fail_profile();
-
-        if (!eng->copy_draft_outputs()) return fail_profile();
-        if (!record(8)) return fail_profile();
+        std::string err;
+        if(!eng->record_draft_pipeline(n_new,false,err,record))return fail_profile();
         if (cudaStreamSynchronize(eng->cs)!=cudaSuccess) return fail_profile();
 
         for (int i = 0; i < 8; ++i) {

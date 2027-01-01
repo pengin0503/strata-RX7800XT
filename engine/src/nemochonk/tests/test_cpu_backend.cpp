@@ -1036,14 +1036,14 @@ void test_append_checkpoint_and_finite_dsa_paths() {
     CHECK(b.snapshot_state(saved));
     CHECK(a.supports_append_checkpoint()&&a.begin_append_checkpoint());
     CHECK(!a.begin_append_checkpoint()&&!a.release_append_checkpoint_storage());
-    const auto backup=a.stats().append_checkpoint_bytes;
+    const auto empty_mark=a.stats().append_checkpoint_bytes;
     uint64_t full=0;
     auto add=[&](const auto& outer){for(const auto& row:outer)full+=row.size()*sizeof(typename std::decay_t<decltype(row)>::value_type);};
     add(saved.gdp_conv_states);add(saved.gdp_recurrent_states);
     add(saved.dsa_k_fp8);add(saved.dsa_v_fp8);add(saved.dsa_idx_k_fp8);
     add(saved.dsa_k_scales);add(saved.dsa_v_scales);add(saved.dsa_idx_k_scales);
     add(saved.dsa_k_f32);add(saved.dsa_v_f32);add(saved.dsa_idx_k_f32);
-    CHECK(backup<full);
+    CHECK(empty_mark<a.stats().gdp_state_bytes);
     for(uint32_t pos=20;pos<25;++pos)CHECK(model.forward_token(a,pos+7,pos,x));
     const auto w=model.dsa_layers[0].view();
     std::vector<float> activation(dims.dim,0.25f),out(dims.dim);
@@ -1051,7 +1051,8 @@ void test_append_checkpoint_and_finite_dsa_paths() {
     // Only post-mark positions can be overwritten; original prefix stays immutable.
     CHECK(a.dsa_sparse_mqa_step(0,22,activation.data(),w,out.data()));
     CHECK(a.rollback_append_checkpoint()&&!a.rollback_append_checkpoint());
-    CHECK(a.stats().append_checkpoint_bytes==backup&&a.snapshot_state(after));
+    const auto backup=a.stats().append_checkpoint_bytes;
+    CHECK(empty_mark<backup&&backup<full&&a.snapshot_state(after));
     CHECK(after.seq_len==saved.seq_len&&after.state_epoch==saved.state_epoch&&
       after.gdp_conv_states==saved.gdp_conv_states&&after.gdp_recurrent_states==saved.gdp_recurrent_states&&
       after.dsa_layer_seq_lens==saved.dsa_layer_seq_lens&&after.dsa_k_fp8==saved.dsa_k_fp8&&
@@ -1137,7 +1138,54 @@ void test_wide_residual_alias_and_dense_pairs() {
   std::puts("[PASS] wide residual overlapping inputs and paired dense dot oracle");
 }
 
+void test_window_and_sparse_query_layout() {
+  auto dims=NemoChonkModelDims::compact_synthetic(64,16);
+  dims.dsa_top_k=2;
+  dims.dsa_indexer_heads=4;
+  Synthetic72LayerModel model(dims,31337);
+  for(bool fp8:{true,false}){
+    NemoChonkBackendOpts opts{};opts.fp8_dsa_kv=fp8;opts.max_context_tokens=64;
+    CpuNemoChonkBackend tile,one;
+    CHECK(tile.init(dims,opts)&&one.init(dims,opts));
+    auto w=model.dsa_layers[0].view();
+    const float sparse[4]={0,0.75f,0,1.0f};w.idx_head_weights=sparse;
+    auto gw=model.gdp_layers[0].view();
+    uint32_t base=0;
+    for(uint32_t n:{2U,9U,1U,7U}){
+      std::vector<float> x(size_t(n)*dims.dim),a(x.size()),b(x.size());
+      for(size_t j=0;j<x.size();++j)x[j]=float(int((j*5+base)%23)-13)*0.0625f;
+      x[0]=std::numeric_limits<float>::quiet_NaN();
+      CHECK(tile.gdp_linear_batch(0,x,gw,a));
+      for(uint32_t i=0;i<n;++i)
+        CHECK(one.gdp_linear_step(0,x.data()+size_t(i)*dims.dim,gw,b.data()+size_t(i)*dims.dim));
+      CHECK(!std::memcmp(a.data(),b.data(),a.size()*sizeof(float)));
+      CHECK(tile.dsa_sparse_mqa_batch(0,base,x,w,a));
+      for(uint32_t i=0;i<n;++i)
+        CHECK(one.dsa_sparse_mqa_step(0,base+i,x.data()+size_t(i)*dims.dim,w,b.data()+size_t(i)*dims.dim));
+      CHECK(!std::memcmp(a.data(),b.data(),a.size()*sizeof(float)));
+      base+=n;
+    }
+    auto zero=w;
+    std::vector<float> z(size_t(dims.dsa_indexer_heads)*dims.dsa_indexer_head_dim*dims.dim);
+    zero.w_idx_q=z.data();
+    std::vector<float> x(dims.dim,0.5f),a(dims.dim),b(dims.dim);DsaStepDiagnostics diag;
+    CHECK(one.dsa_sparse_mqa_step(0,base,x.data(),zero,b.data(),&diag));
+    CHECK((diag.selected_positions==std::vector<uint32_t>{0,1}));
+    CHECK(tile.begin_append_checkpoint());
+    const auto mark=tile.stats().append_checkpoint_bytes;
+    CHECK(tile.dsa_sparse_mqa_step(0,base,x.data(),zero,a.data())&&a==b);
+    CHECK(tile.stats().append_checkpoint_bytes==mark&&tile.rollback_append_checkpoint());
+    CHECK(tile.begin_append_checkpoint()&&tile.gdp_linear_step(0,x.data(),gw,a.data()));
+    const auto one_layer=tile.stats().append_checkpoint_bytes;
+    CHECK(one_layer>mark&&one_layer-mark<tile.stats().gdp_state_bytes);
+    CHECK(tile.gdp_linear_step(0,x.data(),gw,a.data())&&tile.stats().append_checkpoint_bytes==one_layer);
+    CHECK(tile.rollback_append_checkpoint()&&tile.gdp_linear_step(0,x.data(),gw,a.data())&&
+          one.gdp_linear_step(0,x.data(),gw,b.data())&&a==b);
+  }
+}
+
 int main() {
+  test_window_and_sparse_query_layout();
   test_append_checkpoint_and_finite_dsa_paths();
   test_wide_residual_alias_and_dense_pairs();
   test_dims_and_core_primitives();

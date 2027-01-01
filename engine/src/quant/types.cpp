@@ -39,6 +39,8 @@ constexpr TypeInfo kTable[] = {
     {Type::IQ3_S,   "iq3_s",   QK_K,     sizeof(block_iq3_s),   kQ8K,       true,  false},
     {Type::IQ2_S,   "iq2_s",   QK_K,     sizeof(block_iq2_s),   kQ8K,       true,  false},
     {Type::IQ4_XS,  "iq4_xs",  QK_K,     sizeof(block_iq4_xs),  kQ8K,       true,  false},
+    {Type::I8,      "i8",      1,        1,                     Type::I8,  false, false},
+    {Type::I16,     "i16",     1,        2,                     Type::I16, false, false},
     {Type::IQ1_M,   "iq1_m",   QK_K,     sizeof(block_iq1_m),   kQ8K,       true,  false},
     {Type::BF16,    "bf16",    1,        2,                     Type::BF16, false, false},
     // Decodable wire formats; this does not imply a native packed dot or GPU kernel.

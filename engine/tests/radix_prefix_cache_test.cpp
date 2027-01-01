@@ -10,9 +10,20 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <new>
 #include <numeric>
 #include <vector>
 
+// Fail host allocations at every publication point of a partial-edge split.
+static int radix_fault=-1;
+void* operator new(std::size_t n) {
+    if (!radix_fault) throw std::bad_alloc{};
+    if (radix_fault>0) --radix_fault;
+    if (void* p=std::malloc(n?n:1)) return p;
+    throw std::bad_alloc{};
+}
+void operator delete(void* p) noexcept {std::free(p);}
+void operator delete(void* p,std::size_t) noexcept {std::free(p);}
 namespace {
 
 using namespace strata::core;
@@ -337,24 +348,24 @@ void test_vram_ram_demotion_and_promotion() {
     CHECK(mb.ram_matched_tokens == 4u);
     CHECK(mb.kv_blocks == make_blocks(4u, 200u));
 
-    // Explicitly promote seq_b from RAM -> VRAM (demotes coldest VRAM leaf seq_a).
+    // Explicitly promote seq_b from RAM -> VRAM (demotes coldest VRAM leaf seq_c; seq_a was reused).
     const auto prom = cache.promote_to_vram(rb.node_id);
     CHECK(prom.ok);
     CHECK(prom.promoted_blocks == 4u);
     CHECK(prom.promoted_nodes == 1u);
     CHECK(prom.evicted_vram_blocks == 4u);
     CHECK(cache.node_tier(rb.node_id) == CacheTier::Vram);
-    CHECK(cache.node_tier(ra.node_id) == CacheTier::PinnedRam);
+    CHECK(cache.node_tier(rc.node_id) == CacheTier::PinnedRam);
     CHECK(cache.vram_used_blocks() == 8u);
     CHECK(cache.ram_used_blocks() == 4u);
     CHECK(cache.telemetry().promotions_to_vram == 4u);
 
-    // Auto-promote on match_prefix brings seq_a back to VRAM.
-    const auto ma_auto = cache.match_prefix(seq_a, /*auto_promote_to_vram=*/true);
-    CHECK(ma_auto.matched_tokens == 4u);
-    CHECK(ma_auto.ram_matched_tokens == 4u);  // Served from RAM on this lookup
-    CHECK(cache.node_tier(ra.node_id) == CacheTier::Vram);  // Now promoted to VRAM!
-    CHECK(cache.match_prefix(seq_a).vram_matched_tokens == 4u);
+    // Auto-promote on match_prefix brings seq_c back to VRAM.
+    const auto mc_auto = cache.match_prefix(seq_c, /*auto_promote_to_vram=*/true);
+    CHECK(mc_auto.matched_tokens == 4u);
+    CHECK(mc_auto.ram_matched_tokens == 4u);  // Served from RAM on this lookup
+    CHECK(cache.node_tier(rc.node_id) == CacheTier::Vram);  // Now promoted to VRAM!
+    CHECK(cache.match_prefix(seq_c).vram_matched_tokens == 4u);
 }
 
 // ---------------------------------------------------------------------------
@@ -570,9 +581,44 @@ void test_adversarial_regressions() {
     }
 }
 
+void test_failed_split_remains_queryable() {
+    const std::vector<TokenId> base{0,1,2,3,4,5}, branch{0,1,2,3,8,9};
+    auto blocks=make_blocks(base.size());
+    int faulted=0;
+    for(int point=0;point<30;++point) {
+        RadixPrefixCache cache(32,32);
+        const auto first=cache.insert(base,blocks);
+        CHECK(first.ok && cache.pin(first.node_id));
+        bool threw=false;
+        radix_fault=point;
+        try { (void)cache.insert(branch,blocks); } catch(const std::bad_alloc&) {threw=true;}
+        radix_fault=-1;
+        if(!threw) break;
+        ++faulted;
+        const auto hit=cache.match_prefix(base);
+        CHECK(hit.kv_blocks==blocks && hit.last_node_id==first.node_id);
+        CHECK(cache.node_count()==2 && cache.pin_count(first.node_id)==1 && cache.total_used_blocks()==base.size());
+        radix_fault=0;cache.clear();radix_fault=-1;
+        CHECK(cache.node_count()==1 && cache.total_used_blocks()==0);
+    }
+    CHECK(faulted>0);
+}
+void test_handle_lifetime_and_prefetch_clock() {
+    RadixPrefixCache cache(32,32);
+    std::vector<TokenId> ids{2,3,4,5};
+    const auto old=cache.insert(ids,make_blocks(4));
+    CHECK(old.ok);
+    cache.clear();
+    const auto next=cache.insert(ids,make_blocks(4),CacheTier::PinnedRam);
+    CHECK(next.ok && next.node_id!=old.node_id && !cache.pin(old.node_id));
+    const auto match=cache.match_prefix(ids,true);
+    CHECK(match.ram_matched_tokens==4 && cache.node_tier(next.node_id)==CacheTier::Vram);
+}
 }  // namespace
 
 int main() {
+    run_test("failed_split_remains_queryable",test_failed_split_remains_queryable);
+    run_test("handle_lifetime_and_prefetch_clock",test_handle_lifetime_and_prefetch_clock);
     run_test("dynamic_env_toggle", test_dynamic_env_toggle);
     run_test("exact_match_and_duplicate_insert", test_exact_match_and_duplicate_insert);
     run_test("partial_edge_split", test_partial_edge_split);

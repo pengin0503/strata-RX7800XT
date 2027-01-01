@@ -148,7 +148,7 @@ struct LiveVerifyResources {
     const bool verify=!requested||speculation||bench||staged_prefill;
     return {verify,!requested||speculation,!requested||(verify&&!tree32&&split_pair),
             verify?1u<<20:0u,verify?256u<<10:cold?kVerifyBindingBytes+kKvEvictionIbBytes:0u,
-            (!requested||verify||needs_repack)?256u<<10:0u};
+            verify?256u<<10:needs_repack?4096u:0u};
 }
 [[nodiscard]] constexpr bool scalar_only_scratch(bool opt_in,bool row_prefill,
         LiveVerifyResources verify) noexcept {

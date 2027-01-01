@@ -439,8 +439,10 @@ struct ConversationKvReuse {
     // The conversation the image was captured from (the first stage's only): a park reuses it only for the prefix it
     // shares with the conversation then in the main session (a batch slot may have replaced that session's K/V since).
     std::vector<int32_t> ids;
+    std::vector<ConversationImageKey> images;
+    bool cvec = true;
     size_t bytes() const {
-        size_t n=conv_sum(conv_sat_mul(kv.capacity(),sizeof(ConversationKv)),
+        size_t n=conv_sum(conv_sat_mul(images.capacity(),sizeof(ConversationImageKey)),conv_sat_mul(kv.capacity(),sizeof(ConversationKv)),
             conv_sat_mul(stages.capacity(),sizeof(ConversationKvReuse)),conv_sat_mul(ids.capacity(),sizeof(int32_t)));
         for(const auto& layer:kv)n=conv_sat_add(n,layer.bytes());
         for(const auto& s:stages)n=conv_sat_add(n,s.bytes());
@@ -480,7 +482,13 @@ inline ConversationCheckpointSplit conversation_checkpoints_split(std::vector<Co
         if (c.stage_parts.size() != stages) continue;
         for (size_t k = 0; k < stages; ++k) {
             ConversationCheckpoint part;
-            part.ids = c.ids; part.imgs = c.imgs; part.used = c.used; part.pinned = c.pinned;
+            const auto& src = c.stage_parts[k];
+            // The running session normally already owns per-stage token IDs.
+            // Only build replacements where the parent's identity differs.
+            if (src.ids != c.ids) part.ids = c.ids;
+            if (src.imgs != c.imgs) part.imgs = c.imgs;
+            part.used = c.used; part.pinned = c.pinned;
+            part.plan = src.plan;
             out.parts[k].push_back(std::move(part));
         }
     }
@@ -490,6 +498,8 @@ inline ConversationCheckpointSplit conversation_checkpoints_split(std::vector<Co
         for (size_t k = 0; k < stages; ++k) {
             auto& dst = out.parts[k][w];
             auto& src = c.stage_parts[k];
+            if (dst.ids.empty() && !c.ids.empty()) dst.ids = std::move(src.ids);
+            if (dst.imgs.empty() && !c.imgs.empty()) dst.imgs = std::move(src.imgs);
             dst.move_gdn_from(src); dst.dev_tag = src.dev_tag; dst.ple = std::move(src.ple);
             dst.tails = std::move(src.tails); dst.dead = std::move(src.dead);
             dst.block_pos = std::move(src.block_pos);
@@ -749,7 +759,7 @@ inline constexpr size_t conversation_cache_swap_block_bytes(int mib) {
 namespace detail {
     struct ConversationCacheEntryRecord {
         uint64_t serial=0;
-        size_t bytes=0, deepest=SIZE_MAX, max_tokens=0;
+        size_t bytes=0, deepest=SIZE_MAX, max_tokens=0, first_pin=SIZE_MAX;
         bool pinned=false;
         static ConversationCacheEntryRecord from(uint64_t serial,size_t bytes,const SavedConversation& e) {
             ConversationCacheEntryRecord r;r.serial=serial;r.bytes=bytes;r.max_tokens=e.live.ids.size();
@@ -757,6 +767,7 @@ namespace detail {
                 const auto& c=e.checkpoints[i];
                 if(r.deepest==SIZE_MAX||c.ids.size()>e.checkpoints[r.deepest].ids.size())r.deepest=i;
                 r.pinned|=c.pinned;
+                if (c.pinned) r.first_pin=std::min(r.first_pin,c.ids.size());
                 r.max_tokens=std::max(r.max_tokens,c.ids.size());
             }
             return r;
@@ -835,13 +846,26 @@ public:
     // `stage_kv`: with a layer split, the later stages' restored K/V (one per stage), retained with the first's.
     // `ids`: the conversation the K/V belongs to (take_reuse_for refuses it for any other; none: never reused).
     void retain(std::vector<ConversationKv>&& kv, int64_t tokens,
-                std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {}) {
+                std::vector<std::vector<ConversationKv>>&& stage_kv = {}, const std::vector<int32_t>& ids = {},
+                const std::vector<ConversationImageKey>& images = {}, bool cvec = true) {
         reset_reuse();
-        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids)};
+        if (!enabled() || tokens <= 0) return;
+        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, {}, {}, cvec};
         candidate.stages.reserve(stage_kv.size());
-        for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}});
-        const size_t bytes=candidate.bytes();
-        if(enabled()&&bytes_<=budget_&&bytes<=budget_-bytes_) {
+        for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}, {}, cvec});
+        const size_t payload=candidate.bytes();
+        const size_t identity=conv_sum(conv_sat_mul(ids.size(),sizeof(int32_t)),
+                                       conv_sat_mul(images.size(),sizeof(ConversationImageKey)));
+        // Unknown/insufficient room: do not allocate then discard a full copy
+        // of 256K/1M token IDs. Optional retained data must also fit beside
+        // charged idle segments; it never evicts a parked image.
+        const size_t charged=resident_bytes();
+        if (charged>budget_ || payload>budget_-charged || identity>budget_-charged-payload) return;
+        candidate.ids=ids;
+        candidate.images=images;
+        size_t bytes=conv_sum(payload,conv_sat_mul(candidate.ids.capacity(),sizeof(int32_t)),
+                              conv_sat_mul(candidate.images.capacity(),sizeof(ConversationImageKey)));
+        if(bytes<=budget_-charged) {
             reuse_=std::move(candidate);reuse_bytes_=bytes;
         }
     }
@@ -855,28 +879,39 @@ public:
     // from, and nothing when they share none.  Without this a park after a batch slot gave its conversation back to the
     // main session wrote the RESTORED conversation's K/V into the new one's image (#1503, a cross-conversation leak).
     template<class Token>
-    ConversationKvReuse take_reuse_for(const std::vector<Token>& live) {
+    ConversationKvReuse take_reuse_for(const std::vector<Token>& live,
+                                       const std::vector<ConversationImageKey>& images = {},
+                                       bool cvec = true) {
         ConversationKvReuse r=take_reuse();
         // The dirty frontier already makes every later token unusable. Do
         // not walk a potentially million-token continuation just to discard
         // that result. Include the latest stage frontier for generic callers.
-        if (r.unchanged_tokens <= 0) return {};
+        if (r.unchanged_tokens <= 0 || r.cvec != cvec) return {};
         int64_t frontier = r.unchanged_tokens;
         for (const auto& st : r.stages) frontier = std::max(frontier, st.unchanged_tokens);
-        const size_t n = std::min({r.ids.size(), live.size(), static_cast<size_t>(frontier)});
+        size_t n = std::min({r.ids.size(), live.size(), static_cast<size_t>(frontier)});
+        // Equal vision placeholder IDs can encode different images. An image at
+        // token j only affects state from j onwards. Malformed ordering cannot
+        // establish any useful identity; ordinary captured image keys are sorted.
+        n = image_frontier(r.images, images, n);
         const int64_t same = n ? (int64_t) detail::fast_token_prefix_length(r.ids, live, n) : 0;
         r.unchanged_tokens = std::min(r.unchanged_tokens, same);
         for (auto& st : r.stages) st.unchanged_tokens = std::min(st.unchanged_tokens, same);
         if (r.unchanged_tokens <= 0) return {};
+        // The capture consumes only the verified extent and owned layer buffers.
+        // Do not carry a second copy of long prompt IDs into snapshot allocation.
+        std::vector<int32_t>().swap(r.ids);
+        std::vector<ConversationImageKey>().swap(r.images);
         return r;
     }
     size_t retained_bytes() const { return reuse_bytes_; }
     int64_t retained_tokens() const { return reuse_.kv.empty() ? 0 : reuse_.unchanged_tokens; }
     // take_reuse_for can use a positive prefix exactly when the first tokens match.
     template<class Token>
-    bool has_reuse_for(const std::vector<Token>& live) const {
-        return retained_tokens() > 0 && !reuse_.ids.empty() && !live.empty() &&
-               (int64_t) reuse_.ids.front() == (int64_t) live.front();
+    bool has_reuse_for(const std::vector<Token>& live,
+                       const std::vector<ConversationImageKey>& images = {}, bool cvec = true) const {
+        return retained_tokens() > 0 && reuse_.cvec == cvec && !reuse_.ids.empty() && !live.empty() &&
+               token_equal(reuse_.ids.front(), live.front()) && image_frontier(reuse_.images, images, 1) != 0;
     }
     bool can_fit(size_t incoming, size_t held = 0) const {
         return enabled() && held <= budget_ && incoming <= budget_ - held &&
@@ -948,9 +983,7 @@ public:
         const auto& e=entries_[m.index];
         const auto& r=records_[m.index];
         if(r.deepest==SIZE_MAX||(size_t)m.tokens>=e.checkpoints[r.deepest].ids.size())return false;
-        if(r.pinned)for(const auto& c:e.checkpoints)
-            if(c.pinned&&(int64_t)c.ids.size()<=m.tokens)return false;
-        return true;
+        return size_t(m.tokens)<r.first_pin;
     }
     // The entry with this identity: its index (SIZE_MAX: gone), or the entry itself (nullptr: gone; the pointer is
     // valid until the cache changes).
@@ -1073,12 +1106,12 @@ private:
             for (const auto& k : e.live.imgs) { older_sorted &= k.start > last; last = k.start; }
             if (older_sorted) return false;
         }
-        // Preserve the original membership test for legacy unordered or
-        // repeated image keys (ordinary snapshots have already validated them).
+        // Order-independent fallback for legacy unsorted arrays. Compare
+        // multiplicities: {A,A} must never authorize dropping {A,B}.
         for (const auto& k : e.live.imgs) {
-            bool found = false;
-            for (const auto& m : images) if (m == k) { found = true; break; }
-            if (!found) return false;
+            if (k.start < 0 || uint64_t(k.start) >= n ||
+                std::count(images.begin(),images.end(),k) != std::count(e.live.imgs.begin(),e.live.imgs.end(),k))
+                return false;
         }
         return true;
     }
@@ -1214,6 +1247,24 @@ public:
     }
 
 private:
+    static size_t image_frontier(const std::vector<ConversationImageKey>& a,
+                                 const std::vector<ConversationImageKey>& b, size_t n) noexcept {
+        if (a.empty() && b.empty()) return n;
+        auto ordered=[](const auto& v) {
+            int64_t previous=-1;
+            for (const auto& key:v) {
+                if (key.start<=previous) return false;
+                previous=key.start;
+            }
+            return true;
+        };
+        if (!ordered(a) || !ordered(b)) return 0;
+        size_t i=0;
+        while (i<a.size() && i<b.size() && a[i]==b[i]) ++i;
+        if (i<a.size()) n=std::min(n,size_t(a[i].start));
+        if (i<b.size()) n=std::min(n,size_t(b[i].start));
+        return n;
+    }
     bool protected_room_available(size_t incoming, size_t held) {
         if (can_fit(incoming, held)) return true;
         // The public callers checked incoming + held against budget already.
@@ -1265,9 +1316,9 @@ private:
     static bool checkpoint_held(const ConversationCheckpoint& c, const std::vector<int32_t>& ids,
                                 const std::vector<ConversationImageKey>& images,
                                 const std::vector<ConversationCheckpoint>& checkpoints) {
-        if (ids_equal_fast(c.ids, ids) && c.imgs == images) return true;
+        if (c.ids.size() == ids.size() && c.imgs == images && ids_equal_fast(c.ids, ids)) return true;
         for (const auto& k : checkpoints)
-            if (ids_equal_fast(k.ids, c.ids) && k.imgs == c.imgs) return true;
+            if (k.ids.size() == c.ids.size() && k.imgs == c.imgs && ids_equal_fast(k.ids, c.ids)) return true;
         return false;
     }
     // gives the pool's idle bytes back as far as images + idle + `incoming` would pass the budget (images alone never
@@ -1320,7 +1371,8 @@ private:
     void index_entry_first_tokens(const SavedConversation& e) noexcept {
         if (!e.live.ids.empty()) add_first_token_bit(static_cast<int64_t>(e.live.ids.front()), e.cvec);
         for (const auto& c : e.checkpoints) {
-            if (!c.ids.empty()) add_first_token_bit(static_cast<int64_t>(c.ids.front()), e.cvec);
+            if (!c.ids.empty() && (e.live.ids.empty() || c.ids.front()!=e.live.ids.front()))
+                add_first_token_bit(static_cast<int64_t>(c.ids.front()), e.cvec);
         }
     }
     void rebuild_first_token_filter() noexcept {

@@ -31,6 +31,28 @@ namespace strata::kfd {
 // a tile across copy-back commands or allocate a full vocabulary matrix.
 inline constexpr uint64_t kRepackBytes = 128ull << 20;
 
+// Two command/weight slots share one ordered compute queue and one monotonic
+// EOP fence. The newest confirmed fence retires both slots. A failed submit
+// never creates a receipt; a failed wait never releases storage.
+class OrderedRepackSlots {
+    std::array<uint32_t,2> pending_{};
+    unsigned latest_{};
+public:
+    template<class Wait> bool acquire(unsigned slot,Wait&& wait) {
+        if(slot>=pending_.size())return false;
+        if(!pending_[slot])return true;
+        if(!wait(pending_[slot]))return false;
+        if(slot==latest_)pending_={};
+        else pending_[slot]=0;
+        return true;
+    }
+    template<class Submit> bool submit(unsigned slot,uint32_t seq,Submit&& issue) {
+        if(slot>=pending_.size()||!seq||pending_[slot]||!issue())return false;
+        pending_[slot]=seq;latest_=slot;return true;
+    }
+    template<class Wait> bool drain(Wait&& wait){return acquire(latest_,wait);}
+};
+
 // Default-OFF load-time experiment: upload each source tile chunk into one
 // of two small VRAM slots, then run the tile-SOA repack kernel directly into
 // the final weight slab. Removes the temporary-to-weight SDMA copy-back and

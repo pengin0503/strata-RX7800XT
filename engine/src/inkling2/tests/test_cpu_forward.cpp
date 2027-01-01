@@ -147,6 +147,41 @@ static void odd_rows(){
         kv.store_swa(0,63,b.data(),b.data());kv.load_swa(0,62,kx.data(),vx.data());CHECK(vx==expected);
     }
 }
+static void page_runs(){
+    // Odd byte/group tails and a SWA wrap in the middle of a physical page.
+    for(auto dt:{KvDtype::FP16,KvDtype::FP8_E4M3,KvDtype::K8V8,KvDtype::K8V4}){
+        constexpr int D=67,W=69,N=144;
+        SlotKvPages kv;kv.init(2,2,D,W,dt);
+        std::vector<float> key(D),val(D),old_k(D),old_v(D),k(D),v(D);
+        for(int i=0;i<N;++i){
+            for(int j=0;j<D;++j){key[j]=float((j+i)%31-17);val[j]=float((3*j-i)%23);}
+            kv.store_swa(1,i,key.data(),val.data());kv.store_global(1,i,key.data(),val.data());
+        }
+        CHECK(kv.swa_k_pages.back().size()==5*kv.k_row_bytes());
+        for(bool swa:{true,false}){
+            int seen=0,first=swa?N-W:0;
+            kv.visit_rows(swa,1,first,N,k.data(),v.data(),[&](int pos){
+                CHECK(pos==first+seen++);
+                if(swa)kv.load_swa(1,pos,old_k.data(),old_v.data());
+                else kv.load_global(1,pos,old_k.data(),old_v.data());
+                CHECK(!std::memcmp(old_k.data(),k.data(),D*sizeof(float)));
+                CHECK(!std::memcmp(old_v.data(),v.data(),D*sizeof(float)));
+            });
+            CHECK(seen==N-first);
+        }
+    }
+}
+static void draft_gap(Fixture& f) {
+    auto b=make_cpu_backend();BackendOpts o;o.enable_dspark=true;o.parallel=1;o.threads=1;
+    std::string err;CHECK(b->init(f.file,o,err));CHECK(b->alloc_slot(0,16,KvDtype::FP16,err));
+    int32_t id=0;
+    for(int i=0;i<3;++i){
+        StepBatch batch;batch.capture_taps=(i!=1);batch.push(0,i,i,false);
+        CHECK(b->forward_batch(batch,nullptr,nullptr,err));
+    }
+    CHECK(b->dspark_draft(0,0,1,1,&id,err)==1);
+    CHECK(b->dspark_draft(0,2,3,1,&id,err)==0);
+}
 static void malformed(Fixture& f){
     auto b=make_cpu_backend();BackendOpts o;o.enable_dspark=false;o.parallel=2;o.threads=1;
     std::string err;CHECK(b->init(f.file,o,err));for(int i=0;i<2;i++)CHECK(b->alloc_slot(i,8,KvDtype::FP16,err));
@@ -176,7 +211,7 @@ int main(int argc, char** argv) {
                 CHECK(f32_to_fp16(std::nextafter(x,0.f))==f32_to_fp16(x));
             }
             CHECK(f32_to_fp16(65504.f)==0x7bff && f32_to_fp16(65520.f)==0x7c00);
-            malformed(full);odd_rows();CHECK(draft(full)==draft(half));}
+            malformed(full);odd_rows();page_runs();draft_gap(full);CHECK(draft(full)==draft(half));}
         for(auto fmt:{KvDtype::FP16,KvDtype::FP8_E4M3,KvDtype::K8V8,KvDtype::K8V4}) {
             auto a=run(full,false,fmt), b=run(full,true,fmt);
             CHECK(a==b);

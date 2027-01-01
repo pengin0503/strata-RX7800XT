@@ -10,7 +10,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
+#include <exception>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -133,17 +135,24 @@ public:
     }
 
     void clear() {
-        nodes_.clear();
+        // Preserve the already allocated root. Reset cannot strand an empty
+        // node table on a failed allocation (even under host memory pressure).
+        if (nodes_.empty()) init_root(); // also reusable after a move
+        auto root=nodes_.find(kRootNodeId);
+        root->second.children.clear();
+        for (auto it=nodes_.begin();it!=nodes_.end();) {
+            if (it==root) ++it;
+            else it=nodes_.erase(it);
+        }
         vram_used_blocks_ = 0u;
         ram_used_blocks_ = 0u;
-        next_node_id_ = kRootNodeId + 1u;
+        // Do not reuse handles held by requests from before clear().
         access_tick_ = 0u;
         ++put_fence_.epoch;
         put_fence_.generation = 0u;
         cms_table_.fill(0u);
         cms_ops_ = 0u;
         last_prefetch_us_ = 0u;
-        init_root();
     }
 
     void reset_telemetry() noexcept { telemetry_ = RadixCacheTelemetry{}; }
@@ -163,6 +172,15 @@ public:
         NodeId curr_id = kRootNodeId;
         NodeId split_mid_id = kInvalidNodeId;
         NodeId split_child_id = kInvalidNodeId;
+        struct RollbackOnThrow {
+            RadixPrefixCache& cache;
+            const NodeId& mid; const NodeId& child;
+            int depth=std::uncaught_exceptions();
+            ~RollbackOnThrow() {
+                if (mid!=kInvalidNodeId && std::uncaught_exceptions()>depth)
+                    cache.rollback_split_if_possible(mid,child);
+            }
+        } rollback{*this,split_mid_id,split_child_id};
         std::size_t pos = 0u;
         while (pos < tokens.size()) {
             auto& curr = nodes_.at(curr_id);
@@ -257,13 +275,17 @@ public:
         leaf.kv_blocks.assign(kv_blocks.begin() + static_cast<std::ptrdiff_t>(pos), kv_blocks.end());
         leaf.tier = actual_tier;
         leaf.last_access_tick = next_tick();
-        ++put_fence_.generation;
-        leaf.put_fence = put_fence_;
-        cms_record(new_id);
-
         const TokenId first_tok = leaf.edge_tokens.front();
-        nodes_.emplace(new_id, std::move(leaf));
-        nodes_.at(curr_id).children.emplace(first_tok, new_id);
+        auto at = nodes_.emplace(new_id, std::move(leaf)).first;
+        try {
+            nodes_.at(curr_id).children.emplace(first_tok, new_id);
+        } catch (...) {
+            nodes_.erase(at); // no unlinked node or phantom block charge on host OOM
+            throw;
+        }
+        ++put_fence_.generation;
+        at->second.put_fence=put_fence_;
+        cms_record(new_id);
 
         if (actual_tier == CacheTier::Vram) vram_used_blocks_ += rem;
         else ram_used_blocks_ += rem;
@@ -333,11 +355,15 @@ public:
             telemetry_.ram_tokens_reused += res.ram_matched_tokens;
             telemetry_.prefix_tokens_reused += res.matched_tokens;
             if (auto_promote_to_vram && res.ram_matched_tokens > 0u &&
-                res.last_node_id != kRootNodeId && res.last_node_id != kInvalidNodeId &&
-                !gfx1101::ext_wave4::prefetch_in_cooldown(
-                    access_tick_, last_prefetch_us_, config_.prefetch_cooldown_us)) {
-                last_prefetch_us_ = access_tick_;
-                (void)promote_to_vram(res.last_node_id);
+                res.last_node_id != kRootNodeId && res.last_node_id != kInvalidNodeId) {
+                // Access ticks order LRU entries; they are not microseconds.
+                const auto now=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+                if (!last_prefetch_us_ || !gfx1101::ext_wave4::prefetch_in_cooldown(
+                        now,last_prefetch_us_,config_.prefetch_cooldown_us)) {
+                    last_prefetch_us_=now;
+                    (void)promote_to_vram(res.last_node_id);
+                }
             }
         } else {
             ++telemetry_.total_misses;
@@ -443,40 +469,31 @@ public:
         RadixPromoteResult res{};
         if (node_id == kInvalidNodeId || node_id == kRootNodeId || nodes_.find(node_id) == nodes_.end()) return res;
 
-        std::vector<NodeId> path;
+        std::vector<NodeId> ram_nodes;
+        std::size_t blocks_needed=0;
         for (NodeId cur = node_id; cur != kRootNodeId && cur != kInvalidNodeId;) {
             auto it = nodes_.find(cur);
             if (it == nodes_.end()) return res;
-            path.push_back(cur);
-            cur = it->second.parent;
-        }
-        std::reverse(path.begin(), path.end());
-
-        std::vector<NodeId> ram_nodes;
-        ram_nodes.reserve(path.size());
-        std::uint64_t blocks_needed_u64 = 0u;
-        for (const NodeId id : path) {
-            const auto& n = nodes_.at(id);
-            if (n.tier == CacheTier::PinnedRam) {
-                ram_nodes.push_back(id);
-                if (!sota_common::checked_add_u64(blocks_needed_u64, n.kv_blocks.size(), blocks_needed_u64)) return res;
+            const auto& node=it->second;
+            if (node.tier==CacheTier::PinnedRam) {
+                if (node.kv_blocks.size()>config_.vram_block_capacity-blocks_needed) return res;
+                blocks_needed+=node.kv_blocks.size();
+                ram_nodes.push_back(cur);
             }
+            cur = node.parent;
         }
         if (ram_nodes.empty()) { res.ok = true; return res; }
-        if (blocks_needed_u64 > config_.vram_block_capacity) return res;
-        const std::size_t blocks_needed = static_cast<std::size_t>(blocks_needed_u64);
-
         const std::size_t headroom = sat_sub(config_.vram_block_capacity, vram_used_blocks_);
         if (blocks_needed > headroom) {
-            const std::unordered_set<NodeId> protected_path(path.begin(), path.end());
+            const auto protected_path=collect_ancestor_set(node_id);
             res.evicted_vram_blocks = evict_vram_to_ram_internal(blocks_needed - headroom, &protected_path);
         }
         if (blocks_needed > sat_sub(config_.vram_block_capacity, vram_used_blocks_)) {
             return res;
         }
 
-        for (const NodeId id : ram_nodes) {
-            auto& n = nodes_.at(id);
+        for (auto it=ram_nodes.rbegin();it!=ram_nodes.rend();++it) {
+            auto& n = nodes_.at(*it);
             const std::size_t nb = n.kv_blocks.size();
             n.tier = CacheTier::Vram;
             n.last_access_tick = next_tick();
@@ -574,11 +591,12 @@ private:
         mid.branch_high_water = std::max<std::size_t>(child.branch_high_water, 1u);
         mid.children.emplace(suffix_first_tok, child_id);
 
+        // Allocation may rehash, but references remain valid. Publish BEFORE
+        // changing the old edge: failed insertion leaves the tree traversable.
+        nodes_.emplace(mid_id, std::move(mid));
         child.edge_tokens.erase(child.edge_tokens.begin(), child.edge_tokens.begin() + off);
         child.kv_blocks.erase(child.kv_blocks.begin(), child.kv_blocks.begin() + off);
         child.parent = mid_id;
-
-        nodes_.emplace(mid_id, std::move(mid));
         nodes_.at(parent_id).children[first_tok] = mid_id;
         return mid_id;
     }
@@ -596,13 +614,11 @@ private:
         if (parent_it == nodes_.end()) return;
 
         const TokenId first_tok = mid.edge_tokens.front();
-        std::vector<TokenId> merged_tokens = std::move(mid.edge_tokens);
-        merged_tokens.insert(merged_tokens.end(), child.edge_tokens.begin(), child.edge_tokens.end());
-        std::vector<BlockId> merged_blocks = std::move(mid.kv_blocks);
-        merged_blocks.insert(merged_blocks.end(), child.kv_blocks.begin(), child.kv_blocks.end());
-
-        child.edge_tokens = std::move(merged_tokens);
-        child.kv_blocks = std::move(merged_blocks);
+        // split_node erased the prefix without shrinking the original
+        // vectors. Their capacity still fits the unsplit data; rollback
+        // therefore never allocates or loses either half under OOM.
+        child.edge_tokens.insert(child.edge_tokens.begin(),mid.edge_tokens.begin(),mid.edge_tokens.end());
+        child.kv_blocks.insert(child.kv_blocks.begin(),mid.kv_blocks.begin(),mid.kv_blocks.end());
         child.parent = mid.parent;
         parent_it->second.children[first_tok] = child_id;
         nodes_.erase(mid_it);

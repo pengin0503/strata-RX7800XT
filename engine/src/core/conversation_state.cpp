@@ -177,12 +177,13 @@ double elapsed_ms(std::chrono::steady_clock::time_point a, std::chrono::steady_c
     return std::chrono::duration<double, std::milli>(b - a).count();
 }
 
-void join_snapshot_transfers(const SavedConversation& image) {
+void join_snapshot_transfers(const SavedConversation& image, bool live) {
     // Only the owners of unfinished host payloads need to join. An
     // empty recurrent-state vector (pure attention) must not accidentally
     // request the global nullptr/all-checkpoints barrier.
-    if(image.live_pending)image.wait_live();else image.live.wait_gdn();
-    for(const auto& c:image.checkpoints)c.wait_gdn();
+    // Borrowing reads K/V alone. Neither operation reads sibling checkpoint
+    // payloads. Their owners retain independent completion receipts.
+    if (live && image.live_pending) image.wait_live();
     conversation_park_join_for(image);
 }
 } // namespace
@@ -653,7 +654,7 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
     PrivateStreamGuard cguard;
     auto acopy = [&](void* dst, const void* src, size_t bytes) {
         if (!bytes || dst == src) return true;
-        if (!queued) cguard.armed = true;
+        cguard.armed = true;
         return copy(dst, src, bytes, error, true);
     };
     if (!acopy(to.gdn_state, from.gdn_state, zf.gdn) ||
@@ -667,9 +668,9 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
         if (!ids.empty() && !acopy(b.idx_pooled + pooled_row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
     }
     set_ple_prev_from_ids(to, ids);
-    if (queued || !cguard.armed) return true;
+    if (!cguard.armed) return true;
     cguard.armed = false;
-    return sync_private_stream(error);
+    return queued || sync_private_stream(error);
 }
 
 #include "conversation_state_snapshot.inl"

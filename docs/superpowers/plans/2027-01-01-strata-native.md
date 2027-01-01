@@ -43,6 +43,8 @@ cmake --build build-kfd-native --target strata-glimmer-kfd -j 4 && python3 -B en
 
 ### G1　正しい層別 SWA 配列を整数として拒否　10×10=100
 
+[修正と実機確認済み](../../RX7800XT_MEASURED_LEDGER.md)。以下は回帰時の照合用。
+
 実機で IQ3_S の読込失敗を確認。`engine/src/glimmer/glimmer_gguf_schema.hpp:356`、`glimmer_weight_loader.hpp:390`、`glimmer_config.hpp:114`。
 
 - [ ] `GL` の `swa_pattern_bool_array` に反例を追加。`muse-glimmer.attention.sliding_window_pattern` の型9、要素型7、長さ52、`[1,1,1,0]×13` を file/memory 両方で読む。現状 invalid integer type。実ヘッダーは IQ3_S と Q4_K_M で同じ。

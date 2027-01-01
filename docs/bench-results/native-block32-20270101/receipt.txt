@@ -1,0 +1,109 @@
+nv0 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=2 up=2 down=2 uuid=<verified>
+nv0 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=2 up=2 down=3 uuid=<verified>
+nv0 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=2 up=2 down=8 uuid=<verified>
+nv0 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=2 up=2 down=20 uuid=<verified>
+nv0 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=2 up=3 down=2 uuid=<verified>
+nv0 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=2 up=3 down=3 uuid=<verified>
+nv0 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=2 up=3 down=8 uuid=<verified>
+nv0 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=2 up=3 down=20 uuid=<verified>
+nv0 [STRATA FIXTURE] native-sm86-block32-triplet-batch-v1 count=8 uuid=<verified>
+nv8 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=2 up=8 down=2 uuid=<verified>
+nv8 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=2 up=8 down=3 uuid=<verified>
+nv8 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=2 up=8 down=8 uuid=<verified>
+nv8 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=2 up=8 down=20 uuid=<verified>
+nv8 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=2 up=20 down=2 uuid=<verified>
+nv8 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=2 up=20 down=3 uuid=<verified>
+nv8 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=2 up=20 down=8 uuid=<verified>
+nv8 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=2 up=20 down=20 uuid=<verified>
+nv8 [STRATA FIXTURE] native-sm86-block32-triplet-batch-v1 count=8 uuid=<verified>
+nv16 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=3 up=2 down=2 uuid=<verified>
+nv16 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=3 up=2 down=3 uuid=<verified>
+nv16 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=3 up=2 down=8 uuid=<verified>
+nv16 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=3 up=2 down=20 uuid=<verified>
+nv16 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=3 up=3 down=2 uuid=<verified>
+nv16 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=3 up=3 down=3 uuid=<verified>
+nv16 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=3 up=3 down=8 uuid=<verified>
+nv16 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=3 up=3 down=20 uuid=<verified>
+nv16 [STRATA FIXTURE] native-sm86-block32-triplet-batch-v1 count=8 uuid=<verified>
+nv24 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=3 up=8 down=2 uuid=<verified>
+nv24 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=3 up=8 down=3 uuid=<verified>
+nv24 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=3 up=8 down=8 uuid=<verified>
+nv24 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=3 up=8 down=20 uuid=<verified>
+nv24 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=3 up=20 down=2 uuid=<verified>
+nv24 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=3 up=20 down=3 uuid=<verified>
+nv24 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=3 up=20 down=8 uuid=<verified>
+nv24 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=3 up=20 down=20 uuid=<verified>
+nv24 [STRATA FIXTURE] native-sm86-block32-triplet-batch-v1 count=8 uuid=<verified>
+nv32 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=8 up=2 down=2 uuid=<verified>
+nv32 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=8 up=2 down=3 uuid=<verified>
+nv32 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=8 up=2 down=8 uuid=<verified>
+nv32 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=8 up=2 down=20 uuid=<verified>
+nv32 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=8 up=3 down=2 uuid=<verified>
+nv32 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=8 up=3 down=3 uuid=<verified>
+nv32 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=8 up=3 down=8 uuid=<verified>
+nv32 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=8 up=3 down=20 uuid=<verified>
+nv32 [STRATA FIXTURE] native-sm86-block32-triplet-batch-v1 count=8 uuid=<verified>
+nv40 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=8 up=8 down=2 uuid=<verified>
+nv40 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=8 up=8 down=3 uuid=<verified>
+nv40 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=8 up=8 down=8 uuid=<verified>
+nv40 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=8 up=8 down=20 uuid=<verified>
+nv40 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=8 up=20 down=2 uuid=<verified>
+nv40 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=8 up=20 down=3 uuid=<verified>
+nv40 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=8 up=20 down=8 uuid=<verified>
+nv40 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=8 up=20 down=20 uuid=<verified>
+nv40 [STRATA FIXTURE] native-sm86-block32-triplet-batch-v1 count=8 uuid=<verified>
+nv48 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=20 up=2 down=2 uuid=<verified>
+nv48 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=20 up=2 down=3 uuid=<verified>
+nv48 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=20 up=2 down=8 uuid=<verified>
+nv48 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=20 up=2 down=20 uuid=<verified>
+nv48 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=20 up=3 down=2 uuid=<verified>
+nv48 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=20 up=3 down=3 uuid=<verified>
+nv48 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=20 up=3 down=8 uuid=<verified>
+nv48 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=20 up=3 down=20 uuid=<verified>
+nv48 [STRATA FIXTURE] native-sm86-block32-triplet-batch-v1 count=8 uuid=<verified>
+nv56 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=20 up=8 down=2 uuid=<verified>
+nv56 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=20 up=8 down=3 uuid=<verified>
+nv56 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=20 up=8 down=8 uuid=<verified>
+nv56 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=20 up=8 down=20 uuid=<verified>
+nv56 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=20 up=20 down=2 uuid=<verified>
+nv56 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=20 up=20 down=3 uuid=<verified>
+nv56 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=20 up=20 down=8 uuid=<verified>
+nv56 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=20 up=20 down=20 uuid=<verified>
+nv56 [STRATA FIXTURE] native-sm86-block32-triplet-batch-v1 count=8 uuid=<verified>
+share [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=2 up=20 down=3 uuid=<verified>
+share [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=20 up=2 down=8 uuid=<verified>
+share [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=8 up=3 down=2 uuid=<verified>
+share [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=3 up=8 down=20 uuid=<verified>
+share [STRATA FIXTURE] native-sm86-block32-triplet-batch-v1 count=4 uuid=<verified>
+share [STRATA FLAG] STRATA_CUDA_SM86_BLOCK32_M1_SHARE_X selected=52 eligible=76
+share [STRATA FLAG] STRATA_CUDA_SM86_BLOCK32_MMA_SHARE_X selected=32 eligible=48
+wide128 [BLOCK32 SCRATCH] compact wide saved_bytes=299008
+wide128 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=2 up=20 down=3 uuid=<verified>
+wide128 [BLOCK32 SCRATCH] compact wide saved_bytes=299008
+wide128 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=20 up=2 down=8 uuid=<verified>
+wide128 [BLOCK32 SCRATCH] compact wide saved_bytes=299008
+wide128 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=8 up=3 down=2 uuid=<verified>
+wide128 [BLOCK32 SCRATCH] compact wide saved_bytes=299008
+wide128 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=3 up=8 down=20 uuid=<verified>
+wide128 [STRATA FIXTURE] native-sm86-block32-triplet-batch-v1 count=4 uuid=<verified>
+wide128 [STRATA FIXTURE] native-sm86-relay-batch-v1 batch=128 uuid=<verified>
+wide128 [STRATA FIXTURE] native-sm86-wide-compact-v1 batch=128 uuid=<verified>
+wide128 [STRATA FLAG] STRATA_CUDA_SM86_BLOCK32_M1_SHARE_X selected=0 eligible=164
+wide128 [STRATA FLAG] STRATA_CUDA_SM86_BLOCK32_MMA_SHARE_X selected=0 eligible=120
+wide256 [BLOCK32 SCRATCH] compact wide saved_bytes=598016
+wide256 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=2 up=20 down=3 uuid=<verified>
+wide256 [BLOCK32 SCRATCH] compact wide saved_bytes=598016
+wide256 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=20 up=2 down=8 uuid=<verified>
+wide256 [BLOCK32 SCRATCH] compact wide saved_bytes=598016
+wide256 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=8 up=3 down=2 uuid=<verified>
+wide256 [BLOCK32 SCRATCH] compact wide saved_bytes=598016
+wide256 [STRATA FIXTURE] native-sm86-block32-triplet-v1 gate=3 up=8 down=20 uuid=<verified>
+wide256 [STRATA FIXTURE] native-sm86-block32-triplet-batch-v1 count=4 uuid=<verified>
+wide256 [STRATA FIXTURE] native-sm86-relay-batch-v1 batch=256 uuid=<verified>
+wide256 [STRATA FIXTURE] native-sm86-wide-compact-v1 batch=256 uuid=<verified>
+wide256 [STRATA FLAG] STRATA_CUDA_SM86_BLOCK32_M1_SHARE_X selected=0 eligible=164
+wide256 [STRATA FLAG] STRATA_CUDA_SM86_BLOCK32_MMA_SHARE_X selected=0 eligible=120
+rxIQ4_NL [FAIL] M=1 S=1 row=0 N=6 old=25 new=25 cpu=25
+rxQ4_0 [FAIL] M=1 S=1 row=0 N=4 old=0.3125 new=0.3125 cpu=0.3125
+rxQ4_1 [FAIL] M=1 S=1 row=0 N=0 old=-3.92187 new=-3.92187 cpu=-3.92188
+rxQ8_0 [FAIL] M=1 S=1 row=0 N=0 old=-136.109 new=-136.109 cpu=-136.109

@@ -8,7 +8,7 @@
 
 **Tech Stack:** C++23、gfx1101 KFD/PM4、CUDA sm_86、pinned RAM
 
-**Spec:** [DeepSeek 向け設計](../../research/ENGINE_WORKER_DESIGN_2027_01_01.md)・[R23](../../research/RX7800XT_RTX3060_ENGINE_ARCH_R23_2027_01_01.md)・[2GPU リレー](../../KFD_2GPU_RELAY.md)
+**Spec:** [推論エンジンの設計](../../research/ENGINE_WORKER_DESIGN_2027_01_01.md)・[R23](../../research/RX7800XT_RTX3060_ENGINE_ARCH_R23_2027_01_01.md)・[2GPU リレー](../../KFD_2GPU_RELAY.md)
 
 ## Global Constraints
 

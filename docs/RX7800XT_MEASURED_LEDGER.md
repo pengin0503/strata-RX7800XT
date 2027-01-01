@@ -8,6 +8,13 @@
 
 ---
 
+## 2027-01-01 — Block32 projection and FFN review [Linux-ROCm10.2-headless]
+
+At `c7a475265`, model-free numerical screens ran separately on RX 7800 XT (KFD) and RTX 3060 (CUDA sm_86). Swap disabled, pswpin/out 0/0 before and after. [Reproducer, per-output data and build fingerprints](bench-results/native-block32-20270101/README.md) · [V1–V6](superpowers/plans/2027-01-01-strata-fixture-assets.md).
+
+- **RX failed all four formats** after byte-exact repacking, before direct M1 or fused GU. For K=1024, N=80, M=S=1, diagnostic dumps with the same HSACOs gave 320/320 identical M16/M32 pairs on two runs and 157/320 differences from the CPU reference. In a separate Q4_0 control with exact dot 0.125, changing only X[1] from +0 to −0 switched all 80 results between adjacent FP32 values. Flipping X[2], X[15] or X[16] individually changed none. The responsible stage remains open.
+- **RTX passed 64/64** ordered Gate/Up/Down combinations of Q4_0, Q4_1, Q8_0 and IQ4_NL at H=512, I=256. Four additional mixed combinations passed share-X and compact wide 128/256 parity. Engine scratch accounting dropped 299,008/598,016 B respectively. NVML unavailable due to a version mismatch. Direct CUDA identity matched the driver. No throughput, full-model quality, spill audit or default change.
+
 ## 2027-01-01 — Glimmer G1 fix and 2-GPU generation/Verify16 [Linux-ROCm10.2-headless] 2-GPU hetero (--gpu2 RTX 3060 sm_86, OCuLink Gen3 x4, 28 GB combined VRAM)
 
 Branch `rx7800xt-opt`, code commits `352c62e2d` (G1) + `73d639879` (KFD doorbell offset fix) on `28bcb38d2`, headless RX 7800 XT (`15872 MiB` cap, 15697 MiB budget after 174 MiB resident) + RTX 3060 sm_86 (12047.8 MiB free at init), zero swap (`pswpin`/`pswpout` 0 before/after, `/proc/swaps` empty). Models: KLDQ-v4 MCKP-IQ3_S and MCKP-Q4_K_M with DFlash-2 off.

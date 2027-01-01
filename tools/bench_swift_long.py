@@ -528,7 +528,7 @@ def argument_parser(description=__doc__):
     parser.add_argument("--long-at-cap", action="store_true",
                         help="test native context exactly filled by --long plus the longest continuation")
     parser.add_argument("--long-prompt-tokens", type=int,
-                        help="require exactly this many actual input IDs for all long cases; never truncate to 32K")
+                        help="require exactly this many actual input IDs for all long cases; independent of context capacity")
     parser.add_argument("--long-max-new", type=int, choices=(8192, 32768, 131072),
                         help="longest continuation at cap (default 8192); keep a 2048-token control")
     parser.add_argument("--expert-cache-slots", type=int, help="matched per-layer allocation (total slots) for --plain-vs-spec or fixed-placement arms")

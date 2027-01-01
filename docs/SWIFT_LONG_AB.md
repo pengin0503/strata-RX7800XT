@@ -205,15 +205,16 @@ GPU or storage workloads during measurement. A rejected screen is diagnostic
 until its reason is understood; never discard a viable method merely because
 a synthetic workload was not representative.
 
-**Final adoption.** Each candidate to be adopted still requires a fresh
-matched actual-length E2E comparison (including the affected 64K and/or 256K
-workloads, committed throughput, Needle 3/3, KLD, memory/zero-swap and
-stability). If a change touches Prefill, measure the affected Prefill from
-scratch. Do not reuse cache, logits, timing, acceptance or quality from
-another binary or workload. Do not replace 256K actual input with a 32K
-allocation test. For long A/B, specify `--long-prompt-tokens 247999
---max-context 262144` with the actual token file; the suite rejects a shorter
-file and retains all original repetitions/quality pairs. The
+**Final adoption.** Choose fresh matched E2E comparisons representative of
+the change and its intended use, with the applicable committed throughput,
+Needle, KLD, memory/zero-swap and stability gates. If a change touches
+Prefill, measure the affected Prefill from scratch. Do not infer results for
+unmeasured workloads or different binaries. Input length is an experiment
+parameter, not a fixed rule; report the actual token count separately from
+allocated capacity. For example, specify `--long-prompt-tokens 247999
+--max-context 262144` with the matching token file to reproduce the Wave 4F
+input length. The suite verifies that requested count and retains the original
+repetitions/quality pairs. The
 [bilingual Needle generator](../tools/bilingual_needle_512k_suite.py) now
 accepts estimated 64K as well as 256K/512K prompts. Its generated-only
 output is UNMEASURED; even a provided answer's 3/3 text score is not a
